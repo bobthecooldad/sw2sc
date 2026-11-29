@@ -69,8 +69,16 @@ release out of the vault's history into a temporary folder and opens the copy, s
 exactly as released; changing the copy doesn't change the vault.
 
 The window uses the newest SolidCraft app it finds: on the PATH, in its install folder, or a
-build in `C:\dev\solidcraft`. To choose one yourself, add `"solidcraft": "<path to
-solidcraft.exe>"` to `.sw2sc-gui.json` in your user folder.
+build in `C:\dev\solidcraft`. On macOS it looks for `SolidCraft.app` in `/Applications`,
+`~/Applications` and through the `solidcraft-cli` link. On Linux it also looks for the Snap, the
+AppImage (once it has been opened) and the Flatpak. To choose one yourself, add `"solidcraft":
+"<path to the app>"` to `.sw2sc-gui.json` in your user folder. A Flatpak may need permission to
+read designs outside Documents.
+
+On macOS and Linux, Open hands the design to SolidCraft itself (`open -a` on macOS), so the next
+paragraph's control channel matters mainly on Windows.
+
+The **Browse** buttons use the system's folder dialog; on Linux this needs `zenity` or `kdialog`.
 
 If SolidCraft is already open, Open sends the design to that window instead of starting
 another (through SolidCraft's local control channel, which is on unless Preferences >

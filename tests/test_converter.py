@@ -523,6 +523,9 @@ class GuiServerTests(unittest.TestCase):
         from sw2sc import gui
         old = r"C:\Program Files\SolidCraft\solidcraft.exe"
         new = r"C:\dev\solidcraft\target\release\solidcraft.exe"
+        patch = mock.patch.object(gui.sys, "platform", "win32")  # macOS looks for app bundles instead
+        patch.start()
+        self.addCleanup(patch.stop)
         with mock.patch.object(gui, "load_settings", return_value={}),                 mock.patch.object(gui.shutil, "which", return_value=old),                 mock.patch.object(gui.os.path, "isfile", side_effect=lambda f: f in (old, new)),                 mock.patch.object(gui, "app_version", side_effect=lambda f: (0, 40, 1) if f == new else (0, 30, 1)):
             self.assertEqual(gui.find_solidcraft(), new)
         with mock.patch.object(gui, "load_settings", return_value={"solidcraft": old}),                 mock.patch.object(gui.os.path, "isfile", return_value=True):
@@ -563,7 +566,8 @@ class GuiServerTests(unittest.TestCase):
                 self.assertEqual(got["request"]["token"], "t0k")
                 self.assertEqual(got["request"]["params"],
                                  {"command": "doc.open", "params": {"path": os.path.abspath("x.solidcraft")}})
-            with mock.patch.object(gui, "open_in_running_solidcraft", return_value=True) as running,                     mock.patch.object(gui.subprocess, "Popen") as started:
+            with mock.patch.object(gui.sys, "platform", "win32"), \
+                    mock.patch.object(gui, "open_in_running_solidcraft", return_value=True) as running,                     mock.patch.object(gui.subprocess, "Popen") as started:
                 gui.open_in_solidcraft("x.solidcraft")
                 running.assert_called_once()
                 started.assert_not_called()

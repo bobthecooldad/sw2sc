@@ -69,6 +69,7 @@ Status: `open`, `in progress`, `fixed in x.y.z`, `wontfix`.
 | F-026 | Release a whole assembly in one step | fixed in 0.8.0 | Release (or submit) an assembly with everything it contains: preview first, parts before the assemblies that use them, all or nothing, one Git commit, a tag per release |
 | F-020 | Release states and approvals in the vault | fixed in 0.7.0 | In Work / In Review / Released with revisions, rules, history, a Git commit per change and a Git tag per release. Kept local to the vault: SolidCraft upstream still has to decide its versioning direction |
 | F-021 | Convert other CAD formats in the vault | open | Only SolidWorks is converted; STEP and others are copied as they are |
+| F-048 | Vault window on macOS and Linux | in progress (unreleased) | Browse, Show, Open in SolidCraft and example paths were Windows-only. Added for both; needs checking on a real Linux desktop and a Windows regression check |
 
 ## Bugs and known problems
 

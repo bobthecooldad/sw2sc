@@ -6,6 +6,9 @@ Each release has a survey log in `logs/survey-<version>.md`.
 ## [Unreleased]
 
 ### Added
+- The vault window works on macOS and Linux (F-048): folder dialogs (`osascript`; `zenity` or
+  `kdialog`), Show in Finder or the file manager, finding and opening SolidCraft, and example paths
+  and wording that fit the system. Tested with stand-in system commands; see the working log.
 - `tools/convert_sample.py --cycle` runs shuffled chunks that cover a whole model set before
   reshuffling; `--cycles` bounds a run and `--include` pins selected regressions. A persistent
   baseline does not learn new losses. `--exe` selects a copied converter without locking the build

@@ -1925,3 +1925,16 @@ found", copied to `~/.sw2sc-checks/work/sketchcurves`.
     rather than replaced by an invented axis. The quick three-file before/after measurement therefore
     remains unchanged, despite the genuine high-byte reader correction. No private geometry or model
     details are published.
+
+## 2026-11-29
+
+228. **Vault window on macOS and Linux (F-048).** What was wrong: the folder dialogs and Show worked
+    only on Windows, SolidCraft was looked for mainly in Windows locations, and the page showed
+    Windows paths. How it was found: Browse did nothing on a Mac in three browsers; `gui.py`
+    returned early unless `os.name == "nt"`. What changed: macOS uses `osascript` and `open`; Linux
+    uses `zenity`/`kdialog`, the `FileManager1` service or `xdg-open`, and finds package, Snap,
+    AppImage and Flatpak installs. Install locations were checked against SolidCraft's packaging
+    source. Results: new tests in `tests/test_gui_platforms.py` use stand-ins for the system
+    commands. The contributor reports that the macOS changes seem to work with a test assembly.
+    Not tested on a real Linux desktop, and not tested on Windows. No converter code changed, so
+    no Rust change or rebuild comparison applies.
