@@ -2641,3 +2641,18 @@ found", copied to `~/.sw2sc-checks/work/sketchcurves`.
     compute), compounded by B-033 forcing the approximate sweep decomposition. The decode of the
     three target classes is complete and validated in both languages; the end-to-end 0.1% rebuild
     of this one 24-feature part is what stays out of reach. All work local.
+
+
+275. **B-033 fixed: the sweep-mitre works with a perpendicular profile.** The sweep failed for two
+    reasons — SolidCraft refuses a profile whose plane contains the path, and the mitre boolean
+    failed on the sharp bend. The decomposition worked around both but left the mitre wedge.
+    Testing a synthetic bent sweep showed the mitre computes EXACTLY (no boolean failure, both
+    0.51.2 and 0.52.0) when the profile is SQUARE to the path at its start — so the mitre failure
+    was a symptom of the profile-in-path-plane placement, not a separate bug. The fix: for a sweep
+    cut of one round profile along a path in the profile's plane, emit a synthetic profile on a
+    plane square to the path at its start (the circle where the original profile's centre
+    projects) and sweep THAT along the full path — the native sweep then builds the exact mitre.
+    Verified on the cylinder's own ~65° path and a synthetic 60° bend; Python and Rust, design
+    parity 0 diffs. Replaces the per-segment decomposition. The cylinder's full rebuild still does
+    not converge, but that is the separate search-space problem (F-043), not B-033. Gates: Python
+    191 OK, Rust 77 OK, dimension censuses 369/615/642/633/215 with 0 errors, parity 0/0.

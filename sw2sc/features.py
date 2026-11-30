@@ -4786,58 +4786,64 @@ def revolve_axis_options(sk: Sketch) -> list[dict]:
             [{"type": "sketch_line", "curve": c} for c in sorted(in_loops)])
 
 
-def _sweep_segments(prof: Sketch, path: Sketch) -> list | None:
-    """A sweep cut of one round profile along a path that lies in the profile's own plane (which
-    SolidCraft's sweep refuses, and a sharp mitre fails its boolean), as one extrude cut per
-    straight segment: (origin, x_dir, y_dir, depth mm, radius mm) each — the plane square to the
-    segment at its start, the circle there, both from the sketches' chosen planes so they follow
-    the rebuild's plane choices. None when it isn't that case."""
+def _sweep_perp_profile(prof: Sketch, path: Sketch) -> tuple | None:
+    """A sweep cut of one round profile along a path that lies in the profile's own plane, which
+    SolidCraft's sweep refuses ("the profile lies along the path"). The fix: sweep a synthetic
+    profile on a plane SQUARE to the path at its start instead — the native sweep then computes
+    the mitre exactly. Returns (origin mm, x_dir, y_dir, [cx, cy] mm, radius mm, ordered path
+    curve ids) for that perpendicular profile and the full path, or None when it isn't this case.
+    Both planes come from the sketches' chosen planes, so they follow the rebuild's plane choices."""
     if len(prof.circles) != 1 or any(n not in prof.construction for n in range(len(prof.lines))) or prof.arcs:
         return None
     if prof.plane is None or path.plane is None or path.arcs:
         return None
     (px, py, pn), pt = prof.plane
     (qx, qy, qn), qt = path.plane
-    lines = [(path.points[a], path.points[b]) for n, (a, b) in enumerate(path.lines) if n not in path.construction]
+    lines = [(n, path.points[a], path.points[b]) for n, (a, b) in enumerate(path.lines) if n not in path.construction]
     if not lines:
         return None
     dot = lambda a, c: sum(p * q for p, q in zip(a, c))  # noqa: E731
     sub = lambda a, c: tuple(p - q for p, q in zip(a, c))  # noqa: E731
     cross = lambda a, c: (a[1] * c[2] - a[2] * c[1], a[2] * c[0] - a[0] * c[2], a[0] * c[1] - a[1] * c[0])  # noqa: E731
     pworld = lambda p: tuple(qt[k] + p[0] * qx[k] + p[1] * qy[k] for k in range(3))  # noqa: E731
-    segs3d = [(pworld(a), pworld(b)) for a, b in lines]
+    segs3d = [(n, pworld(a), pworld(b)) for n, a, b in lines]
     # the path must lie in the profile's plane: every segment square to the profile's normal
-    for a, b in segs3d:
+    for _n, a, b in segs3d:
         d = sub(b, a)
         L = math.sqrt(dot(d, d))
         if L < 1e-12 or abs(dot(d, pn)) > 1e-6 * L:
             return None
-    # chain the segments end to end
+    # chain the segments end to end (each keeps its curve id)
     chain = [segs3d[0]]
     rest = segs3d[1:]
     while rest:
-        end = chain[-1][1]
-        nxt = next((s for s in rest if math.dist(s[0], end) < 1e-9 or math.dist(s[1], end) < 1e-9), None)
+        end = chain[-1][2]
+        nxt = next((s for s in rest if math.dist(s[1], end) < 1e-9 or math.dist(s[2], end) < 1e-9), None)
         if nxt is None:
             return None
-        if math.dist(nxt[1], end) < 1e-9:
-            nxt = (nxt[1], nxt[0])
+        if math.dist(nxt[2], end) < 1e-9:
+            nxt = (nxt[0], nxt[2], nxt[1])
         chain.append(nxt)
         rest.remove(nxt)
     ctr, radius = prof.circles[0]
-    out = []
-    for a, b in chain:
-        d = sub(b, a)
-        L = math.sqrt(dot(d, d))
-        dirv = tuple(c / L for c in d)
-        ref = (0.0, 0.0, 1.0) if abs(dirv[2]) < 0.9 else (1.0, 0.0, 0.0)
-        x_dir = cross(dirv, ref)
-        xn = math.sqrt(dot(x_dir, x_dir))
-        x_dir = tuple(c / xn for c in x_dir)
-        y_dir = cross(dirv, x_dir)
-        out.append(([c * 1000 for c in a], [round(c, 12) for c in x_dir], [round(c, 12) for c in y_dir],
-                    round(L * 1000, 9), round(radius * 1000, 9)))
-    return out
+    c3d = tuple(pt[k] + prof.points[ctr][0] * px[k] + prof.points[ctr][1] * py[k] for k in range(3))
+    # the sweep starts at the chain end nearest the profile's circle
+    if math.dist(chain[-1][2], c3d) < math.dist(chain[0][1], c3d):
+        chain = [(n, b, a) for n, a, b in reversed(chain)]
+    start, nxt = chain[0][1], chain[0][2]
+    d = sub(nxt, start)
+    L = math.sqrt(dot(d, d))
+    dirv = tuple(c / L for c in d)
+    ref = (0.0, 0.0, 1.0) if abs(dirv[2]) < 0.9 else (1.0, 0.0, 0.0)
+    x_dir = cross(dirv, ref)
+    xn = math.sqrt(dot(x_dir, x_dir))
+    x_dir = tuple(c / xn for c in x_dir)
+    y_dir = cross(dirv, x_dir)
+    off = sub(c3d, start)
+    cx, cy = dot(off, x_dir) * 1000, dot(off, y_dir) * 1000
+    path_ids = [f"l{n + 1}" for n, _a, _b in chain]
+    return ([c * 1000 for c in start], [round(c, 12) for c in x_dir], [round(c, 12) for c in y_dir],
+            [round(cx, 9), round(cy, 9)], round(radius * 1000, 9), path_ids)
 
 
 def profile_loops(sk: Sketch, skip=frozenset()) -> list[list[str]]:
@@ -5053,29 +5059,30 @@ def design(name: str, feats: list[Feature], choices: dict, planes: dict | None =
             path_curves = [f"l{n + 1}" for n in range(len(psk.lines)) if n not in psk.construction] + \
                           [f"a{n + 1}" for n in range(len(psk.arcs))]
             op = "new_body" if first else ("cut" if f.kind == "sweepcut" else "join")
-            segs = None
+            perp = None
             if f.kind == "sweepcut" and not first:
                 try:
-                    segs = _sweep_segments(sk_of[prof], psk)
+                    perp = _sweep_perp_profile(sk_of[prof], psk)
                 except Exception:  # noqa: BLE001
-                    segs = None
-            if segs:
-                # the path lies in the profile's plane, which SolidCraft's sweep refuses (and a
-                # sharp mitre fails its boolean): the round profile swept along each straight
-                # segment is a cylinder, an extrude cut each, the mitre wedge between them left
-                for k, (origin, x_dir, y_dir, depth, rad) in enumerate(segs):
-                    sk_id = nid
-                    out.append({"id": sk_id, "name": f"{f.name} path {k + 1}", "type": "sketch", "suppressed": False,
-                                "plane": {"type": "custom", "plane": {"origin": origin, "x_dir": x_dir, "y_dir": y_dir}},
-                                "sketch": {"constraints": [], "points": [{"fixed": True, "id": "origin", "pos": [0.0, 0.0]}],
-                                           "curves": [{"c": 0, "construction": False, "id": "c1", "r": rad, "type": "circle"}]}})
-                    nid += 1
-                    out.append({"id": nid, "name": f.name if k == 0 else f"{f.name} ({k + 1})", "type": "extrude",
-                                "sketch": sk_id, "suppressed": False, "operation": op,
-                                "profiles": {"type": "curves", "loops": [["c1"]]},
-                                "extent": {"convention": "total_distance", "direction": "positive", "distance": repr(depth)}})
-                    nid += 1
-                nid -= 1
+                    perp = None
+            if perp:
+                # the path lies in the profile's plane, which SolidCraft's sweep refuses: sweep a
+                # synthetic profile square to the path at its start instead, and the native sweep
+                # computes the mitre exactly
+                origin, x_dir, y_dir, (cx, cy), rad, path_ids = perp
+                on_origin = abs(cx) < 1e-9 and abs(cy) < 1e-9
+                pts = [{"fixed": True, "id": "origin", "pos": [0.0, 0.0]}]
+                if not on_origin:
+                    pts.append({"fixed": False, "id": "p1", "pos": [cx, cy]})
+                out.append({"id": nid, "name": f.name + " profile", "type": "sketch", "suppressed": False,
+                            "plane": {"type": "custom", "plane": {"origin": origin, "x_dir": x_dir, "y_dir": y_dir}},
+                            "sketch": {"constraints": [], "points": pts,
+                                       "curves": [{"c": 0 if on_origin else 1, "construction": False, "id": "c1", "r": rad, "type": "circle"}]}})
+                prof_id = nid
+                nid += 1
+                out.append({"id": nid, "name": f.name, "type": "sweep", "suppressed": False, "sketch": prof_id,
+                            "profiles": {"type": "curves", "loops": [["c1"]]},
+                            "path_sketch": ids[path], "path": path_ids, "operation": op})
             else:
                 out.append({"id": nid, "name": f.name, "type": "sweep", "suppressed": False, "sketch": ids[prof],
                             "profiles": {"type": "curves", "loops": profile_loops(sk_of[prof])} if profile_loops(sk_of[prof]) else {"type": "all"},

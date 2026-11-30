@@ -1231,23 +1231,25 @@ pub fn profile_loops(sk: &Sketch) -> Vec<Vec<String>> {
     profile_loops_skip(sk, &[])
 }
 
-/// A sweep cut of one round profile along a path that lies in the profile's own plane (which
-/// SolidCraft's sweep refuses, and a sharp mitre fails its boolean), as one extrude cut per
-/// straight segment: (origin, x_dir, y_dir, depth mm, radius mm) each — the plane square to the
-/// segment at its start, the circle there, both from the sketches' chosen planes so they follow
-/// the rebuild's plane choices. None when it isn't that case. Python `_sweep_segments`.
+/// A sweep cut of one round profile along a path that lies in the profile's own plane, which
+/// SolidCraft's sweep refuses ("the profile lies along the path"). The fix: sweep a synthetic
+/// profile on a plane SQUARE to the path at its start instead — the native sweep then computes
+/// the mitre exactly. Returns (origin mm, x_dir, y_dir, [cx, cy] mm, radius mm, ordered path
+/// curve ids) for that perpendicular profile and the full path, or None when it isn't this case.
+/// Both planes come from the sketches' chosen planes, so they follow the rebuild's plane choices.
+/// Python `_sweep_perp_profile`.
 #[allow(clippy::type_complexity)]
-fn sweep_segments(prof: &Sketch, path: &Sketch) -> Option<Vec<([f64; 3], [f64; 3], [f64; 3], f64, f64)>> {
+fn sweep_perp_profile(prof: &Sketch, path: &Sketch) -> Option<([f64; 3], [f64; 3], [f64; 3], [f64; 2], f64, Vec<String>)> {
     if prof.circles.len() != 1 || (0..prof.lines.len()).any(|n| !prof.construction.contains(&n)) || !prof.arcs.is_empty() {
         return None;
     }
-    let ([px, py, pn], _pt) = prof.plane()?;
+    let ([px, py, pn], pt) = prof.plane()?;
     let ([qx, qy, _qn], qt) = path.plane()?;
     if !path.arcs.is_empty() {
         return None;
     }
-    let lines: Vec<((f64, f64), (f64, f64))> =
-        (0..path.lines.len()).filter(|n| !path.construction.contains(n)).map(|n| (path.points[&path.lines[n].0], path.points[&path.lines[n].1])).collect();
+    let lines: Vec<(usize, (f64, f64), (f64, f64))> =
+        (0..path.lines.len()).filter(|n| !path.construction.contains(n)).map(|n| (n, path.points[&path.lines[n].0], path.points[&path.lines[n].1])).collect();
     if lines.is_empty() {
         return None;
     }
@@ -1256,8 +1258,8 @@ fn sweep_segments(prof: &Sketch, path: &Sketch) -> Option<Vec<([f64; 3], [f64; 3
     let cross = |a: [f64; 3], c: [f64; 3]| [a[1] * c[2] - a[2] * c[1], a[2] * c[0] - a[0] * c[2], a[0] * c[1] - a[1] * c[0]];
     let d3 = |a: [f64; 3], c: [f64; 3]| dot(sub(a, c), sub(a, c)).sqrt();
     let pworld = |p: (f64, f64)| [0, 1, 2].map(|k| qt[k] + p.0 * qx[k] + p.1 * qy[k]);
-    let segs3d: Vec<([f64; 3], [f64; 3])> = lines.iter().map(|&(a, b)| (pworld(a), pworld(b))).collect();
-    for (a, b) in &segs3d {
+    let segs3d: Vec<(usize, [f64; 3], [f64; 3])> = lines.iter().map(|&(n, a, b)| (n, pworld(a), pworld(b))).collect();
+    for (_, a, b) in &segs3d {
         let d = sub(*b, *a);
         let l = dot(d, d).sqrt();
         if l < 1e-12 || dot(d, pn).abs() > 1e-6 * l {
@@ -1265,30 +1267,35 @@ fn sweep_segments(prof: &Sketch, path: &Sketch) -> Option<Vec<([f64; 3], [f64; 3
         }
     }
     let mut chain = vec![segs3d[0]];
-    let mut rest: Vec<([f64; 3], [f64; 3])> = segs3d[1..].to_vec();
+    let mut rest: Vec<(usize, [f64; 3], [f64; 3])> = segs3d[1..].to_vec();
     while !rest.is_empty() {
-        let end = chain.last().unwrap().1;
-        let pos = rest.iter().position(|s| d3(s.0, end) < 1e-9 || d3(s.1, end) < 1e-9)?;
+        let end = chain.last().unwrap().2;
+        let pos = rest.iter().position(|s| d3(s.1, end) < 1e-9 || d3(s.2, end) < 1e-9)?;
         let mut nxt = rest.remove(pos);
-        if d3(nxt.1, end) < 1e-9 {
-            nxt = (nxt.1, nxt.0);
+        if d3(nxt.2, end) < 1e-9 {
+            nxt = (nxt.0, nxt.2, nxt.1);
         }
         chain.push(nxt);
     }
-    let (_ctr, radius) = prof.circles[0];
-    let mut out = Vec::new();
-    for (a, b) in chain {
-        let d = sub(b, a);
-        let l = dot(d, d).sqrt();
-        let dirv = [d[0] / l, d[1] / l, d[2] / l];
-        let refv = if dirv[2].abs() < 0.9 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] };
-        let xd = cross(dirv, refv);
-        let xn = dot(xd, xd).sqrt();
-        let x_dir = [xd[0] / xn, xd[1] / xn, xd[2] / xn];
-        let y_dir = cross(dirv, x_dir);
-        out.push((a.map(|c| c * 1000.0), x_dir.map(|c| round(c, 12)), y_dir.map(|c| round(c, 12)), round(l * 1000.0, 9), round(radius * 1000.0, 9)));
+    let (ctr, radius) = prof.circles[0];
+    let c3d = [0, 1, 2].map(|k| pt[k] + prof.points[&ctr].0 * px[k] + prof.points[&ctr].1 * py[k]);
+    if d3(chain.last().unwrap().2, c3d) < d3(chain[0].1, c3d) {
+        chain = chain.into_iter().rev().map(|(n, a, b)| (n, b, a)).collect();
     }
-    Some(out)
+    let start = chain[0].1;
+    let d = sub(chain[0].2, start);
+    let l = dot(d, d).sqrt();
+    let dirv = [d[0] / l, d[1] / l, d[2] / l];
+    let refv = if dirv[2].abs() < 0.9 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] };
+    let xd = cross(dirv, refv);
+    let xn = dot(xd, xd).sqrt();
+    let x_dir = [xd[0] / xn, xd[1] / xn, xd[2] / xn];
+    let y_dir = cross(dirv, x_dir);
+    let off = sub(c3d, start);
+    let cx = dot(off, x_dir) * 1000.0;
+    let cy = dot(off, y_dir) * 1000.0;
+    let path_ids: Vec<String> = chain.iter().map(|(n, _a, _b)| format!("l{}", n + 1)).collect();
+    Some((start.map(|c| c * 1000.0), x_dir.map(|c| round(c, 12)), y_dir.map(|c| round(c, 12)), [round(cx, 9), round(cy, 9)], round(radius * 1000.0, 9), path_ids))
 }
 
 /// `profile_loops` with the loops using a curve in `skip` left out before the nesting is worked out.
@@ -1629,25 +1636,25 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                 let mut path_curves: Vec<String> = (0..psk.lines.len()).filter(|n| !psk.construction.contains(n)).map(|n| format!("l{}", n + 1)).collect();
                 path_curves.extend((0..psk.arcs.len()).map(|n| format!("a{}", n + 1)));
                 let op = if first { "new_body" } else if f.kind == "sweepcut" { "cut" } else { "join" };
-                let segs = if f.kind == "sweepcut" && !first { sweep_segments(&sk_of[&prof], psk) } else { None };
-                if let Some(segs) = segs {
-                    // the path lies in the profile's plane, which SolidCraft's sweep refuses (and
-                    // a sharp mitre fails its boolean): the round profile swept along each straight
-                    // segment is a cylinder, an extrude cut each, the mitre wedge between them left
-                    for (k, (origin, x_dir, y_dir, depth, rad)) in segs.iter().enumerate() {
-                        let sk_id = nid;
-                        out.push(json!({"id": sk_id, "name": format!("{} path {}", f.name, k + 1), "type": "sketch", "suppressed": false,
-                                        "plane": {"type": "custom", "plane": {"origin": origin, "x_dir": x_dir, "y_dir": y_dir}},
-                                        "sketch": {"constraints": [], "points": [{"fixed": true, "id": "origin", "pos": [0.0, 0.0]}],
-                                                   "curves": [{"c": 0, "construction": false, "id": "c1", "r": rad, "type": "circle"}]}}));
-                        nid += 1;
-                        let sp_name = if k == 0 { f.name.clone() } else { format!("{} ({})", f.name, k + 1) };
-                        out.push(json!({"id": nid, "name": sp_name, "type": "extrude", "sketch": sk_id, "suppressed": false, "operation": op,
-                                        "profiles": {"type": "curves", "loops": [["c1"]]},
-                                        "extent": {"convention": "total_distance", "direction": "positive", "distance": crate::pyfmt::str_num(&json!(depth))}}));
-                        nid += 1;
+                let perp = if f.kind == "sweepcut" && !first { sweep_perp_profile(&sk_of[&prof], psk) } else { None };
+                if let Some((origin, x_dir, y_dir, [cx, cy], rad, path_ids)) = perp {
+                    // the path lies in the profile's plane, which SolidCraft's sweep refuses: sweep
+                    // a synthetic profile square to the path at its start instead, and the native
+                    // sweep computes the mitre exactly
+                    let on_origin = cx.abs() < 1e-9 && cy.abs() < 1e-9;
+                    let mut pts = vec![json!({"fixed": true, "id": "origin", "pos": [0.0, 0.0]})];
+                    if !on_origin {
+                        pts.push(json!({"fixed": false, "id": "p1", "pos": [cx, cy]}));
                     }
-                    nid -= 1; // the shared increment below counts the last one
+                    out.push(json!({"id": nid, "name": format!("{} profile", f.name), "type": "sketch", "suppressed": false,
+                                    "plane": {"type": "custom", "plane": {"origin": origin, "x_dir": x_dir, "y_dir": y_dir}},
+                                    "sketch": {"constraints": [], "points": pts,
+                                               "curves": [{"c": if on_origin { 0 } else { 1 }, "construction": false, "id": "c1", "r": rad, "type": "circle"}]}}));
+                    let prof_id = nid;
+                    nid += 1;
+                    out.push(json!({"id": nid, "name": f.name, "type": "sweep", "suppressed": false, "sketch": prof_id,
+                                    "profiles": {"type": "curves", "loops": [["c1"]]},
+                                    "path_sketch": ids[&path], "path": path_ids, "operation": op}));
                 } else {
                     let lps = profile_loops(&sk_of[&prof]);
                     let profiles = if lps.is_empty() { json!({"type": "all"}) } else { json!({"type": "curves", "loops": lps}) };
