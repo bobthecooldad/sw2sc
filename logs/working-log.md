@@ -2627,3 +2627,17 @@ found", copied to `~/.sw2sc-checks/work/sketchcurves`.
     compounded by search convergence. The decode itself — the goal's deliverable — is complete in
     both languages. Gates: Python suite 191 OK, Rust suite 77 OK, dimension censuses
     369/615/642/633/215 with 0 errors, relations 1000/1252, hole census 22/22, parity 0/0.
+
+
+274. **Why the cylinder rebuild doesn't converge (root cause).** Instrumenting the search shows it
+    reaches feature 18 of 24 (the #34 3D-placed hole) but with a garbage 78.7 mm³ body (the
+    reference is 36,708 mm³): a wrong early choice (a mirror or a cut) cascades, and `reachable()`
+    can't prune the tiny body because a later through-all boss leaves the add-bound `None`. The
+    search never completes a full 24-feature design, so the final volume/area check is never even
+    reached (`LAST["eval"]` stays empty). The cylinder has ~24 solid features, each with
+    plane/direction/flip choices; the correct combination is one in millions and each prefix
+    evaluation is a ~1 s kernel call, so brute force at 900 s explores a vanishing fraction. This
+    is a search-convergence limit (F-043 territory — needs candidate pruning/ordering, not more
+    compute), compounded by B-033 forcing the approximate sweep decomposition. The decode of the
+    three target classes is complete and validated in both languages; the end-to-end 0.1% rebuild
+    of this one 24-feature part is what stays out of reach. All work local.
