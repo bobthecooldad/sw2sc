@@ -32,6 +32,8 @@ pub struct Eval {
     pub errors: Vec<String>,
     /// The first body's centre of mass.
     pub com: Option<[f64; 3]>,
+    /// The bodies' names, in order.
+    pub bodies: Vec<String>,
 }
 
 /// SolidCraft, as the rebuild check uses it.
@@ -72,7 +74,8 @@ pub fn eval_from(d: &Value) -> Eval {
         tl.iter().filter_map(|s| s.get("error").filter(|e| !e.is_null() && e.as_str() != Some("")).map(|e| e.as_str().map_or(e.to_string(), String::from))).collect()
     });
     let com = boxes_com(d);
-    Eval { volume: t["volume_mm3"].as_f64(), area: t["area_mm2"].as_f64(), lo: side("min", f64::min), hi: side("max", f64::max), errors, com }
+    let bodies = d["bodies"].as_array().map_or(vec![], |b| b.iter().filter_map(|x| x.get("name").and_then(Value::as_str).map(String::from)).collect());
+    Eval { volume: t["volume_mm3"].as_f64(), area: t["area_mm2"].as_f64(), lo: side("min", f64::min), hi: side("max", f64::max), errors, com, bodies }
 }
 
 fn boxes_com(d: &Value) -> Option<[f64; 3]> {

@@ -225,13 +225,25 @@ pub fn rebuild(feats: &mut Vec<Feature>, reference: &Value, name: &str, ev: &mut
         name: name.into(), feats, planes: HashMap::new(), constraints: true, ev: &mut timed, reference, rf: Some(rf), deadline, out: outcome,
         relax_box: false, box_blocked: false, reach: None, evals: HashMap::new(), faces: HashMap::new(),
     };
+    // a part with a surface cut or a body delete discards pieces the box check can't foresee:
+    // the relaxed pass (which admits them) goes first, with the full budget
+    let relax_first = ctx.feats.iter().any(|f| f.kind == "surfcut" || f.kind == "deletebody");
     for constraints in [true, false] {
         // without the sketches' constraints only if they spoil it
         ctx.constraints = constraints;
+        if relax_first {
+            ctx.relax_box = true;
+            let found = search(&mut ctx);
+            ctx.relax_box = false;
+            ctx.box_blocked = false;
+            if let Some(d) = found {
+                return (Some(d), ctx.out);
+            }
+        }
         if let Some(d) = search(&mut ctx) {
             return (Some(d), ctx.out);
         }
-        if ctx.box_blocked {
+        if ctx.box_blocked && !relax_first {
             ctx.relax_box = true;
             let found = search(&mut ctx);
             ctx.relax_box = false;
@@ -509,7 +521,7 @@ fn sequential(ctx: &mut Ctx, choices: &Choices, sink: &mut Sink) -> bool {
     let order: Vec<Feature> = ctx
         .feats
         .iter()
-        .filter(|f| ["boss", "cut", "revolve", "revcut", "fillet", "chamfer", "hole", "mirror", "thread", "pattern", "dome", "rib", "split", "sweep", "sweepcut", "shell", "scale", "draft", "moveface"].contains(&f.kind.as_str()))
+        .filter(|f| ["boss", "cut", "revolve", "revcut", "fillet", "chamfer", "hole", "mirror", "thread", "pattern", "dome", "rib", "split", "sweep", "sweepcut", "shell", "scale", "draft", "moveface", "surfcut", "deletebody"].contains(&f.kind.as_str()))
         .cloned()
         .collect();
     let most = |f: &Feature, feats: &[Feature]| -> Option<f64> {
@@ -535,7 +547,7 @@ fn sequential(ctx: &mut Ctx, choices: &Choices, sink: &mut Sink) -> bool {
         let a: Vec<Option<f64>> = rest.iter().filter(|f| f.kind == "boss" || f.kind == "revolve" || f.alt_kind.as_deref() == Some("boss")).map(|f| most(f, ctx.feats)).collect();
         let t: Vec<Option<f64>> = rest.iter().filter(|f| f.kind == "cut" || f.kind == "revcut" || f.kind == "hole" || f.alt_kind.as_deref() == Some("cut")).map(|f| most(f, ctx.feats)).collect();
         adds.push(if a.iter().any(Option::is_none) { None } else { Some(a.iter().map(|x| x.unwrap()).sum()) });
-        takes.push(if t.iter().any(Option::is_none) || rest.iter().any(|f| f.kind == "hole" || f.kind == "split") { None } else { Some(t.iter().map(|x| x.unwrap()).sum()) });
+        takes.push(if t.iter().any(Option::is_none) || rest.iter().any(|f| ["hole", "split", "surfcut", "deletebody"].contains(&f.kind.as_str())) { None } else { Some(t.iter().map(|x| x.unwrap()).sum()) });
     }
     // a scale changes the solid's size and place: before it, neither the volume bounds nor the
     // part's box say anything about the solid built so far
@@ -545,7 +557,7 @@ fn sequential(ctx: &mut Ctx, choices: &Choices, sink: &mut Sink) -> bool {
         .iter()
         .map(|f| {
             let at = ctx.feats.iter().position(|x| x.name == f.name).unwrap_or(0);
-            ctx.feats[at + 1..].iter().any(|x| ["cut", "hole", "revcut", "sweepcut", "split"].contains(&x.kind.as_str()) || x.alt_kind.as_deref() == Some("cut"))
+            ctx.feats[at + 1..].iter().any(|x| ["cut", "hole", "revcut", "sweepcut", "split", "surfcut", "deletebody"].contains(&x.kind.as_str()) || x.alt_kind.as_deref() == Some("cut"))
         })
         .collect();
     // whether anything still to come after each step can add material (and so grow the solid's
@@ -577,7 +589,7 @@ impl Shared {
     /// The part's own numbers for the box check at step i, or none while a scale is still to
     /// come (or, in the second pass, a cut that could trim it).
     fn box_rf<'a>(&self, rf: Option<&'a Eval>, i: usize, relax: bool) -> Option<&'a Eval> {
-        if self.first_scale != self.order.len() || (relax && self.cut_after[i]) || self.order.get(i + 1..).is_some_and(|r| r.iter().any(|x| x.kind == "split")) { None } else { rf }
+        if self.first_scale != self.order.len() || (relax && self.cut_after[i]) || self.order.get(i + 1..).is_some_and(|r| r.iter().any(|x| ["split", "surfcut", "deletebody"].contains(&x.kind.as_str()))) { None } else { rf }
     }
 
     /// Can the solid after step i still become the part?
@@ -1328,6 +1340,37 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
                     if try_pick(ctx, sh, i, choices, p2, &mut seen, true, sink) {
                         return true;
                     }
+                }
+            }
+            false
+        }
+        "surfcut" => {
+            // the splits are deterministic (one per sheet); the pieces all stay for the delete
+            let (_d, r) = ctx.prefix(choices, picks, &f.name.clone());
+            if !ok_at(ctx, sh, &r, i) {
+                return false;
+            }
+            let r = r.unwrap();
+            if !sh.reachable(ctx.rf.as_ref(), &r, i) {
+                return false;
+            }
+            step(ctx, sh, i + 1, choices, picks, r.volume, sink)
+        }
+        "deletebody" => {
+            // which body or bodies it removed: the split-off pieces (one cut can leave several),
+            // any one body, or the cutting sheets
+            let (_d, r0) = ctx.prefix(choices, picks, &f.name.clone());
+            let names: Vec<String> = r0.map(|r| r.bodies).unwrap_or_default();
+            let mut cands: Vec<Value> = names.iter().map(|n| json!([n])).collect();
+            let offcuts: Vec<&String> = names.iter().filter(|n| n.contains("(1)")).collect();
+            if offcuts.len() > 1 {
+                cands.insert(0, json!(offcuts));
+            }
+            let mut seen = Vec::new();
+            for gone in cands {
+                let p2 = picks.with(&format!("deletebody:{}", f.name), gone);
+                if try_pick(ctx, sh, i, choices, p2, &mut seen, true, sink) {
+                    return true;
                 }
             }
             false

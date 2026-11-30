@@ -271,6 +271,120 @@ impl Surface {
     }
 }
 
+/// The blossom of the polynomial segment with control points `poles` on [a, b], at the
+/// arguments `ts` (de Casteljau with one parameter per level).
+pub fn blossom(poles: &[[f64; 3]], a: f64, b: f64, ts: &[f64]) -> [f64; 3] {
+    let n = poles.len() - 1;
+    let mut cur: Vec<[f64; 3]> = poles.to_vec();
+    for k in 0..n {
+        let lam = (ts[k] - a) / (b - a);
+        cur = (0..cur.len() - 1)
+            .map(|i| {
+                let (x, y) = (cur[i], cur[i + 1]);
+                [x[0] + lam * (y[0] - x[0]), x[1] + lam * (y[1] - x[1]), x[2] + lam * (y[2] - x[2])]
+            })
+            .collect();
+    }
+    cur[0]
+}
+
+/// One pole line's two ends re-blossomed for the shifted clamped knots (in place; the knots move
+/// once per end). See the Python `grow_end`.
+fn grow_end(lines: &mut [&mut [[f64; 3]]], knots: &mut [f64], deg: usize, start: bool, want: f64) {
+    let d3 = |a: [f64; 3], b: [f64; 3]| ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt();
+    if start {
+        let span = (knots[deg], knots[deg + 1]);
+        let phys = lines.iter().map(|l| d3(l[0], l[deg])).fold(0.0f64, f64::max);
+        let d = (want / phys.max(1e-9)).min(0.5) * (span.1 - span.0);
+        for line in lines.iter_mut() {
+            let poles: Vec<[f64; 3]> = line[..deg + 1].to_vec();
+            for i in 0..=deg {
+                let mut ts = vec![span.0 - d; deg - i];
+                ts.extend(vec![span.1; i]);
+                line[i] = blossom(&poles, span.0, span.1, &ts);
+            }
+        }
+        for k in knots.iter_mut().take(deg + 1) {
+            *k = span.0 - d;
+        }
+    } else {
+        let n = knots.len();
+        let span = (knots[n - deg - 2], knots[n - deg - 1]);
+        let phys = lines.iter().map(|l| d3(l[l.len() - 1], l[l.len() - 1 - deg])).fold(0.0f64, f64::max);
+        let d = (want / phys.max(1e-9)).min(0.5) * (span.1 - span.0);
+        for line in lines.iter_mut() {
+            let base = line.len() - deg - 1;
+            let poles: Vec<[f64; 3]> = line[base..].to_vec();
+            for i in 0..=deg {
+                let mut ts = vec![span.0; deg - i];
+                ts.extend(vec![span.1 + d; i]);
+                line[base + i] = blossom(&poles, span.0, span.1, &ts);
+            }
+        }
+        for k in (n - 1 - deg..n).rev() {
+            knots[k] = span.1 + d;
+        }
+    }
+}
+
+/// The surface with its parameter box grown by about `mm` on all four sides, the surface itself
+/// unchanged where it was: every v span is first made a standalone Bezier (interior knots raised
+/// to full multiplicity), then the end spans' clamped knots shift outward and their poles are
+/// re-blossomed, continuing the end polynomials past the boundary (a surface cut's imprint ends
+/// exactly on the body's faces, and a split's tool must reach past them). Non-rational only.
+pub fn extend_bsurface(s: &Surface, mm: f64) -> Surface {
+    let mut g: Vec<Vec<[f64; 3]>> = s.g.clone(); // g[u-index][v-index]
+    let mut u: Vec<f64> = s.u.clone();
+    let mut v: Vec<f64> = s.v.clone();
+    let (pu, pv) = (s.pu, s.pv);
+    let want = mm / 1000.0; // the geometry is in metres
+
+    // v first: every interior knot to full multiplicity, so each span is its own Bezier
+    let mut interior: Vec<f64> = v[pv + 1..v.len() - pv - 1].to_vec();
+    interior.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    interior.dedup();
+    for uu in interior {
+        while v.iter().filter(|x| **x == uu).count() < pv {
+            let n = g[0].len() - 1;
+            let k = (pv..=n)
+                .filter(|&i| (v[i] <= uu && uu < v[i + 1]) || (i == n && v[i] == uu))
+                .max()
+                .unwrap();
+            let alphas: Vec<(usize, f64)> =
+                (k + 1 - pv..=k).map(|i| (i, (uu - v[i]) / (v[i + pv] - v[i]))).collect();
+            for line in g.iter_mut() {
+                let mut out: Vec<[f64; 3]> = line[..k + 1 - pv].to_vec();
+                for &(i, a) in &alphas {
+                    let (x, y) = (line[i], line[i - 1]);
+                    out.push([a * x[0] + (1.0 - a) * y[0], a * x[1] + (1.0 - a) * y[1], a * x[2] + (1.0 - a) * y[2]]);
+                }
+                out.extend_from_slice(&line[k..]);
+                *line = out;
+            }
+            v = [&v[..k + 1], &[uu], &v[k + 1..]].concat();
+        }
+    }
+
+    let mut rows: Vec<&mut [[f64; 3]]> = g.iter_mut().map(|r| r.as_mut_slice()).collect();
+    grow_end(&mut rows, &mut v, pv, true, want);
+    grow_end(&mut rows, &mut v, pv, false, want);
+    drop(rows);
+    // u: each v-column is a u-line
+    let nv = g[0].len();
+    let mut cols: Vec<Vec<[f64; 3]>> = (0..nv).map(|c| (0..g.len()).map(|i| g[i][c]).collect()).collect();
+    {
+        let mut col_refs: Vec<&mut [[f64; 3]]> = cols.iter_mut().map(|c| c.as_mut_slice()).collect();
+        grow_end(&mut col_refs, &mut u, pu, true, want);
+        grow_end(&mut col_refs, &mut u, pu, false, want);
+    }
+    for (c, col) in cols.into_iter().enumerate() {
+        for (i, p) in col.into_iter().enumerate() {
+            g[i][c] = p;
+        }
+    }
+    Surface::new(pu, pv, u, v, g, None).unwrap_or_else(|_| s.clone())
+}
+
 /// Gaussian elimination with partial pivoting (systems here are small and banded).
 fn solve(a: &[Vec<f64>], b: &[Vec<f64>]) -> Result<Vec<Vec<f64>>, NurbsError> {
     let n = a.len();

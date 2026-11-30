@@ -1086,6 +1086,23 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
                 f.kind = "tbd".into();
                 f.reason = "plane's placement not read".into();
             }
+        } else if cls == "moSurfCut_c" {
+            // a cut with a surface: the surface survives in the saved solid as the cut's own
+            // faces (tagged kind 53 with this feature's id) — imported as sheets and used as the
+            // splits' tools in the design. The boundary surface it came from is absorbed; the
+            // rebuild chooses which pieces are kept.
+            f = Feature::new("surfcut", nm, r.offset, cls);
+            f.fid = fid(b, r);
+            let imp_nm = out.iter().rev().find(|x| x.cls == "moNetBlend_c").map(|x| x.name.clone()).unwrap_or_else(|| format!("{nm} surface"));
+            f.sheets = cut_sheet(sw, f.fid, &imp_nm);
+            if f.sheets.is_empty() {
+                f.kind = "tbd".into();
+                f.reason = "the cutting surface's faces not found in the solid".into();
+            }
+        } else if cls == "moDeleteBody_c" {
+            // a body delete: which body is chosen in the rebuild (its data record's id isn't
+            // resolved to a body yet)
+            f = Feature::new("deletebody", nm, r.offset, cls);
         } else if (cls == "mo3DProfileFeature_c" && out.last().is_some_and(|x| x.cls == HOLE)) || hole_3d {
             // a Hole Wizard hole's 3D placement sketch: its points become a sketch of points on a
             // plane through them
@@ -1141,6 +1158,7 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
             }
         }
     }
+    absorb_surface_inputs(&mut out);
     let mut out = place_holes(out);
     edge_lines(sw, &mut out);
     hole_planes(sw, &mut out);
@@ -1415,6 +1433,57 @@ fn tagged_faces(part: &crate::parasolid::Partition) -> std::collections::BTreeMa
         }
     }
     out
+}
+
+/// A surface cut's cutting sheets [(STEP text, a point on it in mm)]: the saved solid's faces
+/// tagged kind 53 with the cut's feature id (the cut's own imprint), one extended one-face sheet
+/// per face (Converter::cut_sheets). Empty when they aren't there. Python `_cut_sheet`.
+fn cut_sheet(sw: &SwFile, fid: u32, name: &str) -> Vec<(String, [f64; 3])> {
+    let srcs = crate::step::parasolid_sources(sw);
+    let Some((_n, data)) = srcs.first() else { return Vec::new() };
+    let Ok(part) = crate::parasolid::read(data) else { return Vec::new() };
+    let tagged = tagged_faces(&part);
+    let ids: Vec<i64> = tagged
+        .iter()
+        .filter(|((kind, f_id, _loc), _)| *kind == 53 && *f_id == fid as i64)
+        .flat_map(|(_, faces)| faces.iter().map(|(_s, fc)| *fc))
+        .collect();
+    if ids.is_empty() {
+        return Vec::new();
+    }
+    crate::xtgeom::Converter::new(&part).cut_sheets(&ids, name)
+}
+
+/// A decoded surface cut's inputs: the boundary surface it used is absorbed (its geometry is the
+/// cut's sheet, imported from the solid), and so is a 3D sketch that made the surface's curves
+/// when nothing solid stands between it and the boundary surface. Python `_absorb_surface_inputs`.
+fn absorb_surface_inputs(feats: &mut [Feature]) {
+    let solid = |k: &str| matches!(k, "boss" | "cut" | "revolve" | "revcut" | "sweep" | "sweepcut" | "import");
+    for i in 0..feats.len() {
+        if feats[i].kind != "surfcut" {
+            continue;
+        }
+        for j in (0..i).rev() {
+            if solid(&feats[j].kind) {
+                break;
+            }
+            if feats[j].kind == "tbd" && feats[j].cls == "moNetBlend_c" {
+                feats[j].kind = "absorbed".into();
+                feats[j].reason = "its surface is the cut's sheet, imported from the solid".into();
+                for k in (0..j).rev() {
+                    if solid(&feats[k].kind) {
+                        break;
+                    }
+                    if feats[k].kind == "tbd" && feats[k].cls == "mo3DProfileFeature_c" {
+                        feats[k].kind = "absorbed".into();
+                        feats[k].reason = "its curves made the surface the cut uses".into();
+                        break;
+                    }
+                }
+                break;
+            }
+        }
+    }
 }
 
 /// A KeyWords angle in degrees ("12.5°"), exact where the record (`b[lo..hi]`) keeps a double

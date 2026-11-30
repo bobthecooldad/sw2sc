@@ -304,6 +304,8 @@ pub struct Feature {
     pub points3d: Vec<[f64; 3]>,
     /// For each 3D placement point, its hole's axis in the solid, oriented into the material.
     pub hole_axes: Vec<([f64; 3], [f64; 3])>,
+    /// A surface cut's: (sheet STEP, a point on it mm) per imprint face.
+    pub sheets: Vec<(String, [f64; 3])>,
     /// An extrude whose name says the other kind (boss / cut): tried too.
     pub alt_kind: Option<String>,
     /// An extrude of a sketch with no curves of its own: a face of the body's outline (chosen in the rebuild).

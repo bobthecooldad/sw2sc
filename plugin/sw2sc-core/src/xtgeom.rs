@@ -1638,3 +1638,56 @@ fn fit_between(pts: &[V], start: Option<V>, end: Option<V>) -> Result<Curve, Geo
     }
     interp(&q)
 }
+
+/// A bspline face with its surface grown by `mm` and its natural boundary as the loop (the
+/// original boundary curves are lost, which is fine: a split tool only needs the surface). See
+/// the Python `_extended_sheet_face`.
+pub fn extended_sheet_face(f: &Face, mm: f64) -> Option<Face> {
+    let SurfSpec::BSpline(s0) = &f.surface else { return None };
+    let s = nurbs::extend_bsurface(s0, mm);
+    let (nu, nv) = (s.g.len(), s.g[0].len());
+    let poles = |pts: Vec<[f64; 3]>| -> Vec<Vec<f64>> { pts.into_iter().map(|p| p.to_vec()).collect() };
+    let c0 = Curve::new(s.pv, s.v.clone(), poles((0..nv).map(|j| s.g[0][j]).collect()), None).ok()?;
+    let c1 = Curve::new(s.pu, s.u.clone(), poles((0..nu).map(|i| s.g[i][nv - 1]).collect()), None).ok()?;
+    let c2 = Curve::new(s.pv, s.v.clone(), poles((0..nv).map(|j| s.g[nu - 1][j]).collect()), None).ok()?;
+    let c3 = Curve::new(s.pu, s.u.clone(), poles((0..nu).map(|i| s.g[i][0]).collect()), None).ok()?;
+    let vx = |p: [f64; 3]| Rc::new(Vertex { id: new_id(), point: p });
+    let (v00, v01) = (vx(s.g[0][0]), vx(s.g[0][nv - 1]));
+    let (v11, v10) = (vx(s.g[nu - 1][nv - 1]), vx(s.g[nu - 1][0]));
+    let edge = |a: &Rc<Vertex>, b: &Rc<Vertex>, c: Curve| {
+        Rc::new(Edge { id: new_id(), start: Some(a.clone()), end: Some(b.clone()), curve: CurveSpec::BSpline(c), same_sense: true, approx: false })
+    };
+    // counterclockwise about the normal (du x dv): v-start +u, u-end +v, v-end -u, u-start -v
+    let loop0 = Loop {
+        edges: vec![
+            (edge(&v00, &v10, c3), true),
+            (edge(&v10, &v11, c2), true),
+            (edge(&v01, &v11, c1), false),
+            (edge(&v00, &v01, c0), false),
+        ],
+        vertex: None,
+    };
+    Some(Face { surface: SurfSpec::BSpline(s), same_sense: f.same_sense, loops: vec![loop0], approx: true, source: f.source.clone(), colour: f.colour })
+}
+
+impl<'a> Converter<'a> {
+    /// A surface cut's cutting sheet as one extended one-face sheet STEP per face, with a point
+    /// on each (mm): the imprint ends exactly on the body's faces and a split's tool must reach
+    /// past them, so each face's surface is grown (the first by 3 mm, the rest by 0.5). A merged
+    /// single face would carry the patches' crease, which a split's boolean refuses. Python
+    /// `geometry.cut_sheets`.
+    pub fn cut_sheets(&mut self, face_ids: &[i64], name: &str) -> Vec<(String, [f64; 3])> {
+        let mut out = Vec::new();
+        for (k, &i) in face_ids.iter().enumerate() {
+            let Ok(f) = self.face(i) else { return Vec::new() };
+            let Some(ext) = extended_sheet_face(&f, if k == 0 { 3.0 } else { 0.5 }) else { return Vec::new() };
+            let body = Body { kind: "sheet".into(), outer: vec![Shell { faces: vec![ext], closed: false }], voids: vec![], name: name.into(), colour: None };
+            let txt = crate::step::write(&[body], name);
+            let SurfSpec::BSpline(s) = &f.surface else { return Vec::new() };
+            let dom = s.domain();
+            let pt = s.at((dom.0 .0 + dom.0 .1) / 2.0, (dom.1 .0 + dom.1 .1) / 2.0);
+            out.push((txt, [pt[0] * 1000.0, pt[1] * 1000.0, pt[2] * 1000.0]));
+        }
+        out
+    }
+}

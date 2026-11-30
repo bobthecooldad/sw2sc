@@ -1231,6 +1231,66 @@ pub fn profile_loops(sk: &Sketch) -> Vec<Vec<String>> {
     profile_loops_skip(sk, &[])
 }
 
+/// A sweep cut of one round profile along a path that lies in the profile's own plane (which
+/// SolidCraft's sweep refuses, and a sharp mitre fails its boolean), as one extrude cut per
+/// straight segment: (origin, x_dir, y_dir, depth mm, radius mm) each — the plane square to the
+/// segment at its start, the circle there, both from the sketches' chosen planes so they follow
+/// the rebuild's plane choices. None when it isn't that case. Python `_sweep_segments`.
+#[allow(clippy::type_complexity)]
+fn sweep_segments(prof: &Sketch, path: &Sketch) -> Option<Vec<([f64; 3], [f64; 3], [f64; 3], f64, f64)>> {
+    if prof.circles.len() != 1 || (0..prof.lines.len()).any(|n| !prof.construction.contains(&n)) || !prof.arcs.is_empty() {
+        return None;
+    }
+    let ([px, py, pn], _pt) = prof.plane()?;
+    let ([qx, qy, _qn], qt) = path.plane()?;
+    if !path.arcs.is_empty() {
+        return None;
+    }
+    let lines: Vec<((f64, f64), (f64, f64))> =
+        (0..path.lines.len()).filter(|n| !path.construction.contains(n)).map(|n| (path.points[&path.lines[n].0], path.points[&path.lines[n].1])).collect();
+    if lines.is_empty() {
+        return None;
+    }
+    let dot = |a: [f64; 3], c: [f64; 3]| a[0] * c[0] + a[1] * c[1] + a[2] * c[2];
+    let sub = |a: [f64; 3], c: [f64; 3]| [a[0] - c[0], a[1] - c[1], a[2] - c[2]];
+    let cross = |a: [f64; 3], c: [f64; 3]| [a[1] * c[2] - a[2] * c[1], a[2] * c[0] - a[0] * c[2], a[0] * c[1] - a[1] * c[0]];
+    let d3 = |a: [f64; 3], c: [f64; 3]| dot(sub(a, c), sub(a, c)).sqrt();
+    let pworld = |p: (f64, f64)| [0, 1, 2].map(|k| qt[k] + p.0 * qx[k] + p.1 * qy[k]);
+    let segs3d: Vec<([f64; 3], [f64; 3])> = lines.iter().map(|&(a, b)| (pworld(a), pworld(b))).collect();
+    for (a, b) in &segs3d {
+        let d = sub(*b, *a);
+        let l = dot(d, d).sqrt();
+        if l < 1e-12 || dot(d, pn).abs() > 1e-6 * l {
+            return None;
+        }
+    }
+    let mut chain = vec![segs3d[0]];
+    let mut rest: Vec<([f64; 3], [f64; 3])> = segs3d[1..].to_vec();
+    while !rest.is_empty() {
+        let end = chain.last().unwrap().1;
+        let pos = rest.iter().position(|s| d3(s.0, end) < 1e-9 || d3(s.1, end) < 1e-9)?;
+        let mut nxt = rest.remove(pos);
+        if d3(nxt.1, end) < 1e-9 {
+            nxt = (nxt.1, nxt.0);
+        }
+        chain.push(nxt);
+    }
+    let (_ctr, radius) = prof.circles[0];
+    let mut out = Vec::new();
+    for (a, b) in chain {
+        let d = sub(b, a);
+        let l = dot(d, d).sqrt();
+        let dirv = [d[0] / l, d[1] / l, d[2] / l];
+        let refv = if dirv[2].abs() < 0.9 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] };
+        let xd = cross(dirv, refv);
+        let xn = dot(xd, xd).sqrt();
+        let x_dir = [xd[0] / xn, xd[1] / xn, xd[2] / xn];
+        let y_dir = cross(dirv, x_dir);
+        out.push((a.map(|c| c * 1000.0), x_dir.map(|c| round(c, 12)), y_dir.map(|c| round(c, 12)), round(l * 1000.0, 9), round(radius * 1000.0, 9)));
+    }
+    Some(out)
+}
+
 /// `profile_loops` with the loops using a curve in `skip` left out before the nesting is worked out.
 pub fn profile_loops_skip(sk: &Sketch, skip: &[String]) -> Vec<Vec<String>> {
     let lps: Vec<(Vec<String>, Poly)> = loops(sk).into_iter().filter(|(ids, _)| !ids.iter().any(|c| skip.contains(c))).collect();
@@ -1569,14 +1629,35 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                 let mut path_curves: Vec<String> = (0..psk.lines.len()).filter(|n| !psk.construction.contains(n)).map(|n| format!("l{}", n + 1)).collect();
                 path_curves.extend((0..psk.arcs.len()).map(|n| format!("a{}", n + 1)));
                 let op = if first { "new_body" } else if f.kind == "sweepcut" { "cut" } else { "join" };
-                let lps = profile_loops(&sk_of[&prof]);
-                let profiles = if lps.is_empty() { json!({"type": "all"}) } else { json!({"type": "curves", "loops": lps}) };
-                let mut g = json!({"id": nid, "name": f.name, "type": "sweep", "suppressed": false, "sketch": ids[&prof],
-                                   "profiles": profiles, "path_sketch": ids[&path], "path": path_curves, "operation": op});
-                if op == "new_body" {
-                    g["body_names"] = json!([f.name]);
+                let segs = if f.kind == "sweepcut" && !first { sweep_segments(&sk_of[&prof], psk) } else { None };
+                if let Some(segs) = segs {
+                    // the path lies in the profile's plane, which SolidCraft's sweep refuses (and
+                    // a sharp mitre fails its boolean): the round profile swept along each straight
+                    // segment is a cylinder, an extrude cut each, the mitre wedge between them left
+                    for (k, (origin, x_dir, y_dir, depth, rad)) in segs.iter().enumerate() {
+                        let sk_id = nid;
+                        out.push(json!({"id": sk_id, "name": format!("{} path {}", f.name, k + 1), "type": "sketch", "suppressed": false,
+                                        "plane": {"type": "custom", "plane": {"origin": origin, "x_dir": x_dir, "y_dir": y_dir}},
+                                        "sketch": {"constraints": [], "points": [{"fixed": true, "id": "origin", "pos": [0.0, 0.0]}],
+                                                   "curves": [{"c": 0, "construction": false, "id": "c1", "r": rad, "type": "circle"}]}}));
+                        nid += 1;
+                        let sp_name = if k == 0 { f.name.clone() } else { format!("{} ({})", f.name, k + 1) };
+                        out.push(json!({"id": nid, "name": sp_name, "type": "extrude", "sketch": sk_id, "suppressed": false, "operation": op,
+                                        "profiles": {"type": "curves", "loops": [["c1"]]},
+                                        "extent": {"convention": "total_distance", "direction": "positive", "distance": crate::pyfmt::str_num(&json!(depth))}}));
+                        nid += 1;
+                    }
+                    nid -= 1; // the shared increment below counts the last one
+                } else {
+                    let lps = profile_loops(&sk_of[&prof]);
+                    let profiles = if lps.is_empty() { json!({"type": "all"}) } else { json!({"type": "curves", "loops": lps}) };
+                    let mut g = json!({"id": nid, "name": f.name, "type": "sweep", "suppressed": false, "sketch": ids[&prof],
+                                       "profiles": profiles, "path_sketch": ids[&path], "path": path_curves, "operation": op});
+                    if op == "new_body" {
+                        g["body_names"] = json!([f.name]);
+                    }
+                    out.push(g);
                 }
-                out.push(g);
                 first = false;
             }
             "move" => {
@@ -1726,6 +1807,30 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                     let gone = if k == 0 { format!("{body} (1)") } else { body.clone() };
                     out.push(json!({"id": nid, "name": format!("{} (removed)", f.name), "type": "remove", "suppressed": false, "bodies": [gone]}));
                 }
+            }
+            "surfcut" => {
+                // the cutting sheets imported (the first under the boundary surface's name where
+                // it made it), the solid split by each in turn; the pieces all stay — the delete
+                // body feature after it removes what SolidWorks removed
+                let imp_nm = feats[..fi].iter().rev().find(|x| x.cls == "moNetBlend_c").map(|x| x.name.clone()).unwrap_or_else(|| format!("{} surface", f.name));
+                let body = out.iter().find_map(|x| x.get("body_names").and_then(|b| b.get(0)).and_then(Value::as_str).map(str::to_string)).unwrap_or_default();
+                for (k, (txt, pt)) in f.sheets.iter().enumerate() {
+                    let nm_k = if k == 0 { imp_nm.clone() } else { format!("{} ({})", imp_nm, k + 1) };
+                    out.push(json!({"id": nid, "name": nm_k, "type": "import", "suppressed": false, "file": format!("{nm_k}.step"), "step": txt}));
+                    nid += 1;
+                    let sp_name = if k == 0 { f.name.clone() } else { format!("{} ({})", f.name, k + 1) };
+                    out.push(json!({"id": nid, "name": sp_name, "type": "split", "suppressed": false, "body": body,
+                                    "plane": {"type": "origin", "name": "XY"}, "tool": {"body": nm_k, "point": pt}}));
+                    nid += 1;
+                }
+                nid -= 1; // the shared increment below counts the last one
+            }
+            "deletebody" => {
+                let Some(gone) = pick(&format!("deletebody:{}", f.name)).cloned() else {
+                    return pending(name, feats, planes, choices, constraints, &selected, &face_of, out, nid, &feats[fi].name.clone());
+                };
+                let bodies = if gone.is_array() { gone } else { json!([gone]) };
+                out.push(json!({"id": nid, "name": f.name, "type": "remove", "suppressed": false, "bodies": bodies}));
             }
             "hole" => {
                 let (through, flip) = match pick(&format!("hole:{}", f.name)).and_then(Value::as_array) {
