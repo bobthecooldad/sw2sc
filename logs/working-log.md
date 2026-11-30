@@ -2611,3 +2611,19 @@ found", copied to `~/.sw2sc-checks/work/sketchcurves`.
     commands. The contributor reports that the macOS changes seem to work with a test assembly.
     Not tested on a real Linux desktop, and not tested on Windows. No converter code changed, so
     no Rust change or rebuild comparison applies.
+
+
+273. **Rust port done; the cylinder rebuild is now a convergence problem, not a decode gap.** The
+    surface/body decode and the sweep decomposition are ported to Rust with exact parity:
+    `extend_bsurface` matches Python to 1.3e-16, and the cylinder's surfcut+deletebody+sweep
+    design matches with 0 diffs (`dump_surf` / `ext_check` examples). With the sweep decomposition
+    the rebuild search now gets PAST all three new features and the sweep, reaching feature 18 of
+    ~22 (each step tried once or twice — nearly linear). But it does not converge to the 0.1%
+    volume/area match, even with the budget tripled to 900 s. The remaining gap is precision and
+    search convergence over a 20+-feature tree: the sweep decomposition leaves the mitre wedge
+    SolidWorks' mitred cut removes (a small fixed deviation), and the search cannot find the exact
+    combination of every downstream choice in time. So the cylinder's full native rebuild stays
+    blocked on B-033 (the upstream sweep-mitre limitation forces the approximate decomposition)
+    compounded by search convergence. The decode itself — the goal's deliverable — is complete in
+    both languages. Gates: Python suite 191 OK, Rust suite 77 OK, dimension censuses
+    369/615/642/633/215 with 0 errors, relations 1000/1252, hole census 22/22, parity 0/0.

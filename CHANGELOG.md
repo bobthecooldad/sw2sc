@@ -25,8 +25,12 @@ Each release has a survey log in `logs/survey-<version>.md`.
   turn, the boundary surface and the 3D sketch that made it are absorbed, and the body delete
   removes the split-off pieces (one cut can leave several) chosen in the rebuild. The rebuild
   search's ordering and pruning cover the new kinds, and its relaxed pass goes first for parts
-  with a surface cut or body delete (the box check can't foresee the pieces they discard). Python;
-  the Rust port is tracked in F-034 (working-log 268-270).
+  with a surface cut or body delete (the box check can't foresee the pieces they discard). A sweep
+  cut whose path lies in the profile's plane — which SolidCraft's sweep refuses, and a sharp mitre
+  fails its boolean — is decomposed into one extrude cut per straight segment. Python and Rust,
+  with exact parity (the NURBS surface extension matches to 1e-16; the cylinder's surfcut design
+  matches with 0 diffs). The traction-engine cylinder's full native rebuild stays blocked on the
+  upstream sweep-mitre limitation (B-033) compounded by search convergence (working-log 268-273).
 - The vault window works on macOS and Linux (F-048): folder dialogs (`osascript`; `zenity` or
   `kdialog`), Show in Finder or the file manager, finding and opening SolidCraft, and example paths
   and wording that fit the system. Tested with stand-in system commands; see the working log.
