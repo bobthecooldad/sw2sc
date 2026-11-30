@@ -524,9 +524,17 @@ fn sequential(ctx: &mut Ctx, choices: &Choices, sink: &mut Sink) -> bool {
         .filter(|f| ["boss", "cut", "revolve", "revcut", "fillet", "chamfer", "hole", "mirror", "thread", "pattern", "dome", "rib", "split", "sweep", "sweepcut", "shell", "scale", "draft", "moveface", "surfcut", "deletebody"].contains(&f.kind.as_str()))
         .cloned()
         .collect();
+    // a through-all boss's depth is unbounded in principle, but it can't add more than its profile
+    // swept across the whole part: bound it by the part's extent so the "too small" prune can fire
+    // on a body a wrong choice has shrunk. Generous (2x the box diagonal, and depth <= diagonal),
+    // so no correct body is pruned. See the Python.
+    let ext = ctx.rf.as_ref().and_then(|r| match (r.lo, r.hi) {
+        (Some(lo), Some(hi)) => Some(2.0 * ((hi[0] - lo[0]).powi(2) + (hi[1] - lo[1]).powi(2) + (hi[2] - lo[2]).powi(2)).sqrt()),
+        _ => None,
+    });
     let most = |f: &Feature, feats: &[Feature]| -> Option<f64> {
         let sk = feats.iter().find(|x| Some(&x.name) == f.profile.as_ref()).and_then(|x| x.sketch.as_ref())?;
-        if !(f.kind == "boss" || f.kind == "cut") || f.through_all || f.depth_mm.is_none_or(|d| d == 0.0) {
+        if !(f.kind == "boss" || f.kind == "cut") {
             return None;
         }
         let mut area = 0.0;
@@ -538,6 +546,9 @@ fn sequential(ctx: &mut Ctx, choices: &Choices, sink: &mut Sink) -> bool {
         let p = &sk.points;
         area += sk.arcs.iter().map(|(a, _b, c)| PI * ((p[a].0 - p[c].0).hypot(p[a].1 - p[c].1) * 1000.0).powi(2) / 2.0).sum::<f64>();
         area += sk.circles.iter().map(|(_c, r)| PI * (r * 1000.0).powi(2)).sum::<f64>();
+        if f.through_all || f.depth_mm.is_none_or(|d| d == 0.0) {
+            return ext.map(|e| area * e);
+        }
         Some(area * f.depth_mm.unwrap() * 1.05)
     };
     let mut adds: Vec<Option<f64>> = Vec::new();

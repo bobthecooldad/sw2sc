@@ -2656,3 +2656,16 @@ found", copied to `~/.sw2sc-checks/work/sketchcurves`.
     parity 0 diffs. Replaces the per-segment decomposition. The cylinder's full rebuild still does
     not converge, but that is the separate search-space problem (F-043), not B-033. Gates: Python
     191 OK, Rust 77 OK, dimension censuses 369/615/642/633/215 with 0 errors, parity 0/0.
+
+
+276. **Search convergence: a through-all add bound, safe but not enough for the cylinder.** The
+    garbage bodies (a wrong choice shrinking the body to ~78 mm³) reached feature 18 because
+    `reachable()` couldn't prune them — a later through-all boss left the add-bound `None`. Bounding
+    a through-all boss's add by its profile area times twice the part's box diagonal (depth is
+    always <= the diagonal, so the bound is >= 2x the real add and prunes no correct body) makes
+    `adds` finite and the "too small" prune fire. Regression-checked on all 198 sample parts:
+    29 rebuild before and after, 0 lost, 0 gained — safe. But it does NOT crack the cylinder: with
+    the garbage pruned the search no longer even reaches feature 18, stuck earlier in the
+    combinatorial explosion of ~24 features. The cylinder's full rebuild is beyond brute force
+    regardless of this pruning — it needs a smarter search (candidate ordering / constraint
+    propagation, the F-043 research item), not more compute or tighter bounds. Python and Rust.

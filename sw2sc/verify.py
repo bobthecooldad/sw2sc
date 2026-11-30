@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import itertools
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -802,12 +803,22 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
     # part's box say anything about the solid built so far
     first_scale = next((k for k, f in enumerate(order) if f.kind == "scale"), len(order))
 
+    # a through-all boss's depth is unbounded in principle, but it can't add more than its profile
+    # swept across the whole part: bound it by the part's extent so the "too small" prune can fire
+    # on a body a wrong choice has shrunk (the cylinder reached feature 18 at 78 mm³ against a
+    # 36,708 mm³ reference because a through-all pin left adds None). Generous, so no correct body
+    # is pruned.
+    ext = 0.0
+    if ref and ref.get("lo") and ref.get("hi"):
+        ext = 2.0 * math.dist(ref["lo"], ref["hi"])
+
     def most(f):
         """The most an extrude can add or take away: its profile's area (its loops, arcs bulging
-        their full half-disc and circles whole, so never less than the truth) times its depth;
-        None when unbounded (through all, or not read)."""
+        their full half-disc and circles whole, so never less than the truth) times its depth (or,
+        for a through-all or depth-unread extrude, the part's extent); None only when the profile
+        can't be read."""
         sk = next((x.sketch for x in feats if x.name == f.profile), None)
-        if f.kind not in ("boss", "cut") or not sk or f.through_all or not f.depth_mm:
+        if f.kind not in ("boss", "cut") or not sk:
             return None
         area = 0.0
         for ids, poly in features._loops(sk):
@@ -816,6 +827,8 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
         P = sk.points
         area += sum(_m.pi * (_m.dist(P[a], P[c]) * 1000) ** 2 / 2 for a, _b, c in sk.arcs)
         area += sum(_m.pi * (r * 1000) ** 2 for _c, r in sk.circles)
+        if f.through_all or not f.depth_mm:
+            return area * ext if ext else None
         return area * f.depth_mm * 1.05
 
     # what the features after each step can still add (bosses) and take away (cuts) at most
