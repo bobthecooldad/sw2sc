@@ -111,9 +111,9 @@ td.folder { color: var(--muted); font-size: 12px; }
   <section aria-labelledby="h-import">
     <h2 id="h-import">Import a folder</h2>
     <label class="field" for="source">Folder with CAD files</label>
-    <div class="row"><input type="text" id="source" placeholder="D:\CAD\Projects" autocomplete="off"><button id="pick-source">Browse…</button></div>
+    <div class="row"><input type="text" id="source" placeholder="__SOURCE_EXAMPLE__" autocomplete="off"><button id="pick-source">Browse…</button></div>
     <label class="field" for="vault">Vault folder</label>
-    <div class="row"><input type="text" id="vault" placeholder="D:\Vault" autocomplete="off"><button id="pick-vault">Browse…</button></div>
+    <div class="row"><input type="text" id="vault" placeholder="__VAULT_EXAMPLE__" autocomplete="off"><button id="pick-vault">Browse…</button></div>
     <p class="hint">The vault is created if it doesn't exist. Importing again converts only what changed.</p>
     <div class="opts">
       <label><input type="checkbox" id="opt-sub" checked> Link subassemblies to their own designs</label>
@@ -130,7 +130,7 @@ td.folder { color: var(--muted); font-size: 12px; }
     <div class="toolbar">
       <input type="search" id="q" placeholder="Search by name, part number or description" aria-label="Search the vault">
       <button id="reload">Reload</button>
-      <button id="open-vault">Show in Explorer</button>
+      <button id="open-vault">Show in __FILE_MANAGER__</button>
       <span class="summary" id="summary"></span>
       <span id="who"></span>
     </div>
@@ -372,8 +372,8 @@ function showItem(key) {
   h += `<dl><dt>Folder</dt><dd>${fsel}</dd>${props.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join("")}</dl>`;
   h += `<div class="btns" style="display:flex;gap:8px;flex-wrap:wrap">`
     + (canOpen && !it.failed ? `<button class="primary" data-open="${esc(key)}" title="SolidCraft ${esc(canOpen)}">Open in SolidCraft</button>` : "")
-    + `<button data-show="${esc(key)}">Show design in Explorer</button></div>`
-    + (canOpen ? "" : `<p class="note">SolidCraft wasn't found on this PC, so designs can't be opened from here.</p>`);
+    + `<button data-show="${esc(key)}">Show design in __FILE_MANAGER__</button></div>`
+    + (canOpen ? "" : `<p class="note">SolidCraft wasn't found on this __COMPUTER__, so designs can't be opened from here.</p>`);
   if (it.failed) h += `<h4 class="bad">Not converted</h4><p>${esc(it.failed)}</p>`;
   if ((it.uses || []).length) h += `<h4>Contains (all levels)</h4><ul>${bomLines(key, 1, 1, [], new Set()).join("")}</ul>`;
   h += `<h4>Used in</h4>` + ((it.where_used || []).length

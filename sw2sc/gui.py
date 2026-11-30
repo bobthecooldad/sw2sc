@@ -2,12 +2,16 @@
 
 `python -m sw2sc gui` serves the page on 127.0.0.1 and opens it in the browser. Only this
 PC can reach it, and every request must carry a token made for this run. The Browse buttons
-open Windows' own folder dialog (through PowerShell); elsewhere the folder is typed.
+open the system's folder dialog on Windows (through PowerShell), macOS (through osascript)
+and Linux (through zenity or kdialog).
 """
 from __future__ import annotations
 
+import glob
+import html
 import json
 import os
+import plistlib
 import secrets
 import shutil
 import tempfile
@@ -15,6 +19,7 @@ import subprocess
 import sys
 import threading
 import webbrowser
+from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
@@ -23,12 +28,86 @@ from . import __version__, folders, roles, vault, workflow
 PAGE = os.path.join(os.path.dirname(__file__), "gui.html")
 SETTINGS = os.path.join(os.path.expanduser("~"), ".sw2sc-gui.json")
 MAX_BODY = 1 << 16
+FLATPAK_ID = "io.tangencylabs.solidcraft"
+NO_DIALOG = "No folder dialog was found. Install zenity or kdialog, or type the folder's path."
+
+
+# The title and start folder are passed as arguments, never pasted into the script.
+_MAC_PICK = """on run argv
+    set promptText to item 1 of argv
+    set startPath to item 2 of argv
+    activate
+    if startPath is "" then
+        set chosen to choose folder with prompt promptText
+    else
+        set startFolder to POSIX file startPath
+        set chosen to choose folder with prompt promptText default location startFolder
+    end if
+    return POSIX path of chosen
+end run"""
+
+
+def _pick_folder_mac(title: str, start: str) -> str | None:
+    start = os.path.expanduser(start) if start else ""
+    start = os.path.abspath(start) if start and os.path.isdir(start) else ""
+    try:
+        r = subprocess.run(["osascript", "-e", _MAC_PICK, title, start], capture_output=True, timeout=600)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if r.returncode != 0:
+        if b"-128" not in r.stderr:  # -128 is Cancel; show anything else in the Terminal
+            print("Folder dialog failed: " + r.stderr.decode("utf-8", "replace").strip(), file=sys.stderr)
+        return None
+    out = r.stdout.decode("utf-8", "replace").rstrip("\r\n")
+    return (out.rstrip("/") or "/") if out else None
+
+
+def _linux_dialog() -> str | None:
+    """zenity or kdialog, whichever suits the desktop and is installed."""
+    names = ["zenity", "kdialog"]
+    if "KDE" in os.environ.get("XDG_CURRENT_DESKTOP", "").upper():
+        names.reverse()
+    return next((found for found in map(shutil.which, names) if found), None)
+
+
+def dialog_problem() -> str | None:
+    """Why no folder dialog can be shown, in words for a person. None when one can."""
+    if sys.platform == "darwin" or os.name == "nt" or _linux_dialog():
+        return None
+    return NO_DIALOG
+
+
+def _pick_folder_linux(title: str, start: str) -> str | None:
+    tool = _linux_dialog()
+    if not tool:
+        return None
+    start = os.path.expanduser(start) if start else ""
+    start = os.path.abspath(start) if start and os.path.isdir(start) else ""
+    if os.path.basename(tool) == "kdialog":
+        command = [tool, "--title", title, "--getexistingdirectory", start or os.path.expanduser("~")]
+    else:
+        command = [tool, "--file-selection", "--directory", "--title=" + title]
+        if start:
+            command.append("--filename=" + os.path.join(start, ""))  # the slash opens the folder itself
+    try:
+        r = subprocess.run(command, capture_output=True, timeout=600)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if r.returncode != 0:
+        error = r.stderr.decode("utf-8", "replace").strip()
+        if error and (r.returncode != 1 or "display" in error.lower()):  # 1 alone is Cancel
+            print("Folder dialog failed: " + error, file=sys.stderr)
+        return None
+    out = r.stdout.decode("utf-8", "replace").rstrip("\r\n")
+    return (out.rstrip("/") or "/") if out else None
 
 
 def pick_folder(title: str, start: str = "") -> str | None:
-    """Windows folder dialog, in front of other windows. None when cancelled or unavailable."""
+    """The system's folder dialog. None when cancelled or unavailable."""
+    if sys.platform == "darwin":
+        return _pick_folder_mac(title, start)
     if os.name != "nt":
-        return None
+        return _pick_folder_linux(title, start)
     start = start if start and os.path.isdir(start) else ""
     script = (
         "Add-Type -AssemblyName System.Windows.Forms;"
@@ -56,7 +135,13 @@ def app_version(exe: str) -> tuple:
     key = f"{exe}|{os.path.getmtime(exe) if os.path.exists(exe) else 0}"
     if key not in _VERSIONS:
         v = ""
-        if os.name == "nt":
+        if sys.platform == "darwin" and exe.endswith(".app"):
+            try:
+                with open(os.path.join(exe, "Contents", "Info.plist"), "rb") as fh:
+                    v = str(plistlib.load(fh).get("CFBundleShortVersionString", ""))
+            except Exception:  # noqa: BLE001 - an unreadable bundle just has no known version
+                v = ""
+        elif os.name == "nt":
             try:
                 r = subprocess.run(["powershell", "-NoProfile", "-Command",
                                     "(Get-Item -LiteralPath $env:SW2SC_EXE).VersionInfo.ProductVersion"],
@@ -69,28 +154,85 @@ def app_version(exe: str) -> tuple:
     return _VERSIONS[key]
 
 
+def _mac_bundle(path: str) -> str | None:
+    """The SolidCraft.app that `path` is, or is inside. None when it isn't a usable app."""
+    p = os.path.realpath(os.path.expanduser(path))
+    while p != os.path.dirname(p):
+        if p.endswith(".app"):
+            return p if os.path.isfile(os.path.join(p, "Contents", "MacOS", "SolidCraft")) else None
+        p = os.path.dirname(p)
+    return None
+
+
+def _find_solidcraft_mac() -> str | None:
+    configured = load_settings().get("solidcraft")
+    if isinstance(configured, str) and _mac_bundle(configured):
+        return _mac_bundle(configured)
+    found = []
+    for folder in ("/Applications", os.path.expanduser("~/Applications")):
+        found += sorted(glob.glob(os.path.join(folder, "SolidCraft*.app")))
+    cli = shutil.which("solidcraft-cli")  # a link into the app, wherever the app was put
+    if cli:
+        found.append(cli)
+    apps = [a for a in map(_mac_bundle, found) if a]
+    return max(apps, key=app_version) if apps else None
+
+
+def _appimage_from_wrapper() -> str | None:
+    """The AppImage that SolidCraft's ~/.local/bin/solidcraft-cli wrapper starts, if there is one."""
+    folder = os.environ.get("XDG_BIN_HOME") or os.path.expanduser("~/.local/bin")
+    try:
+        with open(os.path.join(folder, "solidcraft-cli"), "rb") as fh:
+            text = fh.read(4096).decode("utf-8", "replace")
+    except OSError:
+        return None
+    if "written by the SolidCraft AppImage" not in text:
+        return None
+    for line in text.splitlines():
+        if line.startswith('app="') and line.endswith('"') and os.path.isfile(line[5:-1]):
+            return line[5:-1]
+    return None
+
+
+def _flatpak_solidcraft() -> str | None:
+    """"flatpak:<id>" when SolidCraft is installed as a Flatpak."""
+    flatpak = shutil.which("flatpak")
+    if not flatpak:
+        return None
+    try:
+        r = subprocess.run([flatpak, "info", FLATPAK_ID], capture_output=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return "flatpak:" + FLATPAK_ID if r.returncode == 0 else None
+
+
 def find_solidcraft() -> str | None:
     """The SolidCraft desktop app. The setting `solidcraft` in the settings file wins;
     otherwise the newest of the copies found on the PATH and in the usual places (an install,
-    or a build in C:\\dev\\solidcraft)."""
+    or a build in C:\\dev\\solidcraft). On macOS it is the SolidCraft.app bundle. On Linux a
+    package, Snap or AppImage is found, then a Flatpak (returned as "flatpak:<id>")."""
+    if sys.platform == "darwin":
+        return _find_solidcraft_mac()
     configured = load_settings().get("solidcraft")
     if isinstance(configured, str) and os.path.isfile(configured):
         return configured
     local = os.environ.get("LOCALAPPDATA", "")
     found = []
-    for c in (shutil.which("solidcraft"),
+    linux = () if os.name == "nt" else ("/usr/bin/solidcraft", "/usr/local/bin/solidcraft",
+                                        "/snap/bin/solidcraft", _appimage_from_wrapper())
+    for c in (shutil.which("solidcraft"), *linux,
               os.path.join(local, "Programs", "SolidCraft", "solidcraft.exe"),
               os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"), "SolidCraft", "solidcraft.exe"),
               r"C:\dev\solidcraft\target\release\solidcraft.exe"):
         if c and os.path.isfile(c) and os.path.normcase(os.path.abspath(c)) not in {os.path.normcase(os.path.abspath(f)) for f in found}:
             found.append(c)
     if not found:
-        return None
+        return None if os.name == "nt" else _flatpak_solidcraft()
     return max(found, key=app_version)
 
 
 def control_dir() -> str | None:
-    """Where a running SolidCraft app writes its control port and token (docs/control-protocol.md
+    r"""Where a running SolidCraft app writes its control port and token (docs/control-protocol.md
     in SolidCraft): %LOCALAPPDATA%\SolidCraft\control, or SOLIDCRAFT_CONTROL_DIR."""
     custom = os.environ.get("SOLIDCRAFT_CONTROL_DIR")
     if custom:
@@ -143,7 +285,29 @@ def open_in_running_solidcraft(path: str, timeout: float = 60.0) -> bool:
     raise RuntimeError("SolidCraft couldn't open it: " + error)
 
 
+def _open_in_solidcraft_mac(path: str) -> None:
+    """Through `open`, which hands the file to a running SolidCraft (or starts it) and brings
+    it forward. With "reuse_window" off, a new instance is started."""
+    app = find_solidcraft()
+    if not app:
+        raise FileNotFoundError("SolidCraft isn't installed or wasn't found. Set \"solidcraft\" to the path of "
+                                "SolidCraft.app in " + SETTINGS)
+    path = os.path.abspath(path)
+    if load_settings().get("reuse_window", True):
+        command = ["open", "-a", app, path]
+    else:
+        command = ["open", "-n", "-a", app, "--args", "--new-instance", path]
+    try:
+        r = subprocess.run(command, capture_output=True, timeout=60)
+    except subprocess.TimeoutExpired:
+        raise OSError("macOS didn't answer when asked to open SolidCraft.") from None
+    if r.returncode != 0:
+        raise OSError("SolidCraft couldn't open it: " + r.stderr.decode("utf-8", "replace").strip())
+
+
 def open_in_solidcraft(path: str) -> None:
+    if sys.platform == "darwin":
+        return _open_in_solidcraft_mac(path)
     if load_settings().get("reuse_window", True) and open_in_running_solidcraft(path):
         return
     exe = find_solidcraft()
@@ -151,9 +315,76 @@ def open_in_solidcraft(path: str) -> None:
         raise FileNotFoundError("SolidCraft isn't installed or wasn't found. Set \"solidcraft\" to its path in "
                                 + SETTINGS)
     flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    command = [exe]
+    if exe.startswith("flatpak:"):
+        command = ["flatpak", "run", exe.split(":", 1)[1]]
+    if os.name != "nt" and not load_settings().get("reuse_window", True):
+        command.append("--new-instance")  # otherwise SolidCraft hands the file to a running window
     # its own process: closing the vault window leaves SolidCraft open
-    subprocess.Popen([exe, os.path.normpath(path)], cwd=os.path.dirname(path) or None, creationflags=flags,
+    subprocess.Popen(command + [os.path.abspath(path)], cwd=os.path.dirname(path) or None, creationflags=flags,
+                     start_new_session=os.name != "nt",  # Ctrl+C here doesn't reach it
                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True)
+
+
+def _show_linux(target: str) -> bool:
+    """Select a file through the desktop's file manager service; failing that, and for a folder,
+    open the folder with xdg-open."""
+    if os.path.isfile(target):
+        gdbus = shutil.which("gdbus")
+        if gdbus:
+            try:
+                r = subprocess.run([gdbus, "call", "--session", "--dest", "org.freedesktop.FileManager1",
+                                    "--object-path", "/org/freedesktop/FileManager1",
+                                    "--method", "org.freedesktop.FileManager1.ShowItems",
+                                    "['" + Path(target).as_uri() + "']", ""], capture_output=True, timeout=10)
+                if r.returncode == 0:
+                    return True
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        target = os.path.dirname(target)
+    try:
+        opener = subprocess.Popen(["xdg-open", target], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                  stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError:
+        return False
+    try:
+        return opener.wait(timeout=2) == 0
+    except subprocess.TimeoutExpired:  # still running: it is the file manager itself
+        return True
+
+
+def show_in_file_manager(target: str) -> bool:
+    """Show a file or folder in the system's file manager. False when it can't be shown."""
+    if not target or not os.path.exists(target):
+        return False
+    if sys.platform == "darwin":
+        target = os.path.abspath(target)
+        # open a plain folder; select a file, or a folder with an extension (`open` could run an app)
+        plain = os.path.isdir(target) and not os.path.splitext(target)[1]
+        try:
+            r = subprocess.run(["open", target] if plain else ["open", "-R", target],
+                               capture_output=True, timeout=30)
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        return r.returncode == 0
+    if os.name != "nt":
+        return _show_linux(os.path.abspath(target))
+    if os.path.isfile(target):
+        subprocess.Popen(["explorer", "/select,", os.path.normpath(target)])
+    else:
+        os.startfile(target)  # noqa: S606 - a folder the user chose
+    return True
+
+
+def page_words() -> dict[str, str]:
+    """The page's wording that depends on the system: example paths and names."""
+    if os.name == "nt":
+        return {"__SOURCE_EXAMPLE__": r"D:\CAD\Projects", "__VAULT_EXAMPLE__": r"D:\Vault",
+                "__FILE_MANAGER__": "Explorer", "__COMPUTER__": "PC"}
+    mac = sys.platform == "darwin"
+    home = os.path.expanduser("~").rstrip("/")
+    return {"__SOURCE_EXAMPLE__": home + "/CAD/Projects", "__VAULT_EXAMPLE__": home + "/CAD/Vault",
+            "__FILE_MANAGER__": "Finder" if mac else "file manager", "__COMPUTER__": "Mac" if mac else "computer"}
 
 
 class Job:
@@ -253,6 +484,8 @@ def make_handler(token: str, job: Job):
                     return self._send(403, b"Open the link sw2sc printed.", "text/plain")
                 with open(PAGE, "rb") as fh:
                     page = fh.read().replace(b"__TOKEN__", token.encode()).replace(b"__VERSION__", __version__.encode())
+                for mark, words in page_words().items():
+                    page = page.replace(mark.encode(), html.escape(words).encode())
                 return self._send(200, page, "text/html; charset=utf-8")
             if not self._allowed():
                 return self._json({"error": "not allowed"}, 403)
@@ -297,6 +530,8 @@ def make_handler(token: str, job: Job):
             path = urlparse(self.path).path
             if path == "/api/pick":
                 title = "Choose the folder to import" if body.get("what") == "source" else "Choose the vault folder"
+                if dialog_problem():
+                    return self._json({"error": dialog_problem()}, 501)
                 return self._json({"path": pick_folder(title, body.get("start", ""))})
             if path == "/api/import":
                 src, dst = str(body.get("source", "")).strip(), str(body.get("vault", "")).strip()
@@ -369,6 +604,8 @@ def make_handler(token: str, job: Job):
                         w = workflow.change(target, str(body.get("item", "")), str(body.get("action", "")),
                                             me, str(body.get("comment", "")))
                         return self._json({"ok": True, "state": w["state"], "revision": w["revision"]})
+                    if dialog_problem():
+                        return self._json({"error": "No folder dialog was found. Install zenity or kdialog."}, 501)
                     dest = pick_folder("Choose where to put this release")
                     if not dest:
                         return self._json({"cancelled": True})
@@ -402,11 +639,7 @@ def make_handler(token: str, job: Job):
                 return self._json({"error": "unknown"}, 404)
             if path == "/api/show":
                 target = str(body.get("path", ""))
-                if os.name == "nt" and os.path.exists(target):
-                    if os.path.isfile(target):
-                        subprocess.Popen(["explorer", "/select,", os.path.normpath(target)])
-                    else:
-                        os.startfile(target)  # noqa: S606 - a folder the user chose
+                if show_in_file_manager(target):
                     return self._json({"ok": True})
                 return self._json({"error": "not found"}, 404)
             return self._json({"error": "unknown"}, 404)

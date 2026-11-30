@@ -4786,6 +4786,60 @@ def revolve_axis_options(sk: Sketch) -> list[dict]:
             [{"type": "sketch_line", "curve": c} for c in sorted(in_loops)])
 
 
+def _sweep_segments(prof: Sketch, path: Sketch) -> list | None:
+    """A sweep cut of one round profile along a path that lies in the profile's own plane (which
+    SolidCraft's sweep refuses, and a sharp mitre fails its boolean), as one extrude cut per
+    straight segment: (origin, x_dir, y_dir, depth mm, radius mm) each — the plane square to the
+    segment at its start, the circle there, both from the sketches' chosen planes so they follow
+    the rebuild's plane choices. None when it isn't that case."""
+    if len(prof.circles) != 1 or any(n not in prof.construction for n in range(len(prof.lines))) or prof.arcs:
+        return None
+    if prof.plane is None or path.plane is None or path.arcs:
+        return None
+    (px, py, pn), pt = prof.plane
+    (qx, qy, qn), qt = path.plane
+    lines = [(path.points[a], path.points[b]) for n, (a, b) in enumerate(path.lines) if n not in path.construction]
+    if not lines:
+        return None
+    dot = lambda a, c: sum(p * q for p, q in zip(a, c))  # noqa: E731
+    sub = lambda a, c: tuple(p - q for p, q in zip(a, c))  # noqa: E731
+    cross = lambda a, c: (a[1] * c[2] - a[2] * c[1], a[2] * c[0] - a[0] * c[2], a[0] * c[1] - a[1] * c[0])  # noqa: E731
+    pworld = lambda p: tuple(qt[k] + p[0] * qx[k] + p[1] * qy[k] for k in range(3))  # noqa: E731
+    segs3d = [(pworld(a), pworld(b)) for a, b in lines]
+    # the path must lie in the profile's plane: every segment square to the profile's normal
+    for a, b in segs3d:
+        d = sub(b, a)
+        L = math.sqrt(dot(d, d))
+        if L < 1e-12 or abs(dot(d, pn)) > 1e-6 * L:
+            return None
+    # chain the segments end to end
+    chain = [segs3d[0]]
+    rest = segs3d[1:]
+    while rest:
+        end = chain[-1][1]
+        nxt = next((s for s in rest if math.dist(s[0], end) < 1e-9 or math.dist(s[1], end) < 1e-9), None)
+        if nxt is None:
+            return None
+        if math.dist(nxt[1], end) < 1e-9:
+            nxt = (nxt[1], nxt[0])
+        chain.append(nxt)
+        rest.remove(nxt)
+    ctr, radius = prof.circles[0]
+    out = []
+    for a, b in chain:
+        d = sub(b, a)
+        L = math.sqrt(dot(d, d))
+        dirv = tuple(c / L for c in d)
+        ref = (0.0, 0.0, 1.0) if abs(dirv[2]) < 0.9 else (1.0, 0.0, 0.0)
+        x_dir = cross(dirv, ref)
+        xn = math.sqrt(dot(x_dir, x_dir))
+        x_dir = tuple(c / xn for c in x_dir)
+        y_dir = cross(dirv, x_dir)
+        out.append(([c * 1000 for c in a], [round(c, 12) for c in x_dir], [round(c, 12) for c in y_dir],
+                    round(L * 1000, 9), round(radius * 1000, 9)))
+    return out
+
+
 def profile_loops(sk: Sketch, skip=frozenset()) -> list[list[str]]:
     """The loops to extrude: those nested inside an even number of others (outlines and islands);
     the loops inside them are holes, as SolidWorks extrudes a sketch. Loops using a curve in
@@ -4999,10 +5053,34 @@ def design(name: str, feats: list[Feature], choices: dict, planes: dict | None =
             path_curves = [f"l{n + 1}" for n in range(len(psk.lines)) if n not in psk.construction] + \
                           [f"a{n + 1}" for n in range(len(psk.arcs))]
             op = "new_body" if first else ("cut" if f.kind == "sweepcut" else "join")
-            out.append({"id": nid, "name": f.name, "type": "sweep", "suppressed": False, "sketch": ids[prof],
-                        "profiles": {"type": "curves", "loops": profile_loops(sk_of[prof])} if profile_loops(sk_of[prof]) else {"type": "all"},
-                        "path_sketch": ids[path], "path": path_curves, "operation": op,
-                        **({"body_names": [f.name]} if op == "new_body" else {})})
+            segs = None
+            if f.kind == "sweepcut" and not first:
+                try:
+                    segs = _sweep_segments(sk_of[prof], psk)
+                except Exception:  # noqa: BLE001
+                    segs = None
+            if segs:
+                # the path lies in the profile's plane, which SolidCraft's sweep refuses (and a
+                # sharp mitre fails its boolean): the round profile swept along each straight
+                # segment is a cylinder, an extrude cut each, the mitre wedge between them left
+                for k, (origin, x_dir, y_dir, depth, rad) in enumerate(segs):
+                    sk_id = nid
+                    out.append({"id": sk_id, "name": f"{f.name} path {k + 1}", "type": "sketch", "suppressed": False,
+                                "plane": {"type": "custom", "plane": {"origin": origin, "x_dir": x_dir, "y_dir": y_dir}},
+                                "sketch": {"constraints": [], "points": [{"fixed": True, "id": "origin", "pos": [0.0, 0.0]}],
+                                           "curves": [{"c": 0, "construction": False, "id": "c1", "r": rad, "type": "circle"}]}})
+                    nid += 1
+                    out.append({"id": nid, "name": f.name if k == 0 else f"{f.name} ({k + 1})", "type": "extrude",
+                                "sketch": sk_id, "suppressed": False, "operation": op,
+                                "profiles": {"type": "curves", "loops": [["c1"]]},
+                                "extent": {"convention": "total_distance", "direction": "positive", "distance": repr(depth)}})
+                    nid += 1
+                nid -= 1
+            else:
+                out.append({"id": nid, "name": f.name, "type": "sweep", "suppressed": False, "sketch": ids[prof],
+                            "profiles": {"type": "curves", "loops": profile_loops(sk_of[prof])} if profile_loops(sk_of[prof]) else {"type": "all"},
+                            "path_sketch": ids[path], "path": path_curves, "operation": op,
+                            **({"body_names": [f.name]} if op == "new_body" else {})})
             first = False
         elif f.kind == "move":
             # the part's body moved as SolidWorks moved it (rotation, then translation)

@@ -2598,3 +2598,16 @@ found", copied to `~/.sw2sc-checks/work/sketchcurves`.
     and Rust. Gates: Python suite 185 OK, Rust suite 77 OK, dimension censuses
     369/615/642/633/215 with 0 errors, relations 1000/1252, hole census 22/22, parity 0/0. The
     Rust port of the surface/body decode remains TBD (F-034). All work local.
+
+## 2026-11-30
+
+272. **Vault window on macOS and Linux (F-048).** What was wrong: the folder dialogs and Show worked
+    only on Windows, SolidCraft was looked for mainly in Windows locations, and the page showed
+    Windows paths. How it was found: Browse did nothing on a Mac in three browsers; `gui.py`
+    returned early unless `os.name == "nt"`. What changed: macOS uses `osascript` and `open`; Linux
+    uses `zenity`/`kdialog`, the `FileManager1` service or `xdg-open`, and finds package, Snap,
+    AppImage and Flatpak installs. Install locations were checked against SolidCraft's packaging
+    source. Results: new tests in `tests/test_gui_platforms.py` use stand-ins for the system
+    commands. The contributor reports that the macOS changes seem to work with a test assembly.
+    Not tested on a real Linux desktop, and not tested on Windows. No converter code changed, so
+    no Rust change or rebuild comparison applies.

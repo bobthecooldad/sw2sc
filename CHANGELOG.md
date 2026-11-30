@@ -27,6 +27,9 @@ Each release has a survey log in `logs/survey-<version>.md`.
   search's ordering and pruning cover the new kinds, and its relaxed pass goes first for parts
   with a surface cut or body delete (the box check can't foresee the pieces they discard). Python;
   the Rust port is tracked in F-034 (working-log 268-270).
+- The vault window works on macOS and Linux (F-048): folder dialogs (`osascript`; `zenity` or
+  `kdialog`), Show in Finder or the file manager, finding and opening SolidCraft, and example paths
+  and wording that fit the system. Tested with stand-in system commands; see the working log.
 - `tools/convert_sample.py --cycle` runs shuffled chunks that cover a whole model set before
   reshuffling; `--cycles` bounds a run and `--include` pins selected regressions. A persistent
   baseline does not learn new losses. `--exe` selects a copied converter without locking the build
