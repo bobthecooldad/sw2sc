@@ -735,7 +735,8 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
             let k = k.unwrap();
             let mut sk = Sketch::new(nm, r.offset);
             sk.end = end;
-            read_sketch(b, &tags, &mut sk, r.offset, end, Some(&mut learned));
+            sk.diameter_names = kw_sk_shown.get(nm).cloned().unwrap_or_default().iter().filter(|(_, text)| text.to_uppercase().contains("MOD-DIAM")).map(|(name, _)| name.clone()).collect();
+            read_sketch(b, &tags, &mut sk, r.offset, end, Some(&mut learned), old_file);
             if kw_sketches.contains(nm) {
                 let keep = kw_sk_dims.get(nm).cloned().unwrap_or_default();
                 sk.dims.retain(|d| keep.contains(&d.name));
@@ -781,7 +782,8 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
         } else if cls == BOSS || cls == CUT || cls == "moCut_c" {
             f = Feature::new(if cls == BOSS { "boss" } else { "cut" }, nm, r.offset, cls);
             f.profile = last_name;
-            f.mid_plane = end_type(b, &recs, k.unwrap(), end) == Some(6);
+            f.end_type = end_type(b, &recs, k.unwrap(), end).map(|t| t as i32);
+            f.mid_plane = f.end_type == Some(6);
             // where the numbering drifts, a boss can read as a cut: a default name that says the
             // other kind is tried too
             if f.kind == "cut" && (nm.starts_with("Boss") || nm.starts_with("Бобышка")) {
@@ -799,6 +801,11 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
             match dep {
                 None => f.through_all = true,
                 Some(d) => f.depth_mm = Some(d * 1000.0),
+            }
+            if f.end_type == Some(9) {
+                f.through_all = true;
+                f.mid_plane = true;
+                f.depth_mm = None;
             }
             // a thin extrude kept under the plain class (older files): KeyWords gives its wall as D5
             let re = Regex::new(&format!(r#"(?s)<Extrusion ([^>]*Name="{}"[^>/]*)>(.*?)</Extrusion>"#, regex::escape(&escape(nm)))).unwrap();
@@ -1087,6 +1094,7 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
                 None => {
                     f = Feature::new("tbd", nm, r.offset, cls);
                     f.reason = "3D sketch: its points not read, or not on one plane".into();
+                    f.points3d = pts;
                 }
                 Some(mut sk) => {
                     sk.end = end;
@@ -1136,6 +1144,7 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
     let mut out = place_holes(out);
     edge_lines(sw, &mut out);
     hole_planes(sw, &mut out);
+    hole_point_axes(sw, &mut out);
     final_planes(sw, &mut out);
     ribs(sw, &mut out);
     Some(out)
@@ -1620,6 +1629,77 @@ fn hole_planes(sw: &SwFile, feats: &mut [Feature]) {
     }
 }
 
+/// Each 3D-placed hole point's axis from the hole's own cylinders in the part's solid (the tags
+/// of tagged_faces, as in hole_planes): the point lies on the axis line of the hole drilled
+/// there, and the cylinder's radius is the hole's. The axis is oriented into the material by the
+/// wall face's trimmed extent (its edge charts and circle centres run from the entry at the
+/// point to the wall's far end); the rebuild's flip pick settles the rest. A sketch point no
+/// tagged cylinder of the hole's radius holds drills no hole in the solid (a construction
+/// point): it is left out, and the solid's own count decides in the rebuild. No axis is guessed.
+/// (Python `_hole_point_axes`.)
+fn hole_point_axes(sw: &SwFile, feats: &mut [Feature]) {
+    if !feats.iter().any(|f| f.kind == "hole" && !f.points3d.is_empty()) {
+        return;
+    }
+    let srcs = crate::step::parasolid_sources(sw);
+    let Some((_n, data)) = srcs.first() else { return };
+    let Ok(part) = crate::parasolid::read(data) else { return };
+    let tagged = tagged_faces(&part);
+    let dot = |a: [f64; 3], c: [f64; 3]| a[0] * c[0] + a[1] * c[1] + a[2] * c[2];
+    let holes: Vec<usize> = feats.iter().enumerate().filter(|(_, f)| f.kind == "hole" && !f.points3d.is_empty()).map(|(i, _)| i).collect();
+    for hi in holes {
+        let fid = feats[hi].fid as i64;
+        // each cylinder tagged with the hole's id: axis, a point on it, radius, trim points
+        let mut cyls: Vec<([f64; 3], [f64; 3], f64, Vec<[f64; 3]>)> = Vec::new();
+        for ((_kind, f_id, _loc), surfs) in &tagged {
+            if *f_id != fid {
+                continue;
+            }
+            for (s, fc) in surfs {
+                let Some(n) = part.get(*s) else { continue };
+                if n.name != "CYLINDER" {
+                    continue;
+                }
+                let mut ep = face_edge_points(&part, *fc);
+                ep.extend(face_points(&part, *fc));
+                cyls.push((n.v("axis"), n.v("pvec"), n.r("radius"), ep));
+            }
+        }
+        let diameter = feats[hi].hole.get("diameter").and_then(|v| v.as_f64());
+        let mut axes: Vec<([f64; 3], [f64; 3])> = Vec::new();
+        for pt in feats[hi].points3d.clone() {
+            for (a, pv, radius, ep) in &cyls {
+                let d = [pt[0] - pv[0], pt[1] - pv[1], pt[2] - pv[2]];
+                if (dot(d, d) - dot(d, *a).powi(2)).max(0.0).sqrt() >= 1e-6 {
+                    continue;
+                }
+                if let Some(dia) = diameter {
+                    if (radius - dia / 2000.0).abs() > 1e-5 {
+                        continue; // not this hole's wall (a radius that isn't the hole's)
+                    }
+                }
+                let ss: Vec<f64> = ep.iter().map(|q| dot([q[0] - pt[0], q[1] - pt[1], q[2] - pt[2]], *a)).filter(|s| s.abs() > 1e-9).collect();
+                // Python's max(ss, key=abs): the first of the farthest, so a strict fold
+                let mut far: Option<f64> = None;
+                for s in ss {
+                    if far.is_none_or(|b| s.abs() > b.abs()) {
+                        far = Some(s);
+                    }
+                }
+                let Some(far) = far else { continue }; // no trimmed extent: another wall may
+                axes.push((pt, if far > 0.0 { *a } else { a.map(|c| -c) }));
+                break;
+            }
+        }
+        if !axes.is_empty() {
+            feats[hi].hole_axes = axes;
+        } else {
+            feats[hi].kind = "tbd".into();
+            feats[hi].reason = "hole's placement: no point's cylinder found in the solid".into();
+        }
+    }
+}
+
 /// Circular edges in the part's own saved solid, with their loop orientation.
 fn saved_circular_edges(sw: &SwFile) -> Vec<std::rc::Rc<crate::xtgeom::Edge>> {
     let mut out = Vec::new();
@@ -1914,6 +1994,15 @@ fn place_holes(mut out: Vec<Feature>) -> Vec<Feature> {
         let after: Vec<usize> = (i + 1..(i + 3).min(out.len())).collect();
         let ok = after.first().is_some_and(|&a| out[a].kind == "sketch" && !out[a].sketch.as_ref().unwrap().points.is_empty());
         if !ok {
+            // holes on a face that isn't a plane (a cylinder's side): the placement sketch's
+            // points stay 3D; the solid's own cylinders give each its axis (hole_point_axes)
+            if after.first().is_some_and(|&a| out[a].kind == "tbd" && !out[a].points3d.is_empty()) {
+                let a = after[0];
+                out[i].points3d = out[a].points3d.clone();
+                out[a].kind = "absorbed".into();
+                out[a].reason = String::new();
+                continue;
+            }
             out[i].kind = "tbd".into();
             out[i].reason = "hole's placement sketch not found".into();
             continue;
@@ -2038,9 +2127,43 @@ fn after_what_it_rounds(mut out: Vec<Feature>) -> Vec<Feature> {
     out
 }
 
-/// The points of a face's vertices (metres), loop by loop, fin by fin (as `_face_points`).
-fn face_points(part: &crate::parasolid::Partition, face: i64) -> Vec<[f64; 3]> {
+/// Points marking where a face is trimmed (metres): the chart points of its intersection-curve
+/// edges and the centres of its circular edges (a hole wall's two ends), as `_face_edge_points`.
+fn face_edge_points(part: &crate::parasolid::Partition, face: i64) -> Vec<[f64; 3]> {
     let mut out = Vec::new();
+    let Some(fc) = part.get(face) else { return out };
+    let (mut lp, mut hops) = (fc.p("loop"), 0);
+    while hops < 256 {
+        let Some(l) = part.get(lp).filter(|n| n.name == "LOOP") else { break };
+        hops += 1;
+        let first = l.p("fin");
+        let (mut fin, mut n) = (first, 0);
+        while n < 4096 {
+            let Some(fi) = part.get(fin) else { break };
+            n += 1;
+            if let Some(cv) = part.get(fi.p("edge")).and_then(|e| part.get(e.p("curve"))) {
+                if cv.get("chart").is_some() {
+                    if let Some(ch) = part.get(cv.p("chart")) {
+                        out.extend(ch.get("hvec").map_or(vec![], |f| f.list().iter().map(crate::parasolid::F::v3).collect::<Vec<_>>()));
+                    }
+                } else if cv.name == "CIRCLE" {
+                    if let Some(c) = cv.get("pvec").or_else(|| cv.get("centre")) {
+                        out.push(crate::parasolid::F::v3(c));
+                    }
+                }
+            }
+            fin = fi.p("forward");
+            if fin == first {
+                break;
+            }
+        }
+        lp = l.p("next");
+    }
+    out
+}
+
+/// The points of a face's vertices (metres), loop by loop, fin by fin (as `_face_points`).
+fn face_points(part: &crate::parasolid::Partition, face: i64) -> Vec<[f64; 3]> {    let mut out = Vec::new();
     let Some(fc) = part.get(face) else { return out };
     let (mut lp, mut hops) = (fc.p("loop"), 0);
     while hops < 256 {

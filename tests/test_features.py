@@ -233,6 +233,12 @@ class PatternDimensionTests(unittest.TestCase):
 
 
 class SavedSketchGeometryTests(unittest.TestCase):
+    def test_design_marks_a_sketch_without_a_plane_pending(self):
+        feature = features.Feature("sketch", "S", 0, features.SKETCH, sketch=sketch({1: (0, 0)}))
+        feature.sketch.planes = []
+        written = features.design("case", [feature], {})
+        self.assertEqual(written["pending"], "S (no sketch plane)")
+
     def test_saved_arc_sense_is_preserved(self):
         from sw2sc import xtgeom
         sk = sketch({1: (10, 0), 2: (0, 10), 3: (0, 0)}, arcs=[(1, 2, 3)])
@@ -258,10 +264,93 @@ class SavedSketchGeometryTests(unittest.TestCase):
         sk.relations = [(9, [[("arc", 7)]]), (1, [[("line", 1)]])]
         selected = features.select_sketch_loops(sk, [["l1", "l2", "l3", "l4"]])
         self.assertEqual(len(selected.lines), 4)
-        self.assertEqual(selected.circles, [])
-        self.assertEqual(selected.relations, [(1, [[("line", 1)]])])
-        self.assertEqual(selected.curve_of, {("line", 1): "l1"})
-        self.assertEqual(set(selected.points), {1, 2, 3, 4})
+        # the arc a relation names is kept (as construction) so the clone can carry the relation
+        self.assertEqual(selected.circles, [(5, 0.002)])
+        self.assertIn(0, selected.construction_circles)
+        self.assertEqual(len(selected.relations), 2)
+        self.assertEqual(set(selected.points), {1, 2, 3, 4, 5})
+
+    def test_contour_selection_drops_a_reference_to_an_undecoded_curve(self):
+        sk = sketch({1: (0, 0)}, circles=[(1, 0.002)])
+        sk.curve_of = {("arc", 0): "c1", ("arc", 1): "c2"}
+        selected = features.select_sketch_loops(sk, [["c1", "c2"]])
+        self.assertEqual(selected.curve_of, {("arc", 0): "c1"})
+
+    def test_external_point_beyond_legacy_scanner_window_is_merged(self):
+        import struct
+        raw = bytearray(160)
+        struct.pack_into("<I", raw, 0, 7)
+        raw[4:17] = b"\xff\xff\x1f\x00\x01" + b"\xff" * 8
+        raw[17:21] = b"\x00\x00\x80\xbf"
+        raw[37:39] = b"\x80\xbf"
+        name = b"sgExternalPointWithALongClassName_c"
+        record = b"\xff\xff\x01\x00" + bytes([len(name), 0]) + name
+        raw[39:39 + len(record)] = record
+        at = 39 + len(record) + 20
+        raw[at:at + 2] = b"\xf0\x3f"
+        raw[at + 10:at + 12] = b"\x1e\x00"
+        struct.pack_into("<dd", raw, at + 12, 0.005, 0.006)
+        raw.extend("Point1@Origin".encode("utf-16le"))
+        sk = features.Sketch("S", 0)
+        sk.end = len(raw)
+        features._read_sketch(bytes(raw), {}, sk, 0, len(raw))
+        self.assertEqual(sk.points[7], (0.005, 0.006))
+        self.assertEqual(sk.point_order, [7])
+        self.assertTrue(sk.origin_external)
+
+    def test_untyped_dimension_uses_saved_positions_and_exact_value(self):
+        raw = parameter_record("D9", 0.0365125) + handle(0x80B4, 0) + handle(0x80B4, 1)
+        sk = features.Sketch("S", 0)
+        sk.points = {20: (0.0, 0.0), 24: (0.0, 0.0365125)}
+        sk.point_order = [20, 24]
+        sk.end = len(raw)
+        features._read_dimensions(raw, {0x80B4: "sgPointHandle"}, sk, 0, len(raw))
+        self.assertEqual(sk.dims, [("D9", "sgPntPntDist", 0.0365125, [("sgPointHandle", 0), ("sgPointHandle", 1)])])
+
+    def test_drifted_point_tag_is_estimated_from_saved_relation_handles(self):
+        import struct
+        raw = struct.pack("<II", 9, 2) + bytes(4) + b"\xfe\xff\x00\x00" + handle(0x9000, 0)
+        raw += parameter_record("D9", 0.0365125) + handle(0x9000, 0) + handle(0x9000, 1)
+        sk = features.Sketch("S", 0)
+        sk.points = {20: (0.0, 0.0), 24: (0.0, 0.0365125)}
+        sk.point_order = [20, 24]
+        sk.end = len(raw)
+        learned = {0x9000: "moCompRefPlane", 0x9002: "sgLineHandle"}
+        declared = {0x8000: "sgPointHandle", 0x8002: "sgLineHandle"}
+        features._read_dimensions(raw, learned, sk, 0, len(raw), declared=declared)
+        self.assertEqual(sk.dims[0][:3], ("D9", "sgPntPntDist", 0.0365125))
+
+    def test_dimension_handles_stop_after_the_first_contiguous_run(self):
+        raw = parameter_record("D5", 0.004) + handle(0x80C9, 8) + b"\x00" + handle(0x80C9, 9)
+        parameters = features._parameter_records(raw, 0, len(raw))
+        handles = features._dimension_handles(raw, {0x80C9: "sgArcHandle"}, parameters[0][0], len(raw), parameters)
+        self.assertEqual(handles, [("sgArcHandle", 8)])
+
+    def test_untyped_parallel_line_distance_is_recovered(self):
+        raw = parameter_record("D4", 0.003) + handle(0x81CB, 2) + handle(0x81CB, 1)
+        sk = sketch({1: (0, 0), 2: (10, 0), 3: (0, 3), 4: (10, 3)}, lines=[(1, 2), (3, 4)])
+        sk.curve_of = {("line", 2): "l1", ("line", 1): "l2"}
+        sk.end = len(raw)
+        features._read_dimensions(raw, {0x81CB: "sgLineHandle"}, sk, 0, len(raw))
+        self.assertEqual(sk.dims, [("D4", "sgLLDist", 0.003, [("sgLineHandle", 2), ("sgLineHandle", 1)])])
+
+    def test_untyped_point_line_distance_is_recovered(self):
+        raw = parameter_record("D5", 0.005) + handle(0x80AA, 0) + handle(0x81CB, 2)
+        sk = sketch({1: (0, 0), 2: (10, 0), 3: (5, 0), 4: (5, 4)}, lines=[(1, 2), (3, 4)])
+        sk.curve_of = {("line", 2): "l2"}
+        sk.point_order = [1, 2, 3, 4]
+        sk.end = len(raw)
+        features._read_dimensions(raw, {0x80AA: "moOriginProfileFeature_c", 0x81CB: "sgLineHandle"}, sk, 0, len(raw))
+        self.assertEqual(sk.dims, [("D5", "sgPntLineDist", 0.005, [("sgPointHandle", 0), ("sgLineHandle", 2)])])
+
+    def test_sg_sketch_operands_are_normalized_to_saved_points(self):
+        cls = b"sgPntPntDist"
+        raw = b"\xff\xff\x01\x00" + bytes([len(cls), 0]) + cls + parameter_record("D3", 0.005) + handle(0x80DD, 1) + handle(0x80DD, 2)
+        sk = sketch({9: (0, 0), 20: (0, 0), 4: (5, 0)})
+        sk.point_order = [9, 20, 4]
+        sk.end = len(raw)
+        features._read_dimensions(raw, {0x80DD: "sgSketch"}, sk, 0, len(raw))
+        self.assertEqual(sk.dims, [("D3", "sgPntPntDist", 0.005, [("sgPointHandle", 1), ("sgPointHandle", 2)])])
 
     def test_repeated_dimension_uses_its_current_parameter_and_own_handles(self):
         cls = b"sgPntPntDist"
@@ -272,6 +361,18 @@ class SavedSketchGeometryTests(unittest.TestCase):
         features._read_dimensions(raw, {0x80B4: "sgPointHandle", 0x81CB: "sgLineHandle"}, sk, 0, len(raw))
         self.assertEqual(sk.dims, [("D3", "sgPntPntDist", 0.038, [("sgPointHandle", 5), ("sgPointHandle", 4), ("sgLineHandle", 0)])])
 
+    def test_later_dimension_object_inherits_the_explicit_class(self):
+        import struct
+        cls = b"sgPntPntDist"
+        raw = b"\xff\xff\x01\x00" + bytes([len(cls), 0]) + cls + parameter_record("D1", 0.010) + handle(0x80B4, 1) + handle(0x80B4, 2)
+        raw += struct.pack("<H", 0x8123) + bytes(4) + b"\xf2\x81\xe1\x80" + parameter_record("D2", 0.020) + handle(0x80B4, 3) + handle(0x80B4, 4)
+        raw += struct.pack("<H", 0x8124) + bytes(4) + b"\xf2\x81\xe1\x80" + parameter_record("D3", 0.030) + handle(0x81CB, 5) + handle(0x81CB, 6)
+        sk = features.Sketch("S", 0)
+        sk.end = len(raw)
+        features._read_dimensions(raw, {0x80B4: "sgPointHandle", 0x81CB: "sgLineHandle"}, sk, 0, len(raw))
+        self.assertEqual([(d[0], d[1], d[2]) for d in sk.dims], [("D1", "sgPntPntDist", 0.010), ("D2", "sgPntPntDist", 0.020)])
+        self.assertEqual(sk.dims[1][3], [("sgPointHandle", 3), ("sgPointHandle", 4)])
+
     def test_contour_filter_keeps_valid_reference_and_renumbers_it(self):
         sk = sketch({1: (0, 0), 2: (0, 70), 3: (123, 456), 4: (9, 8), 5: (-5, 70), 6: (5, 70)},
                     lines=[(1, 2), (3, 4), (5, 6)])
@@ -281,11 +382,39 @@ class SavedSketchGeometryTests(unittest.TestCase):
         selected = features.select_sketch_loops(sk, [["l1"]])
         self.assertEqual(selected.curve_of, {("line", 1): "l1", ("line", 3): "l2"})
         self.assertEqual(selected.construction, {1})
-        self.assertEqual(set(selected.points), {1, 2, 5, 6})
-        self.assertEqual(selected.relations, [])
+        # the relation's point is kept under every numbering reading (2, 3 and the order slots)
+        self.assertEqual(set(selected.points), {1, 2, 3, 5, 6})
+        # and the relation survives filtering; the writer's checks decide whether it is written
+        self.assertEqual(len(selected.relations), 1)
         features.sketch_feature(selected, 1)
         self.assertEqual([p["name"] for p in selected.params], ["S_D4"])
         self.assertEqual(selected.dims_skipped, [])
+
+    def test_contour_filter_retains_point_line_reference_beyond_profile_span(self):
+        sk = sketch({1: (0, 0), 2: (10, 0), 3: (5, 0), 4: (5, 4)}, lines=[(1, 2), (3, 4)])
+        sk.curve_of = {("line", 1): "l1", ("line", 2): "l2"}
+        sk.dims = [("D6", "sgPntLineDist", 0.005, [("sgPointHandle", 0), ("sgLineHandle", 2)])]
+        selected = features.select_sketch_loops(sk, [["l1"]])
+        features.sketch_feature(selected, 1)
+        self.assertEqual([p["name"] for p in selected.params], ["S_D6"])
+        self.assertEqual(selected.construction, {1})
+        self.assertEqual(len(selected.lines), 2)
+
+    def test_arc_centre_can_drive_a_point_line_distance(self):
+        sk = sketch({1: (0, 0), 2: (10, 0), 3: (0, 5)}, lines=[(1, 2)], circles=[(3, 0.002)])
+        sk.curve_of = {("line", 2): "l1", ("arc", 7): "c1"}
+        sk.dims = [("D8", "sgPntLineDist", 0.005, [("sgArcHandle", 7), ("sgLineHandle", 2)])]
+        written = features.sketch_feature(sk, 1)
+        self.assertEqual([p["name"] for p in sk.params], ["S_D8"])
+        self.assertEqual(written["sketch"]["constraints"][0]["type"], "point_line_distance")
+
+    def test_point_line_distance_can_use_generic_point_distance_class(self):
+        sk = sketch({1: (0, 0), 2: (5, 0), 3: (5, 4)}, lines=[(2, 3)])
+        sk.curve_of = {("line", 2): "l1"}
+        sk.dims = [("D5", "sgPntPntDist", 0.005, [("sgPointHandle", 0), ("sgLineHandle", 2)])]
+        written = features.sketch_feature(sk, 1)
+        self.assertEqual([p["name"] for p in sk.params], ["S_D5"])
+        self.assertEqual(written["sketch"]["constraints"][0]["type"], "point_line_distance")
 
     def test_point_distance_uses_only_the_unique_matching_reference(self):
         sk = sketch({4: (-19, 0), 5: (19, 0), 6: (0, 0)}, circles=[(4, 0.002), (5, 0.002)])
@@ -305,11 +434,76 @@ class SavedSketchGeometryTests(unittest.TestCase):
         positioned.dims = [("D2", "sgPntPntDist", 0.010, [("sgPointHandle", 4), ("sgPointHandle", 0)])]
         features.sketch_feature(positioned, 1)
         self.assertEqual([p["name"] for p in positioned.params], ["S_D2"])
+        one_based = sketch({1: (0, 0), 2: (99, 0), 4: (20, 0), 8: (10, 0), 6: (30, 0)})
+        one_based.dims = [("D3", "sgPntPntDist", 0.010, [("sgPointHandle", 4), ("sgPointHandle", 0)])]
+        features.sketch_feature(one_based, 1)
+        self.assertEqual([p["name"] for p in one_based.params], ["S_D3"])
         for cls, value in [("sgPntPntDist", 0.010), ("sgPntPntVertDist", math.hypot(10, 10) / 1000)]:
             diagonal = sketch({1: (0, 0), 2: (10, 10)})
             diagonal.dims = [("D9", cls, value, [("sgPointHandle", 0), ("sgPointHandle", 1)])]
             features.sketch_feature(diagonal, 1)
             self.assertEqual(diagonal.params, [])
+
+    def test_contour_filter_preserves_positional_dimension_references(self):
+        sk = sketch({9: (99, 0), 20: (0, 0), 4: (5, 0), 8: (10, 0)}, lines=[(20, 4), (4, 8)])
+        sk.dims = [("D5", "sgPntPntDist", 0.005, [("sgPointHandle", 1), ("sgPointHandle", 2)])]
+        selected = features.select_sketch_loops(sk, [["l1"]])
+        written = features.sketch_feature(selected, 1)
+        self.assertEqual([p["name"] for p in selected.params], ["S_D5"])
+        self.assertEqual(selected.point_order, [9, 20, 4, 8])
+        constraint = written["sketch"]["constraints"][0]
+        self.assertEqual(constraint["type"], "distance")
+
+    def test_arc_centres_can_drive_a_point_distance(self):
+        sk = sketch({1: (0, 0), 2: (10, 0)}, circles=[(1, 0.002), (2, 0.003)])
+        sk.curve_of = {("arc", 4): "c1", ("arc", 7): "c2"}
+        sk.dims = [("D8", "sgPntPntDist", 0.010, [("sgArcHandle", 4), ("sgArcHandle", 7)])]
+        written = features.sketch_feature(sk, 1)
+        self.assertEqual([p["name"] for p in sk.params], ["S_D8"])
+        self.assertEqual(written["sketch"]["constraints"][0]["type"], "distance")
+
+    def test_unique_line_length_can_drive_a_point_distance(self):
+        sk = sketch({1: (0, 0), 2: (10, 0), 3: (0, 0), 4: (20, 0)}, lines=[(1, 2), (3, 4)])
+        sk.curve_of = {("line", 4): "l1", ("line", 0): "l2"}
+        sk.dims = [("D5", "sgPntPntDist", 0.010, [("sgLineHandle", 4), ("sgLineHandle", 0)])]
+        written = features.sketch_feature(sk, 1)
+        self.assertEqual([p["name"] for p in sk.params], ["S_D5"])
+        self.assertEqual(written["sketch"]["constraints"][0]["type"], "distance")
+        sk.lines[1] = (3, 2)
+        features.sketch_feature(sk, 1)
+        self.assertEqual(sk.params, [])
+
+    def test_generic_point_distance_can_use_parallel_line_separation(self):
+        sk = sketch({1: (0, 0), 2: (10, 0), 3: (0, 3), 4: (20, 3)}, lines=[(1, 2), (3, 4)])
+        sk.curve_of = {("line", 2): "l1", ("line", 1): "l2"}
+        sk.dims = [("D5", "sgPntPntDist", 0.003, [("sgLineHandle", 2), ("sgLineHandle", 1)])]
+        written = features.sketch_feature(sk, 1)
+        self.assertEqual([p["name"] for p in sk.params], ["S_D5"])
+        self.assertEqual([c["type"] for c in written["sketch"]["constraints"]], ["parallel", "point_line_distance"])
+
+    def test_origin_horizontal_diameter_uses_a_derived_radial_parameter(self):
+        sk = sketch({9: (0, 0), 2: (0, 2), 3: (10, 2)}, lines=[(2, 3)])
+        sk.curve_of = {("line", 5): "l1"}
+        sk.relations = [(4, [[("line", 0)]])]
+        sk.origin_external = True
+        sk.diameter_names = {"D4"}
+        sk.dims = [("D4", "sgLLDist", 0.004, [("sgLineHandle", 5), ("sgLineHandle", 0)])]
+        written = features.sketch_feature(sk, 1)
+        self.assertEqual([p["expr"] for p in sk.params], ["4.0", "S_D4 / 2"])
+        self.assertEqual(written["sketch"]["constraints"][0]["value"], 2.0)
+        sk.relations = []
+        features.sketch_feature(sk, 1)
+        self.assertEqual(sk.params, [])
+
+    def test_contour_filter_retains_circle_dimension_references_as_construction(self):
+        sk = sketch({1: (0, 0), 2: (10, 0)}, lines=[(1, 2)], circles=[(1, 0.002)])
+        sk.curve_of = {("line", 1): "l1", ("arc", 7): "c1"}
+        sk.dims = [("D7", "sgCircleDim", 0.004, [("sgArcHandle", 7)])]
+        selected = features.select_sketch_loops(sk, [["l1"]])
+        written = features.sketch_feature(selected, 1)
+        self.assertEqual([p["name"] for p in selected.params], ["S_D7"])
+        self.assertEqual(selected.construction_circles, {0})
+        self.assertTrue(written["sketch"]["curves"][1]["construction"])
 
     def test_line_distance_requires_two_parallel_lines_with_matching_separation(self):
         sk = sketch({1: (0, 0), 2: (10, 0), 3: (0, 3), 4: (10, 3)}, lines=[(1, 2), (3, 4)])
@@ -324,6 +518,105 @@ class SavedSketchGeometryTests(unittest.TestCase):
         sk.dims[0] = ("D1", "sgLLDist", 0.003, [("sgLineHandle", 2)])
         features.sketch_feature(sk, 1)
         self.assertEqual(sk.params, [])
+
+    def test_contour_filter_retains_line_dimension_references_as_construction(self):
+        sk = sketch({1: (0, 0), 2: (10, 0), 3: (0, 3), 4: (10, 3)}, lines=[(1, 2), (3, 4)])
+        sk.curve_of = {("line", 2): "l1", ("line", 1): "l2"}
+        sk.dims = [("D1", "sgLLDist", 0.003, [("sgLineHandle", 2), ("sgLineHandle", 1)])]
+        selected = features.select_sketch_loops(sk, [["l1"]])
+        features.sketch_feature(selected, 1)
+        self.assertEqual([p["name"] for p in selected.params], ["S_D1"])
+        self.assertEqual(selected.construction, {1})
+        self.assertEqual(len(selected.lines), 2)
+
+    def test_angle_dimension_uses_two_distinct_lines_with_exact_direction_change(self):
+        sk = sketch({1: (0, 0), 2: (10, 0), 3: (0, 0), 4: (10 * math.cos(math.pi / 6), 10 * math.sin(math.pi / 6))},
+                    lines=[(1, 2), (3, 4)])
+        sk.curve_of = {("line", 1): "l1", ("line", 0): "l2"}
+        sk.dims = [("D1", "sgAnglDim", math.pi / 6,
+                    [("sgLineHandle", 1), ("sgLineHandle", 0), ("sgLineHandle", 0)])]
+        written = features.sketch_feature(sk, 1)
+        self.assertEqual(written["sketch"]["constraints"][0]["type"], "angle")
+        self.assertEqual(sk.params, [{"name": "S_D1", "expr": "30.0 deg", "model": True, "unit": "deg"}])
+        sk.dims[0] = ("D1", "sgAnglDim", math.pi / 6 + 1e-6, sk.dims[0][3])
+        features.sketch_feature(sk, 1)
+        self.assertEqual(sk.params, [])
+
+    def test_relation_uses_only_a_unique_resolving_point_reading(self):
+        sk = sketch({8: (0, 0), 9: (0, 0)})
+        sk.relations = [(9, [[("point", 8), ("point", 9)]])]
+        written = features.sketch_feature(sk, 1)
+        self.assertEqual(written["sketch"]["constraints"][0]["type"], "coincident")
+        self.assertEqual(sk.relations_skipped, 0)
+
+    def test_reference_line_recovers_from_two_incidence_points(self):
+        sk = sketch({1: (0, 0), 2: (10, 0), 3: (0, 3), 4: (10, 3), 5: (20, 0)}, lines=[(1, 2)])
+        sk.curve_of = {("line", 1): "l1"}
+        sk.relations = [(9, [[("point", 2), ("line", 9)], [("point", 3), ("line", 9)]])]
+        sk.dims = [("D1", "sgLLDist", 0.003, [("sgLineHandle", 1), ("sgLineHandle", 9)])]
+        features._recover_dimension_lines(sk)
+        self.assertEqual(sk.curve_of, {("line", 1): "l1", ("line", 9): "l2"})
+        self.assertEqual(sk.lines, [(1, 2), (3, 4)])
+        self.assertEqual(sk.construction, {1})
+        features.sketch_feature(sk, 1)
+        self.assertEqual([p["name"] for p in sk.params], ["S_D1"])
+
+    def test_reference_line_recovers_from_orientation_and_intersection(self):
+        sk = sketch({1: (0, 0), 2: (10, 0), 3: (5, -1), 4: (5, 1), 5: (5, 4)}, lines=[(1, 2), (3, 4)])
+        sk.curve_of = {("line", 1): "l1", ("line", 2): "l2"}
+        sk.relations = [(4, [[("line", 9)]]), (13, [[("point", 4), ("line", 9), ("line", 2)]])]
+        sk.dims = [("D1", "sgLLDist", 0.004, [("sgLineHandle", 1), ("sgLineHandle", 9)])]
+        features._recover_dimension_lines(sk)
+        self.assertEqual(sk.curve_of[("line", 9)], "l3")
+        self.assertIn(5, sk.lines[-1])
+        self.assertEqual([sk.points[pid][1] for pid in sk.lines[-1]], [0.004, 0.004])
+        self.assertEqual(sk.construction, {2})
+
+    def test_intersection_reference_requires_incidence_on_the_other_line(self):
+        sk = sketch({1: (0, 0), 2: (10, 0), 3: (5, -1), 4: (5, 1), 5: (6, 4), 6: (7, 4)},
+                    lines=[(1, 2), (3, 4)])
+        sk.curve_of = {("line", 1): "l1", ("line", 2): "l2"}
+        sk.relations = [(4, [[("line", 9)]]), (13, [[("point", 5), ("line", 9), ("line", 2)]])]
+        sk.dims = [("D1", "sgLLDist", 0.004, [("sgLineHandle", 1), ("sgLineHandle", 9)])]
+        features._recover_dimension_lines(sk)
+        self.assertNotIn(("line", 9), sk.curve_of)
+        self.assertEqual(len(sk.lines), 2)
+
+    def test_two_unresolved_reference_lines_recover_jointly(self):
+        sk = sketch({1: (0, 0), 2: (10, 0), 3: (0, 3), 4: (10, 3)})
+        sk.relations = [(9, [[("point", 0), ("line", 10)], [("point", 1), ("line", 10)],
+                             [("point", 2), ("line", 20)], [("point", 3), ("line", 20)]])]
+        sk.dims = [("D1", "sgLLDist", 0.003, [("sgLineHandle", 10), ("sgLineHandle", 20)])]
+        features._recover_dimension_lines(sk)
+        self.assertEqual(sk.lines, [(1, 2), (3, 4)])
+        self.assertEqual(sk.construction, {0, 1})
+        self.assertEqual(sk.curve_of, {("line", 10): "l1", ("line", 20): "l2"})
+        features.sketch_feature(sk, 1)
+        self.assertEqual([p["name"] for p in sk.params], ["S_D1"])
+
+    def test_reference_line_rejects_multiple_dimension_valid_readings(self):
+        sk = sketch({1: (0, 1.5), 2: (10, 1.5), 3: (0, 0), 4: (10, 0), 5: (0, 3), 6: (10, 3)},
+                    lines=[(1, 2)])
+        sk.point_order = [1, 2, 5, 6, 3, 4]
+        sk.curve_of = {("line", 1): "l1"}
+        sk.relations = [(9, [[("point", 2), ("line", 9)], [("point", 3), ("line", 9)]])]
+        sk.dims = [("D1", "sgLLDist", 0.0015, [("sgLineHandle", 1), ("sgLineHandle", 9)])]
+        features._recover_dimension_lines(sk)
+        self.assertEqual(sk.curve_of, {("line", 1): "l1"})
+        self.assertEqual(sk.lines, [(1, 2)])
+        self.assertEqual(sk.construction, set())
+
+    def test_relation_intersections_can_define_a_construction_circle(self):
+        sk = sketch({1: (0, 0), 2: (3, 4), 3: (3, -4), 4: (6, 0), 6: (3, 0)},
+                    circles=[(1, 0.005), (4, 0.005)])
+        sk.curve_of = {("arc", 1): "c1", ("arc", 2): "c2"}
+        sk.relations = [(13, [[("arc", 7), ("arc", 1), ("point", 1)], [("arc", 7), ("arc", 2), ("point", 2)]])]
+        sk.dims = [("D7", "sgCircleDim", 0.008, [("sgArcHandle", 7)])]
+        sk.diameter_names = {"D7"}
+        features._recover_dimension_circles(sk)
+        self.assertEqual(sk.circles[-1], (6, 0.004))
+        self.assertEqual(sk.curve_of[("arc", 7)], "c3")
+        self.assertEqual(sk.construction_circles, {2})
 
     def test_radius_recovery_requires_raw_value_and_curve_agreement(self):
         raw = parameter_record("D5", 0.024) + parameter_record("D5", 0.008) + handle(0x80C9, 8)
@@ -343,6 +636,34 @@ class SavedSketchGeometryTests(unittest.TestCase):
         sk.dims = sk.dims[:1]
         features._recover_radius_dimensions(raw, {0x80C9: "sgArcHandle"}, sk, kw, [("D5", "R8"), ("D8", "10")])
         self.assertEqual(len(sk.dims), 1)
+
+
+class ExtrudeEndTypeTests(unittest.TestCase):
+    def test_through_all_both_ways_is_symmetric(self):
+        f = features.Feature("boss", "Boss1", 0, features.BOSS)
+        f.end_type = 9
+        f.through_all = True
+        f.mid_plane = True
+        written = features.extrude_feature(f, 2, 1, "positive", "new_body", [])
+        self.assertEqual(written["extent"], {"convention": "total_distance", "direction": "symmetric", "distance": "0", "through_all": True})
+
+
+    def test_offset_from_surface_uses_the_saved_offset(self):
+        f = features.Feature("boss", "Boss1", 0, features.BOSS)
+        f.end_type = 5
+        f.depth_mm = 12.7
+        written = features.extrude_feature(f, 2, 1, "positive", "join", [], [0.0, 0.0, 0.0])
+        self.assertEqual(written["extent"]["distance"], "12.7")
+        self.assertEqual(written["extent"]["to"], [0.0, 0.0, 0.0])
+
+    def test_offset_from_surface_waits_for_a_face_choice(self):
+        sk = sketch({1: (0, 0), 2: (10, 0)}, lines=[(1, 2)])
+        sketch_feature = features.Feature("sketch", "S", 0, features.SKETCH, sketch=sk)
+        boss = features.Feature("boss", "Boss1", 1, features.BOSS, profile="S")
+        boss.end_type = 5
+        boss.depth_mm = 12.7
+        written = features.design("case", [sketch_feature, boss], {})
+        self.assertEqual(written["pending"], "Boss1")
 
 
 class FeatureClassTests(unittest.TestCase):

@@ -73,6 +73,20 @@ struct Ctx<'a> {
     /// How far the sequential build got: the index in `feats` of the furthest feature it tried
     /// (`feats.len()` once it made a whole design).
     reach: Option<usize>,
+    /// Evaluations and face lists already made, by the design's content: the same prefix is
+    /// asked for again at every step of the search, and each evaluation is a kernel call.
+    evals: HashMap<u64, Option<Eval>>,
+    faces: HashMap<u64, Vec<Value>>,
+}
+
+/// A design's content as a cache key.
+fn dkey(d: &Value) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    if let Ok(b) = serde_json::to_vec(d) {
+        b.hash(&mut h);
+    }
+    h.finish()
 }
 
 /// Python's `round(x, 6)` as a key part.
@@ -97,13 +111,44 @@ impl Ctx<'_> {
 
     fn prefix(&mut self, choices: &Choices, picks: &Picks, upto: &str) -> (Value, Option<Eval>) {
         let d = self.design(choices, picks, Some(upto));
-        let r = self.ev.evaluate(&d);
+        let r = self.eval_design(&d);
         (d, r)
+    }
+
+    /// `ev.evaluate`, remembered by the design's content.
+    fn eval_design(&mut self, d: &Value) -> Option<Eval> {
+        if self.ev.now() > self.deadline {
+            return None; // the same answer `Timed` gives: past the budget nothing more is evaluated
+        }
+        if std::env::var_os("SW2SC_NO_EVAL_CACHE").is_some() {
+            return self.ev.evaluate(d);
+        }
+        let key = dkey(d);
+        if let Some(e) = self.evals.get(&key) {
+            return e.clone();
+        }
+        let r = self.ev.evaluate(d);
+        self.evals.insert(key, r.clone());
+        r
+    }
+
+    /// `fillets::body_faces`, remembered by the design's content.
+    fn body_faces(&mut self, d: &Value) -> Vec<Value> {
+        if self.ev.now() > self.deadline {
+            return Vec::new();
+        }
+        let key = dkey(d);
+        if let Some(f) = self.faces.get(&key) {
+            return f.clone();
+        }
+        let f = fillets::body_faces(d, self.ev);
+        self.faces.insert(key, f.clone());
+        f
     }
 
     /// Evaluate a candidate, remember how close it came, and say whether it matches.
     fn judge(&mut self, d: &Value) -> bool {
-        let r = self.ev.evaluate(d);
+        let r = self.eval_design(d);
         self.out.tries += 1;
         if let (Some(r), Some(rf)) = (&r, &self.rf) {
             if self.out.closest.as_ref().is_none_or(|c| gap(r, rf) < gap(c, rf)) {
@@ -178,7 +223,7 @@ pub fn rebuild(feats: &mut Vec<Feature>, reference: &Value, name: &str, ev: &mut
     let mut timed = Timed { inner: ev, deadline };
     let mut ctx = Ctx {
         name: name.into(), feats, planes: HashMap::new(), constraints: true, ev: &mut timed, reference, rf: Some(rf), deadline, out: outcome,
-        relax_box: false, box_blocked: false, reach: None,
+        relax_box: false, box_blocked: false, reach: None, evals: HashMap::new(), faces: HashMap::new(),
     };
     for constraints in [true, false] {
         // without the sketches' constraints only if they spoil it
@@ -417,7 +462,7 @@ fn mirror_planes(ctx: &mut Ctx, f: &Feature, choices: &Choices, picks: &Picks) -
         add([t[0] * 1000.0, t[1] * 1000.0, t[2] * 1000.0], *x, *y);
     }
     let d = ctx.design(choices, picks, None);
-    let faces = fillets::body_faces(&d, ctx.ev);
+    let faces = ctx.body_faces(&d);
     let want = want_face(ctx, f, &d);
     let mut planar: Vec<&Value> = faces.iter().filter(|x| x.get("plane_normal").is_some_and(|n| !n.is_null())).collect();
     planar.sort_by_key(|x| !fits_face(x, &want)); // stable
@@ -744,7 +789,7 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
                 }
                 let prev = ctx.feats[at - 1].name.clone();
                 let d_pre = ctx.design(choices, picks, Some(&prev));
-                let faces: Vec<Value> = fillets::body_faces(&d_pre, ctx.ev).into_iter().filter(|x| x.get("plane_normal").is_some_and(|n| !n.is_null())).take(16).collect();
+                let faces: Vec<Value> = ctx.body_faces(&d_pre).into_iter().filter(|x| x.get("plane_normal").is_some_and(|n| !n.is_null())).take(16).collect();
                 let mut unchanged: Option<(Choices, Picks, Option<f64>)> = None;
                 for x in &faces {
                     for opt in ["positive", "negative"] {
@@ -789,9 +834,9 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
             }
             // no depth in the file: through all, or up to a flat face of the body so far
             let mut tos: Vec<Option<Value>> = vec![None];
-            if f.through_all && !first {
+            if (f.through_all || f.end_type == Some(5)) && !first {
                 let d0 = ctx.design(choices, picks, None);
-                let faces = fillets::body_faces(&d0, ctx.ev);
+                let faces = ctx.body_faces(&d0);
                 tos.extend(faces.iter().filter(|x| x.get("plane_normal").is_some_and(|n| !n.is_null())).take(16).map(|x| Some(x["point"].clone())));
             }
             // a boss through all reaches as far as the body does: the distance from its sketch
@@ -851,7 +896,7 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
                         // pocket's floor), at most 8
                         let mut cands = vec![up, down];
                         if !d_pre.is_null() {
-                            for x in fillets::body_faces(&d_pre, ctx.ev) {
+                            for x in ctx.body_faces(&d_pre) {
                                 let Some(pn) = x.get("plane_normal").and_then(Value::as_array) else { continue };
                                 let pn: Vec<f64> = pn.iter().filter_map(Value::as_f64).collect();
                                 let pt: Vec<f64> = x.get("point").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_f64).collect()).unwrap_or_default();
@@ -994,7 +1039,7 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
             // open at each flat face of the body so far (those fitting the face SolidWorks names first)
             let d0 = ctx.design(choices, picks, None);
             let want = want_face(ctx, &f, &d0).map(|(k, id)| (k, id));
-            let faces = fillets::body_faces(&d0, ctx.ev);
+            let faces = ctx.body_faces(&d0);
             let mut flat: Vec<&Value> = faces.iter().filter(|x| x.get("plane_normal").is_some_and(|n| !n.is_null())).collect();
             flat.sort_by_key(|x| !fits_face(x, &want));
             let mut seen = Vec::new();
@@ -1009,7 +1054,7 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
         "draft" | "moveface" => {
             // the faces of the body so far that end up as the part's own faces once drafted or moved
             let (d0, r0) = ctx.prefix(choices, picks, &f.name.clone());
-            let faces = fillets::body_faces(&d0, ctx.ev);
+            let faces = ctx.body_faces(&d0);
             let flat: Vec<Value> = faces.into_iter().filter(|x| x.get("plane_normal").is_some_and(|n| !n.is_null())).collect();
             let (lo, hi) = r0.as_ref().map_or((None, None), |r| (r.lo, r.hi));
             let v0 = r0.as_ref().and_then(|r| r.volume);
@@ -1103,7 +1148,7 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
         "dome" => {
             // on a flat face (the area decides its radius)
             let d0 = ctx.design(choices, picks, None);
-            let faces = fillets::body_faces(&d0, ctx.ev);
+            let faces = ctx.body_faces(&d0);
             let mut seen = Vec::new();
             for face in &faces {
                 let Some(n) = face.get("plane_normal").filter(|n| !n.is_null()) else { continue };
@@ -1162,7 +1207,7 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
                 }
             } else {
                 let d0 = ctx.design(choices, picks, None);
-                let faces = fillets::body_faces(&d0, ctx.ev);
+                let faces = ctx.body_faces(&d0);
                 let mut lines: Vec<([f64; 3], [f64; 3])> =
                     faces.iter().filter_map(|c| c.get("cylinder").filter(|v| !v.is_null()).map(|cy| (v3(&cy["origin"]), v3(&cy["axis"])))).collect();
                 lines.extend([([0.0; 3], [1.0, 0.0, 0.0]), ([0.0; 3], [0.0, 1.0, 0.0]), ([0.0; 3], [0.0, 0.0, 1.0])]);
@@ -1214,7 +1259,7 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
         "thread" => {
             // on a cylinder of the body so far about its size, from either end
             let d0 = ctx.design(choices, picks, None);
-            let faces = fillets::body_faces(&d0, ctx.ev);
+            let faces = ctx.body_faces(&d0);
             let r_major = f.thread.get("diameter").and_then(Value::as_f64).unwrap_or(0.0) / 2.0;
             let mut seen = Vec::new();
             for face in &faces {
@@ -1289,6 +1334,35 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
         }
         "hole" => {
             // blind or through all, drilled one way or the other, at which of its sketch's points
+            let mut seen: Vec<(i64, i64)> = Vec::new();
+            if !f.points3d.is_empty() {
+                // 3D-placed: each point's axis is the solid's own (no point sets to choose)
+                for (a, c) in [(false, false), (false, true), (true, false), (true, true)] {
+                    if a && !f.hole.contains_key("depth") && !seen.is_empty() {
+                        return false;
+                    }
+                    let p2 = picks.with(&format!("hole:{}", f.name), json!([a, c]));
+                    let (_d, r) = ctx.prefix(choices, &p2, &f.name);
+                    if !ok_at(ctx, sh, &r, i) {
+                        continue;
+                    }
+                    let r = r.unwrap();
+                    if let Some(vol) = vol {
+                        if r.volume.unwrap_or(0.0) >= vol - SAME * vol.max(1.0) {
+                            continue;
+                        }
+                    }
+                    let key = (k6(r.volume), k6(r.area));
+                    if seen.contains(&key) {
+                        continue;
+                    }
+                    seen.push(key);
+                    if step(ctx, sh, i + 1, choices, &p2, r.volume, sink) {
+                        return true;
+                    }
+                }
+                return false;
+            }
             let sk = ctx.by_fname(f.profile.as_deref().unwrap_or("")).and_then(|x| x.sketch.clone()).unwrap();
             let mut ids: Vec<u32> = sk.points.keys().copied().collect();
             ids.sort();
@@ -1314,7 +1388,6 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
                     sets.push(s.clone());
                 }
             }
-            let mut seen: Vec<(i64, i64)> = Vec::new();
             for s in &sets {
                 for (a, c) in [(false, false), (false, true), (true, false), (true, true)] {
                     if a && !f.hole.contains_key("depth") && !seen.is_empty() {

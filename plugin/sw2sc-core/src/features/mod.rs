@@ -13,7 +13,7 @@ pub mod read;
 pub mod sketch;
 
 use indexmap::IndexMap;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 pub use read::read;
 
@@ -146,10 +146,16 @@ pub struct Sketch {
     pub end: usize,
     /// id -> (x, y) in metres, sketch plane, in the order read.
     pub points: IndexMap<u32, (f64, f64)>,
+    /// Original record order, kept when contours remove points.
+    pub point_order: Vec<u32>,
     /// (point id, point id)
     pub lines: Vec<(u32, u32)>,
     /// Indices into lines of construction lines.
     pub construction: BTreeSet<usize>,
+    /// Indices into arcs retained as dimension references.
+    pub construction_arcs: BTreeSet<usize>,
+    /// Indices into circles retained as dimension references.
+    pub construction_circles: BTreeSet<usize>,
     /// Arc index -> the other centre it may have (x, y).
     pub alt_centres: IndexMap<usize, (f64, f64)>,
     /// Curves left out (a line with one end read): the note.
@@ -176,6 +182,14 @@ pub struct Sketch {
     /// (type, entity groups) as stored.
     pub relations: Vec<Relation>,
     pub relations_skipped: usize,
+    pub relations_written: usize,
+    pub raw_point_ids: Vec<Option<u32>>,
+    pub srec_geom: HashMap<(String, u16), (u32, u32, Option<u32>)>,
+    pub srec_of: HashMap<(String, u16), String>,
+    /// An external Point1@Origin declaration is present.
+    pub origin_external: bool,
+    /// Dimension names shown with MOD-DIAM.
+    pub diameter_names: BTreeSet<String>,
     /// Model parameters its dimensions drive (filled by the design writer).
     pub params: Vec<serde_json::Value>,
     /// Offset loops: {loop, sources, param, value} (SolidCraft ids).
@@ -273,6 +287,8 @@ pub struct Feature {
     pub through_all: bool,
     /// End type 6: the depth is the total distance about the sketch plane.
     pub mid_plane: bool,
+    /// moEndSpec_c type, when read.
+    pub end_type: Option<i32>,
     /// A revolve's angle.
     pub angle_deg: f64,
     /// SolidWorks' id of the feature (what face references name).
@@ -284,6 +300,10 @@ pub struct Feature {
     pub chamfer_mm2: Option<f64>,
     /// A hole's sizes (mm, degrees) by SolidCraft's names.
     pub hole: IndexMap<String, serde_json::Value>,
+    /// A hole's placement points (metres) where they aren't on one plane.
+    pub points3d: Vec<[f64; 3]>,
+    /// For each 3D placement point, its hole's axis in the solid, oriented into the material.
+    pub hole_axes: Vec<([f64; 3], [f64; 3])>,
     /// An extrude whose name says the other kind (boss / cut): tried too.
     pub alt_kind: Option<String>,
     /// An extrude of a sketch with no curves of its own: a face of the body's outline (chosen in the rebuild).

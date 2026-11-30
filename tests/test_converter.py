@@ -39,6 +39,18 @@ class TransformTests(unittest.TestCase):
         m = [[-1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]]
         self.assertFalse(validate.is_placement(m))
 
+    def test_mirror_and_pattern_feature_references_follow_the_renumbering(self):
+        built = {"features": [
+            {"id": 1, "name": "Sketch1", "type": "sketch"},
+            {"id": 2, "name": "Boss-Extrude1", "type": "extrude", "sketch": 1},
+            {"id": 3, "name": "Mirror1", "type": "mirror", "features": [2]},
+            {"id": 4, "name": "FIX_1", "type": "pattern", "features": [2, 3]},
+        ]}
+        out = solidcraft._renumbered_features(built, 4, 1)
+        self.assertEqual(out[1]["sketch"], 4)
+        self.assertEqual(out[2]["features"], [5])
+        self.assertEqual(out[3]["features"], [5, 6])
+
 
 class NurbsTests(unittest.TestCase):
     def test_sub_curve_matches_original(self):

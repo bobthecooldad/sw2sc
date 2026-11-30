@@ -392,6 +392,30 @@ def convert(path: str, search_dir: str | None = None, with_geometry: bool = True
     return design, rep
 
 
+def _renumbered_features(built: dict, base: int, cid) -> list:
+    """The rebuilt features, renumbered after the part's own ids and placed in its component.
+    Every reference a feature makes to another feature follows the renumbering: its sketch, a
+    hole's sketch, a fillet's edge names, and a mirror's or pattern's repeated features."""
+    remap = {f["id"]: base + i for i, f in enumerate(built["features"])}
+    feats_out = []
+    for f in built["features"]:
+        g = dict(f, id=remap[f["id"]])
+        if "sketch" in g and isinstance(g["sketch"], int):
+            g["sketch"] = remap[g["sketch"]]
+        if isinstance(g.get("points"), dict) and isinstance(g["points"].get("sketch"), int):
+            g["points"] = dict(g["points"], sketch=remap[g["points"]["sketch"]])   # a hole's sketch
+        if g.get("edge_names"):   # a fillet's edges are named after the features that made them
+            import re as _re
+            g["edge_names"] = [_re.sub(r"F(\d+):", lambda m: f"F{remap.get(int(m.group(1)), int(m.group(1)))}:", n)
+                               for n in g["edge_names"]]
+        if isinstance(g.get("features"), list):   # a mirror's or pattern's features are feature ids
+            g["features"] = [remap.get(x, x) if isinstance(x, int) else x for x in g["features"]]
+        if cid is not None:
+            g["component"] = cid
+        feats_out.append(g)
+    return feats_out
+
+
 def _feature_tree(design: dict, path: str, name: str, rep: Report) -> dict:
     """A part's own feature tree (F-006): recorded in the metadata, and used in place of the
     imported solid when every feature is decoded and its rebuild in SolidCraft matches the solid
@@ -436,21 +460,7 @@ def _feature_tree(design: dict, path: str, name: str, rep: Report) -> dict:
                 rep.stats["sketch_offsets"] = "native SolidCraft offsets"
     cid = design["components"][0]["id"] if design.get("components") else None
     base = design["next_id"]
-    remap = {f["id"]: base + i for i, f in enumerate(built["features"])}
-    feats_out = []
-    for f in built["features"]:
-        g = dict(f, id=remap[f["id"]])
-        if "sketch" in g and isinstance(g["sketch"], int):
-            g["sketch"] = remap[g["sketch"]]
-        if isinstance(g.get("points"), dict) and isinstance(g["points"].get("sketch"), int):
-            g["points"] = dict(g["points"], sketch=remap[g["points"]["sketch"]])   # a hole's sketch
-        if g.get("edge_names"):   # a fillet's edges are named after the features that made them
-            import re as _re
-            g["edge_names"] = [_re.sub(r"F(\d+):", lambda m: f"F{remap.get(int(m.group(1)), int(m.group(1)))}:", n)
-                               for n in g["edge_names"]]
-        if cid is not None:
-            g["component"] = cid
-        feats_out.append(g)
+    feats_out = _renumbered_features(built, base, cid)
     final = dict(design, format=built["format"], features=feats_out, next_id=base + len(feats_out),
                  params=list(design.get("params", [])) + list(built.get("params", [])))
     # the final design, components and all, must still match the imported solid

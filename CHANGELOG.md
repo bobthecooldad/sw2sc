@@ -6,6 +6,27 @@ Each release has a survey log in `logs/survey-<version>.md`.
 ## [Unreleased]
 
 ### Added
+- Hole Wizard holes placed by a 3D sketch on a face that isn't a plane (drilled into a cylinder's
+  side or another curved face) now convert instead of staying TBD. The 3D sketch's points are kept,
+  and each point is matched to the hole's own cylinder in the part's saved solid — the axis line
+  through the point and the cylinder's radius the hole's — and oriented into the material by the
+  wall face's trimmed extent (its intersection-curve charts and circle centres). Points that drill
+  no hole in the solid (construction points) are left out; the solid's own count decides in the
+  rebuild. The design writes one SolidCraft hole per placement point (`position` + `direction`,
+  shared parameters). Every Hole Wizard feature across the five sample sets now converts — 22 in 14
+  files, up from 18 of 20 — with the dimension censuses, relation retention and Python/Rust parity
+  all unchanged (F-034, working-log 266-267).
+- Boundary surfaces, surface cuts and body deletes (`moNetBlend_c`, `moSurfCut_c`,
+  `moDeleteBody_c`) decode from the file's own records. A surface cut's cutting surface survives
+  in the saved solid as the faces tagged with the cut's feature id; each becomes a one-face sheet
+  whose B-spline surface is grown past its boundary (the imprint ends exactly on the body's faces,
+  and a split's tool must reach past them — a NURBS tool is used bounded, not extended, and a
+  merged face's crease is refused by the split's boolean). The solid is split by each sheet in
+  turn, the boundary surface and the 3D sketch that made it are absorbed, and the body delete
+  removes the split-off pieces (one cut can leave several) chosen in the rebuild. The rebuild
+  search's ordering and pruning cover the new kinds, and its relaxed pass goes first for parts
+  with a surface cut or body delete (the box check can't foresee the pieces they discard). Python;
+  the Rust port is tracked in F-034 (working-log 268-270).
 - `tools/convert_sample.py --cycle` runs shuffled chunks that cover a whole model set before
   reshuffling; `--cycles` bounds a run and `--include` pins selected regressions. A persistent
   baseline does not learn new losses. `--exe` selects a copied converter without locking the build
@@ -16,8 +37,21 @@ Each release has a survey log in `logs/survey-<version>.md`.
   dimensions rejected by the writer and losses during shared-sketch contour selection, using the
   existing per-part timeout and memory limits. `--sample N --seed S` gives a fast, reproducible
   reader/writer check without running the geometric search.
+- Construction lines and centrelines in pre-2015 sketches (F-039). A segment record's
+  start/end references are positions in the point-record list in these files, not `point id - 1`
+  as in 2015+ files; the reader now remaps by position and matches records to lines by their end
+  points. 2015+ files are unchanged. Python and Rust stay in parity, with zero feature and design
+  differences on the pre-2015 samples.
 
 ### Fixed
+- Construction arcs and circles no longer bound an extrude's profile. The loop finder already
+  skipped construction lines but included construction arcs and circles, so a sketch whose
+  dimension references had materialized construction copies of its arcs (a boundary surface's
+  sector, a repeated contour) produced degenerate two-arc loops and the extrude fell back to a
+  wrong region. Python and Rust (working-log 270).
+- Two distinct lines with an exact directed `sgAnglDim` value now produce an angle constraint and
+  a degree-valued model parameter. Duplicate, unresolved or mismatched line references remain rejected
+  (B-028).
 - Dimension handles whose class tag's high byte exceeds `0x80` are no longer discarded. The raw
   handle reader now accepts the full high-bit tag range in Python and Rust, restoring previously
   dropped circle, line and point references (B-028).
@@ -43,6 +77,24 @@ Each release has a survey log in `logs/survey-<version>.md`.
   unresolved references, other line-to-line layouts and offsets remain tracked in B-028. Two distinct
   parallel lines with an exactly matching saved separation now become parallel and point-line-distance
   constraints; single-line, non-parallel and mismatched cases remain rejected.
+- Dimension recovery now preserves original point-record order through contour filtering and merges
+  points already decoded by the general entity reader when external classes move their coordinates
+  beyond the legacy scanner window. Repeated parameter objects inherit classes only with compatible
+  raw handles. Operands stop after the first contiguous handle sequence. Classless parameters are
+  accepted only from decoded operands and exact measures, including point, point-to-line and
+  parallel-line dimensions. Arc-centre distances and unique saved line lengths are supported;
+  ambiguous alternatives remain rejected (B-028, B-030, B-031).
+- Saved sketch relations retain their primary `ID+1` reading whenever it validates. Direct and
+  positional fallbacks are written only when exactly one reading satisfies the relation's geometric
+  checks. Accepted relations rose from 519 to 824 in the matched 40-model census, with no model-level
+  losses (B-032).
+- A sketch with no decoded plane returns a named pending result instead of raising an exception or
+  inventing a plane, in both Python and Rust.
+- Verification: matched private dimension coverage is 330/413, 591/711, 591/725 and 483/833 across
+  four samples. Five of five previously successful native models still rebuild with 23/23 dimensions
+  against SolidCraft CLI 0.51.2. Accepted sketch relations reach 859 with no model-level losses.
+  Latest full-suite runs: 171 Python tests (5 skipped) and 63 Rust tests pass. No private names,
+  paths, geometry or per-file results are included.
 
 ## [0.18.0] - 2026-11-27
 

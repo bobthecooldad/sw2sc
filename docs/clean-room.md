@@ -196,3 +196,68 @@ Record each new finding here.
   Synthetic tests include a `0x81…` line handle in both implementations. A separate point-line case
   still names `LineHandle 0` without any corresponding line record in the sketch's raw entities;
   no reference line or axis is invented for it.
+
+
+- **Angular dimensions (`sgAnglDim`, B-028):** two distinct resolved line handles and an exact
+  directed angle match can become SolidCraft's angle constraint. Its constraint value is radians;
+  its model parameter uses degrees. Duplicate handles are collapsed. A different checked case has
+  an unresolved second line and is not converted. Synthetic tests use generated geometry, not
+  private dimensions or model data.
+
+
+- **Saved point order and external point records (B-030):** the general entity reader finds some
+  points whose inline external classes put their coordinates beyond the legacy point scanner's
+  fixed window. Merge those already-decoded points instead of inventing replacements, and retain
+  the original record order when contour filtering removes unrelated points. Positional dimension
+  handles can be zero-based or one-based; references are accepted only when their stored measure
+  agrees exactly. Curve references needed by line-distance, angular and point-line dimensions are
+  retained as construction lines only when they are not selected profile edges.
+
+- **Dimensions without a usable class header (B-031):** following the current cadkit-kernel
+  `ck-sldprt/src/sketch.rs` (MIT OR Apache-2.0), an otherwise-unread parameter can be classified
+  from fully decoded operand types and an exact measure. Point handles index the full raw point
+  record list, including unlocated records. A recovered reference is normalized to the same point
+  in the working sketch only when its ID and coordinates agree; ambiguous or mismatched records
+  stay unread. Later parameter objects can inherit an explicit class only when their raw handle
+  types are compatible. A drifted point-handle tag may also be estimated from declared point/curve
+  tag spacing and tags observed in saved relations. No model-specific class or value is assigned.
+
+- **Sketch relation readings (B-032):** the normal `ID+1` point reading is kept whenever it
+  produces a valid relation. Otherwise direct IDs, zero-based positions and one-based positions
+  are tried, and a fallback is written only when exactly one reading satisfies the saved relation's
+  geometric checks. Multiple valid but different readings are ambiguous and are not written.
+
+
+- **Relation-defined reference lines and circles (B-033):** an unresolved `sgLLDist` line handle can
+  be reconstructed only from saved incidence and orientation relations. At least two distinct
+  collinear incidence points, or one incidence point plus a horizontal/vertical relation, are
+  required; every `sgLLDist` using that reference must match exactly. When both handles are
+  unresolved they are recovered jointly and exactly one valid combination must remain. Emitted
+  references are construction lines only. A diameter dimension whose missing circle is fixed by
+  two saved intersections can likewise become a construction circle only when both points validate
+  on resolved circles, share an existing centre, and their separation equals the saved diameter.
+
+- **Arc-centre distance operands (B-034):** `sgPntPntDist` with two resolved arc handles can be a
+  centre-to-centre distance, and `sgPntLineDist` with one resolved arc and one line can be the arc
+  centre's perpendicular distance to that line. Both are written only on exact agreement with the
+  saved value. A unique saved line length may also supply a generic point-distance record, but
+  ambiguous length or radial-gap cases remain unresolved.
+
+
+- **Through-all both ways (`moEndSpec_c` type 9):** the saved end type is kept on the feature and
+  written as a symmetric through-all extrude in Python and Rust. This follows the fixed end-type
+  word sixteen bytes into the `moEndSpec_c` object; it does not infer direction from the solid.
+  Public type-9 files keep their previous outcomes, and the matched private sample is unchanged.
+
+- **Offset from surface (`moEndSpec_c` type 5):** the saved offset distance is used as the extrude
+  extent against the end face found by the existing face search, in Python and Rust. Until a
+  `to:<feature>` face choice exists the design stays pending rather than guessing an extent. On the
+  private type-5 set, before/after outcomes show no lost conversions, one former timeout now
+  converts, and three searches build a full feature tree where none did before; the matched
+  dimension census and the native regression subset are unchanged.
+
+- **Placed-tree renumbering (B-031):** when a rebuilt tree is numbered after the part's own ids
+  and placed in its component, every feature-to-feature reference follows the renumbering — the
+  feature's sketch, a hole's sketch, a fillet's edge names, and a mirror's or pattern's repeated
+  features. The repeated-features list was the one reference not remapped; it is a fixed layout
+  rule of the converter's own design JSON, not new file decoding.

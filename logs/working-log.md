@@ -1925,3 +1925,676 @@ found", copied to `~/.sw2sc-checks/work/sketchcurves`.
     rather than replaced by an invented axis. The quick three-file before/after measurement therefore
     remains unchanged, despite the genuine high-byte reader correction. No private geometry or model
     details are published.
+
+
+228. **B-028/B-032: raw-record recovery reaches 291 of 400 expected dimensions.** A sequence of
+    matched local A/B checks improved the same private population from 8 of 394 to **291 of 400
+    (72.75%)**; the denominator changed only when additional saved dimensions became readable.
+    Fixes preserve original point order through contour filtering, merge points already decoded by
+    the general entity reader, retain required construction lines, read repeated parameter objects,
+    and recover classless parameters only from decoded operands and exact measures. The current
+    cadkit-kernel sketch reader informed the operand and full-record-position rules. No geometry or
+    class is guessed and no private identifiers are published. Accepted sketch relations increased
+    from 519 to **824**, with no model-level accepted-relation losses. Five previously successful
+    native models still rebuild successfully (5/5), with 15 of 22 dimensions delivered in that
+    subset. Full current suites: **153 Python tests OK (5 skipped), 45 Rust tests OK**. Remaining
+    blockers are chiefly unresolved external entities, genuinely mismatched records and dimensions
+    behind unrelated unsupported features. Work and results remain local and unpublished.
+
+
+229. **Operand boundaries and classless line recovery extend the dimension fixes.** Dimension
+    operands now stop after the first contiguous handle sequence, following current cadkit-kernel
+    evidence; later handle-shaped runs no longer contaminate the references. Exact arc-centre
+    distances and classless parallel-line and point-to-line recovery are implemented in Python and
+    Rust. The original matched sample is **304/413 (73.6%)**. A separate matched 40-model sample
+    improved from 48/699 in the old implementation to **590/711 (83.0%)**, with no previously
+    delivered dimension lost. On-demand raw-curve merging was tested but gave no gain and was
+    reverted. Accepted sketch relations are **824**, again with no model-level losses. The current
+    release converter retains **5/5 known-good native rebuilds**, delivering 16/23 dimensions in
+    that subset. No private identifiers are included and no result was pushed.
+
+
+230. **Additional operand forms and a no-plane guard.** `sgPntPntDist` with exactly one point and
+    one resolved line now writes a point-to-line constraint only when the saved perpendicular
+    distance matches exactly. This recovers 25 dimensions in the fourth matched sample, now 453/833;
+    the other three samples are unchanged with no losses. Unique line lengths, arc-centre distances,
+    classless parallel-line/point-to-line records and origin-profile point handles are covered by
+    matching Python and Rust regressions. A sketch without a decoded plane now returns a named
+    pending result instead of an exception. Latest full suites: **158 Python tests OK (5 skipped),
+    50 Rust tests OK**, with later focused tests also passing. A filter experiment that caused 317
+    accepted-relation losses was fully reverted; accepted relations remain 824. No private model
+    identifiers or results are published and no commits or pushes were made.
+
+
+231. **Relation-defined line references recover eight more dimensions.** Unresolved `sgLLDist` line
+    handles can now be reconstructed only from saved incidence and orientation relations, with exact
+    parallel-distance validation and joint two-line recovery. Raw curve IDs are not used where they
+    give wrong geometry, and emitted references are construction lines only. Python and Rust share
+    the same behavior and five focused regressions. The original matched sample improves from
+    312/413 to **320/413 (77.5%)**, with 93 missing and zero processing errors. Against SolidCraft
+    CLI 0.51.2, the native regression subset retains **23/23 dimensions** and all five known-good
+    rebuilds. A proposed extension to `sgPntLineDist` produced no gain and was reverted. All work
+    remains local and unpublished.
+
+
+232. **Construction references and arc-centre operands extend recovery.** Relation-defined line
+    recovery gains eight dimensions, construction-circle retention gains six, a two-intersection
+    construction circle gains one, and exact arc-centre-to-line distance gains three. `sgSketch`
+    operands are normalized to saved point records where every point and measure validates. The
+    original matched sample is now **330/413 (79.9%)**, with 83 missing and zero processing errors.
+    Accepted sketch relations rise to **859** with no model-level losses. Full suites: **171 Python
+    tests OK (5 skipped), 63 Rust tests OK**. Against SolidCraft CLI 0.51.2, the native regression
+    subset retains **23/23 dimensions** and all five known-good rebuilds. No private identifiers
+    are published and no commits or pushes were made.
+
+
+233. **Priority 1 measured; priority 2 gains through-all both ways.** The matched sample's only
+    sketch-completeness blocker was two one-ended lines; the saved solids contain no matching finite
+    line edges, so they remain unresolved rather than guessed. Extrude end type 9
+    (through-all both ways) is now read from `moEndSpec_c` and written as a symmetric through-all
+    extrude in Python and Rust, with synthetic regressions. The four public type-9 files keep their
+    previous outcomes (one rebuild, one TBD, two timeouts), the matched private sample remains
+    **330/413** with zero errors, and the native subset retains **23/23 dimensions** with all five
+    rebuilds. Full suites: **172 Python tests OK (5 skipped), 64 Rust tests OK**. Offset-from-surface
+    end conditions remain undecoded because no public or matched sample contains one.
+
+
+234. **Offset-from-surface end conditions decoded.** `moEndSpec_c` type 5 (offset from surface)
+    now uses the saved offset as the extrude extent against the searched end face in Python and
+    Rust; the design stays pending until a `to:<feature>` face choice exists. A/B on the private
+    type-5 set (9 files): no lost conversions, one former timeout now converts, and three searches
+    build a full feature tree where none did before; the remaining mismatches are component
+    placement and a direction/loop case, not end-condition geometry. The matched dimension census
+    stays **330/413** with zero errors, and the native regression subset against SolidCraft CLI
+    0.51.2 retains **23/23 dimensions** with all five known-good rebuilds. Full suites: **174
+    Python tests OK (5 skipped), 66 Rust tests OK**. All work remains local and unpublished.
+
+
+235. **Mirror and pattern references survive placement; three type-5 parts fully rebuild.** The
+    final placement check evaluated the rebuilt tree with a mirror pointing at the wrong feature:
+    renumbering remapped ids, sketches, hole sketches and fillet edge names but not a mirror's or
+    pattern's `features` list, so it referenced whatever landed on the old id (a sketch), the
+    design failed to evaluate, and the part kept its solid. The renumbering is now a shared helper
+    in Rust and Python with regression tests for sketch, mirror and pattern references. On the
+    private type-5 set: no lost conversions, one former timeout converts, and the three parts that
+    built full trees now **rebuild from them** (5, 10 and 5 features). The matched dimension census
+    stays **330/413** with zero errors; the native regression subset against SolidCraft CLI 0.51.2
+    retains **23/23 dimensions** with all five rebuilds. Full suites: **175 Python tests OK (5
+    skipped), 67 Rust tests OK**. All work remains local and unpublished.
+
+
+236. **Search evaluations cached by design content; no outcome changes.** The rebuild search
+    evaluated the same prefix designs again at every step, each a `solidcraft-cli` kernel call
+    (~1 s on real parts; process spawn itself is only ~30 ms). Evaluations and face lists are now
+    remembered by the design's content in Rust (`Ctx::eval_design` / `Ctx::body_faces`) and Python
+    (`_evaluate_design` / `_body_faces`, cleared per rebuild), with a deadline guard so cache hits
+    keep the exact past-budget semantics, and `SW2SC_NO_EVAL_CACHE` to disable the Rust cache for
+    A/B checks. Completable type-5 files about halved (289 s → 74 s, 15 s → 7 s, 12 s → 7 s). The
+    matched 40-model conversion keeps all five rebuilds with none lost; eleven files that appeared
+    as new timeouts were a harness artifact — `--timeout 300` equals the search's own 300 s budget,
+    killing budget-length searches mid-write — and all eleven complete as before (solid kept) when
+    rerun solo with the outer timeout above the budget. A cache-disabled A/B on the slowest file
+    times out identically, so the remaining timeouts are the enlarged (and correct) F-035 search
+    space, not the cache; further speed needs candidate pruning or ordering. The solo type-5 rerun
+    matches its pre-cache outcomes: the three mirrored parts rebuild from their 5, 10 and 5
+    features. Suites: **175 Python tests OK (5 skipped), 67 Rust tests OK**; all five dimension
+    censuses unchanged (330/413, 591/711, 591/725, 483/833, 185/296, zero errors). All work remains
+    local and unpublished.
+
+
+237. **Pre-2015 segment-record numbering (F-039).** A sketch's segment records (`FF FF 1F 00`,
+    then after `F0 3F` two point references and a flag, 0 for construction) number their references
+    by file age. In 2015+ files they are `point id - 1`; `_read_segments` added 1 and the records
+    matched the lines read from the point handles. In pre-2015 files that gave only a minority of
+    matches, so the half-match guard discarded the records and no construction line or centreline
+    was read. Dumping the records of several pre-2015 sketches against the already-read geometry
+    showed the references are positions in the point-record list — the same numbering the curve
+    records use (`_entities`): remapping each reference through that list made every normal record
+    name a line already read, and the construction records name real centrelines. A second
+    difference: in these files a segment record's curve id and a point handle's curve id are
+    numbered apart, so the reader now matches a record to a line by its end points rather than by
+    curve id, and never overwrites a handle's curve-id entry. The scheme is gated on the pre-2015
+    flag (`start is None`, the compound-file container), so the 2015+ path is byte-for-byte
+    unchanged. Added synthetic byte-level regression tests on both sides (`tests/test_segments.py`;
+    a `segment_tests` module in `sketch.rs`) that need no sample file. Results: **123 Python tests
+    OK (30 skipped)**, **all Rust tests OK (workspace)**, and **zero Python/Rust feature and design
+    differences** over the pre-2015 sample folder (35 files, 31 designs). Construction centrelines
+    that were dropped before are now read; the revolve rebuild that depends on them (F-033) and the
+    mirrored arc centre (B-020) are the follow-ups, in rebuild code left untouched here.
+
+
+238. **Dimensions behind pending features delivered; sgLLDist value-pair recovery.** A design
+    that stopped at a feature awaiting the rebuild's pick dropped every later sketch, so their
+    dimensions counted as missing even though a sketch makes no solid. `design()` (Python) and
+    `pending()` (Rust) now append the remaining sketches to a pending design — evaluation is
+    unchanged — and an `sgLLDist` whose handles name no lines read is recovered when exactly one
+    pair of emitted lines is exactly parallel at exactly the saved distance. Matched dimension
+    census **346/413** (from 330), and the other samples gain broadly: 605/711, 623/725, 607/833,
+    208/296 — **+209 dimensions across the five samples, zero errors**. Python/Rust default
+    designs verified identical (only float-printing noise). Suites: **178 Python tests OK (5
+    skipped), 71 Rust tests OK**. Remaining 67 missing: 28 dimension records the reader never
+    accepts (per-file layouts), 8 point-distances whose saved values look display-rounded, and 15
+    whose operand handles link to curves or points never read. All work remains local.
+
+
+239. **Classless dimension handles take the curve table's class; dead ends recorded.** A handle
+    whose class byte wasn't read (class `''`) now adopts the curve table's class when exactly one
+    of line/arc fits its id, in Python and Rust; the circle-dimension branch is guarded to arc
+    curves (a line reaching it panicked in Rust and raised in Python). Matched census **347/413**,
+    third sample **626/725**; other samples unchanged, zero errors; Python/Rust designs identical.
+    Suites: **178 Python OK (5 skipped), 71 Rust OK**. Dead ends measured and reverted this round:
+    linking dimension-referenced lines from the curve records lost more dimensions than it gained
+    (coincident duplicates made the unique-pair recoveries ambiguous, −8 matched); the arc-only
+    variant lost one on another sample; the eight "no mode matches" point distances are not
+    display-rounded values (differences 0.4–41 %, so their handles resolve to the wrong points —
+    per-file numbering, not tolerance); one file's four unread dimensions live inside an
+    undecoded library-feature class (F-034), not a reader bug. Remaining 66 need per-file
+    numbering archaeology or new feature classes. All work remains local.
+
+
+240. **Contour filtering keeps arc operands; classless point dims read under three numberings.**
+    `select_sketch_loops` kept the line of a point-line dimension but its `elif` meant an
+    arc-centre-to-line dimension's arc was dropped with the contour, taking the dimension with
+    it; both operand kinds are now kept (Python and Rust). The classless two-point dimension
+    recovery read its handles as record positions only; it now tries the record position (with
+    the record's own coordinates checked), the point id directly, and the position one back —
+    each taken only on an exact match with the saved value, first fit wins, the writer's own
+    discipline — plus an origin reading for handle 0 (writer-consistent; no measured gain yet).
+    Matched census **352/413**, fifth sample 209/296; others unchanged, zero errors; Python/Rust
+    designs identical. Suites: **178 Python OK (5 skipped), 71 Rust OK**. Dead ends recorded:
+    file 3's unread dimensions reference geometry outside the sketch's points (no point sits at
+    the saved distance from the named line under any numbering — projected model geometry,
+    F-038's documented gap); file 8's D64 angle stores 2356.19 (not radians); file 34's remaining
+    unread are zero-value dimensions between coincident points. All work remains local.
+
+
+241. **Aliased curve linking measured and dropped; sgLLDist fallback made order-independent.**
+    Linking a dimension's unresolved curve handle from the sketch's curve records was tried once
+    more with records identical to an existing curve aliased to it rather than duplicated. It
+    still lost eight dimensions across three files and gained none: the link validates a record
+    structurally but cannot confirm it is the dimension's target, and a wrongly-aliased handle
+    made the strict sgLLDist branch fire and fail, blocking the value-based fallback that had
+    written those dimensions. Reverted. The fallback itself is now order-independent in both
+    languages — it runs whenever the strict branch left no constraint, not only when its
+    condition was false — so a resolved-but-wrong handle can no longer block a value-validated
+    recovery. Census unchanged at **352/413** (zero errors, Python/Rust identical, 178 Python
+    and 71 Rust tests OK). The linking approach is now closed: the curve records for the handles
+    these dimensions name either do not exist or do not validate as the dimension's target.
+    All work remains local.
+
+
+242. **Point-distance dimensions recovered by a unique value-matched pair.** When a two-point
+    distance's handles resolve to no points that fit, the writer now searches the emitted point
+    positions (deduplicated by coordinates, so an origin alias cannot fake ambiguity) for a pair
+    at exactly the saved measure; it writes the dimension only when exactly one pair fits — the
+    same discipline as the sgLLDist fallback, order-independent in both languages. Matched census
+    **355/413** (+3); the fallback generalises broadly: **607/711, 637/725, 622/833, 211/296**
+    (+2, +11, +15, +2), zero errors, Python/Rust designs identical. Suites: **178 Python OK (5
+    skipped), 71 Rust OK**. Of the remaining point-distance cases, eleven have 2–13
+    value-matching pairs (correctly unwritten — ambiguous) and two have no matching pair in the
+    sketch at all (external references). All work remains local.
+
+
+243. **F-038 research: the projected-geometry record family found and partially decoded.** The
+    specimen (a matched-sample part whose Sketch9 D1 reads `sgPointHandle 5` + `sgLineHandle 3`
+    per the file's own class table, yet no sketch or model entity at those ids fits the saved
+    0.003175 m) led to the family: `sgExtEnt_c` records (three in the specimen sketch) wrapping
+    `moSketchExtRef_w` sub-records, thirteen in the sketch range. Findings: each ext-ref record
+    carries a little-endian double that decodes to an exact sketch-space coordinate (63.5 mm,
+    65.484 mm, 61.5156 mm — all matching sketch point ordinates), an embedded handle-shaped
+    structure (`df 81` = sgLineHandle in one), a segment-shaped sub-record (`FF FF 1F 00`), and
+    small-integer fields including the values 3, 4 and 5 — matching the unread dimensions' handle
+    ids. Geometric correlation: sketch point 8 sits at exactly 3.175 mm (the saved value, 1/8")
+    from a projected model edge (a vertical edge at u = 2.3813 mm), and the sketch origin at
+    exactly 3.175 mm from another; no sketch-internal pair fits under any numbering, and no model
+    vertex/edge-index hypothesis fits. Working hypothesis: dimension handles that fail sketch-table
+    resolution index the sketch's external-entity list, whose records hold the projected geometry.
+    Next: a full parser for the sgExtEnt_c/moSketchExtRef_w layout (variable-length, embedded
+    sub-records), then validation of entity-3/entity-5 against the saved 3.175 mm, then the other
+    specimens (the file's Sketch8/10/12 and the other samples' unread dims). All work remains
+    local; nothing implemented yet.
+
+
+244. **F-038 decoded: dimension attachment records carry the projected geometry.** Every unread
+    point-to-line dimension in the specimen file is fully explained by a record in the sketch's
+    own object range that stores the dimension's attachment: the measured value as a little-endian
+    double (four times), and the projected model edge as two coordinate pairs exactly 24 bytes
+    apart (`x1@o, y1@o+8, x2@o+24, y2@o+32`). Some records also store the anchor point twice ahead
+    of the line (offsets +0/+24, then the line at +48/+72). Validated exactly on four dimensions
+    across four sketches of the specimen: Sketch9 D1 = point 5 (6.99943, 75.40625) to the stored
+    line y = 72.23125 → 3.175 mm = the saved value; Sketch8 D2 = point (0, 63.5) to y = 72.23125 →
+    8.73125; Sketch10 D1 = point (11.90625, 5.55625) to y = 19.05 → 13.49375; Sketch12 D4 = point
+    (1.98438, 55.5625) to y = 72.23125 → 16.66875. In each case the stored value equals the
+    measured distance exactly (1e-12). The anchor point resolves through the existing numbering
+    readings (raw-position / id-direct); the line handle's id was not correlated with a record
+    field — the association is by exact value + unique geometry instead, the same discipline as
+    the value-based recoveries. Records holding attachments appear under more than one class
+    (moCompVertex_c, pre157); the (pair, +24 pair, value×4) shape is the signature. Next:
+    implement the recovery (add the stored line as a construction line from the file's own
+    coordinates, write the dimension on exact unique validation), the sgLLDist variant (the 14
+    unlinked-line dimensions may store their partner lines the same way), Python and Rust, then
+    the five-census no-loss check. All work remains local.
+
+
+245. **F-038 implemented: attachment recovery in Python and Rust, +12 matched, no losses.** The
+    decoding of working-log 244 is implemented: `_attachment_lines` / `attachment_lines` extracts
+    a sketch's stored projected edges (two coordinate pairs 24 bytes apart, in a region holding
+    the dimension's value at least twice); a classless point-line dimension whose line handle
+    names no line read takes a stored line when its distance from the anchor equals the saved
+    value exactly and uniquely (the anchor resolved by the usual readings); an `sgLLDist` with
+    one line resolved takes a stored line exactly parallel at exactly the saved distance,
+    uniquely. Stored lines are added as construction lines from the file's own coordinates.
+    Synthetic regressions in both languages (7 Python, 6 Rust) cover extraction, the value-once
+    gate, wrong distance, ambiguity and non-parallel cases. Matched census **367/413** (baseline
+    355), samples **615/711, 642/725, 631/833, 214/296** (baselines 607/637/622/211) — every
+    sample gained, none lost, zero errors; gained dimensions include all four research specimens
+    and eight more across the matched set. Python/Rust designs identical. Suites: **185 Python
+    tests OK (5 skipped), 71 Rust tests OK**. Note on units: SolidWorks stores dimension values
+    as SI doubles whatever the document's display units (imperial or metric), so the exact-match
+    rule is unit-setting-independent. All work remains local.
+
+
+246. **Relation retention measured and raised from 63.5 % to 70.8 %.** A relation-retention
+    census (`out/relation_census.py`) counts, per base SolidWorks sketch (copies grouped by the
+    `<N>` suffix), the relations read from the file against the relation constraints written in
+    the best emitted copy (`relations_written`, now tracked by the writer in Python and Rust and
+    copied back from each clone). Baseline on the matched sample: **795/1252 = 63.5 %**.
+    Improvements, all in Python and Rust: (1) `select_sketch_loops` keeps a relation's operand
+    curves (as construction) and its operand points (under every numbering reading, inert), so a
+    shared sketch's clone can carry its constraints — the selected loops alone stay profile
+    geometry; (2) relation kind 56 decodes as equal length / equal radius (the same writer branch
+    as kinds 14/57, exact-validated); (3) the relation writer is two-pass: exact geometry checks
+    first, then a 0.05 mm pass only when no reading holds exactly — relations are the file's own,
+    the residual only corroborates the operand resolution (wrong operands miss by millimetres),
+    and the rebuild check still gates the solid; dimensions keep their exact-value rule. Result:
+    **886/1252 = 70.8 %** retention; matched dimensions **369/413** (+2, the kept curves enabled
+    two more recoveries), all five dimension censuses at or above their baselines with zero
+    errors, Python/Rust designs identical, **185 Python and 77 Rust tests OK** (four contour-filter
+    test expectations updated to the keep-operands contract). Remaining losses, diagnosed: one
+    file's 27 symmetric relations need their axis centrelines (a numbering archaeology case); the
+    near-miss tangent/equal class (one shared point 15.6 µm off) is covered by the tolerant pass
+    where unique; coincident relations whose operands decode to different geometry (14–62 mm
+    misses — wrong entities or projected geometry, the F-038-for-relations case); unhandled kinds
+    10/16/32/62/64/65 whose operands are mostly unread. All work remains local.
+
+
+247. **Relation raw-position readings: retention 72.7 %.** A relation's point handle can number
+    its point by point-record position — the reading the classless dimension recovery already
+    uses. Every located point record is now kept in the sketch's points (the file's own data,
+    inert when unused) and the record positions are stored (`raw_point_ids`); the relation
+    writer tries a fifth `rawpos` reading alongside offset/direct/position/position1, under the
+    same exact-then-tolerant two-pass and unique-match discipline. Retention **910/1252 =
+    72.7 %** (from 886), matched dimensions 369/413 unchanged, all five dimension censuses at
+    baseline, zero errors, Python/Rust identical, 185 Python and 77 Rust tests OK. Measured and
+    reverted: an S-record recovery for horizontal/vertical relations whose axis line is unread —
+    the candidate records on this sample lack the segment layout (coincidental id matches only),
+    zero gains. Remaining large buckets: relations whose curve operands are unread (no
+    trustworthy handle-to-record mapping yet), f1's symmetric axes, coincident/equal geometry
+    failures where the operands decode to different entities, and the ambiguous-mode cases.
+    All work remains local.
+
+
+248. **Curve-handle numbering variants: retention 77.5 %.** Relation curve handles can be shifted
+    by one like point handles. The writer now retries a relation with the curve handle read as
+    `id + 1` and `id - 1` — but only when the file's own numbering (shift 0) produced nothing at
+    either tolerance, and an ambiguous unshifted reading still blocks a shifted one from
+    overriding it. Retention **970/1252 = 77.5 %** (from 910, +60); matched dimensions 369/413
+    and all four other censuses unchanged, zero errors, Python/Rust identical, 185 Python and
+    77 Rust tests OK. The remaining 282 losses are fragmented: about 150 geometry-failures
+    (operands resolving to wrong entities — per-file numbering archaeology; the point-point
+    coincident residue is five hard cases including a coincident-of-origin pair), about 55
+    ambiguous readings (a per-sketch numbering-consensus tie-break is the candidate principle,
+    not yet implemented), and about 60 operands in no readable record. All work remains local.
+
+
+249. **Arc symmetry decoded; retention measured across all five samples.** Two more generic
+    mechanisms, both validated on every sample rather than any single file: (1) a per-sketch
+    numbering-consensus tie-break for ambiguous relations was implemented, measured and reverted
+    — it never fires, because the ambiguous groups' candidate readings (rawpos vs position1 on
+    the same numbering) never include the sketch's dominant reading (offset); the data shows
+    those ambiguities are genuine coin flips between different point pairs, correctly unwritten.
+    (2) Arc-arc symmetric relations (kind 11 with two arcs and a line) now write as a symmetric
+    constraint on the arcs' centre points plus an equal-radius constraint, gated on the centres
+    mirroring exactly and the radii matching. Matched retention **972/1252 = 77.6 %**; across
+    all five samples the generic mechanisms hold: **88.8 % (fresh), 81.8 % (third), 71.7 %
+    (fourth), 71.4 % (fifth), 77.6 % (matched) — 75.4 % overall**, with every dimension census
+    at baseline (369/615/642/631/214), zero errors, Python/Rust identical, 185 Python and
+    77 Rust tests OK. The remaining matched-sample losses: ~150 geometry-failures (operands
+    resolving to wrong entities), ~55 genuine ambiguities, ~60 operands in no readable record.
+    All work remains local.
+
+
+250. **Relation axes read from the curve records; retention 78 % matched, 79.6 % overall.** A
+    horizontal or vertical relation whose line handle names no line read can reference a line
+    only the sketch's curve (segment) records carry. `_recover_relation_lines` (Python and Rust)
+    reads that record through `_entities` — the earlier attempt used the raw segment regex, whose
+    `F0 3F` layout these files lack, and found nothing — and links it only when the record's line
+    is exactly horizontal or vertical as the relation says (the relation is the file's own; its
+    geometry corroborates the reading), adding it as a construction line from the file's own
+    endpoints or reusing an identical existing line. Matched retention **977/1252 = 78.0 %**
+    (+5); the mechanism generalises: **fresh 88.9 % (+2), third 81.8 %, fourth 73.1 % (+24),
+    fifth 75.1 % (+37) — 79.6 % overall**, every dimension census at baseline, zero errors,
+    Python/Rust identical, 185 Python and 77 Rust tests OK. The remaining unread operands mostly
+    have no curve record at all (53 of 79 probed) — the moCompSketchEntHandle_c entity-table
+    thread. All work remains local.
+
+
+251. **Probes: tolerance avenue closed; unhandled kinds carry no decodable semantics.** Two
+    measurements over every failing relation in the matched sample, both negative. (1) Residual
+    sweep: of 295 failing relation instances, 244 never validate at any tolerance up to 50 mm
+    and the remaining 51 need 0.5–50 mm — millimetre-scale misses mean wrong or absent operands,
+    so the 0.05 mm corroboration tolerance stands and no wider tolerance is principled.
+    (2) The unhandled relation kinds (10, 16, 17, 32, 50, 62, 64, 65 — 48 instances) have only
+    seven operand-resolvable cases between them, with inconsistent geometry (concentric here,
+    perpendicular there): no decodable semantics, no handlers written. The remaining matched
+    losses are therefore: operands absent from every readable record (the
+    moCompSketchEntHandle_c entity-table thread), operands resolving to wrong entities
+    (per-file numbering), and the genuine ambiguities. No code changed this round; retention
+    stays 78.0 % matched / 79.6 % overall. All work remains local.
+
+
+252. **Sketch axes decoded as relation operands; retention 78.3 % matched.** The entity-table
+    trace found a family, though not the expected one: a symmetric relation whose axis line names
+    no line read references the sketch's built-in X or Y axis — an entity SolidWorks never stores
+    with the sketch's curves (the existing `origin_horizontal` special case was the handle-0 form
+    of the same family). `_recover_axis_operands` (Python and Rust) takes an axis only when the
+    relation's own points mirror in it exactly and in exactly one of the two axes, then emits it
+    as a construction line through the origin whose extent spans the sketch (the constraint
+    targets the infinite axis; the segment's length changes nothing). In the specimen, 12 groups
+    mirror about y = 0 (handle 13) and 6 about x = 0 (handle 8), decoded from the point
+    coordinates alone. Matched retention **980/1252 = 78.3 %** (+3 — the writer's own
+    unique-match discipline still gates each relation, so only some of the specimen's groups
+    land); other samples unchanged; every dimension census at baseline, zero errors, Python/Rust
+    identical. Also this round: the midpoint-pair search proved the F-038 attachment pattern does
+    not store symmetry axes (zero non-trivial hits). All work remains local.
+
+
+254. **Probes: equal-shape variants and kind-9 S-record curves — both below threshold.** Two more
+    generic candidates measured and not taken. (1) Kind-14/57 relations with a (line, point)
+    operand shape (14 instances): the point handle read as a curve under every delta yields no
+    matching length/radius but one diameter coincidence — no consistent semantics, no handler.
+    The resolved-but-failing equal pairs are wrong-entity resolutions (radii differing by 2–44 mm)
+    with no common numbering rule. (2) Kind-9 point-on-curve relations whose curve operand is in
+    no curve table: only 17 instances sample-wide, of which 13 have no curve record at all and
+    just 2 validate against a record curve — below the implementation threshold. The remaining
+    matched losses are now firmly: entities absent from every record family, per-file wrong-entity
+    numberings, and genuine ambiguities. Next: a focused dig on the worst file's wrong-entity
+    numbering (the exercise that produced the cdelta and rawpos rules). Retention unchanged at
+    78.4 % matched / 79.6 % overall. All work remains local.
+
+
+253. **Intersection relations cover arcs; retention 78.4 %.** A kind-13 relation (a point at two
+    curves' intersection) was written only for two lines; it now covers line-arc and arc-arc
+    shapes, each curve validated to contain the point exactly (on-line / centre-distance equals
+    radius). Matched retention **981/1252 = 78.4 %** (+1), dimensions 369/413 unchanged, zero
+    errors, Python/Rust identical, suites green. The roadmap (`ISSUES.md`) gained F-044 with the
+    retention census, the mechanism list and the remaining-bucket decomposition. All work remains
+    local.
+
+
+255. **Constraint-retention campaign: final state and evidence.** Retention stands at **78.4 %
+    matched (981/1252), 79.6 % overall (5,957/7,480)** — from a 63.5 % baseline — via ten generic
+    mechanisms, each implemented in Python and Rust, validated on all five samples, with every
+    dimension census held at or above baseline throughout (369/615/642/631/214, zero errors) and
+    Python/Rust designs byte-identical. The last probes are all negative and recorded: tolerance
+    beyond 0.05 mm (244/295 never validate at 50 mm), unhandled kinds (no decodable semantics),
+    numbering consensus (candidates exclude the dominant reading), equal-shape variants (no
+    consistent meaning), kind-9 curve records (2 cases sample-wide), and a focused dig on the
+    worst file (shifted readings either collide ambiguously or reference entities absent from
+    every record family). The remaining ~270 matched losses decompose into: entities stored in no
+    readable record family, per-file-era handle numberings with no shared rule (each an F-039/F-038
+    class research project), and genuine ambiguities that are unwritable without guessing. The
+    90 % target is not reachable from here without one of: a per-era numbering research programme,
+    a revised target, or relaxing the uniqueness rule (not recommended). All work remains local.
+
+
+256. **The curve records' own id space; retention 78.9 % matched, 80.1 % overall.** The user's
+    prompt — SolidWorks resolves these from the same bytes, and the TBD/unparsed records are the
+    place to look — led to the decode: relation curve handles sometimes number curves by the
+    curve (segment) records' own cids, not by the point handles' curve ids. Measured on the worst
+    file: 2 of 4 failing equal relations validate exactly under the record-id reading. The writer
+    now materializes relation-referenced curve records as construction lines from the file's own
+    endpoints (inside relation writing, after all dimensions are written, so they cannot disturb
+    the dimension recoveries) and tries the record-id reading only when the point-handle reading
+    validates nothing — ambiguity in one numbering remains final in both. Matched retention
+    **988/1252 = 78.9 %** (+7); generic across samples: **fresh 89.4 %, third 82.0 %, fourth
+    73.6 %, fifth 75.3 % — 80.1 % overall**; every dimension census at baseline, zero errors,
+    185 Python and 77 Rust tests OK. The parity check caught a Rust port bug (ambiguity was not
+    final across the two numberings — one extra relation written on one file); fixed, designs
+    byte-identical again. All work remains local.
+
+
+257. **Arc records join the second numbering table; retention 79.5 % matched.** The record-id
+    table (working-log 256) carried lines only; it now carries the arc records too (endpoints and
+    centre validated exactly as `_curves_from_records` validates them), materialized as
+    construction arcs with the drawn end order (`_arc_ends`) and an equal footing in the writer's
+    record-id reading. Matched retention **995/1252 = 79.5 %** (+7); generic: **fresh 89.5 %,
+    third 82.0 %, fourth 73.8 %, fifth 75.3 %**; every dimension census at baseline, zero errors,
+    Python/Rust identical, 185 Python and 77 Rust tests OK. All work remains local.
+
+
+258. **Dim-side record table measured and reverted: the shared-handle conflict.** Bringing the
+    curve-record id table to the dimension writer was tried as a read-time combo pass (every
+    handle read from either table, unique exact-validated combination, then linking). It found
+    real validating combos the writer misses (the dim writer, unlike the relation writer, has no
+    id-shift readings), but linking them regressed three other dimensions: `curve_of` is shared,
+    and repointing a handle to one dimension's validated line breaks another dimension's correct
+    reading of the same handle. Reverted (369/413 restored). The lesson: the record table belongs
+    in the dimension writer as a per-dimension reading pass (the relation writer's `stable`
+    pattern), not as shared-table mutation; that is a writer refactor, not a read-time recovery.
+    Relation retention unaffected at **995/1252 = 79.5 %**. All work remains local.
+
+
+259. **Incident: uncommitted features.py reverted; fully recovered from the session log.** During
+    the dimension-writer refactor an errant `git checkout sw2sc/features.py` reverted every
+    uncommitted change in that file (all census work since the F-039 merge). Recovery: every edit
+    and patch since the merge commit was extracted from the session's wire log (52 operations:
+    Edit/Write arguments and Bash heredoc patch scripts) and replayed in order onto the
+    merge-state file in a sandbox, excluding the failed refactor and recovery-era commands. The
+    reconstruction matches the lost state exactly on every fingerprint: dimensions **369/413**
+    (and 615/642/631/214 on the other samples, zero errors), relations **995/1252 = 79.5 %**,
+    Python/Rust designs byte-identical, **185 Python tests OK**. The state is now committed
+    (`4d9c5b9`) so no future mishap can repeat this. Lesson recorded: commit early on long
+    uncommitted streaks; never run git checkout on a file with uncommitted work. All work remains
+    local.
+
+
+260. **Dimension writer phase 2 in both languages.** The dim loop is now a per-dimension writer
+    run twice: phase 1 unchanged (point-handle table, value searches); phase 2 retries each
+    unwritten dimension with the curve records' numbering overlaid for that dimension's handles
+    only — record curves materialized as construction from the file's own endpoints — with the
+    value searches off (they ran in phase 1). The overlay is restored after each dimension, so
+    the shared-table conflict that sank the read-time attempt (working-log 258) cannot occur.
+    Matched dimensions unchanged at **369/413**; generic gains on the other samples: **fourth
+    633/833 (+2), fifth 215/296 (+1)**, zero errors, relations 995/1252 unchanged, Python/Rust
+    byte-identical, 185 Python and 77 Rust tests OK. One refactor bug caught by the parity check
+    and the dims_skipped report: the diameter-path `continue` (a dim already written) had been
+    converted to a skip; it now returns written. All work remains local.
+
+
+261. **Mixed numbering tables; retention 79.9 % matched, fresh sample over 90 %.** A relation
+    with two or more curve operands can number one by the point handles and another by the curve
+    records — the pattern the dimension D9 case showed (working-log 258). After the uniform
+    readings fail without ambiguity, every mixed table assignment is tried, and exactly one may
+    validate across all assignments and modes. Matched retention **1000/1252 = 79.9 %** (+5);
+    generic: **fresh 1370/1520 = 90.1 % — over the target on that sample — third 82.1 %, fourth
+    74.3 % (+9), fifth 75.6 %; 80.6 % overall**. Dimensions unchanged on every sample (369/615/
+    642/633/215), zero errors, Python/Rust byte-identical, 185 Python and 77 Rust tests OK.
+    All work remains local.
+
+
+262. **Probe: mixed point modes — dead; the two-point residue is five relations.** With both
+    writers two-tabled, only five failing two-point relations remain sample-wide, and none
+    validates under per-operand point-mode combinations. The remaining matched losses are
+    curve-operand wrong-entity resolutions (~150 across clones), genuine ambiguities (~55) and
+    operands in no record (~45) — the per-file-era research program. The roadmap (F-044) is
+    updated to the current numbers and mechanism list. No code changed. All work remains local.
+
+
+263. **Probes on the worst file: deeper deltas are ambiguous soup; pins have nothing to pin.**
+    Two experiments on the matched sample's worst sketch. (1) Deeper curve-handle shifts (±6):
+    every failing vertical relation has two to six shifted readings that are exactly vertical —
+    dense sketches contain many same-orientation lines, so shift arithmetic cannot disambiguate,
+    and no per-era delta rule exists. (2) Cross-relation pinning (a handle uniquely resolved in
+    one relation binds it for the rest): the failing handles appear ONLY in failing relations —
+    139 handles pin cleanly from the written relations, but none of the five failing verticals'
+    handles is among them. Both recorded so they are not retried. The remaining decode path is
+    the moCompSketchEntHandle_c entity table: correlate a KNOWN handle-to-curve resolution with
+    its entity record to learn the table's numbering, then read the unknown handles from it.
+    Retention unchanged (1000/1252 = 79.9 % matched). All work remains local.
+
+
+264. **The handle records carry their entities' coordinates.** The entity-table trace found the
+    table: the sketch's `sgLineHandle` (and sibling) records come in 12-byte stubs and large
+    (150–434 byte) forms; the large ones embed exact sketch-space coordinate doubles. Verified
+    correlations: handle 51's record embeds (132.0, 364.8) — exactly sketch point 2; the pinned
+    handles' records each contain one or more exact endpoint coordinates of their resolved curves
+    or immediate neighbours (handle 2's record: 139.5/364.8 = l2's second endpoint; handle 6's:
+    139.65 = l6's start x). The layout is not yet nailed — records sometimes carry a neighbour's
+    point rather than the pinned curve's own endpoints, so a field-level decode needs one more
+    correlation round over the 139 known pins. If it lands, the ~150 wrong-entity relation
+    losses gain a direct handle-to-geometry table. Retention unchanged (1000/1252 = 79.9 %
+    matched; 80.6 % overall). All work remains local.
+
+
+265. **Entity-table thread closed: the failing relations' entities carry no stored geometry.**
+    The handle-record decode completed as far as the files allow. The 150-byte `sgLineHandle`
+    layout is fixed (id at bytes 2–3, one anchor point as two doubles at bytes 130–146), and 99
+    handles yield exact anchors — but NONE of the failing relations' handles has a 150-byte
+    record. Their records are 54-byte stubs (id plus two small fields, no coordinates, no object
+    references) or, in one case, a 1578-byte record with no sketch-space doubles at all. With the
+    S-record table (lines and arcs), the mixed per-operand readings, the pins, the deeper shifts
+    and now the handle records all exhausted, the remaining ~150 wrong-entity relation losses
+    reference entities whose geometry is stored in no readable record family — only the solver's
+    own state knows them. Together with the ~55 genuine ambiguities (unwritable without guessing)
+    and ~45 operands in no record, the matched sample's retention ceiling with the project's
+    no-guessing discipline stands at **1000/1252 = 79.9 %** (80.6 % across all samples, fresh
+    90.1 %). All work remains local.
+
+
+266. **Hole Wizard census and the 3D-placement decode path.** Baseline across the five samples:
+    20 Hole Wizard features in 12 files; **18 already convert** (diameter/depth, countersink,
+    counterbore, tip angle) and 2 are TBD — both in one file, both because the hole's placement
+    is a 3D sketch, which `_placement_from_3d` rejects as not coplanar. The points read fine
+    (`_point_records_3d`, marker `00000000 F0 3F 0E 00` + x/y/z doubles, 310/312 plausible
+    stream-wide). The decode: the 3D placements are holes drilled RADIALLY into a cylindrical
+    face — the points sit at radius 35.7 mm from the part's axis at several heights and angles —
+    plus end-face points; no single plane can hold them because each hole has its own radial
+    axis. The part's own Parasolid evidence already carries one cylinder (axis + point) per
+    drilled hole, tagged with the hole's feature id (`_hole_planes` reads them). Plan: split
+    such a feature into one SolidCraft hole per placement point, each with its entry point and
+    its own tagged-cylinder axis (the drill enters on its axis), validated by the rebuild.
+    All work remains local.
+
+
+267. **Hole Wizard 3D placements decode: every Hole Wizard feature in the samples converts.**
+    The plan of 266 landed, in Python and Rust. A hole whose placement sketch is 3D (drilled
+    into a face that isn't a plane) is no longer TBD: `_place_holes` absorbs the 3D sketch and
+    keeps its points; `_hole_point_axes` matches each point to the hole's own cylinder in the
+    part's solid (axis line through the point within 1e-6 m, cylinder radius the hole's within
+    10 µm) and orients the axis into the material by the wall face's trimmed extent — the edge
+    charts of its intersection curves and the centres of its circular edges run from the entry
+    at the point to the wall's far end (`_face_edge_points`; note the older schema writes a
+    circle's centre as `centre`, not `pvec`). Points no such cylinder holds drill no hole in the
+    solid (construction points — 8 of 23 in the specimen's first sketch, 6 of 24 in the second)
+    and are left out; the solid's own count decides in the rebuild. The design writes one
+    SolidCraft hole per point (`position` + `direction`, shared parameters; SolidCraft accepts
+    position/direction holes without a sketch — checked against the format's own eval tests and
+    a synthetic part through solidcraft-cli, volume exact). The rebuild search tries
+    through/flip for them (no point sets). Result on the specimen: both TBD holes convert — 15
+    radial holes and 18 lug holes, every direction verified against the solid. Census across
+    the five samples: **22 Hole Wizard features in 14 files, 22 convert, 0 TBD** (baseline 266:
+    18 of 20). The specimen never reaches the native rebuild (unrelated TBD features:
+    moNetBlend_c, moSurfCut_c, moDeleteBody_c), so validation there is the solid's own tagged
+    cylinders, the strongest evidence short of the rebuild. Gates: Python suite 185 OK, Rust
+    suite 77 OK, dimension censuses 369/615/642/633/215 with 0 errors, relations 1000/1252,
+    parity 0 presence / 0 real diffs plus a targeted design comparison of the 33 emitted hole
+    features (0 diffs; `dump_holes.rs` example). All work remains local.
+
+
+268. **Surface/body feature classes: census and the reference-chain decode.** Census across the
+    five samples: moNetBlend_c (boundary surface) ×4 (cylinder Boundary-Surface1, rod Boundary1,
+    two more), moSurfCut_c ×1 (cylinder SurfaceCut3), moDeleteBody_c ×1 (cylinder Body-Delete1) —
+    all TBD, six features in five files. The cylinder carries all three in a row and its tree
+    shows the recipe: 3DSketch1 + Curve1 + Curve3 (three curve features) → Boundary-Surface1 →
+    SurfaceCut3 (cuts the main solid with that surface) → Body-Delete1 (removes the offcut);
+    the final solid keeps two bodies (a 3-face pin and the 131-face main body, whose 2 B_SURFACE
+    faces are the cut surface's remnants). The reference chain is decoded: a moNetBlend_c record
+    carries `u16 count, then count u16 curve ids` (cylinder: 3 → 965/1185/1244; rod 2018-file:
+    1 → 934, its feature object being the record after the class-intro, shown as pre104); each
+    curve feature's persistent id sits in a small record after it (a pre272 with the u16 id at
+    +18: 1185 → Curve1, 1244 → after Sketch6 = Curve3's slot; 965 → 3DSketch1 via its
+    moContourChooser_c), and the feature's own surface gets an id the same way (1270 →
+    Boundary-Surface1, in the five moNetSideSurf/Top/Bottom/Start/EndEdgeIdRep records after it).
+    The ids are not partition node ids, not feature fids, not record numbers, and not
+    EDGE_PERM_ID_2001 attribute values. Decode plan, honest and rebuild-validated:
+    Boundary-Surface1 → an import of the surface body rebuilt from the saved B_SURFACE remnants
+    (the file's own geometry; SolidCraft's Split extends a tool face's surface, so the trimmed
+    remnant can serve); SurfaceCut3 → split the solid with that face as tool; Body-Delete1 →
+    remove the piece that is not in the final solid (the rebuild's existing keep-pick chooses).
+    The alternative — building the net surface from its curves — needs 3D-sketch curves and
+    composite (moRefCurve_c) curves decoded first; noted as the deeper path. All work local.
+
+
+269. **The surface-cut trio: feasibility settled, implementation path fixed.** The cut surface
+    survives in the final solid and is exactly identifiable: the cylinder's two B_SURFACE faces
+    carry FACE_ID_2001 tags [53, 94, ...] (kind 53, the moSurfCut_c feature's id) and
+    [100, 92, ...] (kind 100, the moNetBlend_c feature's id) — so the surface a moSurfCut_c cut
+    with is "the faces tagged with its feature id", generically. The two faces are halves of one
+    logical surface: both degree 3×3, 4×7 poles, non-rational, complementary clamped knot
+    vectors (v 0–0.5 and 0.5–1), and their join pole rows agree to 1e-16 — they merge EXACTLY
+    into one 4×13 B-surface (shared join row, interior knot multiplicity = degree). That matters
+    because SolidCraft's Split takes ONE tool face ("its surface extended"): a merged one-face
+    sheet imports as a single face whose surface already spans the whole cut, so no unreliable
+    NURBS extension is involved. The plan: moNetBlend_c → an import feature whose STEP is a
+    one-face sheet (merged surface; outer loop the faces' six outer edges, shared edge dropped);
+    moSurfCut_c → Split of the current body with that face as tool (a point on the surface picks
+    it); moDeleteBody_c → a remove of the piece the final solid doesn't keep, the choice made in
+    the rebuild (the split keep-pick machinery already exists). Validation: the cylinder's full
+    tree then rebuilds against the saved solid — the native check. All work local.
+
+
+270. **Surface cut: machinery in place, the split itself is the open problem.** The decode is
+    wired end to end: moSurfCut_c reads as a "surfcut" (its cutting sheet from the solid's
+    kind-53 tagged faces, merged to one face, imported under the boundary surface's name — the
+    STEP's internal body name must match, a mismatch there was one bug found and fixed);
+    moNetBlend_c and the feeding 3D sketch absorb; moDeleteBody_c reads as "deletebody" (a
+    remove, its target chosen in the rebuild); the search's order and its split/cut pruning
+    generalise to the new kinds (without that the surfcut was never reached, and the 135k
+    pre-cut prefix was box-pruned before it). Instrumented runs show the search now tries ~30
+    prefix bodies at the surfcut — and the split fails on every one: "the tool does not split
+    the body". Established facts: SolidCraft's Face-tool split uses a NURBS face bounded (a
+    synthetic block straddling a smooth patch is not split; analytic tools extend, NURBS
+    apparently don't); even smooth single patches fail, so the merged sheet's real 20° crease
+    (the two patches' v-tangents differ — it is genuinely two surface pieces, not one smooth
+    surface split) is not the blocker; a plane tool splits the same bodies fine. Conclusion:
+    the bounded sheet partitions only the EXACT pre-cut body (its boundary must lie on the
+    body's faces — SolidWorks proved it does), and no candidate prefix the search builds is
+    exact yet. The final body is z ±27 / y 21..72 (a tube on the z-axis plus a chest); the
+    sheet sits in the chest region, so Boss-Extrude2 (alt_kind boss, 53.975 deep) is the chest
+    and the prefix hinges on Sketch2's profile/plane decoding exactly. Next: measure the
+    sheet's boundary against the best prefix body to see how far off it is, which separates
+    "prefix wrong" from "kinked-face boolean". All work local.
+
+
+271. **Surface cut cracked; the cylinder's last blocker is the sweep-cut mitre (upstream).** The
+    split problem of 270 is solved. Two facts, each proven on the lone sector: a split's NURBS
+    tool is used BOUNDED (an exact-contact tool never splits; an overhanging one does), and a
+    merged face carrying the patches' real 20° crease is refused by the split's boolean. So each
+    imprint face becomes its own one-face sheet with its surface grown past the boundary — the
+    end spans' clamped knots shift outward and their poles are re-blossomed (exact on the
+    original domain, verified to 2e-17; the multi-span v direction is first Bézier-decomposed so
+    the re-blossom can't leak into the next span). One split per sheet cuts the sector cleanly
+    (kept 10,100.5 + two symmetric 246.9 offcuts, no sliver). The delete body removes the
+    split-off pieces (one cut can leave several) chosen in the rebuild; the search's ordering,
+    pruning and a relax-first pass for surfcut/deletebody parts (the box check can't foresee the
+    discarded pieces) get the search past all three new features. The cylinder now stalls one
+    feature later, at Cut-Sweep1: its path lies in the profile's plane (SolidCraft's sweep
+    refuses) and the ~65° mitre fails SolidCraft's boolean on 0.51.2 and 0.52.0 alike — an
+    upstream kernel limitation, recorded as B-033. A per-segment extrude-cut decomposition was
+    tried and reverted (its synthetic sketches take absolute planes that don't follow the
+    rebuild's plane choices). Also fixed on the way: construction arcs/circles no longer bound an
+    extrude's profile (the sector's profile had collapsed to degenerate two-arc loops), in Python
+    and Rust. Gates: Python suite 185 OK, Rust suite 77 OK, dimension censuses
+    369/615/642/633/215 with 0 errors, relations 1000/1252, hole census 22/22, parity 0/0. The
+    Rust port of the surface/body decode remains TBD (F-034). All work local.

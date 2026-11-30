@@ -149,6 +149,32 @@ pub fn convert_part(sw: &SwFile, name: &str, file_name: &str, ev: &mut dyn Evalu
     };
     // the rebuilt features, numbered after the part's own, in its component
     let base_id = design["next_id"].as_i64().unwrap_or(4);
+    let feats_out = renumbered_features(&built, base_id);
+    let mut final_design = design.clone();
+    final_design["format"] = built["format"].clone();
+    final_design["next_id"] = json!(base_id + feats_out.len() as i64);
+    let mut params = design["params"].as_array().cloned().unwrap_or_default();
+    params.extend(built["params"].as_array().cloned().unwrap_or_default());
+    final_design["params"] = json!(params);
+    final_design["features"] = json!(feats_out);
+    // the final design, components and all, must still match the imported solid
+    let a = ev.evaluate(&design);
+    let b = ev.evaluate(&final_design);
+    if !same(b.as_ref(), a.as_ref()) {
+        rep.summary = format!("{name}: its solid, with the feature tree in the metadata (the rebuilt design didn't match)");
+        rep.item("degraded", "Feature tree read but not used", name, "the rebuilt design, placed in its component, didn't match the solid", "tree_mismatch");
+        return Ok((design, rep));
+    }
+    rep.tree = true;
+    let n = feats_out.len();
+    rep.summary = format!("{name}: rebuilt from its {n} features (matches the solid SolidWorks saved)");
+    Ok((final_design, rep))
+}
+
+/// The rebuilt features, renumbered after the part's own ids and placed in its component. Every
+/// reference a feature makes to another feature follows the renumbering: its sketch, a hole's
+/// sketch, a fillet's edge names, and a mirror's or pattern's repeated features.
+pub fn renumbered_features(built: &Value, base_id: i64) -> Vec<Value> {
     let bf = built["features"].as_array().cloned().unwrap_or_default();
     let remap: HashMap<i64, i64> = bf.iter().enumerate().map(|(i, f)| (f["id"].as_i64().unwrap_or(0), base_id + i as i64)).collect();
     let fref = regex::Regex::new(r"F(\d+):").unwrap();
@@ -176,26 +202,35 @@ pub fn convert_part(sw: &SwFile, name: &str, file_name: &str, ev: &mut dyn Evalu
                 .collect();
             g["edge_names"] = json!(renamed);
         }
+        if let Some(ids) = g.get("features").and_then(Value::as_array).cloned() {
+            // a mirror's or pattern's features are the features they repeat
+            let mapped: Vec<Value> = ids
+                .iter()
+                .map(|v| v.as_i64().map_or_else(|| v.clone(), |id| json!(remap.get(&id).copied().unwrap_or(id))))
+                .collect();
+            g["features"] = json!(mapped);
+        }
         g["component"] = json!(1);
         feats_out.push(g);
     }
-    let mut final_design = design.clone();
-    final_design["format"] = built["format"].clone();
-    final_design["next_id"] = json!(base_id + feats_out.len() as i64);
-    let mut params = design["params"].as_array().cloned().unwrap_or_default();
-    params.extend(built["params"].as_array().cloned().unwrap_or_default());
-    final_design["params"] = json!(params);
-    final_design["features"] = json!(feats_out);
-    // the final design, components and all, must still match the imported solid
-    let a = ev.evaluate(&design);
-    let b = ev.evaluate(&final_design);
-    if !same(b.as_ref(), a.as_ref()) {
-        rep.summary = format!("{name}: its solid, with the feature tree in the metadata (the rebuilt design didn't match)");
-        rep.item("degraded", "Feature tree read but not used", name, "the rebuilt design, placed in its component, didn't match the solid", "tree_mismatch");
-        return Ok((design, rep));
+    feats_out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mirror_and_pattern_feature_references_follow_the_renumbering() {
+        let built = json!({"features": [
+            {"id": 1, "name": "Sketch1", "type": "sketch"},
+            {"id": 2, "name": "Boss-Extrude1", "type": "extrude", "sketch": 1},
+            {"id": 3, "name": "Mirror1", "type": "mirror", "features": [2]},
+            {"id": 4, "name": "FIX_1", "type": "pattern", "features": [2, 3]},
+        ]});
+        let out = renumbered_features(&built, 4);
+        assert_eq!(out[1]["sketch"], json!(4));
+        assert_eq!(out[2]["features"], json!([5]));
+        assert_eq!(out[3]["features"], json!([5, 6]));
     }
-    rep.tree = true;
-    let n = feats_out.len();
-    rep.summary = format!("{name}: rebuilt from its {n} features (matches the solid SolidWorks saved)");
-    Ok((final_design, rep))
 }

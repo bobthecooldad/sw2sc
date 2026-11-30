@@ -245,7 +245,8 @@ def evaluate(cli: str, path: str) -> dict | None:
     errors = [s.get("error") for s in d.get("timeline", []) if s.get("error")]
     coms = [bd.get("center_of_mass") for bd in d.get("bodies", []) if bd.get("center_of_mass")]
     return {"volume": t.get("volume_mm3"), "area": t.get("area_mm2"), "lo": lo, "hi": hi, "errors": errors,
-            "com": coms[0] if coms else None}
+            "com": coms[0] if coms else None,
+            "bodies": [bd.get("name") for bd in d.get("bodies", []) if bd.get("name")]}
 
 
 def same(a: dict | None, b: dict | None) -> bool:
@@ -489,6 +490,8 @@ def rebuild(feats: list, reference: dict, name: str, cli: str | None = None) -> 
         return None
     tmp = tempfile.mkdtemp(prefix="sw2sc-verify-")
     LAST.clear()
+    _EVALS.clear()
+    _FACES.clear()
     import time
     _deadline[0] = time.time() + TIME_BUDGET
     try:
@@ -508,12 +511,21 @@ def rebuild(feats: list, reference: dict, name: str, cli: str | None = None) -> 
                     for f in revs]
         path = os.path.join(tmp, "feat.solidcraft")
         _box.update(relax=False, blocked=False)
+        # a part with a surface cut or a body delete discards pieces the box check can't
+        # foresee: the relaxed pass (which admits them) goes first, with the full budget
+        relax_first = any(f.kind in ("surfcut", "deletebody") for f in feats)
         for constraints in (True, False):   # without the sketches' constraints only if they spoil it
             tries = 0
+            if relax_first:
+                _box["relax"] = True
+                found = _search(name, feats, extr, revs, sk_list, options, rev_opts, path, cli, ref, constraints, ref_path)
+                _box.update(relax=False, blocked=False)
+                if found:
+                    return found
             found = _search(name, feats, extr, revs, sk_list, options, rev_opts, path, cli, ref, constraints, ref_path)
             if found:
                 return found
-            if _box["blocked"]:
+            if _box["blocked"] and not relax_first:
                 _box["relax"] = True
                 found = _search(name, feats, extr, revs, sk_list, options, rev_opts, path, cli, ref, constraints, ref_path)
                 _box.update(relax=False, blocked=False)
@@ -630,7 +642,7 @@ def _mirror_planes(f, feats, choices, planes, constraints, picked, name, cli, tm
         add([c * 1000 for c in t], x, y)
     d = features.design(name, feats, choices, planes, constraints, picked)
     d.pop("pending", None)
-    faces = fillets.body_faces(d, cli, tmp) or []
+    faces = _body_faces(cli, d, tmp)
     by_name = {g["name"]: g["id"] for g in d["features"]}
     want = None
     if f.mirror_face:
@@ -725,10 +737,40 @@ def face_moves(f, faces, lo=None, hi=None) -> list:
 def _prefix(name, feats, choices, planes, constraints, picked, upto, cli, tmp):
     d = features.design(name, feats, choices, planes, constraints, picked, upto)
     d.pop("pending", None)
-    p = os.path.join(tmp, "prefix.solidcraft")
-    with open(p, "w", encoding="utf-8") as fh:
-        json.dump(d, fh)
-    return d, evaluate(cli, p)
+    return d, _evaluate_design(cli, d, tmp)
+
+
+_EVALS: dict = {}
+_FACES: dict = {}
+
+
+def _dkey(d: dict) -> str:
+    return json.dumps(d, sort_keys=True)
+
+
+def _evaluate_design(cli: str, d: dict, tmp: str):
+    """`evaluate` of a design, remembered by its content: the same prefix is asked for again at
+    every step of the search, and each evaluation is a kernel call."""
+    if past_deadline():
+        return None   # the same answer `evaluate` gives: past the budget nothing more is evaluated
+    k = _dkey(d)
+    if k not in _EVALS:
+        p = os.path.join(tmp, "cached-eval.solidcraft")
+        with open(p, "w", encoding="utf-8") as fh:
+            json.dump(d, fh)
+        _EVALS[k] = evaluate(cli, p)
+    return _EVALS[k]
+
+
+def _body_faces(cli: str, d: dict, tmp: str) -> list:
+    """`fillets.body_faces` of a design, remembered by its content."""
+    if past_deadline():
+        return []
+    k = _dkey(d)
+    if k not in _FACES:
+        from . import fillets as _fl
+        _FACES[k] = _fl.body_faces(d, cli, tmp) or []
+    return _FACES[k]
 
 
 def outside_loops(sk, plane, ref) -> list:
@@ -755,7 +797,7 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
     from . import fillets
     import math as _m
     order = [f for f in feats if f.kind in ("boss", "cut", "revolve", "revcut", "fillet", "chamfer", "hole", "mirror", "thread", "pattern", "dome", "rib", "split",
-                                            "sweep", "sweepcut", "shell", "scale", "draft", "moveface")]
+                                            "sweep", "sweepcut", "shell", "scale", "draft", "moveface", "surfcut", "deletebody")]
     # a scale changes the solid's size and place: before it, neither the volume bounds nor the
     # part's box say anything about the solid built so far
     first_scale = next((k for k, f in enumerate(order) if f.kind == "scale"), len(order))
@@ -783,7 +825,7 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
         a = [most(f) for f in rest if f.kind in ("boss", "revolve") or getattr(f, "alt_kind", None) == "boss"]
         t = [most(f) for f in rest if f.kind in ("cut", "revcut", "hole") or getattr(f, "alt_kind", None) == "cut"]
         adds.append(None if any(x is None for x in a) else sum(a))
-        takes.append(None if any(x is None for x in t) or any(f.kind in ("hole", "split") for f in rest) else sum(t))
+        takes.append(None if any(x is None for x in t) or any(f.kind in ("hole", "split", "surfcut", "deletebody") for f in rest) else sum(t))
 
     def reachable(r, i):
         """Can the solid after step i still become the part? The bosses still to come add at
@@ -800,8 +842,8 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
 
     # whether a cut is still to come after step i: material outside the part's box can still go
     # a split still to come may throw away a piece: the build before it can reach past the part
-    split_after = [any(x.kind == "split" for x in feats[feats.index(f) + 1:]) for f in order]
-    cut_after = [any(x.kind in ("cut", "hole", "revcut", "sweepcut", "split") or getattr(x, "alt_kind", None) == "cut"
+    split_after = [any(x.kind in ("split", "surfcut", "deletebody") for x in feats[feats.index(f) + 1:]) for f in order]
+    cut_after = [any(x.kind in ("cut", "hole", "revcut", "sweepcut", "split", "surfcut", "deletebody") or getattr(x, "alt_kind", None) == "cut"
                      for x in feats[feats.index(f) + 1:]) for f in order]
 
     # whether anything still to come after step i can add material (and so grow the solid's box):
@@ -854,7 +896,7 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                 from . import fillets as _fl
                 d_pre = features.design(name, feats, choices, planes, constraints, picked, feats[feats.index(f) - 1].name)
                 d_pre.pop("pending", None)
-                faces = [x for x in (_fl.body_faces(d_pre, cli, tmp) or []) if x.get("plane_normal")][:16]
+                faces = [x for x in (_body_faces(cli, d_pre, tmp)) if x.get("plane_normal")][:16]
                 unchanged = None
                 for x in faces:
                     for opt in ("positive", "negative"):
@@ -880,11 +922,11 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                 return
             # no depth in the file: through all, or up to a flat face of the body so far
             tos = [None]
-            if f.through_all and not first:
+            if (f.through_all or f.end_type == 5) and not first:
                 from . import fillets as _fl
                 d0 = features.design(name, feats, choices, planes, constraints, picked)
                 d0.pop("pending", None)
-                tos += [tuple(x["point"]) for x in (_fl.body_faces(d0, cli, tmp) or []) if x.get("plane_normal")][:16]
+                tos += [tuple(x["point"]) for x in (_body_faces(cli, d0, tmp)) if x.get("plane_normal")][:16]
             # a boss through all reaches as far as the body does (SolidCraft's through all, made
             # for cuts, runs past it): the distance from its sketch plane to the body's box
             spans = {}
@@ -918,7 +960,7 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                         # pocket's floor), at most 8
                         cands = [max(along), min(along)]
                         from . import fillets as _fl
-                        for x in (_fl.body_faces(d_pre, cli, tmp) or []) if d_pre else []:
+                        for x in (_body_faces(cli, d_pre, tmp)) if d_pre else []:
                             pn = x.get("plane_normal")
                             if pn and abs(sum(p * m for p, m in zip(pn, n))) > 1 - 1e-9:
                                 cands.append(sum(p * m for p, m in zip(x["point"], n)))
@@ -1000,7 +1042,7 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
             if f.mirror_face:
                 src = next((x.name for x in feats if x.fid == f.mirror_face[1]), None)
                 want = (f.mirror_face[0], by_name.get(src))
-            faces = [x for x in (_fl.body_faces(d0, cli, tmp) or []) if x.get("plane_normal")]
+            faces = [x for x in (_body_faces(cli, d0, tmp)) if x.get("plane_normal")]
             fits = lambda x: bool(want and (lambda fc: fc and fc[0][0] == want[0] and fc[0][1] == want[1])(  # noqa: E731
                 _fl._faces(x["name"] + "|" + x["name"]) if x.get("name") else None))
             seen = []
@@ -1019,7 +1061,7 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
             # the faces of the body so far that end up as the part's own faces once drafted or moved
             from . import fillets as _fl
             d0, r0 = _prefix(name, feats, choices, planes, constraints, picked, f.name, cli, tmp)
-            faces = [x for x in (_fl.body_faces(d0, cli, tmp) or []) if x.get("plane_normal")]
+            faces = [x for x in (_body_faces(cli, d0, tmp)) if x.get("plane_normal")]
             seen = []
             for opt in face_moves(f, faces, (r0 or {}).get("lo"), (r0 or {}).get("hi"))[:8]:
                 p2 = dict(picked, **{f.kind + ":" + f.name: opt})
@@ -1087,7 +1129,7 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
             d0 = features.design(name, feats, choices, planes, constraints, picked)
             d0.pop("pending", None)
             seen = []
-            for face in _fl.body_faces(d0, cli, tmp) or []:
+            for face in _body_faces(cli, d0, tmp):
                 n = face.get("plane_normal")
                 if not n:
                     continue
@@ -1131,7 +1173,7 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
             else:
                 d0 = features.design(name, feats, choices, planes, constraints, picked)
                 d0.pop("pending", None)
-                lines = [(c["cylinder"]["origin"], c["cylinder"]["axis"]) for c in (_fl.body_faces(d0, cli, tmp) or []) if c.get("cylinder")]
+                lines = [(c["cylinder"]["origin"], c["cylinder"]["axis"]) for c in (_body_faces(cli, d0, tmp)) if c.get("cylinder")]
                 lines += [((0, 0, 0), (1, 0, 0)), ((0, 0, 0), (0, 1, 0)), ((0, 0, 0), (0, 0, 1))]
                 n = int(pt["count1"])
                 totals = [pt["angle"]] + ([pt["angle"] * (n - 1)] if pt["angle"] * (n - 1) <= 360 and n > 1 and pt["angle"] < 360 else [])
@@ -1166,7 +1208,7 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
             d0.pop("pending", None)
             r_major = f.thread["diameter"] / 2
             seen = []
-            for face in _fl.body_faces(d0, cli, tmp) or []:
+            for face in _body_faces(cli, d0, tmp):
                 cyl = face.get("cylinder")
                 if not cyl or not (0.7 * r_major <= cyl["radius"] <= 1.05 * r_major):
                     continue
@@ -1232,20 +1274,52 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                     seen.append(key)
                     yield from step(i + 1, choices, p2, r["volume"])
             return
+        if f.kind == "surfcut":
+            # the splits are deterministic (one per sheet); the pieces all stay for the delete
+            _d, r = _prefix(name, feats, choices, planes, constraints, picked, f.name, cli, tmp)
+            if not ok(r, i) or not reachable(r, i):
+                return
+            yield from step(i + 1, choices, picked, r["volume"])
+            return
+        if f.kind == "deletebody":
+            # which body or bodies it removed: the split-off pieces (one cut can leave several),
+            # any one body, or the cutting sheets
+            _d, r0 = _prefix(name, feats, choices, planes, constraints, picked, f.name, cli, tmp)
+            names = list((r0 or {}).get("bodies") or [])
+            cands = [[n] for n in names]
+            offcuts = [n for n in names if "(1)" in n]
+            if len(offcuts) > 1:
+                cands.insert(0, offcuts)
+            seen = []
+            for gone in cands:
+                p2 = dict(picked, **{"deletebody:" + f.name: gone})
+                _d, r = _prefix(name, feats, choices, planes, constraints, p2, f.name, cli, tmp)
+                if not ok(r, i) or not reachable(r, i):
+                    continue
+                key = (round(r["volume"], 6), round(r["area"], 6))
+                if key in seen:
+                    continue
+                seen.append(key)
+                yield from step(i + 1, choices, p2, r["volume"])
+            return
         if f.kind == "hole":
             # blind (its depth) or through all, drilled one way or the other: the ways that cut
             seen = []
-            # which of its placement sketch's points it drills at: by their flag (the user's
-            # points against those SolidWorks added), points at the same place once
-            sk = next(x.sketch for x in feats if x.name == f.profile)
-            flags = sk.point_flags
-            uniq = {}
-            for pid in sorted(sk.points):
-                uniq.setdefault(tuple(round(c, 9) for c in sk.points[pid]), pid)
-            keep = set(uniq.values())
-            sets = [frozenset(p for p in keep if flags.get(p) == 2), frozenset(p for p in keep if flags.get(p) in (1, 2)),
-                    frozenset(p for p in keep if flags.get(p) == 1), frozenset(keep)]
-            sets = [s for k, s in enumerate(sets) if s and s not in sets[:k]]
+            if f.points3d:
+                # 3D-placed: each point's axis is the solid's own (no point sets to choose)
+                sets = [None]
+            else:
+                # which of its placement sketch's points it drills at: by their flag (the user's
+                # points against those SolidWorks added), points at the same place once
+                sk = next(x.sketch for x in feats if x.name == f.profile)
+                flags = sk.point_flags
+                uniq = {}
+                for pid in sorted(sk.points):
+                    uniq.setdefault(tuple(round(c, 9) for c in sk.points[pid]), pid)
+                keep = set(uniq.values())
+                sets = [frozenset(p for p in keep if flags.get(p) == 2), frozenset(p for p in keep if flags.get(p) in (1, 2)),
+                        frozenset(p for p in keep if flags.get(p) == 1), frozenset(keep)]
+                sets = [s for k, s in enumerate(sets) if s and s not in sets[:k]]
             for opt in [(a, c, s) for s in sets for a, c in ((False, False), (False, True), (True, False), (True, True))]:
                 if opt[0] and "depth" not in f.hole and seen:
                     break
