@@ -5,10 +5,725 @@ Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
 
+### Added
+- **Draft** (`moDraft_c`) of one face comes across as SolidCraft's draft: its angle from its angle
+  parameter (or KeyWords' D1), the neutral face and the face it tilts from its face references
+  (each a group naming the face by the sketch entity that swept it, then its neighbours; the
+  neutral face's group first). The rebuild tries each flat face of the body so far that meets
+  another at a right angle, tilted about where they meet, pulled either way along the other's
+  normal. A draft of several faces stays to be done.
+- **Convert to sheet metal** (`moSolidToSheetMetal_c`, Rust converter only) comes across as
+  SolidCraft's sheet.convert of the body so far, with the part's sheet metal settings. Its bends'
+  edges come from the bend records that follow it (one edge each, read as a fillet's: two faces,
+  then the faces at its ends) and are found as a fillet's are, each bend on an edge of its own
+  between two flat faces; the sheet is followed out from the face most of them stand on (from a
+  flange, a seam can close a ring), inside the solid's faces or outside them. Its rip sketches
+  (the sketches just before it that no feature takes as its profile; one whose lines each a
+  sketch with fewer lines has too is left out) first split the faces each of their lines runs
+  across from edge to edge (split_face), as SolidWorks rips them. Where a bend's edge can't be
+  read, the body is first taken as it is (sheet.recognize, for a body bent already), then each
+  straight sharp edge of one of the largest flat faces is tried as a bend. Before it, the
+  search's volume bounds are off. A base flange after it is a tab on the converted sheet. An
+  edge flange on it names faces the conversion made, which the design's face names don't carry:
+  the rebuild tries each straight edge between a flat strip across the sheet (as wide as the
+  sheet is thick, as long as the edge) and a larger flat face square to it, the longest first,
+  those as long as its profile sketches are wide where they are known.
+- **Delete/keep bodies** (`moDeleteBody_c`, Rust converter only) comes across as SolidCraft's
+  remove: which bodies it removes the rebuild finds (each body so far, or all but one where
+  there are more than two). Before it, the search's volume bounds are off.
+- **Hole Wizard slots** (`Ø8.5 (8.5) Diameter Slot1`, in German `... Langloch1`; Rust converter
+  only): their placement sketch holds each slot's centre line, the name its width. Each now comes
+  across as a cut of a slot outline round that line (two lines and two half circles, the line
+  construction), as deep as the hole or through; lines there that meet others (a chain placing
+  the slot from the origin) are helpers, made construction too. They were holes at stray sketch
+  points, which on sheet metal reached into a bend and sent the search off onto wrong flanges (5
+  of 245 parts so far, each stopped at a tab or a sketched bend after it). Where the placement
+  sketch holds only points (a point for each slot, no line through it), the slot's length comes
+  from the Hole Wizard's own data (after two empty strings and a 1), overall or centre to
+  centre as the instances that follow it show, and each slot is centred on a point no line ends
+  on, along the line through it or the sketch's x axis. Where a 0 stands for the 1, SolidWorks
+  builds a round hole at each point (its cut list counts them so), and so does the converter. A
+  Hole Wizard slot or hole whose cut
+  takes nothing from the solid is on the wrong plane and no longer passed over as a feature that
+  adds nothing.
+- **Thicken with no thickness** (`moThicken_c` whose KeyWords show no dimension: the volume a
+  closed surface bounds, Rust converter only) comes across as SolidCraft's stitch of the surface
+  into a solid, then a combine with the solid: cut or join, and which body is which, the rebuild
+  finds. A surface thickened by a thickness is not converted yet.
+- **Sheet metal (Rust converter only, the Python to follow):** the part's sheet metal settings
+  (`moTemplateSheetMetal_c`: thickness, bend radius, K-factor from KeyWords; the body's own
+  thickness where its `moSheetMetal_c` overrides it) become the design's sheet metal rule; a
+  base flange (`moSMBaseFlange_c`) comes across as SolidCraft's contour flange (open sketch) or
+  base flange (closed outline), a later one on the sheet as a tab; an edge flange
+  (`moEdgeFlange_c`) as SolidCraft's edge flange, its height and angle from KeyWords and its edge
+  from its bend's face references. The bends a flange makes, the flat pattern, its sketches and
+  the edge flange's profile sketch are kept in the tree as absorbed. The rebuild check tries the
+  contour's direction and side, the plate's side, and the edge flange's edge, position and bend
+  direction. A cut with no depth in a sheet metal part is also tried at the sheet's thickness.
+- **Ellipses in sketches** come across as SolidCraft's ellipse (centre, end of the major axis,
+  minor radius); a part of one as the conic pieces SolidCraft keeps a trimmed ellipse as (a
+  quarter turn each at most), the shorter way between its ends. Only the points on it list an
+  ellipse's handle; its centre and the ends of its axes are found among the sketch's points (a
+  centre with two pairs of points opposite across it at right angles, through the points on
+  it). A handle tag not known in a sketch (the class brought in inline in an earlier one) is
+  taken as an ellipse's where its points fit one. A line along an ellipse's axis through its
+  centre is its axis, construction.
+- The import report says where a rebuild got no further, where no whole build came about
+  (`details.rebuild.stuck`: the furthest feature tried and the error SolidCraft gave it most
+  often, or that it built but never as the part). `SW2SC_BUDGET` (seconds) shortens the search
+  for surveys; `SW2SC_TRACE_SKETCH=1` prints each sketch point's handles as read.
+- `dump_keywords` example: a part's KeyWords XML, or one raw stream, for studying a feature.
+- `dump_refs` example (`features::read::feature_refs`): the face references a feature's records
+  and those of its bends and profile sketch hold, with their class names.
+- `SW2SC_TRACE=1`: the rebuild search prints each partial build (volume and box, or why it
+  didn't build) on stderr, for following it on one part.
+- Edge flanges on several edges: the references come in groups of four (sheet face, face at the
+  edge, the two faces at its ends); the flange's edges are the groups written more than once.
+  A plate's side is the n-th curve of its sketch. Where the stream doesn't define the reference
+  classes, every outer edge of the sheet the references name most is tried.
+- **Properties and material** (`props`): the custom properties (`docProps/custom.xml`, and the
+  first configuration's own over them) as the part component's free properties, those SolidCraft
+  has a field for (part number, description, revision, finish) by the names templates commonly
+  use (`Artikelnummer`, `Part Number`, `Benennung`, `Description`, `Revision` …); the material
+  from `swXmlContents/MATERIALTREE` (UTF-16) as a material of the design with its density and
+  colour, assigned to the part's bodies, so mass and bills of materials come out right; author
+  and dates from `docProps/core.xml` in the import metadata. Placeholders (`<nicht festgelegt>`)
+  are left out. Every part gets them, rebuilt or not.
+- `convert_one PART [DESIGN.json]` writes the design too.
+- The rebuild search keeps what each design evaluated to (and its edges and faces), so a
+  partial design built again for another way of a later feature isn't sent to SolidCraft
+  twice; `SW2SC_TRACE` reports how often. It stops early where a feature was refused as "not
+  supported yet" 40 times and never built (the report's `gave_up` says which and why).
+- **A sheet metal part whose tree doesn't rebuild is recognised as sheet metal**: its solid
+  gets SolidCraft's `sheet_recognize` with the part's own rule (thickness, bend radius,
+  K-factor), so it has its flat pattern, bend table and DXF; its flanges aren't editable
+  features. Kept only where SolidCraft builds it without error (a body of two thicknesses, or
+  one its kernel can't split into panels, stays a plain solid).
+- A fillet in a sheet metal part whose edges aren't read (the stream doesn't define its
+  references' classes) is tried as a break corner is, on the corners through the sheet's
+  thickness; its radius is read from KeyWords' D1 (`R10`) where its records name no length.
+- Break corner candidates: the outline's corners (edges between faces of the sheet's own
+  flanges) come before those of cut-outs, which a large radius doesn't fit.
+- A linear pattern's second direction is also tried back along the first (a row both ways from
+  the seed).
+- A record named as a dimension (`D2`) that KeyWords lists only as a dimension is no fillet: kept
+  as absorbed.
+- A sketch on a plane offset from one of the planes through the origin is also tried with the
+  offset in the plane's own axes (a plane 147.5 mm off the right plane was placed 147.5 mm along
+  z). Not sheet metal only.
+- German Hole Wizard countersinks: `Senkdurchmesser`, `Senkwinkel` (numbered, with the side:
+  `Senkdurchmesser2 (Oben)` is the near side's; the far side's isn't built).
+- A linear pattern of cut-outs is tried along the axes in its seed's sketch plane only (12 ways
+  instead of 30); a fillet in sheet metal whose edges match none of the design's is tried on the
+  sheet's corners.
+- Unfold / fold (`moUnFold_c`, `moFold_c`) as SolidCraft's unfold and refold (experimental: none
+  of the parts tried rebuilds yet); the box check is off while the sheet is unfolded.
+- **Break corner** (`moBreakCornerFeat_c`): KeyWords' `R<value>` a round, a plain value a chamfer;
+  its corners, mostly all those of a face, are found in the rebuild among the edges through the
+  sheet's thickness: all of them, then those not next to an arc, then each alone.
+  On an outline of up to 8 corners, also the two corners at the ends of one side (a plate
+  rounded at one end), after the outline's corners each alone, so designs with several break
+  corners aren't slowed down by them.
+- **Assemblies (first version):** the plugin opens `.sldasm` files (entry `open-assembly`, with
+  the `input_folder` permission to read the parts beside the assembly): its component tree as
+  components and occurrences where SolidWorks placed them, each part's solid as an import feature
+  with its properties, and its own coincident, distance, parallel and concentric mates as joints
+  on the faces they name, with their state, distances as parameters. Parts a joint holds come
+  loose, the first stays grounded; if the joints would move a part, every part stays grounded.
+  Linear component patterns become SolidCraft component patterns (count and spacing as
+  parameters); a mate on a part inside a subassembly holds the subassembly as a rigid group of
+  its parts. Not yet: patterns in two directions or circular, subassemblies placed more than once
+  or nested deeper with mates into them, mates on reference planes.
+  Slot mates become pin-slot joints (the pin's axis, the slot along its wall or from its round
+  end; a slot held at a distance keeps its slide). A mate whose record holds one side takes the
+  other from the instances it names, a distance's from its value.
+- **Mate kinds fixed:** a mate's class is now found from the order the classes come in and the
+  mates' tags (the object count in the stream drifts by hundreds), with the mates' default names
+  to break ties: 9426 of 9427 mates in a 436-assembly sample get the kind their name says, 9420
+  by the order alone (before: 7680). The plane and cylinder records are looked for far enough
+  below the drifting count (concentric mates with both sides read: 1224 → 1901).
+- **More mates as joints:** angle and perpendicular mates as angle relations (the angle a
+  parameter); a cylinder's axis on, off or tangent to a plane as a line-on-plane relation;
+  lock mates as rigid joints. Parts renamed or replaced after their mates were made are found by
+  their name without a drawing-type prefix, else by their faces.
+- **Joints on faces with holes:** placed at SolidCraft's face centre (the centre of what the
+  outer boundary encloses), found from the face's edges; before, they came out millimetres off.
+- **The check that no part moves** compares each body; where joints move parts, the culprits are
+  searched on a stand-in of small cubes (no rebuild per check), and a joint that holds there but
+  not on the faces keeps its place on frames instead of being dropped.
+- **Component patterns** of a component placed elsewhere too, or with several seeds, each
+  checked on its own; circular component patterns (axis from the copies' turn).
+- **Part number and description** (Benennung) of subassemblies and of the assembly itself.
+- **Colours:** a part without a solid named for a RAL colour (`RAL 7016 - Anthrazitgrau`,
+  `Farbton - RAL 1003 Signalgelb`), which SolidWorks assemblies place to say how they are
+  painted, becomes the `finish` property of each component it is placed in (the design's
+  metadata where it is placed in the design itself), and the design's metadata lists the
+  colours; it is no longer reported as a part without geometry.
+- **Parts outside the assembly's folder:** a part not found that SolidWorks saved outside the
+  folder of the assembly being imported (bought-in parts kept beside it) is reported apart, with
+  the folder it was saved in (`part_outside`): an importer reads only the assembly's folder and
+  below. Parts the data doesn't hold are still `part_missing`. The plugin looks for such a part
+  below the assembly's folder under the saved path's last folders, longest first (saved as
+  `…\bought\maker\a.sldprt`: `bought/maker/a.sldprt` in it), before its name alone, so a
+  copy with the bought-in parts put inside the assembly's folder opens whole, a name found twice
+  included. (An assembly and its parts are often saved in folder trees that share only the
+  drive, so the path from where both meet doesn't do.) Example `dump_tree_files`.
+- **Large assemblies in the plugin:** only the streams the conversion reads are unpacked; the
+  parts' STEP is written to 12 significant digits; a design too large to evaluate whole
+  (SolidCraft stages at most 256 MiB) is checked on the stand-in, its joints on frames; the
+  joint checks stop after four minutes; the manifest asks for 4 GiB and 10^13 fuel. Component
+  patterns are always checked on the stand-in. A design whose rebuild takes minutes (large
+  bought-in parts) goes to the stand-in at once and gets one check whole, where there's time
+  for it; where there isn't, or the time ran out, the joints the stand-in has checked are kept
+  on frames (before, all of them were left out). The plugin's time is its clock's where the
+  clock is granted (before, each evaluation counted a second at least, and the whole data set's
+  hundreds of quick ones left no time for its joints' check: none were taken). A mate with both
+  sides in one subassembly (which stays rigid) is no longer a joint of a placement with itself.
+- **Assembly mates (first step, not used in conversion yet):** `mates::read` reads an assembly's
+  mates from `Config-0-MatesList`: kind, name, the instances and faces on both sides and their
+  geometry (plane or cylinder, in the assembly's frame), from which the offset and which way the
+  faces look follow. Example `dump_mates`; `dump_records` takes another stream (`SW2SC_STREAM`).
+- **Rebuild report:** where whole designs built but none matched, `rebuild.refused` names the
+  feature SolidCraft refused most often as not supported yet, and how often.
+
 ### Fixed
 - Resolve point, parallel plane and offset extrude ends from the saved references (issue #5).
 - Rebuild planar up-to-next cuts and reject mirrored candidates with a different centre of mass (issue #7).
 - Read thin-cut thickness from the feature record and leave missing thickness pending (issue #8).
+- A sketch on a face whose axes as read put all its points beside the part, and turned half
+  round at most a quarter of them, goes on the face turned first (slots in a side wall landed
+  above the part). The search's fillets stop when the time is up, so the second pass on a solid
+  copy of the sheet gets its share.
+- Patterns leave out the copies the file says to skip: the reader takes them from the pattern's
+  item records (steps along each direction) and the pattern gets SolidCraft's `skip`; a row
+  both ways split in two keeps them on each row. A circular pattern is tried with all its copies
+  first, as such a record was seen where all are there.
+- Sheet metal parts: a fillet SolidCraft won't keep in the sheet (one that adds material at an
+  inside corner, up to a bend or a seam), and a pattern of cuts it refuses across a bend, are
+  built on a solid copy of the sheet, as cuts already were; the part is recognised as sheet metal
+  again after it.
+- Mirrors and patterns copy what their record lists; before, that was guessed from the features
+  built so far. Tabs and edge flanges, which SolidCraft's own mirror and pattern don't take, are
+  copied as features of their own.
+- Sheet metal parts: a cut's side and start, and its depth where the file shows none, and the
+  edges of a fillet are tried first where the build keeps most of the part's own edges. A tab
+  over a bend that a cut took away is built as a block on a solid copy of the sheet.
+- A row both ways from its seed that SolidCraft fails on as one grid is built as two rows, the
+  second named after the first with "(back)".
+- The time limit of the search moves on while it gets further, to at most twice the budget: a part
+  of a hundred features was given up just before its end.
+- Equal holes read with each other's centres get their own.
+- Edge names of a part placed in an assembly are renumbered wherever they carry a feature number.
+- A circle's or arc's centre is taken from the file's own count of the curves each point is the
+  centre of, where the point taken by number has none (holes at the ends of a centreline were
+  read far too large).
+- Sheet metal parts: a base plate is tried first on the side of its sketch where its faces match
+  the part's, a fold first the way that stays nearer the part's box, a tab first on the plane
+  that puts its outline along the part's edges. A cut ending inside a bend is also tried on a
+  solid copy of the sheet, and that second pass gets more of the time.
+- A sketch point stored with no position, which a symmetric relation places, is placed where the
+  relation's handles aren't named as points too (two other pairs then have to show the same axis):
+  a rectangle's corner was left at the origin, and the cut using it had no closed profile.
+- An edge flange standing on a tab finds its edge: SolidCraft names a grown tab's faces after the
+  panel it grew into, so where no edge is found by name they are looked for by shape.
+- **Sketches on a face parallel to Front, converted sheets the wrong way round, and cuts across
+  bends (Rust converter):** a sketch on a face parallel to the Front plane keeps its height where
+  the file's record numbering drifts (it was put at z = 0; 25 of 424 surveyed parts). A solid made
+  sheet metal is no longer taken for its mirror image, which has the same volume, area and box:
+  the edges whose sheet lies on the part's own faces are tried first. A cut SolidCraft refuses on
+  sheet metal (across a bend, or leaving walls not square to the sheet) is tried in a second pass
+  on a solid copy of the sheet, as SolidWorks cuts it, and the body made sheet metal again
+  after it. A part that needs all three now rebuilds, where it had 4.5 % too much material.
+- **Holes and tabs sketched off their place, an edge flange naming an edge too many, and the
+  corner relief (Rust converter):** a hole sketch whose origin was read off along its face is
+  now also tried moved so its points land on the axes of the saved solid's holes of that
+  diameter in that plane. A tab is tried moved first when the move puts more of its lines on
+  edges of the saved solid than it has unmoved, and two lines are now enough. An edge flange
+  that names one edge more than walls follow it (one absorbed single bend per wall) is tried
+  first without each edge in turn. A sheet rule with a corner gap now asks for SolidCraft's
+  tear corner relief: its default notch removed material where SolidWorks closes the corner.
+  The part drawn this way now rebuilds from its 26 features.
+- **An edge flange's corner gap, and a tab sketched off its place (Rust converter):** an edge
+  flange's gap where its flanges meet at a corner (KeyWords' `D8`) is now the sheet rule's gap
+  (SolidCraft keeps one gap for all corners: the first edge flange's that lists one), so two
+  flanges meeting at a corner reach each other as in SolidWorks (with SolidCraft's default they
+  ended almost 8 mm short). A tab whose sketch lies in the right plane but off its place (the
+  sketch's origin read 36 mm off along the plane) and overlaps another panel is now also tried
+  moved in its plane, by the moves that put three or more of its lines on edges of the saved
+  solid. The part drawn this way gets from feature 29 to 37 of 120.
+- **Sheet metal with sketched bends on an extended plate (Rust converter):** an extrude on the
+  plate's edge, one sheet thick, standing out from it, where sketched bends follow, is now built
+  as a tab on a sketch of its outline in the sheet's plane (SolidCraft keeps an extrude out of
+  the sheet, so a bend on it was refused; F-055). A sketch point written with no position, which
+  a symmetric relation places, is now put as its partner's mirror about the relation's line. A
+  tab drawn on the face its record names is also tried turned half round there. The seven
+  parts drawn this way now fold all their bends and stop later, at a cut across a bend that
+  SolidCraft doesn't support yet, or out of time.
+- **Solids made sheet metal: a thin extrude's second direction, partial edge flanges, tabs on a
+  turned plane (Rust converter):** a thin extrude's second depth (KeyWords' D2) is now built as
+  SolidCraft's second side, so its walls meet the next ones as in SolidWorks (without it they
+  stood apart, and SolidCraft's Recognize dropped one of them unnoticed). A Recognize that
+  keeps less than nine tenths of the body is tried after the fixed faces and bends, not first.
+  In a solid made sheet metal, an edge flange with one profile sketch is looked for first on
+  the edges along the profile's sides, set back from each end as far as the profile is; a
+  tab's sketch is also tried turned half round there, and a tab that doesn't build on the
+  plane the search gave it tries its sketch's other planes on the spot (where a cut after it
+  trims it, four sides on the part's box are enough). The four parts with a 30 mm offset flange
+  now build up to a cut across bends, which SolidCraft doesn't support yet.
+- **Edge flanges with an offset, and tab sketches with stray points (Rust converter):** an edge
+  flange's offset (KeyWords' D6, beside its height D7) is now passed on as SolidCraft's flange
+  offset, tried first, then without it. A sketch's planes turned half round about their normals
+  are now also tried where they keep just the points its profile is drawn through on the part
+  (points brought in from other parts' edges may lie far off it). The tab part drawn in an
+  assembly now builds its first two tabs (it stops at the third, behind a cut across bends
+  SolidCraft doesn't support yet); four parts with an offset flange now get past their chamfer.
+- **A part drawn in an assembly built in the wrong plane (Rust converter):** where a sketch has
+  references outside the part, SolidWorks may write its plane's reference again after them,
+  before the part's next feature, with the plane's rotation (its axes as the matrix's columns);
+  that plane is now tried too. A sheet metal part whose base was built on the front plane, where
+  SolidWorks has it on the right, now builds its base and first flange in place (it still stops
+  at a cut across a bend, which SolidCraft doesn't support yet).
+- **Rounds on a tab's corners and on an edge flange cut by slots (Rust converter):** a tab's face
+  past the end of the flange it lies on, and the flange's end it carries on, are now read as two
+  sides of the tab; a tab built as one tab per outline is found under each of its parts; and for
+  an edge flange's end, edges on the whole end come before the walls a cut through its far edge
+  leaves (SolidCraft numbers them as pieces of the end). The sheet metal part whose last round
+  stopped it at 0.1% now rebuilds from all its features.
+- **Chamfers and rounds on edge flanges, narrow edge flanges, a pattern after a mirror (Rust
+  converter):** SolidWorks draws an edge flange's outline and gives it the sheet's thickness, so
+  in its edge lists the flange's two sheet faces are its start and end and the faces at its ends
+  and far edge are sides, each named once for all its panels; the converter took them the other
+  way round and chose the long edges of the flange for a chamfer meant for its 3 mm corner edges.
+  Base plates keep their faces as before. A face a chamfer has cut is now looked up as that
+  chamfer's, so a later round can name it. An edge flange whose profile is narrower than its edge
+  is now also tried set back from both ends by the difference, and a pattern right after a
+  mirror is also tried with the mirror included. The sheet metal part that stopped at its chamfer
+  now gets to its last rounds (0.1% too much material, one round SolidCraft can't build on the
+  chamfer's creases).
+- **Edge flanges on the wrong side of their edge, tabs on two faces (Rust converter):** an edge
+  flange with its material inside the edge, outside it or its bend outside has the same volume,
+  and the search took the first of them whose box fitted as well as any; a tab drawn on the
+  flange later then found no face in its plane. Where several fit the box equally, those whose
+  flat faces lie in fewer planes the part's own solid has no face in now come first. A tab whose
+  outlines lie on two faces in one plane (one on each side flange) is refused by SolidCraft,
+  which takes them all to one face: where it says so, the tab is now built as one tab per
+  outline.
+- **A coil whose turns touch (Rust converter):** the nearest point on a B-surface was looked for
+  from the nearest point of a grid only, which where a surface comes close to itself can lie on
+  the other sheet; an edge cut from the coil then went over to the next turn between its points,
+  and the body was read as surfaces. While points are moved onto an intersection, a foot less
+  than a grid cell off its point is now also looked for from up to three other starts within
+  reach, and the nearest is taken.
+- **Stored solids with a horn torus (B-045, Rust converter):** a torus whose tube touches its axis
+  is no STEP toroidal surface and was sampled over the whole tube, closed both ways, which
+  SolidCraft fails to seam. It is now its profile circle spun about the axis, exact. (A spindle
+  torus, its tube crossing the axis, stays sampled: written exactly, an open body that has one is
+  not imported at all, and sampled over one side of the axis it gave other volumes.)
+- **A hook at the end of an approximated edge (Rust converter):** an edge on a curve approximated
+  through samples could end on a sample, all but (or close where its samples start), and the
+  interpolating spline swung out up to a millimetre between the two points. Such a sample, within
+  a thousandth of the mean spacing of the end, is left out before fitting.
+- **A part with copies of the same name in several folders could come from the wrong one (Rust
+  converter, test tool):** `convert_asm` looked its parts up by name alone and took the first copy
+  below the assembly's folder, which can be an older copy in a subfolder. It now looks first at
+  the path SolidWorks saved for the part, as the plugin does; both share `lookup_paths`.
+- **Stored solids that arrived as open shells (B-045, Rust converter):** the STEP written from a
+  part's Parasolid solid had faces SolidCraft could not close. A swept surface with a line, circle
+  or ellipse section is now a STEP extrusion, and one with a B-spline section a B-spline surface,
+  exact and of degree 1 along the sweep, over the face's extent; both were sampled before. A spun
+  surface whose profile is a circle about a point on its axis is a sphere, and one with a circle
+  clear of the axis a torus, each facing the way Parasolid's normal does; other profiles give a
+  surface of revolution, and only a face with two loops round the axis (a band, which SolidCraft
+  does not take on such a surface) is still sampled. SP-curves on spun surfaces had u and v
+  swapped. An intersection edge's chart is refined (closed charts too) and the edge snapped onto
+  both surfaces until no sample is off by more than 0.00001 mm; an interpolant that swings out
+  between its points is not taken. A tolerant edge takes the SP-curve on a free-form face where
+  there is one, and between two analytic faces is snapped onto both, by no more than twice its
+  tolerance; a ring taken from a negative fin is turned round. Blend surfaces get rows by their
+  radius, checked only where the row is on the face, and the closest point on a B-spline surface
+  starts from a grid as fine as its control net. Of the 1221 bought parts' solids in the sample
+  machine, open bodies went from 101 to 26: 72 parts with an open body are closed, as are 5
+  SolidCraft failed to read, and none that was closed is open. One part's volume was one torus too
+  large before.
+- **More stored solids closed (B-045, second part, Rust converter):** a periodic B-spline surface
+  is written clamped (its knots ran past its domain) and is evaluated round its period. An edge
+  Parasolid stores twice, once on each face (two laminar edges), is written once. A ring edge (a
+  loop with no vertex) gets its vertex at the angle the face's other loops have theirs, round the
+  axis, or round the tube of a torus, carried on from face to face; SolidCraft needs every loop of
+  a face winding round its surface to have a vertex at one angle. Where two faces want a ring's
+  vertex at different angles, the ring is written as arcs between vertices at both. A tolerant
+  ring takes the SP-curve on its face of revolution, and an approximated ring is closed exactly.
+  With SolidCraft 0.60.1, open bodies in the 1221 bought parts' solids went from 24 (in 18 parts)
+  to 13 (in 7); no volume changed and none closed before is open. Of 424 parts, 373 rebuilt (371
+  before, two that timed out then).
+- **Stored solids: blends on swept surfaces, offsets, nearly closed curves (B-045, third part,
+  Rust converter):** the foot of a point on a swept surface (unbounded along the sweep) is found
+  along its section, so a rolling-ball blend on one is built exactly again instead of fitted
+  (the fit was 0.35 mm off). A tolerant edge no longer takes its SP-curve on a blend, which can't
+  be evaluated there (its faces were left out). An offset of a swept surface is bounded like the
+  swept surface; an offset of a B-surface is sampled over the face's extent, past the surface's
+  domain where the face reaches there, three samples a control point. A closed edge on a
+  B-spline whose ends lie a little apart is closed onto its vertex. Of the 1221 bought parts'
+  solids, 5 more parts closed and 6 of the 7 that ran past 300 s now read in time (4 closed);
+  none worse, no volume changed. Of 424 parts, 373 rebuilt (373 before).
+- **Rebuild check by centre of mass too:** a rebuild now also has to put the part's mass where
+  the solid SolidWorks saved has it (within 0.1 % of the part's size). Corners rounded at the
+  wrong end of a tab left volume, area and box as they were and passed before.
+- **Part number and description in assemblies:** besides the part's component, they're written
+  to the design itself, which is what SolidCraft takes along when the design is placed in an
+  assembly (its parts list showed none before).
+- **Loss report items SolidCraft refused** (plugin): an item without a message (a sketch kept
+  in the tree with no reason given) made SolidCraft refuse the whole import. An empty message
+  now takes the title, and every field is cut to the length SolidCraft takes.
+- **Parameter names starting with a digit** (a chamfer named `30x45°`): written with a leading
+  `_`, so an expression reads them as names, not as a number and a name after it.
+- **Class count drift** (`archive::records`): where the count of objects drifts, the class an
+  object belongs to is taken from its name where it can be (objects of one class share a name
+  stem, `Base-Flange1`, `Base-Flange2`), and every class brought in since the last one an
+  object confirmed moves with it; before, the class nearest in number moved, often the wrong one
+  (a tab read as a sketch bend, a flange's references in classes not known). Records named as a
+  dimension that KeyWords doesn't list as a feature are no longer taken for features. The feature
+  type KeyWords gives a name counts as well, so a fillet named `R8` and one named `Fillet1`
+  are one class; and a named object under a tag the count gives a class that never shows names
+  (a fillet's `edgeRadiusObject_c`), whose type is an earlier class's, also corrects the count.
+  `SW2SC_TRACE_RESYNC=1` prints each correction.
+- **Edge flanges on a tab:** the edge they stand on is read (a tab is a plate of its own, and its
+  references may name the side before the sheet face).
+- `dump_records` example: a part's feature stream records with their numbers as the reader
+  counts them (with `SW2SC_NO_RESYNC=1`, without the corrections for drift).
+- **Closed corners** (`moCornerFeat_c`) no longer stop a part being rebuilt: they come across as
+  SolidCraft corner joins (`sheet_corner_join`, 0.1 mm gap) between the bends that meet at a
+  corner, the rebuild check choosing which, butt or overlapping, and which flange covers. Their
+  gap and kind aren't read from the file. SolidCraft closes a corner a little differently
+  (SolidWorks carries the bends past the plate's edge), so a part whose corners decide its match
+  can still miss it.
+- **Memory:** the rebuild search built every combination of sketch planes up front (8 planes a
+  sketch on a face; 11 such sketches give 8.6 billion), and the converter took 12 GB to over
+  100 GB until the machine ran out of memory. The combinations are now made one at a time.
+- **Rebuild search, crashes:** a sketch sharing its name with another one with fewer planes,
+  and an extrude on an imported body that is first among the features built, stopped the
+  converter with an index out of range.
+- **Sheet metal parts without a template** (older files) were not rebuilt at all: their only
+  settings are in the body's first sheet metal feature, which is now the part's rule (thickness
+  and bend radius).
+- **Rebuild search, sheet metal:** a plate on either side of its sketch has the same volume and
+  area, so the second side counted as tried already; the box now counts too. A base flange's and
+  an edge flange's options (which side, bend inside or outside, up or down) are tried in order
+  of how many sides of their box lie on the part's, not in a fixed order.
+- **Rebuild search, sketch planes:** where every plane read for a sketch puts its points outside
+  the part (a cut's outline reaching past it), the plane they lie nearest on comes first; before,
+  the first plane read, here 350 mm off, so the cut never reached material.
+- **Cuts with an open profile.** SolidWorks cuts one side of a sketch that is a single open
+  chain with its ends on the part's outline; SolidCraft needs a closed profile. Such a sketch is
+  now closed for its cut: each end carried on far past the sketch along the chain, then round
+  on one side, the side chosen by the rebuild check. A closure that cuts nothing isn't taken as
+  a feature that adds nothing (it is on the wrong plane). The closing lines are fixed, not tied
+  to the part's outline.
+- **Slots in sketches.** A straight slot's end arcs and an arc slot's arcs list a handle tag the
+  sketch doesn't know; they were left out and the cut's sketch had open ends. A tag whose curves
+  each have two ends with a sketch point equally far from both, most ends shared with other
+  curves, is now read as arcs. An arc's centre is the point its neighbours name (a line from an
+  end to it, or a neighbouring arc tangent there), also where that point is already another
+  arc's centre (concentric arcs). Construction records are matched to curves by their ends as
+  well as their ids, and arcs can be construction now (an arc slot's centre arc).
+- **A circle's centre from a relation is checked against the circle dimensions.** Where the
+  centre a coincident relation gives makes a radius none of the sketch's circle dimensions
+  has, the one point at a dimensioned radius (within 1 %) is taken: a 17 mm hole was cut as a
+  half disc of 75 mm radius about the origin.
+- **Two circles an equal relation ties are given one radius.** Where the centres read make them
+  differ, the one circle with a single other point at the other's radius (not a centre, off the
+  sketch's lines where it can) is moved there (Rust converter; the Python to follow).
+- **An edge flange whose references don't name its edge stands on as many edges as it has
+  profile sketches.** Each profile sketch is as wide as its edge is long; the rebuild check
+  tries the sheet's edges of that length first (within 0.5 mm or 0.1 %). It tried one edge
+  of any length, so a flange on two edges was built on one, and the holes cut in the other
+  cut nothing (Rust converter; the Python to follow).
+- **A fillet whose edges SolidWorks names one too many is rebuilt.** Where no edge set
+  matches all the edges it names, each one is left out in turn: SolidWorks keeps the edge of a
+  corner a cut before the fillet took off whole. The sets that number a sheet's sides as its
+  sketch's region does (side n its n-th entity) come first, then, in sheet metal, the sheet's
+  corners as before (Rust converter; the Python to follow).
+- **A hole placed on a 3D sketch's points is drilled into the face they lie on.** The rebuild
+  check tries each point alone first as SolidCraft's single hole (`points.single`), which drills
+  into the face at the point, with each axis for its direction; then, as before, all points
+  square to the sketch, on the plane whose normal leaves the points on the outside of the
+  part's box first. A 3D sketch has a plane through its points for each axis, and the first
+  drilled a hole in a 10 mm plate along the plate rather than through it, and a tapped hole in a
+  shaft's end across the shaft (Rust converter; the Python to follow).
+- **A Hole Wizard hole's drill diameter, depth and tip angle are read from KeyWords** where its
+  records don't name them: the hole's own sketches (its `DissectableChildren`) show them by name
+  (`Bohrerdurchmesser`, `Bohrungstiefe`, `Spitzenwinkel`). A tapped hole was drilled through
+  all at the tap drill its name gives (6.75 mm for M8, not the 6.8 mm drawn) (Rust converter;
+  the Python to follow).
+- **A cut on an open chain is also closed along the line through its ends.** Its ends were
+  carried on along the chain, which closes nothing where both leave it the same way: a half
+  circle across a slot, cutting the slot off and keeping its round end, cut nothing (Rust
+  converter; the Python to follow).
+- **A linear or circular pattern is also tried on each of the last four cuts or holes alone,
+  and on those cuts and holes without the rounds between them.** A tube with two rows of holes,
+  each a pattern of one hole, was tried with the last hole or everything after the extrude only
+  (Rust converter; the Python to follow).
+- **A build past the part's box is also let through when a pattern or mirror of a cut, or a
+  round or chamfer, is still to come.** Only a cut still to come let it through: a ring with
+  four notches round its rim, the first a cut and the others a pattern of it, rounded after,
+  never got past its first cut (Rust converter; the Python to follow).
+- **An arc the file doesn't give a way round for is also tried the long way, and first.** An arc
+  with no line along it at either end always ran the shorter way: a plate with a large round
+  hole, drawn as one arc almost all the way round with a slot out to the rim, lost a small
+  corner instead of the hole. For a boss, an arc whose long way reaches past the part's box is
+  tried last (Rust converter; the Python to follow).
+- **A pattern that only copies cuts no longer counts as adding material.** A build smaller than
+  the part's box with only cuts, rounds and such patterns still to come was carried on, and the
+  time went on it (Rust converter; the Python to follow).
+- **A fillet's edges no longer include the seam between two pieces of one curve's face, and
+  edges SolidWorks names that are gone are left out.** A fillet made before a cut that was
+  later put in ahead of it still names the corners the cut took off: only one edge could be
+  left out, and the seam of a round hole's two halves stood in for another. Now up to half the
+  edges are left out where nothing in the part can be them, and after that every edge on a
+  face that is gone at once (Rust converter; the Python to follow).
+- **A fillet whose edges a fillet before it already names is kept suppressed** where none of
+  its edges are left: it does nothing in SolidWorks either, and was put on one of the sheet's
+  corners instead (Rust converter; the Python to follow).
+- **A linear pattern's second direction is tried across the first before back along it.**
+  Where a grid and a row both ways from the seed cut away as much, the row came first and the
+  time went on what followed it, the grid never reached (Rust converter; the Python to follow).
+- **A sketch line read with one end gets its other end from the sketch's points.** Where the
+  record names only one of a line's points, the other is the one point no curve ends on: on the
+  line's height or width where a relation makes it horizontal or vertical, else among the points
+  marked as a curve's end. A profile left open by it is now closed; a line to a point that only
+  a construction segment record ends on is a centreline (Rust converter; the Python to follow).
+- **A cut whose name says boss is tried as a boss too** in any language the names are known in
+  (`Aufsatz-…`), not only where it starts with SolidWorks' English or Russian name: a tab on a
+  plate read as a cut (Rust converter; the Python to follow).
+- **An "arc" with two ends and no centre in the sketch is read as a line** where no point lies
+  as far from both ends: a rectangle drawn with SolidWorks' arc handles on its sides was dropped
+  (Rust converter; the Python to follow).
+- **A Hole Wizard's 3D sketch gives its hole points by their mark**: the points it marks as the
+  holes' are tried first, then those with the sketch's other points. All of them taken as holes
+  put a hole where the sketch only had a reference point (Rust converter; the Python to follow).
+- **A chamfer with no edge set left is tried on the sheet's corners too**, as a fillet was: a
+  plate's corners broken flat stayed sharp (Rust converter; the Python to follow).
+- **A break corner with no edges read is tried on any two of the plate's corners**, after the
+  two on one side: a notch cut off one end before the corners were rounded leaves the corners to
+  round a face apart (Rust converter; the Python to follow).
+- **Sketched bends (`moSM3dBend_c`) come across as SolidCraft's fold** (`sheet_fold`) along the
+  line of the sketch before them, by the angle KeyWords gives and the bend's own radius where it
+  has one (`R6`). The side that stays, the way it folds and where the line sits in the bend are
+  tried; the sketch's plane is chosen as the bend is made, the one that puts the line on a face of
+  the sheet, and the plate's plane first where the bends' sketches lie on its faces. A part with
+  sketched bends also tries its sketches' planes as far off along their normal as the file has
+  them off the origin. Before the last bend, the part's box and volume bounds are not checked
+  (Rust converter; the Python to follow). Not yet rebuilt in the sample: SolidCraft refuses some
+  folds (a fold that cuts its panel into pieces on its fixed side), and other features of those
+  parts aren't read whole.
+- **A rebuild whose volume, area and box agree but whose centre of mass doesn't says so**, with
+  how far it sits off, instead of "close but not within 0.1 %" at +0.00 %.
+- **A sketch whose segment records run one curve id ahead of its handles** (record 1 is the
+  handles' line 0) has its construction lines marked by that shifted id; the records' points
+  aren't the sketch's there, so nothing else is taken from them. A line whose ends a drawn record
+  gives is never marked (Rust converter; the Python to follow).
+- **An edge flange's height is KeyWords' `D7`** where it lists one: an offset (`D6`) or gap
+  (`D8`) listed before it was taken as the height (a 40 mm flange read as 1 mm). Its own bend
+  radius (`D1`, `R3`) is kept and written to the flange (Rust converter; the Python to follow).
+- **An edge flange with no height shown (made up to a vertex or a face) is measured**: the
+  rebuild builds it 10 and 20 mm high (30 and 40 where 10 is below the least height its bend
+  takes), and each side of its box that moves with the height gives the height that puts that
+  side where the part's is; those heights are tried (Rust converter; the Python to follow).
+- **An unknown handle tag whose curves all have two ends, most of them shared, is a line's**
+  where it is the only one left and the sketch has no line read: its class brought in inline in
+  an earlier sketch, a tab's outline was read as points only (Rust converter; the Python to
+  follow).
+- **An extrude's top or bottom face read as a flange's face**: an edge named `F2:side:l9|F2:top`
+  took `F2:top` for a sheet metal flange's own face (a flange on a plate's edge has faces named
+  so), so no edge SolidWorks names on an extrude's end face there could be found. A face named
+  `F<n>:top` or `F<n>:bottom` alone is now read by what feature n is in the design: an end face
+  unless it is sheet metal (Rust converter; the Python to follow).
+- **A line read with one end whose other end is where the outline stops**: where several free
+  points fit (a line between two arcs, converted from a model edge, with a point at its middle),
+  the one at the end of a curve no other curve meets is taken (Rust converter; the Python to
+  follow).
+- **Profiles with holes and a helper line through them** (a line from a hole's centre, or from a
+  tube's inside to its outside): since SolidCraft 0.57, a line or arc in no closed loop of the
+  sketch keeps the loops it crosses from being holes, so a plate came out without its holes and a
+  tube full. In a sketch only extrudes and base flanges from its loops use, such a curve that
+  runs both inside and outside a hole is now construction; one that stays inside a hole, or
+  crosses only the profile's own loop, is left as it is, since SolidCraft builds with it and later
+  rounds name its faces; the design that stops at a round to find its edges does the same (Rust
+  converter only). Six parts that SolidCraft 0.56 rebuilt do so again.
+- **A build past the part's box at one side, with a cut after it** (a tab cut short at its end
+  by a later cut and rounds): it went on only in the search's second pass, which a part with many
+  ways for its bends never reached. On the part's box at five sides and at most a tenth of its
+  size past it at the sixth, it now goes on at once (Rust converter only).
+- **Hole Wizard holes at points that lie on each other**: a placement point and the end of a line
+  placing it are one point, with the flags of both, and the placement point (one no line ends
+  on) stands for them; the first of them alone decided, so a set of placement points could lose
+  one of its holes (Rust converter only).
+- **A base flange's sketch on the face of a part**: its planes are now tried first where a later
+  sketch's face lies (a bend's sketch on the plate's face says where the plate is), so the base
+  flange is no longer first built on a plane through the origin that later features miss (Rust
+  converter only).
+- **An edge flange on edges that end at rounds** (a plate's corners rounded before it): SolidCraft
+  runs a flange on past the round to the sharp corner the edge would make with the next straight
+  one, so no position gave the part's size (B-042). SolidWorks' ends where the round starts. At
+  each end of its edges that meets a round on the same sheet face (where the flange's profile is
+  as wide as the edge, or that isn't known) the flange now stops short by next to nothing
+  (`start_setback` / `end_setback` 1e-6 mm: with any setback SolidCraft measures from the edge's
+  own end), which end SolidCraft walks from first tried both ways, with a tear for its relief
+  (SolidWorks cuts none there) and then the rule's. Where a flange's edges need different
+  setbacks, each edge is a flange of its own (Rust converter only).
+- **A fillet whose references don't come in fours**: where groups naming the fillet's own faces
+  come first and a reference record of another kind ends the run early, its edges are the last
+  groups of four before its result that read as an edge (two faces, then the two end faces;
+  none named by a number no sketch entity has). Two parts' fillets are read so (Rust converter;
+  the Python to follow).
+- **A record read as a fillet, chamfer or corner relief that KeyWords lists as another type**: its
+  class tag drifted; where another record of that type has a class, it is read as that (an edge
+  flange read as a fillet, a break corner read as a corner relief) (Rust converter; the Python to
+  follow).
+- **A rounded outline's sides with their class tag unknown**: the rule that an unknown handle tag,
+  the only one left in a sketch with no line read, is a line's now also holds where a curve or two
+  of it are read with one end (centrelines from a point named once) and where the ends are
+  shared with the arcs read (a rounded rectangle's sides meet only its corner arcs): a base
+  flange's outline was read as its four corner arcs (Rust converter; the Python to follow).
+- **An edge flange on a tab**: where the reference classes aren't defined in the stream, the
+  sheet an edge flange stands on is the flange its references name most; a tab (a later base
+  flange on the sheet) is one of them now too, so its edge flanges are read (Rust converter;
+  the Python to follow).
+- **A part edited in an assembly**: the records that keep its references to the assembly
+  (`moExtFeature_c`, `moExtFeatureList_c`, named after the assembly's file) are set aside, as
+  `moExtObject_c` is; they make no solid (Rust converter; the Python to follow).
+- **A cut KeyWords lists with no dimension goes through all**: its records keep a length
+  parameter all the same (10 mm, the default), which was read as a blind depth, so a mitre cut
+  across a tube's end reached one wall only. Where KeyWords lists the extrude with no dimension at
+  all (`<Extrusion … />`), the cut now goes through all. 44 parts read a cut so; 3 more are
+  rebuilt, none less (Rust converter; the Python to follow).
+- **A sheet metal body's own settings record (`moPerBodySheetMetalDataNew_c`) is set aside**:
+  listed after the flat pattern records as `moSheetMetal_c` is, it makes no solid; it stopped the
+  rebuild of 4 parts. 3 more parts are rebuilt (the fourth is a mirrored part with no tree of its
+  own) (Rust converter; the Python to follow).
+- **A fillet's edges written five references each are read**: some files name each edge by a
+  face, the end face at one end, the other face, the end face at the other end and a fifth face
+  (where a cut's face is named by three faces meeting, `moFromSktEnt3IntSurfIdRep_c`), one
+  `moFaceRef_c` record before each; those fillets had no edges. They are now read as the two
+  faces and the two ends. In 4 parts fillets get their edges; none is rebuilt yet (three fillets
+  of one part have no radius KeyWords shows) (Rust converter; the Python to follow).
+- **A sketch's face plane is also tried turned half round its normal**: where every plane read
+  for a sketch puts some of its points outside the part's box and the same planes turned half
+  round put them all inside, those are tried too: the face's axes the file gives can run the
+  other way from the sketch's (a cut on the side of a tube, drawn from the end the tube starts
+  at, landed beside it). They come first where every plane read puts most of the points beside
+  the part, else last (a cut's outline may reach past the part on the right one). It applies in
+  28 parts; 3 more are rebuilt, none less (Rust converter; the Python to follow).
+- **A sketch drawn in an assembly on a plane of another part has its plane**: its plane reference
+  names the component (`moContextUnitComponent_c`) where a plane's id would be, and the plane's
+  frame follows before the sketch; such a sketch had no plane. 3 parts read it now (Rust
+  converter; the Python to follow).
+- **Ink markups and extension line indicators are annotations**: `moInkMarkupView_c` and
+  `moExtensionLineIndicator_c` stopped the rebuild of 2 parts; they are now set aside as other
+  annotations are (Rust converter; the Python to follow).
+- **A curve class a sketch brings in, with its tag known, takes no unknown tag too**: where a
+  sketch brings in the arc class and then names it by its tag, the one unknown tag left was given
+  to the arcs as well, so an arc and the lines at its ends became one curve with three or four
+  points ("arc 0 has 3 points"), and the tag, learned as an arc's, spoilt the sketches after it.
+  The unknown tag is now left to the steps after (a line's, where it is the only one left). In 10
+  parts the sketches are read whole, and 1 more part is rebuilt (Rust converter; the Python to
+  follow).
+- **A handle tag one of whose curves runs from one end of an ellipse's axis to the other is no
+  ellipse's**: an unknown tag every curve of which lies on an ellipse was taken for the ellipse
+  class, also where its curves are the ellipse's axes (construction lines); the elliptic cut was
+  read as two open pieces. Such a tag is now left to the steps after. 3 more parts are rebuilt
+  (Rust converter; the Python to follow).
+- **A sketch whose curves the feature stream doesn't hold is read from the configuration's
+  stream**: SolidWorks keeps some sketches (the first of a sheet metal part, a perforation's) in
+  `Contents/Config-0` and writes an empty sketch, a chain of points at most, in the feature
+  stream; such a sketch was read with no curves, so its base flange or cut couldn't be built.
+  The first `sgSketch` there not taken yet is now read as the feature stream's sketches are, and
+  used where it has curves and dimensions that are all ones KeyWords lists for the sketch (a
+  flat pattern's sketch, which KeyWords lists none for, isn't looked for). In 29 parts a sketch is
+  read this way, and 2 more parts are rebuilt (Rust converter; the Python to follow).
+- **A cut the user named, found by its name alone, is read**: where the record numbering misses
+  an extrude, it is found by the name KeyWords lists; one KeyWords gives no type and whose name
+  says neither cut nor boss (`Bracket`) was dropped. It is now read as a cut, with a boss
+  tried too (nearly every such extrude is a cut through the sheet). In 7 parts 1 to 3 more cuts
+  are read; none of them is rebuilt yet, as each stops earlier (Rust converter; the Python to
+  follow).
+- **Tabs where the class count has drifted are read**: a tab is an object of the base flange's
+  class, but KeyWords types it as a tab, not as a base flange, so the count
+  wasn't corrected by its type and the tab was read as another class (an edge reference, or
+  something absorbed) or not at all. The two types now count as one class; and a named object
+  under a tag no class has, whose type is one class's alone, is read as that class's (the count
+  is left as it is). In 30 parts 40 more tabs are read, and 4 more parts are rebuilt (Rust converter; the Python to follow).
+- **An offset plane parallel to Front keeps its offset**: such a plane stores no rotation, and it
+  was read at the origin; its place is now taken from the face data written in its record, so
+  sketches on it sit where SolidWorks has them (Rust converter; the Python to follow).
+- **A length KeyWords shows as 0 is 0**: it was looked for in the record's bytes like any other,
+  and any tiny number there (a denormal) matched it.
+- **An open contour flange profile in pieces is built from the joined chain with the most curves**: a sketch
+  with a stray line or a centreline read as drawn no longer fails as "closes into a loop" or "not
+  one chain" before anything is built (Rust converter; the Python to follow).
+- **A fillet set SolidCraft refuses in sheet metal is tried without the edges it refuses.** A
+  round on an inside corner of a plate adds material, which SolidCraft can't keep in a sheet
+  yet: since SolidCraft 0.53 the whole set fails instead of that edge being left out, and the
+  plate's other corners stayed sharp (Rust converter; the Python to follow).
+- **A cut's arc whose long way reaches further past the part's box than the shorter one is
+  tried last too**, as a boss's was: a pocket closed by an arc on its inside spent the time on
+  the long way round (Rust converter; the Python to follow).
+- **A cut that takes no volume off but trims the box is no longer set aside as changing
+  nothing.** A face cut flush with the outline, a sliver of no thickness, left the box a little
+  too big and the part never matched (Rust converter; the Python to follow).
+- **A pattern whose copies change the solid most is tried first, and one that changes nothing
+  last.** The first way that built was taken, often a row off the side of the part that cut
+  nothing, and the time went on the features after it: a sheet metal duct whose window is
+  repeated twice each way along it was left with one window of five (Rust converter; the Python
+  to follow).
+- **The search no longer stops at a fillet that is only too large for the edges tried.**
+  SolidCraft's "larger than the faces beside its edges allow" depends on which edges were
+  picked, here and for the rounds before; it no longer counts toward giving up on a feature
+  SolidCraft can't build. A sheet metal part with four break corners (8, 8, 20 and 20 mm), which
+  SolidCraft 0.51 no longer built, rebuilds again, each round on a corner of its own, 0.009 %
+  off. Before, the first round took all four corners: with that round alone the part is 0.08 %
+  off, inside the 0.1 % the check allows, so the earlier match said little about the others.
+- **Sketches whose point ids start one later** (no point 1 at the origin, the origin's point
+  numbered 2): a dimension's or relation's point handle h names point h + 2 there, not h + 1.
+  Read as h + 1, their point-to-point dimensions measured the wrong points and were left out,
+  and the point at the origin wasn't tied to it: changing a parameter moved the sketch off the
+  origin. The shift is taken where the point-to-point dimensions then measure what they say and
+  don't as read; the origin is the point handle 0 names, where it lies at the origin. 41 of
+  1408 sketches in the parts read whole.
+- **Sheet metal recognition no longer changes the part.** SolidCraft remakes the body at the
+  rule's thickness, so a rule of the wrong thickness gave a thinner or thicker part without a
+  word. Recognition is now kept only where it changes the volume by at most 1 % (bends remade
+  come to a few tenths of a percent). Where the part's template and its sheet metal body state
+  different thicknesses, both are tried, in the rebuild (at the base flange) and in the
+  recognition (the one closest to the solid is kept): parts disagree on which of the two the
+  body has.
+- A face record whose axes are written as the matrix's columns (its x not in the face; seen on
+  sketches on a sheet metal flange at a slant) is read the other way round; sketches on sheet
+  metal faces are also tried turned half round and seen from the other side.
+- Fillet edges on sheet metal: SolidCraft's flange face names (`F3:end1:l1`, `F3:bend.outer:l3`,
+  `F11:far`, `F7:top:F6:side:l1`, a plate's numbered `F3:face:2`) are read; a flange end a cut
+  replaced (`F3:end0:l1#[F8:side:a1]`) is that cut's side face; a flange's ends are one face for
+  all its panels, as SolidWorks names them.
+- Hole Wizard holes named by their diameter (`Ø12.5 (12.5) Diameter Hole1`, in German
+  `... Durchmesser Bohrung1`) and the German parameter names `Bohrerdurchmesser` and
+  `Bohrungstiefe`; a slot (`Langloch`, `Slot`) stays TBD.
+- **A pattern's features kept their ids from before the rebuilt features were numbered after
+  the part's own**: the final design repeated other features (or none) and was refused ("the
+  rebuilt design didn't match"). Every part with a pattern was affected.
+- A plate whose loops SolidCraft closes otherwise is also tried with all its sketch's profiles;
+  a bend radius of 0 is written as 0.001 mm (SolidCraft needs one over 0), a missing K-factor as
+  0.5 (it changes only the flat pattern).
+- Fillet candidates leave out the edge between a plate's two numbered faces (a hole's halves,
+  which meet smoothly: "there is nothing to round").
+- `kw_feature_own`: a KeyWords element closed at once has no dimensions (`kw_feature` reads on
+  into the next element's); used for the sheet metal features.
+
+### Changed
+- **The command-line converter's search is much faster (Rust converter):** it keeps one SolidCraft
+  running with the design open and swaps only the features that changed, instead of having the
+  whole tree built for every design it tries (about 0.3 s instead of 2 to 4 s on a long tree; a
+  sheet metal part took 271 s, now 40 s). Where SolidCraft doesn't take a design that way, it is
+  opened whole as before. The plugin's search is unchanged: its host runs only reading commands.
 
 ## [0.19.1] - 2026-12-18
 

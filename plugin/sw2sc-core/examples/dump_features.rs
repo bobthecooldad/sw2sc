@@ -1,4 +1,5 @@
 //! Prints each file's features (every field) as JSON lines, to compare with the Python.
+#![recursion_limit = "256"]
 use serde_json::{json, Value};
 use sw2sc_core::features::{read, Edge, FaceRef, Feature, Frame};
 use sw2sc_core::swfile::SwFile;
@@ -18,7 +19,7 @@ fn feature(f: &Feature) -> Value {
         json!({
             "name": s.name, "offset": s.offset, "end": s.end,
             "points": s.points.iter().map(|(k, v)| json!([k, v.0, v.1])).collect::<Vec<_>>(),
-            "lines": s.lines, "construction": s.construction.iter().collect::<Vec<_>>(),
+            "lines": s.lines, "construction": s.construction.iter().collect::<Vec<_>>(), "arc_construction": s.arc_construction.iter().collect::<Vec<_>>(),
             "alt_centres": s.alt_centres.iter().map(|(k, v)| json!([k, v.0, v.1])).collect::<Vec<_>>(),
             "dropped": s.dropped, "point_flags": s.point_flags.iter().map(|(k, v)| json!([k, v])).collect::<Vec<_>>(),
             "region": s.region, "chain": s.chain, "arcs": s.arcs, "circles": s.circles,
@@ -27,10 +28,10 @@ fn feature(f: &Feature) -> Value {
             "curve_of": s.curve_of.iter().map(|(k, v)| json!([k.0, k.1, v])).collect::<Vec<_>>(),
             "dims": s.dims.iter().map(|d| json!([d.name, d.cls, d.value, d.handles.iter().map(|h| json!([h.cls, h.id])).collect::<Vec<_>>()])).collect::<Vec<_>>(),
             "relations": s.relations.iter().map(|r| json!([r.kind, r.groups.iter().map(|g| g.iter().map(|h| json!([h.cls, h.id])).collect::<Vec<_>>()).collect::<Vec<_>>()])).collect::<Vec<_>>(),
-            "used": s.used,
+            "used": s.used, "handle_shift": s.handle_shift, "ellipses": s.ellipses, "conics": s.conics,
         })
     });
-    json!({
+    let mut j = json!({
         "kind": f.kind, "name": f.name, "offset": f.offset, "cls": f.cls, "sketch": sk,
         "depth_mm": f.depth_mm, "profile": f.profile, "selected_loops": f.selected_loops, "reason": f.reason, "frame": f.frame.as_ref().map(frame),
         "end_type": f.end_type, "end_plane": f.end_plane.as_ref().map(frame), "end_point": f.end_point,
@@ -38,10 +39,21 @@ fn feature(f: &Feature) -> Value {
         "chamfer_deg": f.chamfer_deg, "chamfer_mm2": f.chamfer_mm2, "hole": f.hole, "alt_kind": f.alt_kind, "from_face": f.from_face,
         "edge_lines": f.edge_lines, "round_axes": f.round_axes.iter().map(|(p, a, r)| json!([p, a, r])).collect::<Vec<_>>(),
         "mirror_face": f.mirror_face.as_ref().map(face), "mirror_planes": f.mirror_planes.iter().map(frame).collect::<Vec<_>>(),
-        "thread": f.thread, "pattern": f.pattern, "thin_mm": f.thin_mm, "dome_mm": f.dome_mm, "path": f.path, "translate": f.translate, "rib": f.rib.as_ref().map(|(o, x, y, c)| json!([o, x, y, c])), "scale": f.scale,
+        "thread": f.thread, "pattern": f.pattern, "thin_mm": f.thin_mm, "alt_thin_mm": f.alt_thin_mm, "dome_mm": f.dome_mm, "path": f.path, "translate": f.translate, "rib": f.rib.as_ref().map(|(o, x, y, c)| json!([o, x, y, c])), "scale": f.scale,
         "draft_deg": f.draft_deg, "move_mm": f.move_mm,
         "edges": f.edges.iter().map(edge).collect::<Vec<_>>(), "edge_ends": f.edge_ends.iter().map(edge).collect::<Vec<_>>(),
-    })
+    });
+    // (a draft's faces, only where it has some: the other features' dumps as before)
+    if !f.sources.is_empty() {
+        j["sources"] = json!(f.sources);
+    }
+    if !f.rips.is_empty() {
+        j["rips"] = json!(f.rips);
+    }
+    if !f.draft_faces.is_empty() {
+        j["draft_faces"] = json!(f.draft_faces.iter().map(face).collect::<Vec<_>>());
+    }
+    j
 }
 
 fn main() {

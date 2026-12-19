@@ -750,6 +750,16 @@ class RealPartTests(unittest.TestCase):
         self.assertEqual(f[2].name, "Cavity1")
 
 
+class HoleNameTests(unittest.TestCase):
+    def test_hole_wizard_names_give_the_diameter_in_english_and_german(self):
+        self.assertEqual(features._hole_from_name("M6 Tapped Hole1"), 5.0)
+        self.assertEqual(features._hole_from_name("M6 Gewindebohrung1"), 5.0)
+        self.assertEqual(features._hole_from_name("M10 Gewindebohrung2"), 8.5)
+        self.assertEqual(features._hole_from_name("M8 Clearance Hole1"), 9.0)
+        self.assertEqual(features._hole_from_name("M8 Durchgangsbohrung1"), 9.0)
+        self.assertIsNone(features._hole_from_name("Bohrung1"))
+
+
 if __name__ == "__main__":
     unittest.main()
 

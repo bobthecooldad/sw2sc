@@ -33,9 +33,9 @@ structure still converts, but those parts' properties and feature trees are miss
 
 The latest released version is 0.19.1. See the [changelog](CHANGELOG.md) for changes since that release.
 
-The Python converter handles parts and assemblies. The Rust plugin opens individual
-`.sldprt` files directly in SolidCraft. Assembly conversion is available through the
-Python command line.
+The Python converter handles parts and assemblies. The Rust plugin opens `.sldprt` and
+`.sldasm` files directly in SolidCraft (below). Assembly conversion is also available
+through the Python command line.
 
 | SolidWorks | SolidCraft |
 |---|---|
@@ -57,11 +57,11 @@ written as a STEP Import feature. Some surfaces are approximated or omitted, whi
 can leave an open body. Conversion reports describe these losses. Use `--no-geometry`
 for structure and properties only.
 
-**Current limits** include assembly mates to joints, independent configuration
-models, and some feature and surface layouts. The plugin does not open assemblies
-yet. See [ISSUES.md](ISSUES.md) and [ROADMAP.md](ROADMAP.md) for current work.
+**Current limits** include assembly mates to joints in the Python converter (the plugin
+has them, below), independent configuration models, and some feature and surface
+layouts. See [ISSUES.md](ISSUES.md) and [ROADMAP.md](ROADMAP.md) for current work.
 
-## SolidCraft plugin: open `.sldprt` files directly
+## SolidCraft plugin: open `.sldprt` and `.sldasm` files directly
 
 `plugin/` is the same converter in Rust, built as a SolidCraft importer plugin: File › Open
 in SolidCraft offers SolidWorks parts and opens each one as a new design with its feature tree,
@@ -82,7 +82,16 @@ powershell -File plugin/build.ps1      # writes plugin/sw2sc.zip
 ```
 
 Install in SolidCraft: Preferences › Plugins › Install plugin…, choose `plugin/sw2sc.zip`, and
-allow the memory it asks for. Assemblies aren't converted by the plugin yet.
+allow the memory it asks for and reading the folder of the file you open.
+
+Assemblies (`.sldasm`) open with their parts from that folder, placed as SolidWorks placed
+them, with the part number and description (Benennung) of each part and subassembly, and their
+own mates as joints: coincident, distance, parallel, concentric, angle and perpendicular, slot
+(pin-slot), a cylinder on, off or tangent to a plane (line-on-plane) and lock (rigid); distances
+and angles as parameters. Linear component patterns become SolidCraft component patterns.
+Every joint is checked to leave each part where SolidWorks placed it; the import report lists
+the mates left out and why (most: mates left over in the file from an earlier state of the
+assembly).
 
 ## Project files
 

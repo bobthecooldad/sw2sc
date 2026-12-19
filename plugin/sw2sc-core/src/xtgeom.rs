@@ -70,6 +70,13 @@ fn div(a: f64, b: f64) -> Result<f64, GeomError> {
 
 // --- neutral B-rep ------------------------------------------------------------------------
 static NEXT_ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+/// How far a sample of an approximated intersection edge may lie off the curve (Parasolid
+/// works in metres: 1e-8 is 0.00001 mm, what a STEP reader takes as on the surface).
+const SNAP_TOL: f64 = 1e-8;
+
+/// Surfaces whose closest point is computed exactly.
+const ANALYTIC: [&str; 5] = ["PLANE", "CYLINDER", "CONE", "SPHERE", "TORUS"];
+
 fn new_id() -> usize {
     NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
@@ -96,6 +103,8 @@ pub struct Edge {
     pub curve: CurveSpec,
     pub same_sense: bool,
     pub approx: bool,
+    /// the Parasolid curve it was made from (for tracing)
+    pub source: String,
 }
 
 #[derive(Clone, Debug)]
@@ -113,6 +122,10 @@ pub enum SurfSpec {
     Torus(V, V, V, f64, f64),
     BSpline(Surface),
     Blend(i64),
+    /// a curve swept along a direction (STEP's surface of linear extrusion)
+    Extrusion(Box<CurveSpec>, V),
+    /// a curve spun about an axis through a point (STEP's surface of revolution)
+    Revolution(Box<CurveSpec>, V, V),
 }
 
 #[derive(Clone, Debug)]
@@ -245,7 +258,14 @@ fn bsurface(part: &Partition, node: &Node) -> Result<Surface, GeomError> {
         grid.push(row);
         wgrid.push(wrow);
     }
-    Ok(Surface::new(ns.i("u_degree") as usize, ns.i("v_degree") as usize, u, v, grid, if rational { Some(wgrid) } else { None })?)
+    let mut s = Surface::new(ns.i("u_degree") as usize, ns.i("v_degree") as usize, u, v, grid, if rational { Some(wgrid) } else { None })?;
+    // (an SP-curve on a periodic surface may run past its domain, round the period)
+    s.periodic = [ns.get("u_periodic").is_some_and(F::truthy), ns.get("v_periodic").is_some_and(F::truthy)];
+    // (a periodic surface's knots run past its domain; STEP readers take clamped ones)
+    if let Ok(c) = s.clamped() {
+        s = c;
+    }
+    Ok(s)
 }
 
 // --- evaluators (the Python's closures) ---------------------------------------------------
@@ -273,6 +293,14 @@ impl CurveFn {
 }
 
 pub type Dom = Option<(f64, f64)>;
+
+/// What an approximated edge must lie on: an intersection curve, or the surfaces of a
+/// tolerant edge's two faces.
+#[derive(Clone, Copy)]
+enum On<'a> {
+    Intersection(&'a Node),
+    Surfaces(i64, i64),
+}
 
 pub enum SurfFn {
     Plane(V, V, V),
@@ -322,9 +350,21 @@ pub struct Converter<'a> {
     edge_at: HashMap<i64, usize>,
     surf_eval: HashMap<i64, (Rc<SurfFn>, SDom)>,
     charts: HashMap<i64, Vec<V>>,
-    grids: HashMap<i64, Vec<(f64, f64, V)>>,
+    /// start points for feet on a surface: (u, v, point) on a grid, the grid's steps in u and v,
+    /// and the longest diagonal of its cells
+    grids: HashMap<i64, (Vec<(f64, f64, V)>, f64, f64, f64)>,
     spines: HashMap<i64, Vec<V>>,
+    /// A laminar edge (one face on it) and the one it coincides with, and whether it runs the
+    /// other way: the solid then closes where its file left the two apart.
+    merged: Option<HashMap<i64, (i64, bool)>>,
+    /// Where each ring edge's vertex goes (see ring_targets).
+    rings: Option<HashMap<i64, Vec<V>>>,
+    /// Rings written as several edges (see ring_pieces).
+    pieces: HashMap<i64, Vec<Rc<Edge>>>,
     depth: Cell<u32>,
+    /// While points are moved onto an intersection: feet are looked for from more starts (see
+    /// foot_uv).
+    careful: bool,
 }
 
 fn sense_plus(n: &Node) -> bool {
@@ -344,6 +384,10 @@ impl<'a> Converter<'a> {
             grids: HashMap::new(),
             spines: HashMap::new(),
             depth: Cell::new(0),
+            careful: false,
+            merged: None,
+            rings: None,
+            pieces: HashMap::new(),
         }
     }
 
@@ -399,6 +443,7 @@ impl<'a> Converter<'a> {
             }
             "SPUN_SURF" => {
                 let (prof, pd) = self.curve_fn(n.p("profile"))?;
+                let pd = Self::spun_half(n).or(pd);
                 (SurfFn::Spun(Rc::new(prof), n.v("base"), unit(n.v("axis"))), (tau, pd))
             }
             "SWEPT_SURF" => {
@@ -436,7 +481,18 @@ impl<'a> Converter<'a> {
             "TRIMMED_CURVE" => return self.curve_fn(n.p("basis_curve")),
             "SP_CURVE" => {
                 let (sfn, _) = self.surface_fn(n.p("surface"))?;
-                let c2 = bcurve(self.p, self.node(n.p("b_curve"), "missing curve")?)?;
+                let mut c2 = bcurve(self.p, self.node(n.p("b_curve"), "missing curve")?)?;
+                // Parasolid runs a spun surface's u along the profile and v round the axis,
+                // SurfFn::Spun the other way round (an offset of one too)
+                let mut s = self.p.get(n.p("surface"));
+                while let Some(o) = s.filter(|o| o.name == "OFFSET_SURF") {
+                    s = self.p.get(o.p("surface"));
+                }
+                if s.is_some_and(|s| s.name == "SPUN_SURF") {
+                    for q in c2.pts.iter_mut() {
+                        q.swap(0, 1);
+                    }
+                }
                 let d = c2.domain();
                 (CurveFn::Sp(sfn, c2), Some(d))
             }
@@ -471,8 +527,9 @@ impl<'a> Converter<'a> {
             return Ok(pts.to_vec());
         }
         let mut dense = pts.to_vec();
-        let closed = dist(pts[0], pts[pts.len() - 1]) < 1e-9;
-        while dense.len() < 33 && !closed {
+
+        // a closed chart too: an edge on a few of its points would bulge between them
+        while dense.len() < 33 {
             let c = interp(&dense)?;
             let (lo, hi) = c.domain();
             let k = 2 * (dense.len() - 1);
@@ -483,25 +540,114 @@ impl<'a> Converter<'a> {
         if s.len() < 2 {
             return gerr("intersection without two surfaces");
         }
-        let (s0, s1) = (s[0].ptr(), s[1].ptr());
-        let (n0, n1) = (self.p.get(s0), self.p.get(s1));
-        let bb = if n0.is_some_and(|x| x.name == "BLEND_BOUND") { n0 } else if n1.is_some_and(|x| x.name == "BLEND_BOUND") { n1 } else { None };
         let mut fixed = Vec::new();
         for q in dense {
-            let q2 = if let Some(bb) = bb {
-                let blend = self.node(bb.p("blend"), "no blend")?;
-                let c = self.spine_point(blend.index, q)?;
-                let mut cands = Vec::new();
-                for si in blend.get("surface").map(|f| f.list().to_vec()).unwrap_or_default() {
-                    cands.push(self.foot(si.ptr(), c, 0)?.0);
-                }
-                *cands.iter().min_by(|a, b| dist(**a, q).total_cmp(&dist(**b, q))).ok_or(GeomError("no supports".into()))?
-            } else {
-                self.solve_two(q, s0, 0.0, s1, 0.0, 12)?
-            };
+            let was = std::mem::replace(&mut self.careful, true);
+            let q2 = self.on_intersection(n, q);
+            self.careful = was;
+            let q2 = q2?;
             fixed.push(if dist(q, q2) <= step { q2 } else { q });
         }
         Ok(fixed)
+    }
+
+    /// The point of an intersection curve nearest q: on both its surfaces, or for a blend's
+    /// boundary, the foot of the blend's cross-section on its support.
+    fn on_intersection(&mut self, n: &Node, q: V) -> Result<V, GeomError> {
+        let s = n.get("surface").map(|f| f.list().to_vec()).unwrap_or_default();
+        if s.len() < 2 {
+            return gerr("intersection without two surfaces");
+        }
+        let (s0, s1) = (s[0].ptr(), s[1].ptr());
+        let (n0, n1) = (self.p.get(s0), self.p.get(s1));
+        let bb = if n0.is_some_and(|x| x.name == "BLEND_BOUND") { n0 } else if n1.is_some_and(|x| x.name == "BLEND_BOUND") { n1 } else { None };
+        if let Some(bb) = bb {
+            let blend = self.node(bb.p("blend"), "no blend")?;
+            let c = self.spine_point(blend.index, q)?;
+            let mut cands = Vec::new();
+            for si in blend.get("surface").map(|f| f.list().to_vec()).unwrap_or_default() {
+                cands.push(self.foot(si.ptr(), c, 0)?.0);
+            }
+            return cands.into_iter().min_by(|a, b| dist(*a, q).total_cmp(&dist(*b, q))).ok_or(GeomError("no supports".into()));
+        }
+        self.solve_two(q, s0, 0.0, s1, 0.0, 12)
+    }
+
+    /// The point of `on` nearest q.
+    fn on_curve(&mut self, on: On<'a>, q: V) -> Result<V, GeomError> {
+        let was = std::mem::replace(&mut self.careful, true);
+        let out = match on {
+            On::Intersection(n) => self.on_intersection(n, q),
+            On::Surfaces(s0, s1) => self.solve_two(q, s0, 0.0, s1, 0.0, 12),
+        };
+        self.careful = was;
+        out
+    }
+
+    /// An edge fitted through sampled points can stray from its surfaces between them: an
+    /// intersection fitted through its chart (by most of a millimetre on coarse charts), a
+    /// tolerant edge taken from one face's SP-curve (by the edge's tolerance from the other
+    /// face), and a reader then can't put the edge on its faces. Sample it, move each sample
+    /// onto the curve, fit again, with more samples each round, until no sample moves more
+    /// than SNAP_TOL. A sample that would move further than a tenth of the edge (onto another
+    /// branch) stays where it is.
+    fn snap_to(&mut self, on: On<'a>, mut c: Curve, start: Option<V>, end: Option<V>, limit: Option<f64>) -> Curve {
+        let mut k = 48;
+        for _ in 0..4 {
+            let (lo, hi) = c.domain();
+            let pts: Vec<V> = (0..=k).map(|i| v3(&c.at(lo + (hi - lo) * i as f64 / k as f64))).collect();
+            // how far a sample may move: a tenth of the edge (a sample further off is on another
+            // branch of the curve, or the edge was never on it), and no more than the limit given
+            let gap = (0.1 * pts.windows(2).map(|w| dist(w[0], w[1])).sum::<f64>()).min(limit.unwrap_or(f64::INFINITY));
+            let (mut q, mut moved) = (Vec::with_capacity(pts.len()), 0.0f64);
+            for (i, p) in pts.iter().enumerate() {
+                let p2 = match (i, start, end) {
+                    (0, Some(s), _) => s,
+                    (i, _, Some(e)) if i == k => e,
+                    _ => {
+                        self.on_curve(on, *p).ok().filter(|x| dist(*x, *p) <= gap).unwrap_or(*p)
+                    }
+                };
+                moved = moved.max(dist(p2, *p));
+                q.push(p2);
+            }
+            if moved <= SNAP_TOL {
+                break;
+            }
+            // (an interpolant that swings out between its points is not taken)
+            let len = |p: &[V]| p.windows(2).map(|w| dist(w[0], w[1])).sum::<f64>();
+            match interp(&q) {
+                Ok(c2) => {
+                    let (lo2, hi2) = c2.domain();
+                    let fine: Vec<V> = (0..=4 * k).map(|i| v3(&c2.at(lo2 + (hi2 - lo2) * i as f64 / (4 * k) as f64))).collect();
+                    if len(&fine) > 1.05 * len(&q) + SNAP_TOL {
+                        break;
+                    }
+                    c = c2
+                }
+                Err(_) => break,
+            }
+            k = (k * 2).min(384);
+        }
+        if std::env::var_os("SW2SC_TRACE").is_some() {
+            // how far the edge ends up from each surface it is on
+            let s: Vec<i64> = match on {
+                On::Intersection(n) => n.get("surface").map(|f| f.list().iter().map(|s| s.ptr()).collect()).unwrap_or_default(),
+                On::Surfaces(a, b) => vec![a, b],
+            };
+            let (lo, hi) = c.domain();
+            let mut off = [0.0f64; 2];
+            for i in 0..=64 {
+                let p = v3(&c.at(lo + (hi - lo) * i as f64 / 64.0));
+                for (j, si) in s.iter().take(2).enumerate() {
+                    if let Ok((f, _)) = self.foot(*si, p, 0) {
+                        off[j] = off[j].max(dist(f, p));
+                    }
+                }
+            }
+            eprintln!("trace: edge on {s:?}: off {:.2e} / {:.2e}", off[0], off[1]);
+        }
+        c
     }
 
     fn chart_points(&self, n: &Node) -> Result<Vec<V>, GeomError> {
@@ -571,35 +717,92 @@ impl<'a> Converter<'a> {
                 let si = s.get(k as usize).ok_or(GeomError("blend bound".into()))?.ptr();
                 self.foot(si, p, depth + 1)
             }
-            "B_SURFACE" | "SWEPT_SURF" | "SPUN_SURF" => self.foot_numeric(idx, p),
+            "SWEPT_SURF" => self.foot_swept(idx, p),
+            "B_SURFACE" | "SPUN_SURF" => self.foot_numeric(idx, p),
             t => gerr(format!("cannot project onto {t}")),
         }
     }
 
+    /// The foot on a swept surface, unbounded along the sweep: the section's point nearest p
+    /// seen along the sweep, and on that line the point level with p.
+    fn foot_swept(&mut self, idx: i64, p: V) -> Result<(V, V), GeomError> {
+        let (f, dom) = self.surface_fn(idx)?;
+        let (SurfFn::Swept(sec, d), (Some((u0, u1)), _)) = (&*f, dom) else {
+            return self.foot_numeric(idx, p);
+        };
+        let d = *d;
+        let off = |u: f64| {
+            let q = sub(p, sec.at(u));
+            let q = sub(q, mul(d, dot(q, d)));
+            dot(q, q)
+        };
+        let n = 256;
+        let us: Vec<f64> = (0..=n).map(|i| u0 + (u1 - u0) * i as f64 / n as f64).collect();
+        let k = (0..=n).min_by(|a, b| off(us[*a]).total_cmp(&off(us[*b]))).unwrap_or(0);
+        let (mut a, mut b) = (us[k.saturating_sub(1)], us[(k + 1).min(n)]);
+        // (golden section between the neighbours of the nearest sample)
+        let g = 0.5 * (5f64.sqrt() - 1.0);
+        let (mut c, mut e) = (b - g * (b - a), a + g * (b - a));
+        let (mut fc, mut fe) = (off(c), off(e));
+        while b - a > (u1 - u0) * 1e-15 {
+            if fc < fe {
+                (b, e, fe) = (e, c, fc);
+                c = b - g * (b - a);
+                fc = off(c);
+            } else {
+                (a, c, fc) = (c, e, fe);
+                e = a + g * (b - a);
+                fe = off(e);
+            }
+        }
+        let u = 0.5 * (a + b);
+        let s0 = sec.at(u);
+        let foot = add(s0, mul(d, dot(sub(p, s0), d)));
+        let h = (u1 - u0) * 1e-6;
+        let (ua, ub) = ((u - h).max(u0), (u + h).min(u1));
+        let su = mul(sub(sec.at(ub), sec.at(ua)), div(1.0, ub - ua)?);
+        Ok((foot, unit(cross(su, d))))
+    }
+
     fn foot_numeric(&mut self, idx: i64, p: V) -> Result<(V, V), GeomError> {
+        self.foot_uv(idx, p).map(|(_, _, q, n)| (q, n))
+    }
+
+    /// The foot on a bounded surface, with its parameters (past the domain, where the surface
+    /// is continued along its tangents, they lie outside it).
+    fn foot_uv(&mut self, idx: i64, p: V) -> Result<(f64, f64, V, V), GeomError> {
+        let careful = self.careful;
         let (f, dom) = self.surface_fn(idx)?;
         let ((u0, u1), (v0, v1)) = match dom {
             (Some(a), Some(b)) => (a, b),
             _ => return gerr("cannot project onto an unbounded swept surface"),
         };
         if !self.grids.contains_key(&idx) {
-            let m = 14;
+            // the start points: a B-surface with many spans (a sweep winding round several
+            // times) needs more than 14 a side, or the nearest start lies on the wrong turn
+            let (mu, mv) = match &*f {
+                SurfFn::B(s) => ((2 * s.g.len()).clamp(14, 160), (2 * s.g[0].len()).clamp(14, 160)),
+                _ => (14, 14),
+            };
             let mut g = Vec::new();
-            for i in 0..=m {
-                for j in 0..=m {
-                    let (u, v) = (u0 + (u1 - u0) * i as f64 / m as f64, v0 + (v1 - v0) * j as f64 / m as f64);
+            for i in 0..=mu {
+                for j in 0..=mv {
+                    let (u, v) = (u0 + (u1 - u0) * i as f64 / mu as f64, v0 + (v1 - v0) * j as f64 / mv as f64);
                     g.push((u, v, f.at(u, v)));
                 }
             }
-            self.grids.insert(idx, g);
+            let mut diag = 0.0f64;
+            for i in 0..mu {
+                for j in 0..mv {
+                    let k = i * (mv + 1) + j;
+                    diag = diag.max(dist(g[k].2, g[k + mv + 2].2)).max(dist(g[k + 1].2, g[k + mv + 1].2));
+                }
+            }
+            self.grids.insert(idx, (g, (u1 - u0) / mu as f64, (v1 - v0) / mv as f64, diag));
         }
-        let g = &self.grids[&idx];
+        let (g, gu, gv, diag) = &self.grids[&idx];
+        let (gu, gv, diag) = (*gu, *gv, *diag);
         let d2 = |q: &V| (q[0] - p[0]).powi(2) + (q[1] - p[1]).powi(2) + (q[2] - p[2]).powi(2);
-        let best = g.iter().fold(None::<&(f64, f64, V)>, |b, x| match b {
-            Some(bb) if d2(&bb.2) <= d2(&x.2) => Some(bb),
-            _ => Some(x),
-        });
-        let (mut u, mut v, _) = *best.unwrap();
         let (hu, hv) = ((u1 - u0) * 1e-6, (v1 - v0) * 1e-6);
         let tangents = |u: f64, v: f64| -> Result<(V, V), GeomError> {
             let (ua, ub) = ((u - hu).max(u0), (u + hu).min(u1));
@@ -615,33 +818,68 @@ impl<'a> Converter<'a> {
             let (su, sv) = tangents(uc, vc)?;
             Ok((add(q, add(mul(su, u - uc), mul(sv, v - vc))), Some((su, sv))))
         };
-        let (lim_u, lim_v) = (0.5 * (u1 - u0), 0.5 * (v1 - v0));
-        for _ in 0..30 {
+        let (lim_u, lim_v) = (2.0 * (u1 - u0), 2.0 * (v1 - v0));
+        let newton = |mut u: f64, mut v: f64| -> Result<(f64, f64, V, V), GeomError> {
+            for _ in 0..30 {
+                let (q, t) = ext(u, v)?;
+                let (su, sv) = match t {
+                    Some(t) => t,
+                    None => tangents(u, v)?,
+                };
+                let r = sub(p, q);
+                let (a, b, c) = (dot(su, su), dot(su, sv), dot(sv, sv));
+                let det = a * c - b * b;
+                if det.abs() < 1e-300 {
+                    break;
+                }
+                let du = (c * dot(r, su) - b * dot(r, sv)) / det;
+                let dv = (a * dot(r, sv) - b * dot(r, su)) / det;
+                u = (u + du).max(u0 - lim_u).min(u1 + lim_u);
+                v = (v + dv).max(v0 - lim_v).min(v1 + lim_v);
+                if du.abs() < (u1 - u0) * 1e-13 && dv.abs() < (v1 - v0) * 1e-13 {
+                    break;
+                }
+            }
             let (q, t) = ext(u, v)?;
             let (su, sv) = match t {
                 Some(t) => t,
                 None => tangents(u, v)?,
             };
-            let r = sub(p, q);
-            let (a, b, c) = (dot(su, su), dot(su, sv), dot(sv, sv));
-            let det = a * c - b * b;
-            if det.abs() < 1e-300 {
-                break;
-            }
-            let du = (c * dot(r, su) - b * dot(r, sv)) / det;
-            let dv = (a * dot(r, sv) - b * dot(r, su)) / det;
-            u = (u + du).max(u0 - lim_u).min(u1 + lim_u);
-            v = (v + dv).max(v0 - lim_v).min(v1 + lim_v);
-            if du.abs() < (u1 - u0) * 1e-13 && dv.abs() < (v1 - v0) * 1e-13 {
-                break;
+            Ok((u, v, q, unit(cross(su, sv))))
+        };
+        let best = g.iter().fold(None::<&(f64, f64, V)>, |b, x| match b {
+            Some(bb) if d2(&bb.2) <= d2(&x.2) => Some(bb),
+            _ => Some(x),
+        });
+        let (u, v, _) = *best.unwrap();
+        let mut out = newton(u, v)?;
+        // the nearest start can lie on another sheet of the surface where it comes close to
+        // itself (the turns of a coil that touch), and the foot found from it is a nearest
+        // point there only: a nearer foot elsewhere has a start within one cell of it, so while
+        // points are moved onto an intersection (which would go over to the other sheet's) up
+        // to three such starts away from those tried are tried too, for a point off the surface
+        // by more than a thousandth of a cell and less than a cell (one further off is no point
+        // of the intersection yet, and goes on from either foot)
+        let d = dist(p, out.2);
+        if careful && d > 1e-3 * diag && d < diag {
+            let mut tried = vec![(u, v)];
+            let mut cands: Vec<&(f64, f64, V)> = g.iter().filter(|x| d2(&x.2).sqrt() < d + diag).collect();
+            cands.sort_by(|a, b| d2(&a.2).total_cmp(&d2(&b.2)));
+            for c in cands {
+                if tried.len() > 3 {
+                    break;
+                }
+                if tried.iter().any(|t| (c.0 - t.0).abs() <= 2.5 * gu && (c.1 - t.1).abs() <= 2.5 * gv) {
+                    continue;
+                }
+                tried.push((c.0, c.1));
+                let o = newton(c.0, c.1)?;
+                if dist(p, o.2) < dist(p, out.2) - 1e-12 {
+                    out = o;
+                }
             }
         }
-        let (q, t) = ext(u, v)?;
-        let (su, sv) = match t {
-            Some(t) => t,
-            None => tangents(u, v)?,
-        };
-        Ok((q, unit(cross(su, sv))))
+        Ok(out)
     }
 
     fn blend_radius(&self, n: &Node) -> f64 {
@@ -720,8 +958,13 @@ impl<'a> Converter<'a> {
         }
         let (s0, s1) = Self::surfaces(n)?;
         let (d0, d1) = self.blend_targets(n)?;
+        // at least one point per radius along it: a long spine (a blend along a spiral) taken
+        // at 49 points strays from the blend, and its centres are then found on the wrong turn
+        let r = self.blend_radius(n);
+        let len: f64 = pts.windows(2).map(|w| dist(w[0], w[1])).sum();
+        let target = ((len / r).ceil() as usize + 1).clamp(49, 1025);
         let got = (|| -> Result<Vec<V>, GeomError> {
-            while 2 <= pts.len() && pts.len() < 49 {
+            while 2 <= pts.len() && pts.len() < target {
                 let c = interp(&pts)?;
                 let (lo, hi) = c.domain();
                 let k = 2 * (pts.len() - 1);
@@ -827,7 +1070,11 @@ impl<'a> Converter<'a> {
         if !sense {
             pts.reverse();
         }
-        Ok((CurveSpec::BSpline(fit_between(&pts, start, end)?), true, true))
+        let mut c = fit_between(&pts, start, end)?;
+        if n.name == "INTERSECTION" {
+            c = self.snap_to(On::Intersection(n), c, start, end, None);
+        }
+        Ok((CurveSpec::BSpline(c), true, true))
     }
 
     /// (spec, flip, approx): flip when the STEP surface's normal is the opposite of the
@@ -844,6 +1091,25 @@ impl<'a> Converter<'a> {
             "SPHERE" => (SurfSpec::Sphere(n.v("centre"), unit(n.v("axis")), unit(n.v("x_axis")), n.r("radius")), Some(false), false),
             "TORUS" => {
                 if n.r("major_radius") <= n.r("minor_radius") {
+                    // a spindle torus (its tube crosses the axis) or a horn torus (its tube
+                    // touches it), which STEP's toroidal surface is not
+                    let (c, a, big, r) = (n.v("centre"), unit(n.v("axis")), n.r("major_radius"), n.r("minor_radius"));
+                    let x = n.v("x_axis");
+                    let x = unit(sub(x, mul(a, dot(x, a))));
+                    let (cn, oc) = (unit(cross(a, x)), add(c, mul(x, big)));
+                    if big > 1e-9 && (r * r - big * big).max(0.0).sqrt() < 1e-8 && loops_round(loops, c, a, Some(oc)) < 2 {
+                        // a horn torus, closed both ways however it is sampled, which SolidCraft
+                        // fails to seam: its profile circle spun about the axis, facing the way
+                        // the torus's natural normal does. (Not a spindle torus: an open body
+                        // with one written so is not imported at all, and sampled over one side
+                        // of the axis it gives other volumes)
+                        let spun = SurfFn::Spun(Rc::new(CurveFn::Circle(oc, x, cross(cn, x), r)), c, a);
+                        let (u, v) = (0.3, 0.5);
+                        if let Ok((_, nt)) = self.foot(idx, spun.at(u, v), 0) {
+                            let flip = dot(nt, fd_normal(&spun, u, v, 1e-6)) < 0.0;
+                            return Ok((SurfSpec::Revolution(Box::new(CurveSpec::Circle(oc, cn, x, r)), c, a), Some(flip), false));
+                        }
+                    }
                     (self.sampled(idx, loops)?, Some(false), true)
                 } else {
                     (SurfSpec::Torus(n.v("centre"), unit(n.v("axis")), unit(n.v("x_axis")), n.r("major_radius"), n.r("minor_radius")), Some(false), false)
@@ -861,10 +1127,97 @@ impl<'a> Converter<'a> {
                 }
                 (self.sampled(idx, loops)?, Some(false), true)
             }
-            "SPUN_SURF" | "SWEPT_SURF" => (self.sampled(idx, loops)?, Some(false), true),
+            // the section or profile written as it is when STEP has its kind of curve; the
+            // surface is then exact, as a sampled one is not (a reader may fail to put the
+            // face's edges on a sampled one)
+            // A B-spline section gives a B-spline surface, exact and of degree 1 along the
+            // sweep, over the face's extent (SolidCraft is slow on extrusions of splines).
+            "SWEPT_SURF" => match self.exact_curve(n.p("section")) {
+                Some(CurveSpec::BSpline(c)) if !loops.is_empty() => {
+                    let d = unit(n.v("sweep"));
+                    let pts: Vec<V> = loops.iter().flat_map(|lp| lp.edges.iter().flat_map(|(e, _)| edge_samples(e, 8))).collect();
+                    let (u0, u1) = c.domain();
+                    let sec: Vec<f64> = (0..=64).map(|i| dot(v3(&c.at(u0 + (u1 - u0) * i as f64 / 64.0)), d)).collect();
+                    let along: Vec<f64> = pts.iter().map(|p| dot(*p, d)).collect();
+                    let (amin, amax) = (along.iter().copied().fold(f64::INFINITY, f64::min), along.iter().copied().fold(f64::NEG_INFINITY, f64::max));
+                    let (smin, smax) = (sec.iter().copied().fold(f64::INFINITY, f64::min), sec.iter().copied().fold(f64::NEG_INFINITY, f64::max));
+                    let (lo, hi) = (amin - smax, amax - smin);
+                    let pad = 0.05 * (hi - lo) + 1e-6;
+                    let (lo, hi) = (lo - pad, hi + pad);
+                    let g: Vec<Vec<[f64; 3]>> = c.pts.iter().map(|p| { let p = v3(p); vec![add(p, mul(d, lo)), add(p, mul(d, hi))] }).collect();
+                    let w = c.w.as_ref().map(|w| w.iter().map(|x| vec![*x, *x]).collect());
+                    let s = nurbs::Surface::new(c.p, 1, c.u.clone(), vec![lo, lo, hi, hi], g, w).map_err(|e| GeomError(e.0))?;
+                    (SurfSpec::BSpline(s), Some(false), false)
+                }
+                Some(c) => (SurfSpec::Extrusion(Box::new(c), unit(n.v("sweep"))), Some(false), false),
+                None => (self.sampled(idx, loops)?, Some(false), true),
+            },
+            // Parasolid runs a spun surface's u along its profile and v round the axis; STEP
+            // (and SurfFn::Spun) the other way round, so the natural normals are opposite. A
+            // profile circle about a point on the axis is a sphere (Parasolid uses half of the
+            // circle, its start and end parameters); one clear of the axis a torus: both are
+            // written as such, facing the way Parasolid's normal does. Of the others, a face
+            // with two loops round the surface (a band) is sampled: SolidCraft does not take
+            // that on a surface of revolution yet.
+            "SPUN_SURF" => {
+                let (base, axis) = (n.v("base"), unit(n.v("axis")));
+                let half = Self::spun_half(n);
+                match self.exact_curve(n.p("profile")) {
+                    Some(CurveSpec::Circle(o, ..)) if half.is_some() && norm(cross(sub(o, base), axis)) < 1e-9 => {
+                        let r = self.p.get(n.p("profile")).map_or(0.0, |c| c.r("radius"));
+                        let (f, _) = self.surface_fn(idx)?;
+                        let (v0, v1) = half.unwrap_or_default();
+                        let (u, v) = (0.3, 0.5 * (v0 + v1));
+                        let p = f.at(u, v);
+                        let same = dot(fd_normal(&f, u, v, 1e-6), sub(p, o)) > 0.0;
+                        let x = n.v("x_axis");
+                        let x = unit(sub(x, mul(axis, dot(x, axis))));
+                        (SurfSpec::Sphere(o, axis, x, r), Some(same), false)
+                    }
+                    Some(CurveSpec::Circle(o, cn, _, r)) if half.is_none() && dot(cn, axis).abs() < 1e-9 && dot(cn, sub(o, base)).abs() < 1e-12 && norm(cross(sub(o, base), axis)) > r + 1e-9 => {
+                        // a circle in a plane through the axis, clear of it: a torus
+                        let (f, dom) = self.surface_fn(idx)?;
+                        let (v0, v1) = dom.1.unwrap_or((0.0, 1.0));
+                        let (u, v) = (0.3, 0.37 * v0 + 0.63 * v1);
+                        let p = f.at(u, v);
+                        let c = add(base, mul(axis, dot(sub(o, base), axis)));
+                        let big = norm(cross(sub(o, base), axis));
+                        let ring = add(c, mul(unit(sub(sub(p, c), mul(axis, dot(sub(p, c), axis)))), big));
+                        let same = dot(fd_normal(&f, u, v, 1e-6), sub(p, ring)) > 0.0;
+                        let x = n.v("x_axis");
+                        let x = unit(sub(x, mul(axis, dot(x, axis))));
+                        (SurfSpec::Torus(c, axis, x, big, r), Some(same), false)
+                    }
+                    Some(c) if half.is_none() && loops_round(loops, base, axis, if let CurveSpec::Circle(o, ..) = c { Some(o) } else { None }) < 2 => {
+                        (SurfSpec::Revolution(Box::new(c), base, axis), Some(true), false)
+                    }
+                    _ => (self.sampled(idx, loops)?, Some(true), true),
+                }
+            }
             "BLENDED_EDGE" => (SurfSpec::Blend(idx), None, true),
             t => return gerr(format!("surface type {t} not supported")),
         })
+    }
+
+    /// The part of a spun surface's profile Parasolid uses, where it gives one (a profile that
+    /// crosses the axis, as a circle about a point on it does).
+    fn spun_half(n: &Node) -> Option<(f64, f64)> {
+        let (a, b) = (n.r("start_param"), n.r("end_param"));
+        (a.is_finite() && b.is_finite() && a.abs() < 1e9 && b.abs() < 1e9 && b > a).then_some((a, b))
+    }
+
+    /// A curve as STEP writes it, parametrised as curve_fn evaluates it (a swept or spun
+    /// surface's parameters follow its curve's); None for one STEP has no entity for.
+    fn exact_curve(&self, idx: i64) -> Option<CurveSpec> {
+        let n = self.p.get(idx)?;
+        match n.name.as_str() {
+            "TRIMMED_CURVE" => self.exact_curve(n.p("basis_curve")),
+            "LINE" => Some(CurveSpec::Line(n.v("pvec"), n.v("direction"))),
+            "CIRCLE" => Some(CurveSpec::Circle(n.v("centre"), unit(n.v("normal")), unit(n.v("x_axis")), n.r("radius"))),
+            "ELLIPSE" => Some(CurveSpec::Ellipse(n.v("centre"), unit(n.v("normal")), unit(n.v("x_axis")), n.r("major_radius"), n.r("minor_radius"))),
+            "B_CURVE" => bcurve(self.p, n).ok().filter(|c| c.pts[0].len() == 3).map(CurveSpec::BSpline),
+            _ => None,
+        }
     }
 
     fn offset_exact(&self, n: &Node) -> Option<(SurfSpec, Option<bool>, bool)> {
@@ -905,9 +1258,18 @@ impl<'a> Converter<'a> {
         if du.is_none() && dv.is_none() {
             return gerr(format!("unbounded {} surface", node.name));
         }
-        if dv.is_none() && node.name == "SWEPT_SURF" && !loops.is_empty() {
+        // (an offset of a swept surface is swept the same way: the offset is square to it)
+        let mut swept = Some(node);
+        for _ in 0..8 {
+            match swept {
+                Some(n) if n.name == "OFFSET_SURF" => swept = self.p.get(n.p("surface")),
+                _ => break,
+            }
+        }
+        let swept = swept.filter(|n| n.name == "SWEPT_SURF");
+        if let (None, Some(sw), false) = (dv, swept, loops.is_empty()) {
             if let Some(du) = du {
-                let d = unit(node.v("sweep"));
+                let d = unit(sw.v("sweep"));
                 let pts: Vec<V> = loops.iter().flat_map(|lp| lp.edges.iter().flat_map(|(e, _)| edge_samples(e, 8))).collect();
                 let sec: Vec<f64> = (0..33).map(|i| dot(f.at(du.0 + (du.1 - du.0) * i as f64 / 32.0, 0.0), d)).collect();
                 let mx = |v: &mut dyn Iterator<Item = f64>| v.fold(f64::NEG_INFINITY, f64::max);
@@ -922,7 +1284,57 @@ impl<'a> Converter<'a> {
             }
         }
         let (Some(du), Some(dv)) = (du, dv) else { return gerr(format!("unbounded {} surface", node.name)) };
+        // an offset of a B-surface: sampled where the face is (it may be a small part of a
+        // large surface, or reach past its domain), finer
+        let base = self.p.get(node.p("surface")).filter(|_| node.name == "OFFSET_SURF");
+        let open_b = match base {
+            Some(b) if b.name == "B_SURFACE" => matches!(&*self.surface_fn(b.index)?.0, SurfFn::B(s) if s.periodic == [false; 2]),
+            _ => false,
+        };
+        if open_b && !loops.is_empty() {
+            let pts: Vec<V> = loops.iter().flat_map(|lp| lp.edges.iter().flat_map(|(e, _)| edge_samples(e, 12))).collect();
+            let mut lo = [f64::INFINITY; 2];
+            let mut hi = [f64::NEG_INFINITY; 2];
+            for p in &pts {
+                let (u, v, _, _) = self.foot_uv(idx, *p)?;
+                lo = [lo[0].min(u), lo[1].min(v)];
+                hi = [hi[0].max(u), hi[1].max(v)];
+            }
+            if std::env::var_os("SW2SC_TRACE").is_some() {
+                let net = match &*f { SurfFn::Offset(b, _) => match &**b { SurfFn::B(s) => (s.g.len(), s.g[0].len()), _ => (0, 0) }, _ => (0, 0) }; eprintln!("trace: offset {} sampled over u {:.4}..{:.4} v {:.4}..{:.4} of {du:?} {dv:?}, net {net:?}", node.index, lo[0], hi[0], lo[1], hi[1]);
+            }
+            if lo[0] < hi[0] && lo[1] < hi[1] {
+                let pad = |a: f64, b: f64, w: f64| (a - 0.25 * (b - a) - 1e-3 * w, b + 0.25 * (b - a) + 1e-3 * w);
+                let (eu, ev) = (pad(lo[0], hi[0], du.1 - du.0), pad(lo[1], hi[1], dv.1 - dv.0));
+                // (three samples a control point of the base over the extent, at least 40)
+                let net = match &*f {
+                    SurfFn::Offset(b, _) => match &**b {
+                        SurfFn::B(s) => (s.g.len(), s.g[0].len()),
+                        _ => (0, 0),
+                    },
+                    _ => (0, 0),
+                };
+                let count = |k: usize, e: (f64, f64), d: (f64, f64)| ((3 * k) as f64 * (e.1 - e.0) / (d.1 - d.0)).ceil().clamp(40.0, 240.0) as usize;
+                let (nu, nv) = (count(net.0, eu, du), count(net.1, ev, dv));
+                let grid: Vec<Vec<V>> = (0..nu)
+                    .map(|i| (0..nv).map(|j| at_ext(&f, du, dv, eu.0 + (eu.1 - eu.0) * i as f64 / (nu - 1) as f64, ev.0 + (ev.1 - ev.0) * j as f64 / (nv - 1) as f64)).collect())
+                    .collect();
+                return Ok(SurfSpec::BSpline(nurbs::interpolate_grid(&grid, 3)?));
+            }
+        }
         Ok(SurfSpec::BSpline(sample_surface(&f, du, dv, 24, 24)?))
+    }
+
+    /// The surface an SP-curve (perhaps trimmed) lies on.
+    fn sp_surface(&self, c: i64) -> Option<&'a Node> {
+        let mut n = self.p.get(c)?;
+        for _ in 0..8 {
+            if n.name != "TRIMMED_CURVE" {
+                break;
+            }
+            n = self.p.get(n.p("basis_curve"))?;
+        }
+        (n.name == "SP_CURVE").then(|| self.p.get(n.p("surface"))).flatten()
     }
 
     fn vertex(&mut self, idx: i64) -> Result<Option<Rc<Vertex>>, GeomError> {
@@ -953,33 +1365,130 @@ impl<'a> Converter<'a> {
             None => end.clone(),
         };
         let mut cidx = en.p("curve");
+        // (a negative fin's SP-curve runs against the edge)
+        let mut backwards = false;
         if cidx == 0 {
-            // tolerant edge: use the SP-curve of a fin
-            let (mut f2, mut guard) = (Some(fin), 0);
-            while let Some(f) = f2.filter(|f| f.p("curve") == 0) {
-                if guard >= 64 {
+            // tolerant edge: use the SP-curve of a fin, one on a free-form face where there is
+            // (the edge then lies exactly on the face a reader finds it hardest to put it on;
+            // an analytic face takes the edge's tolerance)
+            let (mut f2, mut guard, mut curves) = (Some(fin), 0, Vec::new());
+            while let Some(f) = f2 {
+                if guard >= 64 || (guard > 0 && f.index == fin.index) {
                     break;
+                }
+                if f.p("curve") != 0 {
+                    curves.push((f.p("curve"), f.c("sense") == '-'));
                 }
                 f2 = self.p.get(f.p("other"));
                 guard += 1;
             }
-            cidx = f2.map_or(0, |f| f.p("curve"));
+            let free = |c: &i64| self.sp_surface(*c).is_some_and(|s| !ANALYTIC.contains(&s.name.as_str()));
+            // (a ring, though, on a face of revolution where it has one: a reader puts a seam
+            // from its vertex across that face, which needs the vertex on it)
+            let revolved = |c: &i64| self.sp_surface(*c).is_some_and(|s| ["CYLINDER", "CONE", "SPHERE", "TORUS", "SPUN_SURF"].contains(&s.name.as_str()));
+            let ring = fin.p("vertex") == 0 && other.is_none_or(|o| o.p("vertex") == 0);
+            // (not one on a blend, which is only sampled where its face is: the curve can't be
+            // evaluated there)
+            let blend = |c: &i64| {
+                let mut s = self.sp_surface(*c);
+                for _ in 0..8 {
+                    match s {
+                        Some(n) if n.name == "OFFSET_SURF" => s = self.p.get(n.p("surface")),
+                        _ => break,
+                    }
+                }
+                s.is_some_and(|n| n.name == "BLENDED_EDGE" || n.name == "BLEND_BOUND")
+            };
+            let usable: Vec<(i64, bool)> = curves.iter().copied().filter(|(c, _)| !blend(c)).collect();
+            let curves = if usable.is_empty() { curves } else { usable };
+            let picked = if ring { curves.iter().find(|(c, _)| revolved(c)) } else { None };
+            let picked = picked.or(curves.iter().find(|(c, _)| free(c))).or(curves.first()).copied().unwrap_or((0, false));
+            (cidx, backwards) = picked;
+            if std::env::var_os("SW2SC_TRACE").is_some() {
+                let kinds: Vec<String> = curves.iter().map(|(c, _)| self.sp_surface(*c).map_or("?".into(), |s| format!("{} {}", s.name, s.index))).collect();
+                eprintln!("trace: tolerant edge {idx}: SP-curves on {kinds:?}, took {cidx}");
+            }
             if cidx == 0 {
                 return gerr("edge without curve");
             }
         }
-        let (mut spec, ss, approx) = self.edge_curve(cidx, start.as_ref().map(|v| v.point), end.as_ref().map(|v| v.point))?;
+        let (mut spec, mut ss, approx) = self.edge_curve(cidx, start.as_ref().map(|v| v.point), end.as_ref().map(|v| v.point))?;
+        if backwards && approx && start.as_ref().map(|v| v.id) == end.as_ref().map(|v| v.id) {
+            // a ring, whose ends do not tell its direction
+            ss = !ss;
+        }
+        if let (CurveSpec::BSpline(c), true, true) = (&spec, approx, en.p("curve") == 0) {
+            // a tolerant edge, taken from one face's SP-curve: put it on both faces' surfaces
+            let face_surface = |f: Option<&Node>| f.and_then(|f| self.p.get(f.p("loop"))).and_then(|l| self.p.get(l.p("face"))).map(|fc| fc.p("surface")).filter(|s| *s != 0);
+            let analytic = |s: i64| self.p.get(s).is_some_and(|s| ANALYTIC.contains(&s.name.as_str()));
+            if let (Some(s0), Some(s1)) = (face_surface(Some(fin)), face_surface(other)) {
+                // on analytic surfaces only, where the foot of a point is exact (on a free-form
+                // one it may be a nearer, wrong one)
+                // and by no more than twice the edge's tolerance (where the faces meet at a small
+                // angle, the line they share lies far off the edge)
+                let tol = en.r("tolerance");
+                if s0 != s1 && analytic(s0) && analytic(s1) && tol > 0.0 {
+                    let c = self.snap_to(On::Surfaces(s0, s1), c.clone(), start.as_ref().map(|v| v.point), end.as_ref().map(|v| v.point), Some(2.0 * tol));
+                    spec = CurveSpec::BSpline(c);
+                }
+            }
+        }
         if let (CurveSpec::BSpline(c), false, Some(s), Some(e)) = (&spec, approx, &start, &end) {
             spec = CurveSpec::BSpline(trim_to_edge(c, s.point, e.point, ss));
         }
         let (start, end) = if start.is_none() && end.is_none() {
-            // ring edge: STEP needs a vertex, on a face of revolution at that surface's seam
-            let v = Rc::new(Vertex { id: new_id(), point: self.ring_vertex_point(en, &spec) });
+            // ring edge: STEP needs a vertex, on a face of revolution at that surface's seam,
+            // or where the face's other loops have theirs (see ring_targets)
+            let mut point = self.ring_vertex_point(en, &spec);
+            if let Some(q) = self.ring_targets().get(&idx).and_then(|t| t.first()).copied() {
+                match &spec {
+                    CurveSpec::Circle(c, nn, _, r) => {
+                        let d = sub(q, *c);
+                        let d = sub(d, mul(*nn, dot(d, *nn)));
+                        if norm(d) > 1e-12 {
+                            point = add(*c, mul(unit(d), *r));
+                        }
+                    }
+                    CurveSpec::BSpline(c) if approx => {
+                        // an approximated ring is fitted again from its vertex round
+                        let (t, _) = c.closest(&q, 0);
+                        let p = v3(&c.at(t));
+                        let (u0, u1) = c.domain();
+                        let mut pts: Vec<V> = (0..=128).map(|i| v3(&c.at(u0 + (u1 - u0) * i as f64 / 128.0))).collect();
+                        // (a tolerant ring's ends may lie its tolerance apart: closed here)
+                        let len = pts.windows(2).map(|w| dist(w[0], w[1])).sum::<f64>();
+                        let closed = dist(pts[0], pts[128]) < (0.01 * len).min(1e-4);
+                        pts[128] = pts[0];
+                        if let Some(c2) = fit_between(&pts, Some(p), Some(p)).ok().filter(|_| closed) {
+                            spec = CurveSpec::BSpline(c2);
+                            point = p;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if std::env::var_os("SW2SC_TRACE").is_some() {
+                let kind = match &spec { CurveSpec::Circle(..) => "circle", CurveSpec::BSpline(_) if approx => "approximated", CurveSpec::BSpline(_) => "b-spline", _ => "other" };
+                eprintln!("trace: ring {idx} ({kind}): target {:?}, vertex {point:?}", self.ring_targets().get(&idx));
+            }
+            let v = Rc::new(Vertex { id: new_id(), point });
             (Some(v.clone()), Some(v))
         } else {
             (start, end)
         };
-        let e = Rc::new(Edge { id: new_id(), start, end, curve: spec, same_sense: ss, approx });
+        // a closed edge on a B-spline whose ends lie a little apart (by less than 0.1 mm and 1 %
+        // of its length): its ends are put on its vertex, or a reader takes the curve as open
+        if let (CurveSpec::BSpline(c), Some(s), Some(e), false) = (&spec, &start, &end, approx) {
+            if Rc::ptr_eq(s, e) {
+                if let Some(c2) = close_on(c, s.point) {
+                    spec = CurveSpec::BSpline(c2);
+                }
+            }
+        }
+        let source = self.p.get(cidx).map_or(String::new(), |c| if c.name == "TRIMMED_CURVE" { self.p.get(c.p("basis_curve")).map_or(c.name.clone(), |b| b.name.clone()) } else { c.name.clone() });
+        let source = if en.p("curve") == 0 { format!("tolerant {source}") } else { source };
+        let source = match self.p.get(cidx) { Some(c) if c.name == "INTERSECTION" => format!("{source} {cidx} on {:?}", c.get("surface").map(|f| f.list().iter().map(|s| s.ptr()).collect::<Vec<_>>()).unwrap_or_default()), _ => source };
+        let e = Rc::new(Edge { id: new_id(), start, end, curve: spec, same_sense: ss, approx, source });
         self.edge_at.insert(idx, self.edges.len());
         self.edges.push((idx, e.clone()));
         Ok(e)
@@ -1018,6 +1527,240 @@ impl<'a> Converter<'a> {
         curve_point(spec)
     }
 
+    /// Where ring edges (closed, with no vertex in the file) get their vertex. A reader that
+    /// puts a seam on a face winding round its surface needs the face's loops to have vertices
+    /// at one angle, so a ring's vertex goes where a vertex of another loop of a face of it is,
+    /// at the same angle (round the face's axis; round the tube, for a ring round a torus's
+    /// tube), and on from ring to ring through the faces they bound (along a run of pipe).
+    /// Rings no such vertex reaches take the first one's place.
+    fn ring_targets(&mut self) -> &HashMap<i64, Vec<V>> {
+        if self.rings.is_none() {
+            let r = self.find_ring_targets();
+            self.rings = Some(r);
+        }
+        self.rings.as_ref().expect("ring targets")
+    }
+
+    fn find_ring_targets(&mut self) -> HashMap<i64, Vec<V>> {
+        struct RingFace {
+            frame: RingFrame,
+            rings: Vec<i64>,
+            /// the vertices of each of the face's other loops
+            others: Vec<Vec<V>>,
+        }
+        let mut faces: Vec<RingFace> = vec![];
+        let mut ring_faces: HashMap<i64, Vec<usize>> = HashMap::new();
+        let face_idx: Vec<i64> = self.p.of_type("FACE").iter().map(|n| n.index).collect();
+        for fi in face_idx {
+            let Some(fnode) = self.p.get(fi) else { continue };
+            let Some(sn) = self.p.get(fnode.p("surface")) else { continue };
+            let (o, a, big) = match sn.name.as_str() {
+                "CYLINDER" | "CONE" => (sn.v("pvec"), unit(sn.v("axis")), 0.0),
+                "SPHERE" => (sn.v("centre"), unit(sn.v("axis")), 0.0),
+                "TORUS" => (sn.v("centre"), unit(sn.v("axis")), sn.r("major_radius")),
+                "SPUN_SURF" => {
+                    // (a circle spun about an axis clear of it is a torus)
+                    let (b, a) = (sn.v("base"), unit(sn.v("axis")));
+                    match self.exact_curve(sn.p("profile")) {
+                        Some(CurveSpec::Circle(c, ..)) => {
+                            // (its centre: on the axis, level with the circle's)
+                            let d = sub(c, b);
+                            (add(b, mul(a, dot(d, a))), a, norm(sub(d, mul(a, dot(d, a)))))
+                        }
+                        _ => (b, a, 0.0),
+                    }
+                }
+                _ => continue,
+            };
+            let (mut rings, mut others) = (vec![], vec![]);
+            let (mut li, mut guard) = (fnode.p("loop"), 0);
+            while li != 0 && guard < 100000 {
+                let Some(ln) = self.p.get(li) else { break };
+                let first = ln.p("fin");
+                if let Some(f) = self.p.get(first) {
+                    if f.p("edge") != 0 && f.p("vertex") == 0 && f.p("forward") == first {
+                        // (a laminar ring merged with another is that one)
+                        rings.push(self.merged_edge(f.p("edge")).0);
+                    } else {
+                        let (mut vs, mut cur, mut g2) = (vec![], first, 0);
+                        while let Some(fc) = self.p.get(cur) {
+                            if let Some(p) = self.p.get(fc.p("vertex")).and_then(|v| self.p.get(v.p("point"))) {
+                                vs.push(p.v("pvec"));
+                            }
+                            cur = fc.p("forward");
+                            g2 += 1;
+                            if cur == first || cur == 0 || g2 > 100000 {
+                                break;
+                            }
+                        }
+                        if !vs.is_empty() {
+                            others.push(vs);
+                        }
+                    }
+                }
+                li = ln.p("next");
+                guard += 1;
+            }
+            if rings.is_empty() || (rings.len() < 2 && others.is_empty()) {
+                continue;
+            }
+            for e in &rings {
+                ring_faces.entry(*e).or_default().push(faces.len());
+            }
+            faces.push(RingFace { frame: RingFrame::new(o, a, big), rings, others });
+        }
+        // each ring: a circle, or samples round it
+        let mut ids: Vec<i64> = ring_faces.keys().copied().collect();
+        ids.sort();
+        let mut geo: HashMap<i64, RingGeo> = HashMap::new();
+        let mut first_point: HashMap<i64, V> = HashMap::new();
+        for e in &ids {
+            if let Some((g, p)) = self.ring_geo(*e) {
+                first_point.insert(*e, p);
+                geo.insert(*e, g);
+            }
+        }
+        // on a torus, rings round its tube are placed by the angle round the tube
+        for f in faces.iter_mut() {
+            let n = f.rings.iter().find_map(|e| geo.get(e).and_then(ring_normal));
+            f.frame.tube = f.frame.big > 0.0 && n.is_some_and(|n| dot(n, f.frame.a).abs() < 0.7);
+        }
+        // each ring's vertex: from the first vertex of another loop of a face of it, and on
+        // through the faces it bounds to their other rings
+        let mut out: HashMap<i64, Vec<V>> = HashMap::new();
+        let mut queue = std::collections::VecDeque::new();
+        for f in &faces {
+            if let Some(p) = f.others.first().and_then(|l| l.first()) {
+                let th = f.frame.angle(*p);
+                for e in &f.rings {
+                    if let (false, Some(g)) = (out.contains_key(e), geo.get(e)) {
+                        if let Some(q) = f.frame.at(th, g) {
+                            out.insert(*e, vec![q]);
+                            queue.push_back(*e);
+                        }
+                    }
+                }
+            }
+        }
+        let mut rest = ids.iter();
+        loop {
+            while let Some(e) = queue.pop_front() {
+                let p = out[&e][0];
+                for fi in ring_faces.get(&e).into_iter().flatten() {
+                    let f = &faces[*fi];
+                    let th = f.frame.angle(p);
+                    for e2 in &f.rings {
+                        if let (false, Some(g)) = (out.contains_key(e2), geo.get(e2)) {
+                            if let Some(q) = f.frame.at(th, g) {
+                                out.insert(*e2, vec![q]);
+                                queue.push_back(*e2);
+                            }
+                        }
+                    }
+                }
+            }
+            // a run no other loop's vertex reaches starts where its first ring has its vertex
+            let Some(e) = rest.by_ref().find(|e| !out.contains_key(*e) && first_point.contains_key(*e)) else { break };
+            out.insert(*e, vec![first_point[e]]);
+            queue.push_back(*e);
+        }
+        // where a face's loops still have no vertices at one angle (a ring between two faces
+        // that each place it otherwise), its rings get another vertex there
+        for f in &faces {
+            let near = |p: &V, th: f64| ((f.frame.angle(*p) - th + PI).rem_euclid(2.0 * PI) - PI).abs() < 1e-6;
+            let loops: Vec<Vec<V>> = f.others.iter().cloned().chain(f.rings.iter().map(|e| out.get(e).cloned().unwrap_or_default())).collect();
+            let cands: Vec<f64> = loops.iter().flatten().map(|p| f.frame.angle(*p)).collect();
+            let Some(best) = cands.iter().copied().max_by_key(|th| loops.iter().filter(|l| l.iter().any(|p| near(p, *th))).count()) else { continue };
+            if std::env::var_os("SW2SC_TRACE").is_some() {
+                let show = |l: &Vec<V>| l.iter().map(|p| format!("{:.1}", f.frame.angle(*p).to_degrees())).collect::<Vec<_>>().join(",");
+                eprintln!("trace: ring face (o {:?} a {:?} big {:.5} tube {}): rings {:?} at {}; other loops at {}; best {:.1}", f.frame.o, f.frame.a, f.frame.big, f.frame.tube, f.rings, f.rings.iter().map(|e| out.get(e).map_or("-".into(), show)).collect::<Vec<_>>().join(" | "), f.others.iter().map(show).collect::<Vec<_>>().join(" | "), best.to_degrees());
+            }
+            for e in &f.rings {
+                let (Some(ts), Some(g)) = (out.get_mut(e), geo.get(e)) else { continue };
+                if ts.len() < 4 && !ts.iter().any(|p| near(p, best)) {
+                    if let Some(q) = f.frame.at(best, g) {
+                        ts.push(q);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// A ring with more than one vertex (see find_ring_targets): its pieces between them, in
+    /// the ring's direction from its first vertex.
+    fn ring_pieces(&mut self, idx: i64, e: &Rc<Edge>) -> Option<Vec<Rc<Edge>>> {
+        if let Some(p) = self.pieces.get(&idx) {
+            return Some(p.clone());
+        }
+        let extra: Vec<V> = self.ring_targets().get(&idx).filter(|t| t.len() > 1)?[1..].to_vec();
+        let v0 = e.start.clone()?;
+        let ss = e.same_sense;
+        // (key along the edge from v0, point on the curve, its curve parameter)
+        let mut at: Vec<(f64, V, f64)> = vec![];
+        let span;
+        match &e.curve {
+            CurveSpec::Circle(c, n, x, r) => {
+                let y = cross(*n, *x);
+                let ang = |p: V| dot(sub(p, *c), y).atan2(dot(sub(p, *c), *x));
+                let a0 = ang(v0.point);
+                for p in extra {
+                    let d = sub(sub(p, *c), mul(*n, dot(sub(p, *c), *n)));
+                    if norm(d) < 1e-12 {
+                        continue;
+                    }
+                    let q = add(*c, mul(unit(d), *r));
+                    let k = if ss { (ang(q) - a0).rem_euclid(2.0 * PI) } else { (a0 - ang(q)).rem_euclid(2.0 * PI) };
+                    at.push((k, q, 0.0));
+                }
+                span = 2.0 * PI;
+            }
+            CurveSpec::BSpline(cv) => {
+                let (lo, hi) = cv.domain();
+                if dist(v3(&cv.at(if ss { lo } else { hi })), v0.point) > 1e-7 {
+                    return None;
+                }
+                for p in extra {
+                    let (t, _) = cv.closest(&p, 0);
+                    let k = if ss { t - lo } else { hi - t };
+                    at.push((k, v3(&cv.at(t)), t));
+                }
+                span = hi - lo;
+            }
+            _ => return None,
+        }
+        at.sort_by(|a, b| a.0.total_cmp(&b.0));
+        at.dedup_by(|a, b| a.0 - b.0 < 1e-9 * span);
+        at.retain(|a| a.0 > 1e-9 * span && a.0 < span * (1.0 - 1e-9));
+        if at.is_empty() {
+            return None;
+        }
+        let mut vs = vec![(v0.clone(), if let CurveSpec::BSpline(cv) = &e.curve { if ss { cv.domain().0 } else { cv.domain().1 } } else { 0.0 })];
+        for (_, q, t) in &at {
+            vs.push((Rc::new(Vertex { id: new_id(), point: *q }), *t));
+        }
+        let n = vs.len();
+        let mut out = vec![];
+        for i in 0..n {
+            let (s, ts) = vs[i].clone();
+            let (en, mut te) = vs[(i + 1) % n].clone();
+            let curve = match &e.curve {
+                CurveSpec::BSpline(cv) => {
+                    let (lo, hi) = cv.domain();
+                    if i + 1 == n {
+                        te = if ss { hi } else { lo };
+                    }
+                    let (a, b) = if ss { (ts, te) } else { (te, ts) };
+                    CurveSpec::BSpline(cv.sub(a.max(lo), b.min(hi)).ok()?)
+                }
+                c => c.clone(),
+            };
+            out.push(Rc::new(Edge { id: new_id(), start: Some(s), end: Some(en), curve, same_sense: ss, approx: e.approx, source: e.source.clone() }));
+        }
+        self.pieces.insert(idx, out.clone());
+        Some(out)
+    }
+
     fn lp(&mut self, idx: i64) -> Result<Loop, GeomError> {
         let ln = self.node(idx, "missing loop")?;
         let first = ln.p("fin");
@@ -1029,7 +1772,14 @@ impl<'a> Converter<'a> {
         let (mut out, mut cur, mut guard) = (Vec::new(), first, 0);
         loop {
             let f = self.p.get(cur).ok_or(GeomError("broken fin ring".into()))?;
-            out.push((self.edge(f.p("edge"))?, f.c("sense") != '-'));
+            let (ei, flip) = self.merged_edge(f.p("edge"));
+            let e = self.edge(ei)?;
+            let fwd = (f.c("sense") != '-') != flip;
+            match self.ring_pieces(ei, &e) {
+                Some(ps) if fwd => out.extend(ps.into_iter().map(|p| (p, true))),
+                Some(ps) => out.extend(ps.into_iter().rev().map(|p| (p, false))),
+                None => out.push((e, fwd)),
+            }
             cur = f.p("forward");
             guard += 1;
             if cur == first || cur == 0 || guard > 100000 {
@@ -1100,6 +1850,108 @@ impl<'a> Converter<'a> {
         None
     }
 
+    /// The edge a loop uses for edge `idx`, and whether it runs against it. Some solids (taken
+    /// over from other systems) have two laminar edges, each with one face, where the faces
+    /// meet: on the same vertices and along the same curve. STEP has no such edge in a closed
+    /// shell, so the second of the two is written as the first.
+    fn merged_edge(&mut self, idx: i64) -> (i64, bool) {
+        if self.merged.is_none() {
+            let mut m = HashMap::new();
+            // laminar edges by their vertices
+            let mut by_vx: HashMap<(i64, i64), Vec<i64>> = HashMap::new();
+            for en in self.p.of_type("EDGE") {
+                let Some(f) = self.p.get(en.p("fin")) else { continue };
+                let o = self.p.get(f.p("other"));
+                let laminar = f.p("loop") == 0 || o.is_none_or(|o| o.p("loop") == 0);
+                if laminar {
+                    let a = f.p("vertex");
+                    let b = o.map_or(a, |o| o.p("vertex"));
+                    by_vx.entry((a.min(b), a.max(b))).or_default().push(en.index);
+                }
+            }
+            let mut groups: Vec<Vec<i64>> = by_vx.into_values().filter(|g| g.len() >= 2).collect();
+            groups.sort();
+            for g in groups {
+                let mut left: Vec<i64> = g;
+                while let Some(a) = left.pop() {
+                    let Some((pa, ring_a)) = self.laminar_samples(a) else { continue };
+                    let ta = self.p.get(a).map_or(0.0, |n| n.r("tolerance")).max(0.0);
+                    let mut found = None;
+                    for (i, b) in left.iter().enumerate() {
+                        let Some((pb, ring_b)) = self.laminar_samples(*b) else { continue };
+                        if ring_a != ring_b || (!ring_a && pa.len() != pb.len()) || pa.len() < 2 || pb.len() < 2 {
+                            continue;
+                        }
+                        let tb = self.p.get(*b).map_or(0.0, |n| n.r("tolerance")).max(0.0);
+                        // (apart by their tolerances, or by up to 0.1 mm and a hundredth of
+                        // their length: such pairs lie some hundredths of a millimetre apart,
+                        // and the next edge at their vertices centimetres)
+                        let len = pa.windows(2).map(|w| dist(w[0], w[1])).sum::<f64>();
+                        let tol = (2.0 * (ta + tb)).max((0.01 * len).min(1e-4));
+                        let (same, back) = if ring_a {
+                            // rings, whose vertices may lie apart: how far each runs from the
+                            // other, and which way
+                            let d = pa.iter().map(|p| off_polyline(*p, &pb)).chain(pb.iter().map(|q| off_polyline(*q, &pa))).fold(0.0, f64::max);
+                            let j = (0..pb.len() - 1).min_by(|x, y| dist(pb[*x], pa[0]).total_cmp(&dist(pb[*y], pa[0]))).unwrap_or(0);
+                            if dot(sub(pa[1], pa[0]), sub(pb[j + 1], pb[j])) >= 0.0 { (d, f64::INFINITY) } else { (f64::INFINITY, d) }
+                        } else {
+                            (pa.iter().zip(&pb).map(|(p, q)| dist(*p, *q)).fold(0.0, f64::max), pa.iter().zip(pb.iter().rev()).map(|(p, q)| dist(*p, *q)).fold(0.0, f64::max))
+                        };
+                        if std::env::var_os("SW2SC_TRACE").is_some() {
+                            eprintln!("trace: laminar edges {a} and {b}: apart {same:.2e} along, {back:.2e} against (tolerance {tol:.2e})");
+                        }
+                        let d = same.min(back);
+                        if d <= tol && found.is_none_or(|(_, _, f)| d < f) {
+                            found = Some((i, back < same, d));
+                        }
+                    }
+                    if let Some((i, flip, _)) = found {
+                        let b = left.remove(i);
+                        m.insert(b, (a, flip));
+                    }
+                }
+            }
+            self.merged = Some(m);
+        }
+        self.merged.as_ref().and_then(|m| m.get(&idx).copied()).unwrap_or((idx, false))
+    }
+
+    /// A laminar edge's points: round it, for a ring with no vertex (true); else from its
+    /// start to its end.
+    fn laminar_samples(&mut self, e: i64) -> Option<(Vec<V>, bool)> {
+        let en = self.p.get(e)?;
+        let f = self.p.get(en.p("fin"))?;
+        let ring = f.p("vertex") == 0 && self.p.get(f.p("other")).is_none_or(|o| o.p("vertex") == 0);
+        if ring {
+            let (g, _) = self.ring_geo(e)?;
+            return Some((ring_polyline(&g), true));
+        }
+        let ed = self.edge(e).ok()?;
+        Some((edge_samples(&ed, 9), false))
+    }
+
+    /// A ring edge's geometry, and where its vertex goes when nothing else places it.
+    fn ring_geo(&mut self, e: i64) -> Option<(RingGeo, V)> {
+        let en = self.p.get(e)?;
+        let mut cidx = en.p("curve");
+        let (mut f2, mut guard) = (self.p.get(en.p("fin")), 0);
+        while cidx == 0 && guard < 64 {
+            let Some(f) = f2 else { break };
+            cidx = f.p("curve");
+            f2 = self.p.get(f.p("other"));
+            guard += 1;
+        }
+        match self.exact_curve(cidx) {
+            Some(spec @ CurveSpec::Circle(c, n, _, r)) => Some((RingGeo::Circle(c, n, r), self.ring_vertex_point(en, &spec))),
+            _ => {
+                let Ok((f, Some((a, b)))) = self.curve_fn(cidx) else { return None };
+                let pts: Vec<V> = (0..=256).map(|i| f.at(a + (b - a) * i as f64 / 256.0)).collect();
+                let p = pts[0];
+                Some((RingGeo::Samples(pts), p))
+            }
+        }
+    }
+
     fn face(&mut self, idx: i64) -> Result<Face, GeomError> {
         let fnode = self.node(idx, "missing face")?;
         let sidx = fnode.p("surface");
@@ -1119,9 +1971,9 @@ impl<'a> Converter<'a> {
             let s = self.blend_surface(bn, &loops)?;
             let spec = SurfSpec::BSpline(s);
             let same = self.orient_by_neighbours(&spec, &loops, idx);
-            return Ok(Face { surface: spec, same_sense: same, loops, approx: true, source: snode.name.clone(), colour });
+            return Ok(Face { surface: spec, same_sense: same, loops, approx: true, source: format!("{} {sidx}", snode.name), colour });
         }
-        Ok(Face { surface: spec, same_sense: natural != flip.unwrap_or(false), loops, approx, source: snode.name.clone(), colour })
+        Ok(Face { surface: spec, same_sense: natural != flip.unwrap_or(false), loops, approx, source: format!("{} {sidx}", snode.name), colour })
     }
 
     fn blend_surface(&mut self, sn: &Node, loops: &[Loop]) -> Result<Surface, GeomError> {
@@ -1170,6 +2022,7 @@ impl<'a> Converter<'a> {
         let closed = dist(spine[0], spine[spine.len() - 1]) < 1e-9;
         let mut lo = params.iter().copied().fold(f64::INFINITY, f64::min);
         let mut hi = params.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let (face_lo, face_hi) = (lo, hi);
         let whole = if closed && hi - lo > 0.9 * n_seg {
             lo = 0.0;
             hi = n_seg;
@@ -1185,14 +2038,24 @@ impl<'a> Converter<'a> {
         }
         let (s0, s1) = Self::surfaces(sn)?;
         let (d0, d1) = self.blend_targets(sn)?;
-        let (rows_n, cols_n) = (49usize, 25usize);
+        // a row per radius along the face (at least 49)
+        let span: f64 = (0..64).map(|i| dist(at(&spine, lo + (hi - lo) * i as f64 / 64.0), at(&spine, lo + (hi - lo) * (i + 1) as f64 / 64.0))).sum();
+        let (rows_n, cols_n) = (((span / r).ceil() as usize + 1).clamp(49, 601), 25usize);
         let mut rows = Vec::new();
         for i in 0..rows_n {
             let c = at(&spine, lo + (hi - lo) * i as f64 / (rows_n - 1) as f64);
             let c = self.solve_two(c, s0, d0, s1, d1, 12)?;
             let (f0, _) = self.foot(s0, c, 0)?;
             let (f1, _) = self.foot(s1, c, 0)?;
-            if (dist(f0, c) - r).abs() > 1e-4 * r || (dist(f1, c) - r).abs() > 1e-4 * r {
+            // (past the face's ends, where the surface is only extended, the supports may be
+            // extended too, and the blend there is only overlap)
+            let s = lo + (hi - lo) * i as f64 / (rows_n - 1) as f64;
+            let on_face = (face_lo..=face_hi).contains(&s);
+            if on_face && ((dist(f0, c) - r).abs() > 1e-3 * r || (dist(f1, c) - r).abs() > 1e-3 * r) {
+                if std::env::var_os("SW2SC_TRACE").is_some() {
+                    let names: Vec<String> = [s0, s1].iter().map(|s| self.p.get(*s).map_or("?".into(), |x| format!("{} {}", x.name, x.index))).collect();
+                    eprintln!("trace: blend {idx} row {i}/{rows_n}: r {r:.4e} targets {d0:.4e} {d1:.4e}, feet at {:.4e} {:.4e} on {names:?}, spine {} points, span {span:.3e}", dist(f0, c), dist(f1, c), spine.len());
+                }
                 return gerr("supports are not at the blend radius from the spine");
             }
             let (a, b) = (unit(sub(f0, c)), unit(sub(f1, c)));
@@ -1440,6 +2303,15 @@ impl<'a> Converter<'a> {
                                 Err(e) => {
                                     let id = self.p.get(fi).map_or(0, |n| n.i("node_id"));
                                     self.warn(format!("face {id} left out: GeomError: {}", e.0));
+                                    if std::env::var_os("SW2SC_TRACE").is_some() {
+                                        let mut chain = vec![];
+                                        let mut sn = self.p.get(fi).and_then(|n| self.p.get(n.p("surface")));
+                                        while let Some(n) = sn {
+                                            chain.push(format!("{} {}", n.name, n.index));
+                                            sn = if n.name == "OFFSET_SURF" { self.p.get(n.p("surface")) } else { None };
+                                        }
+                                        eprintln!("trace: face {id} left out, on {chain:?}");
+                                    }
                                 }
                             }
                         }
@@ -1492,6 +2364,41 @@ fn interp(pts: &[V]) -> Result<Curve, GeomError> {
     Ok(nurbs::interpolate(&pts.iter().map(|p| p.to_vec()).collect::<Vec<_>>(), 3, None, true)?)
 }
 
+/// A clamped B-spline closed onto p: its end control points put there, where both ends lie
+/// near it but not on it.
+fn close_on(c: &Curve, p: V) -> Option<Curve> {
+    let (lo, hi) = c.domain();
+    let (a, b) = (v3(&c.at(lo)), v3(&c.at(hi)));
+    let n = c.pts.len();
+    let k = c.u.len();
+    let clamped = n > c.p && c.u[..=c.p].iter().all(|t| *t == c.u[0]) && c.u[k - c.p - 1..].iter().all(|t| *t == c.u[k - 1]);
+    let len: f64 = (0..32).map(|i| dist(v3(&c.at(lo + (hi - lo) * i as f64 / 32.0)), v3(&c.at(lo + (hi - lo) * (i + 1) as f64 / 32.0)))).sum();
+    let tol = (0.01 * len).min(1e-4);
+    if !clamped || dist(a, p) > tol || dist(b, p) > tol || (dist(a, p) < 1e-12 && dist(b, p) < 1e-12) {
+        return None;
+    }
+    let mut c2 = c.clone();
+    for i in [0, n - 1] {
+        c2.pts[i][..3].copy_from_slice(&p);
+    }
+    Some(c2)
+}
+
+/// A surface's point, continued along its tangents past its domain.
+fn at_ext(f: &SurfFn, du: (f64, f64), dv: (f64, f64), u: f64, v: f64) -> V {
+    let (uc, vc) = (u.clamp(du.0, du.1), v.clamp(dv.0, dv.1));
+    let q = f.at(uc, vc);
+    if uc == u && vc == v {
+        return q;
+    }
+    let (hu, hv) = ((du.1 - du.0) * 1e-6, (dv.1 - dv.0) * 1e-6);
+    let (ua, ub) = ((uc - hu).max(du.0), (uc + hu).min(du.1));
+    let (va, vb) = ((vc - hv).max(dv.0), (vc + hv).min(dv.1));
+    let su = mul(sub(f.at(ub, vc), f.at(ua, vc)), 1.0 / (ub - ua));
+    let sv = mul(sub(f.at(uc, vb), f.at(uc, va)), 1.0 / (vb - va));
+    add(q, add(mul(su, u - uc), mul(sv, v - vc)))
+}
+
 fn sample_surface(f: &SurfFn, du: (f64, f64), dv: (f64, f64), nu: usize, nv: usize) -> Result<Surface, GeomError> {
     let grid: Vec<Vec<V>> = (0..nu)
         .map(|i| (0..nv).map(|j| f.at(du.0 + (du.1 - du.0) * i as f64 / (nu - 1) as f64, dv.0 + (dv.1 - dv.0) * j as f64 / (nv - 1) as f64)).collect())
@@ -1519,6 +2426,123 @@ fn surface_normal_near(s: &Surface, p: V, n: usize) -> Option<V> {
     Some(unit(cross(sub(s.at(uu + hu, vv), s.at(uu - hu, vv)), sub(s.at(uu, vv + hv), s.at(uu, vv - hv)))))
 }
 
+/// A ring edge's geometry, for placing its vertex: a circle (centre, normal, radius), or
+/// points round it (the last the first again).
+enum RingGeo {
+    Circle(V, V, f64),
+    Samples(Vec<V>),
+}
+
+/// A face's frame for the angles of ring vertices: its axis through o along a, a direction x
+/// square to it that angles round the axis start from, and for a torus whose rings go round
+/// its tube (tube), its major radius: angles are then round the tube.
+#[derive(Clone, Copy)]
+struct RingFrame {
+    o: V,
+    a: V,
+    x: V,
+    big: f64,
+    tube: bool,
+}
+
+impl RingFrame {
+    fn new(o: V, a: V, big: f64) -> Self {
+        let t = if a[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+        RingFrame { o, a, x: unit(sub(t, mul(a, dot(t, a)))), big, tube: false }
+    }
+
+    fn perp(&self, q: V) -> V {
+        let d = sub(q, self.o);
+        sub(d, mul(self.a, dot(d, self.a)))
+    }
+
+    /// The angle of q, round the axis or round the tube.
+    fn angle(&self, q: V) -> f64 {
+        let d = self.perp(q);
+        if !self.tube {
+            let y = cross(self.a, self.x);
+            return dot(d, y).atan2(dot(d, self.x));
+        }
+        if norm(d) < 1e-12 {
+            return 0.0;
+        }
+        let r = unit(d);
+        // (the tube's centre circle lies in the plane through o square to the axis)
+        let t = sub(q, add(self.o, mul(r, self.big)));
+        dot(t, self.a).atan2(dot(t, r))
+    }
+
+    /// The point of a ring at angle th.
+    fn at(&self, th: f64, ring: &RingGeo) -> Option<V> {
+        match ring {
+            RingGeo::Circle(c, n, r) => {
+                let dir = if self.tube {
+                    let rb = self.perp(*c);
+                    if norm(rb) < 1e-12 {
+                        return None;
+                    }
+                    add(mul(unit(rb), th.cos()), mul(self.a, th.sin()))
+                } else {
+                    add(mul(self.x, th.cos()), mul(cross(self.a, self.x), th.sin()))
+                };
+                let d = sub(dir, mul(*n, dot(dir, *n)));
+                (norm(d) > 1e-12).then(|| add(*c, mul(unit(d), *r)))
+            }
+            RingGeo::Samples(s) => {
+                // where the ring's angle passes th, between two of its points
+                let g: Vec<f64> = s.iter().map(|q| (self.angle(*q) - th + PI).rem_euclid(2.0 * PI) - PI).collect();
+                for i in 0..s.len().saturating_sub(1) {
+                    let (g0, g1) = (g[i], g[i + 1]);
+                    if (g0 <= 0.0) != (g1 <= 0.0) && (g1 - g0).abs() < PI {
+                        let t = if g0 != g1 { g0 / (g0 - g1) } else { 0.0 };
+                        return Some(add(s[i], mul(sub(s[i + 1], s[i]), t)));
+                    }
+                }
+                s.iter().zip(&g).min_by(|x, y| x.1.abs().total_cmp(&y.1.abs())).map(|x| *x.0)
+            }
+        }
+    }
+}
+
+/// The normal of a ring's plane.
+fn ring_normal(g: &RingGeo) -> Option<V> {
+    match g {
+        RingGeo::Circle(_, n, _) => Some(*n),
+        RingGeo::Samples(s) => {
+            let k = s.len().checked_sub(1).filter(|k| *k >= 3)?;
+            let c = mul(s[..k].iter().fold([0.0; 3], |acc, q| add(acc, *q)), 1.0 / k as f64);
+            let n = (0..k).fold([0.0; 3], |acc, i| add(acc, cross(sub(s[i], c), sub(s[i + 1], c))));
+            (norm(n) > 1e-18).then(|| unit(n))
+        }
+    }
+}
+
+/// Points round a ring (the last the first again).
+fn ring_polyline(g: &RingGeo) -> Vec<V> {
+    match g {
+        RingGeo::Circle(c, n, r) => {
+            let x = if n[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+            let x = unit(sub(x, mul(*n, dot(x, *n))));
+            let y = cross(*n, x);
+            (0..=64).map(|i| {
+                let t = 2.0 * PI * i as f64 / 64.0;
+                add(*c, add(mul(x, r * t.cos()), mul(y, r * t.sin())))
+            }).collect()
+        }
+        RingGeo::Samples(s) => s.clone(),
+    }
+}
+
+/// How far p is from a polyline.
+fn off_polyline(p: V, q: &[V]) -> f64 {
+    q.windows(2).map(|w| {
+        let d = sub(w[1], w[0]);
+        let l = dot(d, d);
+        let t = if l > 0.0 { (dot(sub(p, w[0]), d) / l).clamp(0.0, 1.0) } else { 0.0 };
+        dist(p, add(w[0], mul(d, t)))
+    }).fold(f64::INFINITY, f64::min)
+}
+
 fn curve_point(spec: &CurveSpec) -> V {
     match spec {
         CurveSpec::Line(p, _) => *p,
@@ -1526,6 +2550,45 @@ fn curve_point(spec: &CurveSpec) -> V {
         CurveSpec::Ellipse(c, _, x, a, _) => add(*c, mul(*x, *a)),
         CurveSpec::BSpline(c) => v3(&c.at(c.domain().0)),
     }
+}
+
+/// How many of the loops go round the surface of revolution about the axis through `base`
+/// along `axis`: round the axis, or (when the profile is a circle about `centre`) round the
+/// profile.
+fn loops_round(loops: &[Loop], base: V, axis: V, centre: Option<V>) -> usize {
+    let wrap = |a: f64| (a + PI).rem_euclid(2.0 * PI) - PI;
+    let radial = |p: V| {
+        let d = sub(p, base);
+        sub(d, mul(axis, dot(d, axis)))
+    };
+    // a point's angle about the profile circle's centre, in its own half-plane through the axis
+    let about = centre.map(|c| (dot(radial(c), radial(c)).sqrt(), dot(sub(c, base), axis)));
+    loops
+        .iter()
+        .filter(|lp| {
+            let mut pts = Vec::new();
+            for (e, sense) in &lp.edges {
+                let mut s = edge_samples(e, 17);
+                if !*sense {
+                    s.reverse();
+                }
+                pts.extend(s);
+            }
+            let (mut round_axis, mut round_profile) = (0.0, 0.0);
+            for w in pts.windows(2) {
+                let (a, b) = (radial(w[0]), radial(w[1]));
+                if dot(a, a) < 1e-18 || dot(b, b) < 1e-18 {
+                    continue;
+                }
+                round_axis += dot(cross(a, b), axis).atan2(dot(a, b));
+                if let Some((rc, hc)) = about {
+                    let ang = |p: V, r: V| (dot(sub(p, base), axis) - hc).atan2(dot(r, r).sqrt() - rc);
+                    round_profile += wrap(ang(w[1], b) - ang(w[0], a));
+                }
+            }
+            round_axis.abs() > PI || round_profile.abs() > PI
+        })
+        .count()
 }
 
 pub fn edge_samples(e: &Edge, k: usize) -> Vec<V> {
@@ -1690,6 +2753,9 @@ fn fit_between(pts: &[V], start: Option<V>, end: Option<V>) -> Result<Curve, Geo
         }
         _ => pts.to_vec(),
     };
+    // (a vertex next to a sample, or a closed polyline started where it ends: two points almost
+    // one at an end, which the interpolant swings out between; the inner one goes)
+    q = drop_near(&q);
     if q.len() > 240 {
         q = resample(&q, 240);
     }
@@ -1716,7 +2782,7 @@ pub fn extended_sheet_face(f: &Face, mm: f64) -> Option<Face> {
     let (v00, v01) = (vx(s.g[0][0]), vx(s.g[0][nv - 1]));
     let (v11, v10) = (vx(s.g[nu - 1][nv - 1]), vx(s.g[nu - 1][0]));
     let edge = |a: &Rc<Vertex>, b: &Rc<Vertex>, c: Curve| {
-        Rc::new(Edge { id: new_id(), start: Some(a.clone()), end: Some(b.clone()), curve: CurveSpec::BSpline(c), same_sense: true, approx: false })
+        Rc::new(Edge { id: new_id(), start: Some(a.clone()), end: Some(b.clone()), curve: CurveSpec::BSpline(c), same_sense: true, approx: false, source: String::new() })
     };
     // counterclockwise about the normal (du x dv): v-start +u, u-end +v, v-end -u, u-start -v
     let loop0 = Loop {
@@ -1750,5 +2816,65 @@ impl<'a> Converter<'a> {
             out.push((txt, [pt[0] * 1000.0, pt[1] * 1000.0, pt[2] * 1000.0]));
         }
         out
+    }
+}
+
+/// The points without the second or the second to last where it lies within a thousandth of the
+/// mean spacing of the end next to it (an end vertex on a sample, all but; a sample nearer than
+/// that is still the curve's own, and inner samples close together stay).
+fn drop_near(q: &[V]) -> Vec<V> {
+    let n = q.len();
+    if n < 4 {
+        return q.to_vec();
+    }
+    let eps = 1e-3 * q.windows(2).map(|w| dist(w[0], w[1])).sum::<f64>() / (n - 1) as f64;
+    q.iter()
+        .enumerate()
+        .filter(|&(i, p)| !((i == 1 && dist(*p, q[0]) <= eps) || (i == n - 2 && dist(*p, q[n - 1]) <= eps)))
+        .map(|(_, p)| *p)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_closed_edge_started_at_its_polyline_end_has_no_hook() {
+        // a circle sampled 64 times, its start a hair off the first sample: started there and
+        // fitted, the curve keeps to the circle
+        let pts: Vec<V> = (0..=64).map(|i| {
+            let t = 2.0 * PI * i as f64 / 64.0;
+            [10.0 * t.cos(), 10.0 * t.sin(), 0.0]
+        }).collect();
+        let t = -2.0 * PI * 1e-6;
+        let v = [10.0 * t.cos(), 10.0 * t.sin(), 0.0];
+        let c = fit_between(&pts, Some(v), Some(v)).unwrap();
+        let (lo, hi) = c.domain();
+        let worst = (0..=2000).map(|i| (norm(v3(&c.at(lo + (hi - lo) * i as f64 / 2000.0))) - 10.0).abs()).fold(0.0, f64::max);
+        assert!(worst < 1e-3, "off the circle by {worst}");
+    }
+
+    fn ring(c: V, n: V, x: V, r: f64) -> Loop {
+        let p = add(c, mul(x, r));
+        let v = Rc::new(Vertex { id: new_id(), point: p });
+        let e = Edge { id: new_id(), start: Some(v.clone()), end: Some(v), curve: CurveSpec::Circle(c, n, x, r), same_sense: true, approx: false, source: String::new() };
+        Loop { edges: vec![(Rc::new(e), true)], vertex: None }
+    }
+
+    #[test]
+    fn loops_round_a_torus() {
+        // a torus about the z axis, tube centre 6 from it, tube radius 2 (profile circle about (6,0,0))
+        let (o, z) = ([0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+        let centre = Some([6.0, 0.0, 0.0]);
+        let outer = ring(o, z, [1.0, 0.0, 0.0], 8.0);
+        let bottom = ring([0.0, 0.0, -2.0], z, [1.0, 0.0, 0.0], 6.0);
+        let meridian = ring([6.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0], 2.0);
+        let small = ring([8.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], 0.5);
+        assert_eq!(loops_round(&[outer.clone(), bottom], o, z, centre), 2);
+        assert_eq!(loops_round(&[outer, meridian.clone()], o, z, centre), 2);
+        assert_eq!(loops_round(&[meridian.clone()], o, z, None), 0);
+        assert_eq!(loops_round(&[meridian], o, z, centre), 1);
+        assert_eq!(loops_round(&[small], o, z, centre), 0);
     }
 }

@@ -131,16 +131,22 @@ pub struct SwFile {
 impl SwFile {
     /// A file's streams from its bytes; `name` is only used in messages.
     pub fn from_bytes(name: &str, data: &[u8]) -> Result<Self, SwFormatError> {
+        Self::from_bytes_only(name, data, &|_| true)
+    }
+
+    /// The same, with only the streams `keep` wants unpacked (an assembly's display data runs to
+    /// hundreds of megabytes that its conversion never reads).
+    pub fn from_bytes_only(name: &str, data: &[u8], keep: &dyn Fn(&str) -> bool) -> Result<Self, SwFormatError> {
         if data.len() > MAX_FILE {
             return Err(SwFormatError("file larger than 2 GB".into()));
         }
         let mut f = SwFile { name: name.into(), container: "", streams: BTreeMap::new(), warnings: vec![] };
         if data.len() >= 8 && data[..8] == CFB_MAGIC {
             f.container = "cfb";
-            f.load_cfb(data)?;
+            f.load_cfb(data, keep)?;
         } else if find(&data[..data.len().min(1 << 16)], &V2015_MARK, 0).is_some() {
             f.container = "v2015";
-            f.load_v2015(data)?;
+            f.load_v2015(data, keep)?;
         } else {
             return Err(SwFormatError("not a recognised SolidWorks file".into()));
         }
@@ -153,9 +159,12 @@ impl SwFile {
         Self::from_bytes(&path.display().to_string(), &data)
     }
 
-    fn load_cfb(&mut self, data: &[u8]) -> Result<(), SwFormatError> {
+    fn load_cfb(&mut self, data: &[u8], keep: &dyn Fn(&str) -> bool) -> Result<(), SwFormatError> {
         let cf = CompoundFile::new(data).map_err(|e| SwFormatError(format!("compound file: {e}")))?;
         for name in cf.list() {
+            if !keep(name.strip_suffix("__ZLB").unwrap_or(&name)) {
+                continue;
+            }
             let got = cf.read(&name).map_err(|e| e.to_string()).and_then(|blob| {
                 if let Some(base) = name.strip_suffix("__ZLB") {
                     unzlb(&blob).map(|b| (base.to_string(), b)).map_err(|e| e.to_string())
@@ -198,7 +207,7 @@ impl SwFile {
         Ok(t)
     }
 
-    fn load_v2015(&mut self, data: &[u8]) -> Result<(), SwFormatError> {
+    fn load_v2015(&mut self, data: &[u8], keep: &dyn Fn(&str) -> bool) -> Result<(), SwFormatError> {
         let tag = Self::record_tag(data)?;
         let mut i = find(data, &tag, 0);
         while let Some(at) = i {
@@ -215,6 +224,10 @@ impl SwFile {
                 continue;
             }
             let name: String = nibble_swap(&data[at + 30..start]).iter().map(|&c| c as char).collect();
+            if !keep(&name) {
+                i = find(data, &tag, start + packed);
+                continue;
+            }
             let blob = if packed > 0 { inflate_raw(&data[start..start + packed], raw, false) } else { Ok(vec![]) };
             match blob {
                 Ok(b) => {

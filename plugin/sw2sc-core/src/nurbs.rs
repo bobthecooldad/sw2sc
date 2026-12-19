@@ -232,6 +232,8 @@ pub struct Surface {
     pub v: Vec<f64>,
     pub g: Vec<Vec<[f64; 3]>>,
     pub w: Option<Vec<Vec<f64>>>,
+    /// Periodic in u, in v: a parameter outside the domain is taken a period further in.
+    pub periodic: [bool; 2],
 }
 
 impl Surface {
@@ -239,14 +241,54 @@ impl Surface {
         if g.is_empty() || u.len() != g.len() + pu + 1 || v.len() != g[0].len() + pv + 1 {
             return Err(NurbsError("bad B-spline surface dimensions".into()));
         }
-        Ok(Surface { pu, pv, u, v, g, w })
+        Ok(Surface { pu, pv, u, v, g, w, periodic: [false; 2] })
     }
 
     pub fn domain(&self) -> ((f64, f64), (f64, f64)) {
         ((self.u[self.pu], self.u[self.g.len()]), (self.v[self.pv], self.v[self.g[0].len()]))
     }
 
+    /// The same surface over the same domain with clamped knot vectors (end knots repeated
+    /// degree + 1 times), as a periodic surface's are not: knots are inserted at the domain's
+    /// ends and the control points outside it dropped.
+    pub fn clamped(&self) -> Result<Surface, NurbsError> {
+        let clamped = |k: &[f64], p: usize| k[..=p].iter().all(|x| *x == k[0]) && k[k.len() - 1 - p..].iter().all(|x| *x == k[k.len() - 1]);
+        let mut s = self.clone();
+        if !clamped(&s.u, s.pu) {
+            // each column (fixed v) as a curve along u
+            let (a, b) = s.domain().0;
+            let nv = s.g[0].len();
+            let mut cols = Vec::with_capacity(nv);
+            for j in 0..nv {
+                let pts: Vec<P> = s.g.iter().map(|r| r[j].to_vec()).collect();
+                let w = s.w.as_ref().map(|w| w.iter().map(|r| r[j]).collect());
+                cols.push(Curve::new(s.pu, s.u.clone(), pts, w)?.sub(a, b)?);
+            }
+            let n = cols[0].pts.len();
+            s.g = (0..n).map(|i| cols.iter().map(|c| [c.pts[i][0], c.pts[i][1], c.pts[i][2]]).collect()).collect();
+            s.w = s.w.as_ref().map(|_| (0..n).map(|i| cols.iter().map(|c| c.w.as_ref().map_or(1.0, |w| w[i])).collect()).collect());
+            s.u = cols[0].u.clone();
+        }
+        if !clamped(&s.v, s.pv) {
+            // each row (fixed u) as a curve along v
+            let (a, b) = s.domain().1;
+            let mut rows = Vec::with_capacity(s.g.len());
+            for (i, r) in s.g.iter().enumerate() {
+                let pts: Vec<P> = r.iter().map(|q| q.to_vec()).collect();
+                let w = s.w.as_ref().map(|w| w[i].clone());
+                rows.push(Curve::new(s.pv, s.v.clone(), pts, w)?.sub(a, b)?);
+            }
+            s.g = rows.iter().map(|c| c.pts.iter().map(|q| [q[0], q[1], q[2]]).collect()).collect();
+            s.w = s.w.as_ref().map(|_| rows.iter().map(|c| c.w.clone().unwrap_or_else(|| vec![1.0; c.pts.len()])).collect());
+            s.v = rows[0].u.clone();
+        }
+        Ok(s)
+    }
+
     pub fn at(&self, u: f64, v: f64) -> [f64; 3] {
+        let ((u0, u1), (v0, v1)) = self.domain();
+        let wrap = |t: f64, a: f64, b: f64, on: bool| if on && b > a { a + (t - a).rem_euclid(b - a) } else { t };
+        let (u, v) = (wrap(u, u0, u1, self.periodic[0]), wrap(v, v0, v1, self.periodic[1]));
         let (nu, nv) = (self.g.len() - 1, self.g[0].len() - 1);
         let su = find_span(nu, self.pu, u, &self.u);
         let sv = find_span(nv, self.pv, v, &self.v);
@@ -499,4 +541,30 @@ pub fn interpolate_grid(grid: &[Vec<[f64; 3]>], degree: usize) -> Result<Surface
     let uk = cols_c[0].u.clone();
     let g: Vec<Vec<[f64; 3]>> = (0..cols_c[0].pts.len()).map(|i| cols_c.iter().map(|c| [c.pts[i][0], c.pts[i][1], c.pts[i][2]]).collect()).collect();
     Surface::new(cols_c[0].p, rows_c[0].p, uk, vk, g, None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clamping_keeps_a_periodic_surface() {
+        // unclamped (uniform) cubic in u, quadratic rational in v
+        let (nu, nv) = (7, 5);
+        let g: Vec<Vec<[f64; 3]>> = (0..nu).map(|i| (0..nv).map(|j| [i as f64, (j * j) as f64 * 0.3, ((i + j) % 3) as f64]).collect()).collect();
+        let w: Vec<Vec<f64>> = (0..nu).map(|i| (0..nv).map(|j| 1.0 + 0.1 * ((i + 2 * j) % 4) as f64).collect()).collect();
+        let u: Vec<f64> = (0..nu + 4).map(|k| k as f64 - 3.0).collect();
+        let v: Vec<f64> = (0..nv + 3).map(|k| 0.5 * k as f64).collect();
+        let s = Surface::new(3, 2, u, v, g, Some(w)).unwrap();
+        let c = s.clamped().unwrap();
+        assert_eq!(s.domain(), c.domain());
+        assert!(c.u[..4].iter().all(|k| *k == c.u[0]) && c.v[c.v.len() - 3..].iter().all(|k| *k == c.v[c.v.len() - 1]));
+        let ((u0, u1), (v0, v1)) = s.domain();
+        for i in 0..=10 {
+            for j in 0..=10 {
+                let (uu, vv) = (u0 + (u1 - u0) * i as f64 / 10.0, v0 + (v1 - v0) * j as f64 / 10.0);
+                assert!(dist(&s.at(uu, vv), &c.at(uu, vv)) < 1e-9, "at {uu} {vv}");
+            }
+        }
+    }
 }

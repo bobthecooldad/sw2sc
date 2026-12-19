@@ -30,10 +30,18 @@ pub struct Eval {
     pub lo: Option<[f64; 3]>,
     pub hi: Option<[f64; 3]>,
     pub errors: Vec<String>,
-    /// The first body's centre of mass.
+    /// Where in the timeline each of `errors` is.
+    pub failed: Vec<usize>,
+    /// The bodies' centre of mass, weighed by volume.
     pub com: Option<[f64; 3]>,
     /// The bodies' names, in order.
     pub bodies: Vec<String>,
+    /// The bodies' names.
+    pub names: Vec<String>,
+    /// Each body's centre of mass, in the order of `names` (where it has one).
+    pub coms: Vec<Option<[f64; 3]>>,
+    /// Each body's box (its least and greatest corner), in the order of `names`.
+    pub boxes: Vec<Option<[f64; 6]>>,
 }
 
 /// SolidCraft, as the rebuild check uses it.
@@ -70,17 +78,41 @@ pub fn eval_from(d: &Value) -> Eval {
         }
         Some(out)
     };
-    let errors = d["timeline"].as_array().map_or(vec![], |tl| {
-        tl.iter().filter_map(|s| s.get("error").filter(|e| !e.is_null() && e.as_str() != Some("")).map(|e| e.as_str().map_or(e.to_string(), String::from))).collect()
+    let (failed, errors): (Vec<usize>, Vec<String>) = d["timeline"].as_array().map_or((vec![], vec![]), |tl| {
+        tl.iter().enumerate().filter_map(|(k, s)| s.get("error").filter(|e| !e.is_null() && e.as_str() != Some("")).map(|e| (k, e.as_str().map_or(e.to_string(), String::from)))).unzip()
     });
     let com = boxes_com(d);
-    let bodies = d["bodies"].as_array().map_or(vec![], |b| b.iter().filter_map(|x| x.get("name").and_then(Value::as_str).map(String::from)).collect());
-    Eval { volume: t["volume_mm3"].as_f64(), area: t["area_mm2"].as_f64(), lo: side("min", f64::min), hi: side("max", f64::max), errors, com, bodies }
+    let names = d["bodies"].as_array().map_or(vec![], |b| b.iter().filter_map(|x| x["name"].as_str().map(String::from)).collect());
+    let coms = d["bodies"].as_array().map_or(vec![], |b| b.iter().filter(|x| x["name"].is_string()).map(|x| v3_of(&x["center_of_mass"])).collect());
+    let boxes = d["bodies"].as_array().map_or(vec![], |b| {
+        b.iter().filter(|x| x["name"].is_string()).map(|x| Some(v3_of(&x["bbox"]["min"])?).zip(v3_of(&x["bbox"]["max"])).map(|(l, h)| [l[0], l[1], l[2], h[0], h[1], h[2]])).collect()
+    });
+    Eval { volume: t["volume_mm3"].as_f64(), area: t["area_mm2"].as_f64(), lo: side("min", f64::min), hi: side("max", f64::max), errors, failed, com, bodies: names.clone(), names, coms, boxes }
 }
 
+fn v3_of(c: &Value) -> Option<[f64; 3]> {
+    let c = c.as_array()?;
+    Some([c.first()?.as_f64()?, c.get(1)?.as_f64()?, c.get(2)?.as_f64()?])
+}
+
+/// The bodies' centre of mass, each weighed by its volume (the first body's when none has one).
 fn boxes_com(d: &Value) -> Option<[f64; 3]> {
-    let c = d["bodies"].as_array()?.iter().find_map(|b| b.get("center_of_mass").filter(|c| c.is_array()))?;
-    Some([c[0].as_f64()?, c[1].as_f64()?, c[2].as_f64()?])
+    let bodies = d["bodies"].as_array()?;
+    let com_of = |b: &Value| -> Option<[f64; 3]> {
+        let c = b.get("center_of_mass")?.as_array()?;
+        Some([c.first()?.as_f64()?, c.get(1)?.as_f64()?, c.get(2)?.as_f64()?])
+    };
+    let (mut sum, mut vol) = ([0.0; 3], 0.0);
+    for b in bodies {
+        if let (Some(c), Some(v)) = (com_of(b), b["volume_mm3"].as_f64().filter(|v| *v > 0.0)) {
+            (0..3).for_each(|k| sum[k] += c[k] * v);
+            vol += v;
+        }
+    }
+    if vol > 0.0 {
+        return Some(sum.map(|s| s / vol));
+    }
+    bodies.iter().find_map(com_of)
 }
 
 fn close(x: f64, y: f64) -> bool {
@@ -106,13 +138,13 @@ pub fn same(a: Option<&Eval>, b: Option<&Eval>) -> bool {
         if !(0..3).all(|k| (alo[k] - blo[k]).abs() <= REL * size && (ahi[k] - bhi[k]).abs() <= REL * size) {
             return false;
         }
-        // A first-body centroid is comparable only for single-body designs.
-        if a.bodies.len() == 1 && b.bodies.len() == 1 {
-            if let (Some(ac), Some(bc)) = (a.com, b.com) {
-                return (0..3).all(|k| (ac[k] - bc[k]).abs() <= REL * size);
+        // the centre of mass too: corners rounded at the other end of a part leave its volume,
+        // area and box as they are, not where its mass sits
+        if let (Some(ac), Some(bc)) = (a.com, b.com) {
+            if nz(b.volume) && !(0..3).all(|k| (ac[k] - bc[k]).abs() <= REL * size) {
+                return false;
             }
         }
-        return true;
     }
     true
 }
@@ -261,6 +293,10 @@ pub fn fully_decoded(feats: &[Feature]) -> bool {
     if feats.iter().any(|f| f.kind == "import" && f.import_body.is_none()) {
         return false;
     }
+    // sheet metal needs its settings before its first flange
+    if feats.iter().any(|f| f.kind == "sheetbase") && !feats.iter().any(|f| f.kind == "sheetrule") {
+        return false;
+    }
     feats.iter().any(|f| ["boss", "cut", "revolve", "revcut", "sweep", "sheetbase"].contains(&f.kind.as_str()))
 }
 
@@ -293,6 +329,13 @@ pub fn mismatch_signature(ours: Option<&Eval>, rf: Option<&Eval>) -> String {
         if d.iter().any(|x| x.abs() > 0.1) {
             return format!("volume and area agree, the box doesn't: {} mm (lo, hi)", d.iter().map(|x| format!("{x:+.2}")).collect::<Vec<_>>().join(", "));
         }
+        // the same solid but for where a feature sits: rounded or cut at the other end
+        if let (Some(oc), Some(rc)) = (ours.com, r.com) {
+            let size = (0..3).map(|k| rh[k] - rl[k]).fold(1.0, f64::max);
+            if (0..3).any(|k| (oc[k] - rc[k]).abs() > REL * size) {
+                return format!("volume, area and box agree, the centre of mass doesn't: {} mm (a feature at the other end)", (0..3).map(|k| format!("{:+.2}", oc[k] - rc[k])).collect::<Vec<_>>().join(", "));
+            }
+        }
     }
     format!("close but not within 0.1 %: volume {}, area {}", pct(dv, 2), pct(da, 2))
 }
@@ -311,9 +354,12 @@ mod tests {
         let b = Eval { com: Some([30.0, 20.0, 5.7]), ..a.clone() };
         assert!(same(Some(&a), Some(&a)));
         assert!(!same(Some(&a), Some(&b)));
+        // (the centre of mass is all the bodies', each weighed by its volume: comparable with
+        // more than one too)
         let multi_a = Eval { bodies: vec!["a".into(), "b".into()], ..a };
         let multi_b = Eval { bodies: multi_a.bodies.clone(), ..b };
-        assert!(same(Some(&multi_a), Some(&multi_b)));
+        assert!(same(Some(&multi_a), Some(&multi_a)));
+        assert!(!same(Some(&multi_a), Some(&multi_b)));
     }
 
     #[test]
@@ -372,5 +418,19 @@ mod tests {
         let mut ev = DifferenceEval { differences: VecDeque::from([None, Some(0.0)]), ..Default::default() };
         assert!(!same_shape(&mut ev, &json!({"id": "reference"}), &json!({"id": "candidate"})));
         assert_eq!(ev.calls.len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod same_tests {
+    use super::{eval_from, same};
+    use serde_json::json;
+
+    #[test]
+    fn centre_of_mass_tells_two_ends_apart() {
+        let body = |cx: f64| json!({"total": {"volume_mm3": 1000.0, "area_mm2": 600.0}, "bodies": [{"bbox": {"min": [0, 0, 0], "max": [100, 10, 10]}, "center_of_mass": [cx, 5, 5], "volume_mm3": 1000.0}], "timeline": []});
+        let (a, b, c) = (eval_from(&body(50.0)), eval_from(&body(50.05)), eval_from(&body(51.0)));
+        assert!(same(Some(&a), Some(&b)));
+        assert!(!same(Some(&a), Some(&c)));
     }
 }

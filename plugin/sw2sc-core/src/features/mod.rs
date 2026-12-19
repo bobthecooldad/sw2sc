@@ -12,9 +12,10 @@ pub mod endrefs;
 pub mod planes;
 pub mod read;
 pub mod sketch;
+mod sources;
 
 use indexmap::IndexMap;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 pub use read::read;
 
@@ -49,6 +50,25 @@ pub const HOLE: &str = "moHoleWzd_c";
 pub const MIRRORS: [&str; 2] = ["moMirrorPattern_c", "moMirrorSolid_c"];
 pub const THREAD: &str = "moSweepThread_c";
 pub const CUT: &str = "moICE_c";
+/// Sheet metal: the part's sheet metal settings (thickness, bend radius, K-factor) and its first
+/// flange, made from an open contour or a closed outline.
+pub const SHEET_RULE: &str = "moTemplateSheetMetal_c";
+pub const SHEET_BASE: &str = "moSMBaseFlange_c";
+/// An edge flange: a flange bent up from an edge of the sheet.
+pub const SHEET_EDGE: &str = "moEdgeFlange_c";
+/// Break corner: the sheet's corners rounded or chamfered through its thickness.
+pub const SHEET_CORNER: &str = "moBreakCornerFeat_c";
+/// Sheet metal records that make no solid of their own: the bends a flange makes at its sketch's
+/// corners (listed under it), the flat pattern and its folders, a gauge table. Sketches straight
+/// after the flat pattern records (bend lines, the bounding box) are the flat pattern's too.
+/// (`moPerBodySheetMetalDataNew_c`: a sheet metal body's settings, listed after the others as
+/// `moSheetMetal_c` is)
+pub const SHEET_ABSORBED: [&str; 8] = [
+    "moSketchBend_c", "moOneBend_c", "moSheetMetal_c", "moFlatPattern_c", "moTemplateFlatPattern_c", "moUiBend_c",
+    "moSMEnvTableFeat_c", "moPerBodySheetMetalDataNew_c",
+];
+/// Of those, the ones whose following sketches belong to the flat pattern.
+pub const SHEET_FLAT: [&str; 4] = ["moSheetMetal_c", "moFlatPattern_c", "moTemplateFlatPattern_c", "moUiBend_c"];
 /// A body (or surface) imported, or a mirror of another part file: no tree in this file.
 pub const IMPORTED: [&str; 5] = ["moBaseBody_c", "moRefSurface_c", "moMirrorStock_c", "moMBimport_c", "moSplitBody_c"];
 
@@ -75,6 +95,12 @@ pub fn hole_param(name: &str) -> Option<&'static str> {
         "C-Bore Depth" => "cb_depth",
         "C-Sink Diameter" => "cs_diameter",
         "C-Sink Angle" => "cs_angle",
+        // German
+        "Bohrerdurchmesser" => "diameter",
+        "Bohrungstiefe" => "depth",
+        "Senkdurchmesser" => "cs_diameter",
+        "Senkwinkel" => "cs_angle",
+        "Spitzenwinkel" => "tip_angle",
         // Polish
         "Średnica otworu gwintowanego na wylot" => "diameter",
         "Głębokość otworu gwintowanego na wylot" => "depth",
@@ -177,12 +203,16 @@ pub struct Sketch {
     pub construction_arcs: BTreeSet<usize>,
     /// Indices into circles retained as dimension references.
     pub construction_circles: BTreeSet<usize>,
+    /// Indices into arcs of construction arcs.
+    pub arc_construction: BTreeSet<usize>,
     /// Arc index -> the other centre it may have (x, y).
     pub alt_centres: IndexMap<usize, (f64, f64)>,
     /// Curves left out (a line with one end read): the note.
     pub dropped: Vec<String>,
     /// Point id -> the byte after its header's `80 BF`.
     pub point_flags: IndexMap<u32, u8>,
+    /// Point id -> how many circles and arcs have it as their centre.
+    pub centre_of: IndexMap<u32, u16>,
     /// (kind, curve id) the file's region names.
     pub region: Vec<(String, u16)>,
     /// The point ids a chain record names, in order.
@@ -191,6 +221,11 @@ pub struct Sketch {
     pub arcs: Vec<(u32, u32, u32)>,
     /// (centre id, radius m)
     pub circles: Vec<(u32, f64)>,
+    /// Whole ellipses: (centre id, id of the end of the major axis, minor radius m).
+    pub ellipses: Vec<(u32, u32, f64)>,
+    /// Conic pieces (a part of an ellipse): (start id, end id, apex id, rho), as SolidCraft keeps
+    /// a trimmed ellipse; the ids from 20 000 000 are points of their own (no record holds them).
+    pub conics: Vec<(u32, u32, u32, f64)>,
     /// Candidates: (frame, how).
     pub planes: Vec<(Frame, String)>,
     pub problems: Vec<String>,
@@ -205,6 +240,9 @@ pub struct Sketch {
     pub relations_skipped: usize,
     pub relations_written: usize,
     pub raw_point_ids: Vec<Option<u32>>,
+    /// The located point records kept only for relations and dimensions to resolve against: no
+    /// curve was read through them (where the sketch lies is judged without them).
+    pub raw_only: HashSet<u32>,
     pub srec_geom: HashMap<(String, u16), (u32, u32, Option<u32>)>,
     pub srec_of: HashMap<(String, u16), String>,
     /// An external Point1@Origin declaration is present.
@@ -219,6 +257,12 @@ pub struct Sketch {
     pub used: bool,
     /// Which candidate plane the design uses.
     pub choice: usize,
+    /// How far the dimensions' and relations' point handles are off the point ids beyond the
+    /// usual one (handle 0 is point 1, the sketch origin): 1 where the ids start one later.
+    pub handle_shift: u32,
+    /// Arcs (indices into arcs) turned the long way round: an arc with no line along it at
+    /// either end runs the shorter way, unless the search picks the other.
+    pub long_arcs: BTreeSet<usize>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -266,6 +310,18 @@ impl Sketch {
         }
     }
 
+    /// The point a dimension's or relation's point handle names.
+    pub fn handle_point(&self, h: u32) -> u32 {
+        h + 1 + self.handle_shift
+    }
+
+    /// The sketch's origin among its points: the point handle 0 names, where it lies at the
+    /// origin.
+    pub fn origin_point(&self) -> Option<u32> {
+        let pid = self.handle_point(0);
+        self.points.get(&pid).filter(|(u, v)| u.abs() < 1e-12 && v.abs() < 1e-12).map(|_| pid)
+    }
+
     pub fn add_plane(&mut self, plane: &Frame, how: &str, first: bool) {
         if self.planes.iter().any(|(p, _)| same_frame(p, plane)) {
             return;
@@ -304,7 +360,7 @@ impl Sketch {
 #[derive(Clone, Debug, Default)]
 pub struct Feature {
     /// sketch / boss / cut / revolve / revcut / fillet / chamfer / hole / mirror / pattern /
-    /// thread / dome / sweep / sweepcut / shell / import / absorbed / tbd
+    /// thread / dome / sweep / sweepcut / shell / draft / import / sheetrule / sheetbase / sheetconvert / sheettab / sheetedge / sheetcorner / sheetunfold / sheetrefold / absorbed / tbd
     pub kind: String,
     pub name: String,
     pub offset: usize,
@@ -363,8 +419,15 @@ pub struct Feature {
     pub thread: IndexMap<String, serde_json::Value>,
     /// A pattern's kind, counts, spacings (mm) or angle (deg).
     pub pattern: IndexMap<String, serde_json::Value>,
-    /// A thin extrude's (or shell's) wall thickness.
+    /// The features a mirror or pattern copies, by name, where its record's list was read.
+    pub sources: Vec<String>,
+    /// A thin extrude's (or shell's) wall thickness; sheet metal's thickness.
     pub thin_mm: Option<f64>,
+    /// Sheet metal's K-factor (its bend radius is `radius_mm`).
+    pub k_factor: Option<f64>,
+    /// Sheet metal's other thickness: the part's template where the sheet metal body states
+    /// another (the body may have either).
+    pub alt_thin_mm: Option<f64>,
     /// A dome's height.
     pub dome_mm: Option<f64>,
     /// A rib's mid plane (origin, x, y; mm) and free-edge chain (2D points, mm).
@@ -397,6 +460,13 @@ pub struct Feature {
     pub final_planes: Vec<([f64; 3], [f64; 3])>,
     /// A sheet-metal rule's values: thickness, bend_radius (mm), k_factor.
     pub rule: Option<SheetRuleData>,
+    /// A draft's faces to tilt (its neutral face is `mirror_face`).
+    pub draft_faces: Vec<FaceRef>,
+    /// A solid made sheet metal: its rip sketches, the sketches whose lines cut faces open.
+    pub rips: Vec<String>,
+    /// A solid made sheet metal whose bends' edges could not all be read (its bends found from
+    /// its faces instead).
+    pub bends_unread: bool,
 }
 
 /// A sheet-metal rule's values (mm, unitless k-factor).

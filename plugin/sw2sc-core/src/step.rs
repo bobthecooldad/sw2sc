@@ -35,6 +35,66 @@ fn knots_text(v: &[f64]) -> String {
     out.join(",")
 }
 
+/// The same STEP text, smaller: each real (outside quoted text) to 12 significant digits, and
+/// rounding noise below 1e-12 to nought (`-50.00000000000004` → `-50.`). A whole machine's parts
+/// as STEP must fit what a plugin may hand over; 12 digits keep a 10 m part to 1e-8 mm, far
+/// inside the file's own 1e-5 mm.
+pub fn compact(step: &str) -> String {
+    let mut out = String::with_capacity(step.len() / 2);
+    let mut quoted = false;
+    let b = step.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        if c == b'\'' {
+            quoted = !quoted;
+            out.push('\'');
+            i += 1;
+            continue;
+        }
+        // a real: [-]digits '.' [digits] [E[-]digits], not part of a name or an entity number
+        let starts = !quoted && (c.is_ascii_digit() || (c == b'-' && b.get(i + 1).is_some_and(u8::is_ascii_digit))) && (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'#' || b[i - 1] == b'_' || b[i - 1] == b'.'));
+        if starts {
+            let mut j = i + 1;
+            while j < b.len() && b[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j < b.len() && b[j] == b'.' {
+                j += 1;
+                while j < b.len() && b[j].is_ascii_digit() {
+                    j += 1;
+                }
+                if j < b.len() && (b[j] == b'E' || b[j] == b'e') {
+                    let mut k = j + 1;
+                    if k < b.len() && (b[k] == b'-' || b[k] == b'+') {
+                        k += 1;
+                    }
+                    if k < b.len() && b[k].is_ascii_digit() {
+                        while k < b.len() && b[k].is_ascii_digit() {
+                            k += 1;
+                        }
+                        j = k;
+                    }
+                }
+                if let Ok(x) = step[i..j].parse::<f64>() {
+                    let y = if x.abs() < 1e-12 { 0.0 } else { format!("{x:.11e}").parse::<f64>().unwrap_or(x) };
+                    out.push_str(&r(y));
+                    i = j;
+                    continue;
+                }
+            }
+            out.push_str(&step[i..j]);
+            i = j;
+            continue;
+        }
+        // (one character, whole: the text is ASCII but for what quoted text escapes)
+        let ch = step[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 fn st(s: &str) -> String {
     let mut out = String::from("'");
     for ch in s.chars() {
@@ -48,6 +108,15 @@ fn st(s: &str) -> String {
     }
     out.push('\'');
     out
+}
+
+fn trace_kind(c: &CurveSpec) -> &'static str {
+    match c {
+        CurveSpec::Line(..) => "line",
+        CurveSpec::Circle(..) => "circle",
+        CurveSpec::Ellipse(..) => "ellipse",
+        CurveSpec::BSpline(_) => "bspline",
+    }
 }
 
 fn tf(b: bool) -> &'static str {
@@ -167,6 +236,18 @@ impl Writer {
             }
             SurfSpec::BSpline(s) => self.bsurface(s),
             SurfSpec::Blend(_) => self.add("PLANE('',$)".into()), // (never: blends are built before writing)
+            SurfSpec::Extrusion(c, d) => {
+                let cc = self.curve(c);
+                let dd = self.direction(*d);
+                let v = self.add(format!("VECTOR('',{dd},1.)"));
+                self.add(format!("SURFACE_OF_LINEAR_EXTRUSION('',{cc},{v})"))
+            }
+            SurfSpec::Revolution(c, p, ax) => {
+                let cc = self.curve(c);
+                let (pp, aa) = (self.point(*p), self.direction(*ax));
+                let a1 = self.add(format!("AXIS1_PLACEMENT('',{pp},{aa})"));
+                self.add(format!("SURFACE_OF_REVOLUTION('',{cc},{a1})"))
+            }
         }
     }
 
@@ -211,7 +292,9 @@ impl Writer {
         let c = self.curve(&e.curve);
         let a = self.vertex(e.start.as_ref().unwrap());
         let b = self.vertex(e.end.as_ref().unwrap());
-        let s = self.add(format!("EDGE_CURVE('',{a},{b},{c},{})", tf(e.same_sense)));
+        // SW2SC_TRACE names each edge by how it was made, to find the ones a reader refuses
+        let label = if std::env::var_os("SW2SC_TRACE").is_some() { format!("{} {}{}", e.source, trace_kind(&e.curve), if e.approx { " approx" } else { "" }) } else { String::new() };
+        let s = self.add(format!("EDGE_CURVE('{label}',{a},{b},{c},{})", tf(e.same_sense)));
         self.edges.insert(e.id, s.clone());
         s
     }
@@ -236,7 +319,8 @@ impl Writer {
             bounds.push(self.add(format!("FACE_BOUND('',{ll},.T.)")));
         }
         let s = self.surface(&f.surface);
-        let fid = self.add(format!("ADVANCED_FACE('',({}),{s},{})", bounds.join(","), tf(f.same_sense)));
+        let label = if std::env::var_os("SW2SC_TRACE").is_some() { format!("{}{}", f.source, if f.approx { " approx" } else { "" }) } else { String::new() };
+        let fid = self.add(format!("ADVANCED_FACE('{label}',({}),{s},{})", bounds.join(","), tf(f.same_sense)));
         if let Some(rgb) = f.colour {
             self.face_styles.push((fid.clone(), rgb));
         }
@@ -516,5 +600,17 @@ mod tests {
         assert_eq!(text.matches("PRESENTATION_STYLE_ASSIGNMENT(").count(), 2);
         assert!(text.contains("COLOUR_RGB('',1.0,0.25,0.0)"));
         assert!(text.contains("COLOUR_RGB('',0.0,0.5,1.0)"));
+    }
+
+    use super::compact;
+
+    #[test]
+    fn compact_rounds_reals_and_leaves_the_rest() {
+        let s = "#21=CARTESIAN_POINT('M8x35 8.8',(-50.00000000000004,-59.000000000000014,1.1102230246251565E-13));\n#20=VECTOR('',#19,1.);\n#7=B_SPLINE_CURVE_WITH_KNOTS('',3,(#1,#2),.UNSPECIFIED.,.F.,.F.,(4,4),(0.,1.23456789012345E-05),.UNSPECIFIED.);\n#13=UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-05),#10,'x','');";
+        let c = compact(s);
+        assert!(c.contains("('M8x35 8.8',(-50.0,-59.0,0.0))"), "{c}");
+        assert!(c.contains("VECTOR('',#19,1.0)"), "{c}");
+        assert!(c.contains("'',3,(#1,#2),.UNSPECIFIED.,.F.,.F.,(4,4),(0.0,1.23456789012E-5)"), "{c}");
+        assert!(c.contains("LENGTH_MEASURE(1.0E-5)") || c.contains("LENGTH_MEASURE(1E-5)") || c.contains("LENGTH_MEASURE(1.E-5)"), "{c}");
     }
 }

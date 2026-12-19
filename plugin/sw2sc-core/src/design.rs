@@ -53,9 +53,34 @@ fn key9(p: (f64, f64)) -> (i64, i64) {
 
 /// A SolidCraft parameter name for SolidWorks' `D1@Sketch2`: `Sketch2_D1`.
 pub fn param_name(sketch: &str, dim: &str) -> String {
-    let n: String = format!("{sketch}_{dim}").chars().map(|c| if c.is_alphanumeric() || c == '_' { c } else { '_' }).collect();
-    // a leading digit would be read as a number by SolidCraft's expressions (see the Python)
-    if n.chars().next().is_some_and(|c| c.is_ascii_digit()) { format!("_{n}") } else { n }
+    let name: String = format!("{sketch}_{dim}").chars().map(|c| if c.is_alphanumeric() || c == '_' { c } else { '_' }).collect();
+    // (a name starting with a digit, a chamfer's `30x45°`, reads in an expression as a number
+    // and a name after it)
+    if name.starts_with(|c: char| c.is_ascii_digit()) {
+        format!("_{name}")
+    } else {
+        name
+    }
+}
+
+#[cfg(test)]
+mod param_name_tests {
+    #[test]
+    fn a_name_starting_with_a_digit_is_still_a_name() {
+        assert_eq!(super::param_name("30x45°", "D1"), "_30x45__D1");
+        assert_eq!(super::param_name("Sketch1", "D2"), "Sketch1_D2");
+    }
+}
+
+/// A JSON [x, y, z] (0 where missing).
+fn v3_of(v: &Value) -> [f64; 3] {
+    [0, 1, 2].map(|k| v.get(k).and_then(Value::as_f64).unwrap_or(0.0))
+}
+
+/// Whether arc `n` is construction (marked as read, or added as construction from a curve
+/// record).
+fn construction_arc(sk: &Sketch, n: usize) -> bool {
+    sk.arc_construction.contains(&n) || sk.construction_arcs.contains(&n)
 }
 
 /// A SolidCraft sketch feature: the sketch on a custom plane (origin, x and y directions in
@@ -66,13 +91,16 @@ pub fn sketch_feature(sk: &mut Sketch, fid: i64, constraints: bool) -> Value {
     let mut pts: Vec<Value> = vec![json!({"fixed": true, "id": "origin", "pos": [0.0, 0.0]})];
     let mut index: IndexMap<u32, usize> = IndexMap::new();
     let points = sk.points.clone();
+    let origin_pid = sk.origin_point();
     let pt = |pid: u32, pts: &mut Vec<Value>, index: &mut IndexMap<u32, usize>| -> usize {
         if let Some(&i) = index.get(&pid) {
             return i;
         }
         let (u, v) = points[&pid];
-        if (pid == 0 || pid == 1) && u.abs() < 1e-12 && v.abs() < 1e-12 {
-            index.insert(pid, 0); // SolidWorks' point 1 is the sketch origin: SolidCraft's fixed origin
+        if (pid == 0 || Some(pid) == origin_pid) && u.abs() < 1e-12 && v.abs() < 1e-12 {
+            // the sketch origin (SolidWorks' point 1, or 2 where its ids start later; 0 where
+            // recovery names it without a record): SolidCraft's fixed origin
+            index.insert(pid, 0);
             return 0;
         }
         let i = pts.len();
@@ -88,11 +116,19 @@ pub fn sketch_feature(sk: &mut Sketch, fid: i64, constraints: bool) -> Value {
     for (n, &(a, c, ctr)) in sk.arcs.iter().enumerate() {
         let (a, c) = arc_ends(sk, a, c, ctr);
         let (ia, ic, ictr) = (pt(a, &mut pts, &mut index), pt(c, &mut pts, &mut index), pt(ctr, &mut pts, &mut index));
-        curves.push(json!({"a": ia, "b": ic, "c": ictr, "construction": sk.construction_arcs.contains(&n), "id": format!("a{}", n + 1), "type": "arc"}));
+        curves.push(json!({"a": ia, "b": ic, "c": ictr, "construction": construction_arc(sk, n), "id": format!("a{}", n + 1), "type": "arc"}));
     }
     for (n, &(ctr, r)) in sk.circles.iter().enumerate() {
         let ic = pt(ctr, &mut pts, &mut index);
         curves.push(json!({"c": ic, "construction": sk.construction_circles.contains(&n), "id": format!("c{}", n + 1), "r": r * 1000.0, "type": "circle"}));
+    }
+    for (n, &(ctr, maj, r)) in sk.ellipses.iter().enumerate() {
+        let (ic, im) = (pt(ctr, &mut pts, &mut index), pt(maj, &mut pts, &mut index));
+        curves.push(json!({"c": ic, "m": im, "construction": false, "id": format!("e{}", n + 1), "r": r * 1000.0, "type": "ellipse"}));
+    }
+    for (n, &(a, b, apex, rho)) in sk.conics.iter().enumerate() {
+        let (ia, ib, ix) = (pt(a, &mut pts, &mut index), pt(b, &mut pts, &mut index), pt(apex, &mut pts, &mut index));
+        curves.push(json!({"a": ia, "b": ib, "apex": ix, "rho": rho, "construction": false, "id": format!("n{}", n + 1), "type": "conic"}));
     }
     let mut ids: Vec<u32> = sk.points.keys().copied().collect();
     ids.sort();
@@ -105,14 +141,14 @@ pub fn sketch_feature(sk: &mut Sketch, fid: i64, constraints: bool) -> Value {
     let k = cons.len();
     json!({"id": fid, "name": sk.name, "plane": plane, "suppressed": false, "type": "sketch",
            "sketch": {"constraints": cons, "curves": curves, "points": pts,
-                      "counters": {"a": sk.arcs.len(), "c": sk.circles.len(), "k": k, "l": sk.lines.len()}}})
+                      "counters": {"a": sk.arcs.len(), "c": sk.circles.len(), "e": sk.ellipses.len(), "k": k, "l": sk.lines.len(), "n": sk.conics.len()}}})
 }
 
 fn curve_key(kind: &str, h: u32) -> (String, u16) {
     (kind.to_string(), h as u16)
 }
 
-fn dimension_point_options(handles: &[Handle], p: &IndexMap<u32, (f64, f64)>, order: &[u32], mode: &str) -> Vec<Vec<u32>> {
+fn dimension_point_options(handles: &[Handle], p: &IndexMap<u32, (f64, f64)>, order: &[u32], shift: u32, mode: &str) -> Vec<Vec<u32>> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for h in handles {
@@ -121,7 +157,7 @@ fn dimension_point_options(handles: &[Handle], p: &IndexMap<u32, (f64, f64)>, or
         }
         let mut options = Vec::new();
         if mode == "offset" {
-            if let Some(pid) = h.id.checked_add(1).filter(|pid| p.contains_key(pid)) {
+            if let Some(pid) = h.id.checked_add(1 + shift).filter(|pid| p.contains_key(pid)) {
                 options.push(pid);
             }
         } else if mode == "direct" {
@@ -179,8 +215,10 @@ fn run_dims(sk: &mut Sketch, dims: &[crate::features::Dim], index: &IndexMap<u32
     let mut p = sk.points.clone();
     p.entry(0).or_insert((0.0, 0.0));
     let order = if sk.point_order.is_empty() { sk.points.keys().copied().collect::<Vec<_>>() } else { sk.point_order.clone() };
+    // (point handles name point h + 1, shifted where the sketch's ids start later)
+    let shift = sk.handle_shift;
     let mut origin: Vec<u32> = vec![0];
-    origin.extend(p.iter().filter(|(pid, (u, v))| **pid == 1 && u.abs() < 1e-12 && v.abs() < 1e-12).map(|(k, _)| *k));
+    origin.extend(sk.origin_point());
     let pidx = |pid: u32| -> Option<usize> { if origin.contains(&pid) { Some(0) } else { index.get(&pid).copied() } };
     for d in dims.iter().cloned() {
         let mut curve_seen = HashSet::new();
@@ -225,7 +263,7 @@ fn run_dims(sk: &mut Sketch, dims: &[crate::features::Dim], index: &IndexMap<u32
                     }
                 }
             } else {
-                let pts = dimension_point_options(&d.handles, &p, &order, "offset");
+                let pts = dimension_point_options(&d.handles, &p, &order, shift, "offset");
                 if pts.len() == 1 && pts[0].len() == 1 {
                     let pid = pts[0][0];
                     if (p[&pid].1.abs() * factor - val.abs()).abs() < 1e-9 {
@@ -251,7 +289,7 @@ fn run_dims(sk: &mut Sketch, dims: &[crate::features::Dim], index: &IndexMap<u32
         } else if ["sgPntPntDist", "sgPntPntHorDist", "sgPntPntVertDist"].contains(&cls) && !crv.iter().any(|(kind, _)| kind == "arc")
             && (crv.is_empty() || !crv.iter().all(|(kind, _)| kind == "line")) {
             for mode in ["offset", "direct", "position", "position1"] {
-                let pts = dimension_point_options(&d.handles, &p, &order, mode);
+                let pts = dimension_point_options(&d.handles, &p, &order, shift, mode);
                 let mut matches = IndexMap::new();
                 if pts.len() == 2 && pts.iter().all(|options| !options.is_empty()) {
                     for &a in &pts[0] {
@@ -399,7 +437,7 @@ fn run_dims(sk: &mut Sketch, dims: &[crate::features::Dim], index: &IndexMap<u32
             }
         } else if ["sgPntLineDist", "sgPntPntDist"].contains(&cls) && crv.len() == 1 && crv[0].0 == "line" && d.handles.iter().filter(|h| h.cls == "sgPointHandle").count() == 1 {
             for mode in ["offset", "direct", "position", "position1"] {
-                let pts = dimension_point_options(&d.handles, &p, &order, mode);
+                let pts = dimension_point_options(&d.handles, &p, &order, shift, mode);
                 let mut matches = IndexMap::new();
                 for options in &pts {
                     for &pid in options {
@@ -595,7 +633,7 @@ fn sketch_constraints(sk: &mut Sketch, index: &IndexMap<u32, usize>, curves: &mu
     sk.offsets = vec![];
     let mut offset_done: HashSet<String> = HashSet::new();
     let mut origin: Vec<u32> = vec![0];
-    origin.extend(p.iter().filter(|(pid, (u, v))| **pid == 1 && u.abs() < 1e-12 && v.abs() < 1e-12).map(|(k, _)| *k));
+    origin.extend(sk.origin_point());
     let origin_horizontal = sk.origin_external && !sk.curve_of.contains_key(&curve_key("line", 0))
         && p.iter().any(|(pid, (u, v))| *pid != 0 && u.abs() < 1e-12 && v.abs() < 1e-12)
         && sk.relations.iter().any(|r| r.kind == 4 && r.groups.iter().any(|g| g.len() == 1 && g[0].cls == "line" && g[0].id == 0));
@@ -793,7 +831,8 @@ fn relation_constraints_mode(sk: &mut Sketch, index: &IndexMap<u32, usize>, curv
     let ent = |kind: &str, hid: u32, mode: &str| -> Option<Ent> {
         if kind == "point" {
             let pid = match mode {
-                "offset" => hid.checked_add(1),
+                // (h + 1, shifted where the sketch's ids start later)
+                "offset" => hid.checked_add(1 + sk.handle_shift),
                 "direct" => Some(hid),
                 "position" => order.get(hid as usize).copied(),
                 "rawpos" => sk.raw_point_ids.get(hid as usize).copied().flatten(),
@@ -1172,8 +1211,169 @@ fn relation_constraints(sk: &mut Sketch, index: &IndexMap<u32, usize>, curves: &
         .collect()
 }
 
+/// The two loose ends of a sketch whose drawn curves make no closed loop but one open chain,
+/// each as (point id, the way out of the chain there, a unit vector). SolidWorks cuts one side
+/// of such a profile, its ends on the part's outline; SolidCraft needs it closed.
+pub fn open_chain_ends(sk: &Sketch) -> Option<[(u32, (f64, f64)); 2]> {
+    if !sk.circles.is_empty() || !sk.ellipses.is_empty() || !sk.conics.is_empty() || !loops(sk).is_empty() {
+        return None;
+    }
+    let p = &sk.points;
+    let mut at: IndexMap<(i64, i64), Vec<(u32, (f64, f64))>> = IndexMap::new();
+    let unit = |x: f64, y: f64| {
+        let l = x.hypot(y);
+        (l > 1e-12).then(|| (x / l, y / l))
+    };
+    for (n, &(a, c)) in sk.lines.iter().enumerate() {
+        if sk.construction.contains(&n) {
+            continue;
+        }
+        for (e, o) in [(a, c), (c, a)] {
+            let u = unit(p[&e].0 - p[&o].0, p[&e].1 - p[&o].1)?;
+            at.entry(key9(p[&e])).or_default().push((e, u));
+        }
+    }
+    for (n, &(a, c, ctr)) in sk.arcs.iter().enumerate() {
+        if construction_arc(sk, n) {
+            continue;
+        }
+        for (e, o) in [(a, c), (c, a)] {
+            // the tangent at the end, leaving the arc
+            let (rx, ry) = (p[&e].0 - p[&ctr].0, p[&e].1 - p[&ctr].1);
+            let mut u = unit(-ry, rx)?;
+            if u.0 * (p[&e].0 - p[&o].0) + u.1 * (p[&e].1 - p[&o].1) < 0.0 {
+                u = (-u.0, -u.1);
+            }
+            at.entry(key9(p[&e])).or_default().push((e, u));
+        }
+    }
+    let ends: Vec<(u32, (f64, f64))> = at.values().filter(|v| v.len() == 1).map(|v| v[0]).collect();
+    if ends.len() != 2 || at.values().any(|v| v.len() > 2) {
+        return None;
+    }
+    Some([ends[0], ends[1]])
+}
+
+/// Closes an open chain (see `open_chain_ends`) on one side: each end carried on far past the
+/// sketch, then round on the side `side` (+1: left of the line from the first end to the
+/// second, −1: right). The cut then takes everything on that side, as SolidWorks does where the
+/// ends lie on the part's outline. False where the sketch is no such chain.
+///
+/// With `side` ±2 the ends are carried on along the line through them instead, away from each
+/// other: a half circle's ends both leave it the same way, and carried on along it they close
+/// nothing (a cut through a slot's middle on its arc, keeping the round end).
+pub fn close_open_chain(sk: &mut Sketch, side: f64) -> bool {
+    let Some([(a, mut ua), (b, mut ub)]) = open_chain_ends(sk) else { return false };
+    let p = sk.points.clone();
+    let side = if side.abs() > 1.5 {
+        let (dx, dy) = (p[&a].0 - p[&b].0, p[&a].1 - p[&b].1);
+        let l = dx.hypot(dy);
+        if l < 1e-12 {
+            return false;
+        }
+        ua = (dx / l, dy / l);
+        ub = (-dx / l, -dy / l);
+        side.signum()
+    } else {
+        side
+    };
+    let (mut lo, mut hi) = ((f64::INFINITY, f64::INFINITY), (f64::NEG_INFINITY, f64::NEG_INFINITY));
+    for (x, y) in p.values() {
+        lo = (lo.0.min(*x), lo.1.min(*y));
+        hi = (hi.0.max(*x), hi.1.max(*y));
+    }
+    // ten times the sketch, at least 1 m: past any part it is drawn on
+    let far = 10.0 * (hi.0 - lo.0).max(hi.1 - lo.1).max(0.1);
+    let (pa, pb) = (p[&a], p[&b]);
+    let (cx, cy) = (pb.0 - pa.0, pb.1 - pa.1);
+    let l = cx.hypot(cy);
+    if l < 1e-12 {
+        return false;
+    }
+    let n = (-cy / l * side, cx / l * side);
+    let a1 = (pa.0 + ua.0 * far, pa.1 + ua.1 * far);
+    let b1 = (pb.0 + ub.0 * far, pb.1 + ub.1 * far);
+    let a2 = (a1.0 + n.0 * 2.0 * far, a1.1 + n.1 * 2.0 * far);
+    let b2 = (b1.0 + n.0 * 2.0 * far, b1.1 + n.1 * 2.0 * far);
+    let base = sk.points.keys().copied().max().unwrap_or(0).max(30_000_000) + 1;
+    let ids = [base, base + 1, base + 2, base + 3];
+    for (id, q) in ids.iter().zip([a1, a2, b2, b1]) {
+        sk.points.insert(*id, q);
+    }
+    for (s, e) in [(a, ids[0]), (ids[0], ids[1]), (ids[1], ids[2]), (ids[2], ids[3]), (ids[3], b)] {
+        sk.lines.push((s, e));
+    }
+    true
+}
+
+/// An open contour's curves: those joined end to end with the most of them (a contour flange takes
+/// one chain; a line apart from it, such as a centreline the file doesn't mark, is construction).
+fn main_chain(sk: &Sketch, cur: Vec<String>) -> Vec<String> {
+    // the curves' ends, by where they are (two points of one place are one end)
+    let at = |p: u32| sk.points.get(&p).map(|(u, v)| ((u * 1e7).round() as i64, (v * 1e7).round() as i64));
+    let ends: Vec<Option<(Option<(i64, i64)>, Option<(i64, i64)>)>> = cur
+        .iter()
+        .map(|c| {
+            let n: usize = c[1..].parse().ok()?;
+            match &c[..1] {
+                "l" => sk.lines.get(n - 1).map(|l| (at(l.0), at(l.1))),
+                "a" => sk.arcs.get(n - 1).map(|a| (at(a.0), at(a.1))),
+                _ => None,
+            }
+        })
+        .collect();
+    if ends.iter().any(|e| e.is_none_or(|(a, b)| a.is_none() || b.is_none())) {
+        return cur;
+    }
+    let ends: Vec<((i64, i64), (i64, i64))> = ends.into_iter().map(|e| { let (a, b) = e.unwrap(); (a.unwrap(), b.unwrap()) }).collect();
+    let mut group: Vec<usize> = (0..cur.len()).collect();
+    let find = |g: &Vec<usize>, mut i: usize| { while g[i] != i { i = g[i]; } i };
+    for i in 0..cur.len() {
+        for j in i + 1..cur.len() {
+            let (a, b) = (ends[i], ends[j]);
+            if a.0 == b.0 || a.0 == b.1 || a.1 == b.0 || a.1 == b.1 {
+                let (ri, rj) = (find(&group, i), find(&group, j));
+                group[rj] = ri;
+            }
+        }
+    }
+    let roots: Vec<usize> = (0..cur.len()).map(|i| find(&group, i)).collect();
+    let mut count: HashMap<usize, usize> = HashMap::new();
+    for r in &roots {
+        *count.entry(*r).or_default() += 1;
+    }
+    if count.len() < 2 {
+        return cur;
+    }
+    // the largest, where one is larger than every other
+    let mut sizes: Vec<(usize, usize)> = count.into_iter().map(|(r, n)| (n, r)).collect();
+    sizes.sort_unstable_by(|a, b| b.cmp(a));
+    if sizes[0].0 == sizes[1].0 {
+        return cur;
+    }
+    cur.into_iter().zip(roots).filter(|(_, r)| *r == sizes[0].1).map(|(c, _)| c).collect()
+}
+
 /// (start, end) so that the arc runs anticlockwise from start to end as drawn.
 pub fn arc_ends(sk: &Sketch, a: u32, c: u32, ctr: u32) -> (u32, u32) {
+    let (ends, along) = arc_turn(sk, a, c, ctr);
+    let long = !along && sk.long_arcs.iter().any(|&n| sk.arcs.get(n).is_some_and(|x| (x.0, x.1) == (a, c) || (x.0, x.1) == (c, a)));
+    if long { (ends.1, ends.0) } else { ends }
+}
+
+/// The arcs whose way round no line along them at either end settles (they run the shorter way
+/// unless turned): the ones the search may also try the long way round.
+pub fn short_arcs(sk: &Sketch) -> Vec<usize> {
+    sk.arcs
+        .iter()
+        .enumerate()
+        .filter(|(n, x)| !construction_arc(sk, *n) && key9(sk.points[&x.0]) != key9(sk.points[&x.1]) &&!arc_turn(sk, x.0, x.1, x.2).1)
+        .map(|(n, _)| n)
+        .collect()
+}
+
+/// arc_ends as drawn, and whether a line along the arc at one of its ends settled it.
+fn arc_turn(sk: &Sketch, a: u32, c: u32, ctr: u32) -> ((u32, u32), bool) {
     let p = &sk.points;
     let key = |pid: u32| key9(p[&pid]);
     let (cx, cy) = p[&ctr];
@@ -1190,15 +1390,36 @@ pub fn arc_ends(sk: &Sketch, a: u32, c: u32, ctr: u32) -> (u32, u32) {
                 continue;
             }
             let ccw_leaves = -ry * dx + rx * dy > 0.0;
-            return if ccw_leaves { (e, other) } else { (other, e) };
+            return (if ccw_leaves { (e, other) } else { (other, e) }, true);
         }
     }
     let ((ax, ay), (bx, by)) = (p[&a], p[&c]);
     let sweep = ((by - cy).atan2(bx - cx) - (ay - cy).atan2(ax - cx)).rem_euclid(2.0 * std::f64::consts::PI);
-    if sweep > std::f64::consts::PI + 1e-12 { (c, a) } else { (a, c) }
+    (if sweep > std::f64::consts::PI + 1e-12 { (c, a) } else { (a, c) }, false)
 }
 
 pub type Poly = Vec<(f64, f64)>;
+
+/// Points along an arc from its start to its end (counterclockwise), an eighth of a turn apart at most.
+fn arc_poly(sk: &Sketch, a: u32, c: u32, ctr: u32) -> Poly {
+    use std::f64::consts::PI;
+    let p = &sk.points;
+    let (cx, cy) = p[&ctr];
+    let r = (p[&a].0 - cx).hypot(p[&a].1 - cy);
+    let (a2, c2) = arc_ends(sk, a, c, ctr);
+    let t0 = (p[&a2].1 - cy).atan2(p[&a2].0 - cx);
+    let mut t1 = (p[&c2].1 - cy).atan2(p[&c2].0 - cx);
+    if t1 <= t0 {
+        t1 += 2.0 * PI;
+    }
+    let k = 2.max(((t1 - t0) / (PI / 8.0)).ceil() as usize);
+    (0..=k)
+        .map(|i| {
+            let t = t0 + (t1 - t0) * i as f64 / k as f64;
+            (cx + r * t.cos(), cy + r * t.sin())
+        })
+        .collect()
+}
 
 /// Closed loops of the sketch's curves: (curve ids as sketch_feature names them, a polygon
 /// through the loop for nesting tests).
@@ -1212,23 +1433,22 @@ pub fn loops(sk: &Sketch) -> Vec<(Vec<String>, Poly)> {
         }
     }
     for (n, &(a, c, ctr)) in sk.arcs.iter().enumerate() {
-        if sk.construction_arcs.contains(&n) {
+        if construction_arc(sk, n) {
             continue; // construction arcs bound no profile, as construction lines
         }
-        let (cx, cy) = p[&ctr];
-        let r = (p[&a].0 - cx).hypot(p[&a].1 - cy);
-        let (a2, c2) = arc_ends(sk, a, c, ctr);
-        let t0 = (p[&a2].1 - cy).atan2(p[&a2].0 - cx);
-        let mut t1 = (p[&c2].1 - cy).atan2(p[&c2].0 - cx);
-        if t1 <= t0 {
-            t1 += 2.0 * PI;
-        }
-        let k = 2.max(((t1 - t0) / (PI / 8.0)).ceil() as usize);
-        let poly = (0..=k).map(|i| {
-            let t = t0 + (t1 - t0) * i as f64 / k as f64;
-            (cx + r * t.cos(), cy + r * t.sin())
+        edges.push((format!("a{}", n + 1), a, c, arc_poly(sk, a, c, ctr)));
+    }
+    for (n, &(a, b, apex, rho)) in sk.conics.iter().enumerate() {
+        // the rational quadratic from a to b about the apex, its weight rho / (1 - rho)
+        let w = rho / (1.0 - rho);
+        let (pa, pb, px) = (p[&a], p[&b], p[&apex]);
+        let poly = (0..=8).map(|i| {
+            let t = i as f64 / 8.0;
+            let (k0, k1, k2) = ((1.0 - t) * (1.0 - t), 2.0 * t * (1.0 - t) * w, t * t);
+            let s = k0 + k1 + k2;
+            ((k0 * pa.0 + k1 * px.0 + k2 * pb.0) / s, (k0 * pa.1 + k1 * px.1 + k2 * pb.1) / s)
         });
-        edges.push((format!("a{}", n + 1), a, c, poly.collect()));
+        edges.push((format!("n{}", n + 1), a, b, poly.collect()));
     }
     let mut out: Vec<(Vec<String>, Poly)> = Vec::new();
     for (n, &(ctr, r)) in sk.circles.iter().enumerate() {
@@ -1240,6 +1460,13 @@ pub fn loops(sk: &Sketch) -> Vec<(Vec<String>, Poly)> {
             vec![format!("c{}", n + 1)],
             (0..16).map(|k| (cx + r * (2.0 * PI * k as f64 / 16.0).cos(), cy + r * (2.0 * PI * k as f64 / 16.0).sin())).collect(),
         ));
+    }
+    for (n, &(ctr, maj, r)) in sk.ellipses.iter().enumerate() {
+        let (c, m) = (p[&ctr], p[&maj]);
+        let a = (m.0 - c.0).hypot(m.1 - c.1);
+        let (ex, ey) = ((m.0 - c.0) / a, (m.1 - c.1) / a);
+        let at = |t: f64| (c.0 + a * t.cos() * ex - r * t.sin() * ey, c.1 + a * t.cos() * ey + r * t.sin() * ex);
+        out.push((vec![format!("e{}", n + 1)], (0..32).map(|k| at(2.0 * PI * k as f64 / 32.0)).collect()));
     }
     let key = |pid: u32| key9(p[&pid]);
     let mut at: HashMap<(i64, i64), Vec<usize>> = HashMap::new();
@@ -1496,9 +1723,6 @@ fn pending(
     d
 }
 
-fn by_name(out: &[Value]) -> HashMap<String, Value> {
-    out.iter().map(|x| (x["name"].as_str().unwrap_or("").to_string(), x["id"].clone())).collect()
-}
 
 /// A single-body SolidCraft design from fully decoded features. `choices` gives each extrude's
 /// [direction, operation] by name (default positive, new body first then join / cut); `upto`
@@ -1553,13 +1777,59 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
             }
         }
     }
+    // the body a cut was made on as a solid (see `solid:`), until a sheet metal feature needs it
+    // as sheet metal again
+    let mut solid_copy: Option<String> = None;
+    let mut copies: Vec<(usize, String, String)> = Vec::new();
+    // the features each mirror or pattern put down itself for the ones SolidCraft doesn't repeat
+    let mut repeats: HashMap<String, Vec<i64>> = HashMap::new();
+    // (those of them that add nothing, left out: the search finds which)
+    let idle = |n: &str| pick(&format!("idle:{n}")).and_then(Value::as_array).map_or(vec![], |a| a.iter().filter_map(Value::as_i64).collect::<Vec<i64>>());
+    // a sheet metal feature that goes before the solid copy made ahead of it: from here on it
+    let mut early: Option<usize> = None;
     for fi in 0..feats.len() {
+        if let Some(at) = early.take() {
+            before_solid(&mut out, &mut copies, at);
+        }
         let f = &feats[fi];
         let kind = f.kind.clone();
+        // a cut SolidCraft refuses on sheet metal (across a bend, or leaving walls not square to
+        // the sheet), as SolidWorks cuts the folded part: on a solid copy of the sheet's body (a
+        // box intersected with it), the sheet then gone
+        if let Some(body) = pick(&format!("solid:{}", f.name)).and_then(Value::as_str) {
+            let copy = format!("{body} solid");
+            out.push(json!({"id": nid, "name": format!("{} (solid)", f.name), "type": "box", "suppressed": false,
+                            "corner": [-5000, -5000, -5000], "length": "10000", "width": "10000", "height": "10000",
+                            "operation": "new_body", "body_names": [copy]}));
+            nid += 1;
+            out.push(json!({"id": nid, "name": format!("{} (solid body)", f.name), "type": "combine", "suppressed": false,
+                            "target": copy, "tools": [body], "operation": "intersect", "keep_tools": false}));
+            nid += 1;
+            copies.push((out.len(), body.to_string(), copy.clone()));
+            solid_copy = Some(copy);
+        }
+        // a tab as a block on the solid copy, the way it goes from its sketch
+        let block = pick(&format!("block:{}", f.name)).and_then(Value::as_str).map(String::from);
+        if kind.starts_with("sheet") && kind != "sheetrule" && block.is_none() {
+            // (sheet metal again, for a sheet metal feature after it; or, where SolidCraft can't make
+            // it sheet metal again, the feature put before the solid copy)
+            if solid_copy.is_some() && pick(&format!("early:{}", f.name)).is_some() {
+                early = Some(out.len());
+            } else if let Some(copy) = solid_copy.take() {
+                out.push(json!({"id": nid, "name": format!("{} (sheet)", f.name), "type": "sheet_recognize", "suppressed": false, "body": copy}));
+                nid += 1;
+            }
+        }
         match kind.as_str() {
             "sketch" => {
                 let choice = planes.get(&f.name).copied().unwrap_or(0);
                 let flips: Vec<usize> = choices.get(&format!("arcs:{}", f.name)).and_then(Value::as_array).map_or(vec![], |a| a.iter().filter_map(|x| x.as_u64().map(|v| v as usize)).collect());
+                // an open chain a cut uses, closed on the side the search picks
+                let open = pick(&format!("open:{}", f.name)).and_then(Value::as_f64);
+                // arcs the search turns the long way round
+                let long: BTreeSet<usize> = pick(&format!("long:{}", f.name)).and_then(Value::as_array).map_or(BTreeSet::new(), |a| a.iter().filter_map(|x| x.as_u64().map(|v| v as usize)).collect());
+                // moved in its plane (see below)
+                let shift = pick(&format!("shift:{}", f.name)).and_then(Value::as_array).cloned();
                 let fm = &mut feats[fi];
                 let skm = fm.sketch.as_mut().unwrap();
                 skm.choice = choice;
@@ -1569,16 +1839,28 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                 }
                 if sk.planes.is_empty() {
                     let why = format!("{} (no sketch plane)", fm.name);
-                    return pending(name, feats, planes, choices, constraints, &selected, &face_of, out, nid, &why);
+                    return pending(name, feats, planes, choices, constraints, &selected, &face_of, loose_curves(out, &ids, &sk_of), nid, &why);
                 }
+                sk.long_arcs = long;
+                if let Some(side) = open {
+                    close_open_chain(&mut sk, side);
+                }
+                let mut g = sketch_feature(&mut sk, nid, constraints);
+                // moved in its plane (mm along its x and y), where the origin the file gives for a
+                // sketch on a face puts it off its place (the search reads where from the part)
+                if let Some(s) = shift.as_ref() {
+                    let (du, dv) = (s[0].as_f64().unwrap_or(0.0), s[1].as_f64().unwrap_or(0.0));
+                    let p = &mut g["plane"]["plane"];
+                    let (x, y) = (v3_of(&p["x_dir"]), v3_of(&p["y_dir"]));
+                    let o = v3_of(&p["origin"]);
+                    p["origin"] = json!([0, 1, 2].map(|k| o[k] + du * x[k] + dv * y[k]));
+                }
+                // a sketch of model edges on a face: its outline projected from the face (its
+                // params as for any sketch)
                 let body = out.iter().find_map(|g| g.get("body_names").and_then(|b| b.get(0)).and_then(Value::as_str).map(String::from));
                 match (face_of.get(&fm.name), body) {
-                    (Some((p, n)), Some(body)) => {
-                        let g = face_sketch(&fm.name, nid, *p, *n, &body);
-                        sketch_feature(&mut sk, nid, constraints); // (its params as for any sketch)
-                        out.push(g);
-                    }
-                    _ => out.push(sketch_feature(&mut sk, nid, constraints)),
+                    (Some((p, n)), Some(body)) => out.push(face_sketch(&fm.name, nid, *p, *n, &body)),
+                    _ => out.push(g),
                 }
                 // (a copy with an arc turned holds them)
                 skm.params = sk.params.clone();
@@ -1602,7 +1884,7 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                 };
                 let op = op.unwrap_or_else(|| if first { "new_body".into() } else if f.kind == "cut" { "cut".into() } else { "join".into() });
                 if matches!(f.end_type, Some(2..=5)) && pick(&format!("to:{}", f.name)).is_none() && pick(&format!("span:{}", f.name)).is_none() {
-                    return pending(name, feats, planes, choices, constraints, &selected, &face_of, out, nid, &f.name.clone());
+                    return pending(name, feats, planes, choices, constraints, &selected, &face_of, loose_curves(out, &ids, &sk_of), nid, &f.name.clone());
                 }
                 let prof = f.profile.clone().unwrap_or_default();
                 let sk = &sk_of[&prof];
@@ -1611,7 +1893,13 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                     .and_then(Value::as_array)
                     .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
                     .unwrap_or_default();
-                let mut g = extrude_feature(f, nid, ids[&prof], &d, &op, &profile_loops_skip(sk, &skip), pick(&format!("to:{}", f.name)));
+                // (up to a face of the body so far, or "all": through all, whatever depth is stored)
+                let to = pick(&format!("to:{}", f.name));
+                let all = to.is_some_and(|t| t.as_str() == Some("all"));
+                let mut g = extrude_feature(f, nid, ids[&prof], &d, &op, &profile_loops_skip(sk, &skip), to.filter(|_| !all));
+                if all {
+                    g["extent"] = json!({"convention": "total_distance", "direction": d, "distance": "0", "through_all": true});
+                }
                 if f.kind == "cut" && pick(&format!("flipside:{}", f.name)).and_then(Value::as_bool).unwrap_or(false) {
                     // flip side to cut: the profile kept, the rest taken. A square far round the
                     // sketch's loops makes them holes in one region, cut instead (see the Python)
@@ -1643,9 +1931,17 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                     // starting at a face of the body so far (verify)
                     g["extent"]["start_offset"] = json!(repr(round(start, 9)));
                 }
+                // a second direction's depth (a thin extrude's D2): the other way from the sketch
+                if let Some(d2) = f.hole.get("depth2_mm").and_then(Value::as_f64) {
+                    let e = &g["extent"];
+                    let plain = e.get("to").is_none() && e.get("through_all").is_none() && e["direction"].as_str() != Some("symmetric");
+                    if plain {
+                        g["extent"]["distance2"] = json!(repr(round(d2, 9)));
+                    }
+                }
                 if let Some(th) = f.thin_mm.filter(|v| *v != 0.0) {
                     let mut cur: Vec<String> = (0..sk.lines.len()).filter(|n| !sk.construction.contains(n)).map(|n| format!("l{}", n + 1)).collect();
-                    cur.extend((0..sk.arcs.len()).map(|n| format!("a{}", n + 1)));
+                    cur.extend((0..sk.arcs.len()).filter(|n| !construction_arc(sk, *n)).map(|n| format!("a{}", n + 1)));
                     cur.extend((0..sk.circles.len()).map(|n| format!("c{}", n + 1)));
                     let side = pick(&format!("thin:{}", f.name)).and_then(Value::as_str).unwrap_or("center").to_string();
                     g["thin"] = json!({"curves": cur, "thickness": repr(th), "side": side});
@@ -1675,14 +1971,16 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
             }
             "fillet" | "chamfer" => {
                 let Some(picked) = pick(&f.name).and_then(Value::as_array) else {
-                    return pending(name, feats, planes, choices, constraints, &selected, &face_of, out, nid, &feats[fi].name.clone());
+                    return pending(name, feats, planes, choices, constraints, &selected, &face_of, loose_curves(out, &ids, &sk_of), nid, &feats[fi].name.clone());
                 };
                 // an edge two SolidWorks faces share: once (the last of each name, in first order)
                 let mut once: IndexMap<String, Value> = IndexMap::new();
                 for e in picked {
                     once.insert(e[1].as_str().unwrap_or("").to_string(), e[0].clone());
                 }
-                let mut g = json!({"id": nid, "name": f.name, "type": f.kind, "suppressed": false,
+                // (no edges: one whose edges a round before it took, kept suppressed, as it does
+                // nothing in SolidWorks either)
+                let mut g = json!({"id": nid, "name": f.name, "type": f.kind, "suppressed": picked.is_empty(),
                                    "edges": once.values().cloned().collect::<Vec<_>>(), "edge_names": once.keys().cloned().collect::<Vec<_>>()});
                 if f.kind == "fillet" {
                     g["tangent_chain"] = json!(false);
@@ -1700,14 +1998,191 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                 }
                 out.push(g);
             }
+            "sheetedge" => {
+                // an edge flange: its edge as a fillet's are found, its position and side tried
+                let Some(picked) = pick(&f.name).and_then(Value::as_array) else {
+                    return pending(name, feats, planes, choices, constraints, &selected, &face_of, loose_curves(out, &ids, &sk_of), nid, &feats[fi].name.clone());
+                };
+                let mut once: IndexMap<String, Value> = IndexMap::new();
+                for e in picked {
+                    once.insert(e[1].as_str().unwrap_or("").to_string(), e[0].clone());
+                }
+                let how: Vec<Value> = pick(&format!("edgeopt:{}", f.name)).and_then(Value::as_array).cloned().unwrap_or_default();
+                let mut g = json!({"id": nid, "name": f.name, "type": "sheet_flange", "suppressed": false,
+                                   "edges": once.values().cloned().collect::<Vec<_>>(), "edge_names": once.keys().cloned().collect::<Vec<_>>(),
+                                   // (a height made up to something: the one the rebuild measured, or
+                                   // a trial one)
+                                   "height": repr(round(pick(&format!("edgeh:{}", f.name)).and_then(Value::as_f64).or(f.depth_mm).unwrap_or(10.0), 9)),
+                                   "angle": format!("{} deg", repr(round(f.angle_deg, 9))),
+                                   "position": how.first().and_then(Value::as_str).unwrap_or("inside")});
+                if how.get(1).and_then(Value::as_bool).unwrap_or(false) {
+                    g["flip"] = json!(true);
+                }
+                // its offset (D6), where the search took it
+                if pick(&format!("edgeoff:{}", f.name)).and_then(Value::as_bool).unwrap_or(false) {
+                    if let Some(o) = f.hole.get("offset_mm").and_then(Value::as_f64) {
+                        g["offset"] = json!(repr(round(o, 9)));
+                    }
+                }
+                // its own bend radius, where it doesn't use the sheet's
+                if let Some(rad) = f.radius_mm {
+                    g["radius"] = json!(repr(round(rad, 9)));
+                }
+                // ended where its edges end at rounds (without a setback SolidCraft runs on to the
+                // sharp corner past them): [start, end] for each edge picked, and the relief cut
+                // beside them (a tear: none). SolidCraft's setbacks hold for all of a feature's
+                // flanges, so where the edges' differ, a flange for each edge
+                if let Some(r) = how.get(3).and_then(Value::as_str).filter(|r| !r.is_empty()) {
+                    g["bend_relief_shape"] = json!(r);
+                }
+                let backs: Vec<(f64, f64)> = how.get(2).and_then(Value::as_array).map_or(vec![], |a| {
+                    a.iter().map(|p| (p[0].as_f64().unwrap_or(0.0), p[1].as_f64().unwrap_or(0.0))).collect()
+                });
+                let set = |g: &mut Value, b: (f64, f64)| {
+                    for (s, key) in [(b.0, "start_setback"), (b.1, "end_setback")] {
+                        if s > 0.0 {
+                            g[key] = json!(repr(round(s, 9)));
+                        }
+                    }
+                };
+                if backs.len() != picked.len() || backs.iter().all(|b| *b == backs[0]) {
+                    if let Some(b) = backs.first() {
+                        set(&mut g, *b);
+                    }
+                    out.push(g);
+                } else {
+                    for (k, (e, b)) in picked.iter().zip(&backs).enumerate() {
+                        if k > 0 {
+                            nid += 1;
+                        }
+                        let mut h = g.clone();
+                        h["id"] = json!(nid);
+                        if k > 0 {
+                            h["name"] = json!(format!("{} ({})", f.name, k + 1));
+                        }
+                        h["edges"] = json!([e[0]]);
+                        h["edge_names"] = json!([e[1]]);
+                        set(&mut h, *b);
+                        out.push(h);
+                    }
+                }
+            }
+            "sheetunfold" | "sheetrefold" => {
+                let mut g = json!({"id": nid, "name": f.name, "suppressed": false, "type": "sheet_unfold"});
+                if f.kind == "sheetrefold" {
+                    g["refold"] = json!(true);
+                }
+                out.push(g);
+            }
+            "sheetclose" => {
+                // closed corner: a corner join for each pair of bends the rebuild picks (the
+                // covering flange's inner bend edge, then the covered one's)
+                let Some(pairs) = pick(&f.name).and_then(Value::as_array).cloned() else {
+                    return pending(name, feats, planes, choices, constraints, &selected, &face_of, loose_curves(out, &ids, &sk_of), nid, &feats[fi].name.clone());
+                };
+                let kind = pick(&format!("closekind:{}", f.name)).and_then(Value::as_str).unwrap_or("butt").to_string();
+                for (k, p) in pairs.iter().enumerate() {
+                    if k > 0 {
+                        nid += 1;
+                    }
+                    let nm = if k == 0 { f.name.clone() } else { format!("{} ({})", f.name, k + 1) };
+                    out.push(json!({"id": nid, "name": nm, "type": "sheet_corner_join", "suppressed": false,
+                                    "covering": p[0], "covered": p[1], "kind": kind, "gap": "0.1 mm"}));
+                }
+            }
+            "sheetfold" => {
+                // sketched bend: a fold along the sketch's line; where the line sits in the bend,
+                // the side that stays and the way it folds as the rebuild found them
+                let prof = f.profile.clone().unwrap_or_default();
+                let Some(sk) = sk_of.get(&prof) else {
+                    nid += 1;
+                    continue;
+                };
+                let Some(n) = (0..sk.lines.len()).find(|n| !sk.construction.contains(n)) else {
+                    nid += 1;
+                    continue;
+                };
+                let how: Vec<Value> = pick(&format!("fold:{}", f.name)).and_then(Value::as_array).cloned().unwrap_or_default();
+                // the line's ends in the world, as SolidCraft keeps them beside the curve: from the
+                // sketch as written (its plane and its points in it)
+                let curve = format!("l{}", n + 1);
+                let Some(skj) = out.iter().find(|x| x["id"] == json!(ids[&prof])) else {
+                    nid += 1;
+                    continue;
+                };
+                let v3 = |v: &Value| -> [f64; 3] { [0, 1, 2].map(|i| v[i].as_f64().unwrap_or(0.0)) };
+                let pl = &skj["plane"]["plane"];
+                let (o, x, y) = (v3(&pl["origin"]), v3(&pl["x_dir"]), v3(&pl["y_dir"]));
+                let line = skj["sketch"]["curves"].as_array().and_then(|c| c.iter().find(|c| c["id"] == json!(curve))).cloned().unwrap_or_default();
+                let at = |k: &str| -> Value {
+                    let p = &skj["sketch"]["points"][line[k].as_u64().unwrap_or(0) as usize]["pos"];
+                    let (u, v) = (p[0].as_f64().unwrap_or(0.0), p[1].as_f64().unwrap_or(0.0));
+                    json!([0, 1, 2].map(|i| round(o[i] + u * x[i] + v * y[i], 9)))
+                };
+                let (a, b) = (at("a"), at("b"));
+                let mut g = json!({"id": nid, "name": f.name, "type": "sheet_fold", "suppressed": false, "sketch": ids[&prof],
+                                   "curve": curve, "a": a, "b": b, "angle": repr(round(f.angle_deg, 9)),
+                                   "position": how.first().and_then(Value::as_str).unwrap_or("centerline")});
+                if let Some(s) = how.get(1).and_then(Value::as_str) {
+                    g["stays"] = json!(s);
+                }
+                // its own radius (a sharp bend as SolidCraft's tiny one, as the rule's)
+                if let Some(rad) = f.radius_mm {
+                    g["radius"] = json!(repr(round(rad.max(0.001), 9)));
+                }
+                if how.get(2).and_then(Value::as_bool) == Some(true) {
+                    g["flip"] = json!(true);
+                }
+                out.push(g);
+            }
+            "sheetcorner" => {
+                // break corner: a round or a chamfer of the corners the rebuild finds
+                let Some(picked) = pick(&f.name).and_then(Value::as_array) else {
+                    return pending(name, feats, planes, choices, constraints, &selected, &face_of, loose_curves(out, &ids, &sk_of), nid, &feats[fi].name.clone());
+                };
+                let edges: Vec<Value> = picked.iter().map(|e| e[0].clone()).collect();
+                let names: Vec<Value> = picked.iter().map(|e| e[1].clone()).collect();
+                let size = repr(round(f.radius_mm.unwrap_or(0.0), 9));
+                let mut g = json!({"id": nid, "name": f.name, "suppressed": false, "edges": edges, "edge_names": names});
+                if f.chamfer_deg.is_some() {
+                    g["type"] = json!("chamfer");
+                    g["distance"] = json!(size);
+                } else {
+                    g["type"] = json!("fillet");
+                    g["radius"] = json!(size);
+                }
+                out.push(g);
+            }
             "draft" | "moveface" => {
-                // its faces (a draft's neutral plane and pull) are found in the design so far (search)
-                let Some(got) = pick(&format!("{}:{}", f.kind, f.name)) else {
-                    return pending(name, feats, planes, choices, constraints, &selected, &face_of, out, nid, &feats[fi].name.clone());
+                // its faces are found in the design so far (search)
+                let Some(got) = pick(&format!("{}:{}", f.kind, f.name)).cloned() else {
+                    return pending(name, feats, planes, choices, constraints, &selected, &face_of, loose_curves(out, &ids, &sk_of), nid, &feats[fi].name.clone());
                 };
                 let num = |v: &Value| v.as_f64().unwrap_or(0.0);
-                if f.kind == "draft" {
+                if got.is_object() {
+                    // a draft: the face the rebuild picked, tilted about the plane of the face
+                    // beside it
+                    let n: [f64; 3] = [0, 1, 2].map(|i| got["normal"][i].as_f64().unwrap_or(0.0));
+                    // the plane's axes: x square to its normal, y = normal × x
+                    let k = (0..3).min_by(|a, b| n[*a].abs().total_cmp(&n[*b].abs())).unwrap_or(0);
+                    let mut x = [0.0; 3];
+                    x[k] = 1.0;
+                    let d = x[k] * n[k];
+                    let x = [0, 1, 2].map(|i| x[i] - d * n[i]);
+                    let ln = (x[0] * x[0] + x[1] * x[1] + x[2] * x[2]).sqrt();
+                    let x = x.map(|v| v / ln);
+                    let y = [n[1] * x[2] - n[2] * x[1], n[2] * x[0] - n[0] * x[2], n[0] * x[1] - n[1] * x[0]];
+                    out.push(json!({"id": nid, "name": f.name, "type": "draft", "suppressed": false, "faces": [got["face"]],
+                                    "angle": format!("{} deg", repr(round(f.angle_deg, 9))),
+                                    "neutral": {"type": "custom", "plane": {"origin": got["origin"], "x_dir": x.map(|v| round(v, 12)), "y_dir": y.map(|v| round(v, 12))}},
+                                    "pull": got["pull"]}));
+                } else if f.kind == "draft" {
+                    // [faces, a point on the neutral plane, pull]: the angle the draft's own (D1)
                     let pull: Vec<f64> = got[2].as_array().map(|a| a.iter().map(num).collect()).unwrap_or_default();
+                    if pull.len() < 3 {
+                        nid += 1;
+                        continue;
+                    }
                     let a = if pull[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
                     let dot: f64 = (0..3).map(|k| a[k] * pull[k]).sum();
                     let x0 = [0, 1, 2].map(|k| a[k] - dot * pull[k]);
@@ -1724,24 +2199,41 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                                     "faces": got[0], "distance": if num(&got[1]) > 0.0 { p } else { format!("-{p}") }}));
                 }
             }
-            "sheetbase" => {
-                let prof = f.profile.clone().unwrap_or_default();
-                let sk = &sk_of[&prof];
-                if !profile_loops(sk).is_empty() {
-                    out.push(json!({"id": nid, "name": f.name, "type": "sheet_base", "sketch": ids[&prof],
-                                    "profiles": {"type": "all"}, "suppressed": false}));
-                } else {
-                    let mut cur: Vec<String> = (0..sk.lines.len()).filter(|n| !sk.construction.contains(n)).map(|n| format!("l{}", n + 1)).collect();
-                    cur.extend((0..sk.arcs.len()).filter(|n| !sk.construction_arcs.contains(n)).map(|n| format!("a{}", n + 1)));
-                    cur.extend((0..sk.circles.len()).filter(|n| !sk.construction_circles.contains(n)).map(|n| format!("c{}", n + 1)));
-                    out.push(json!({"id": nid, "name": f.name, "type": "sheet_contour", "sketch": ids[&prof],
-                                    "curves": cur, "distance": param_name(&f.name, "D2"), "suppressed": false}));
+            "sheetconvert" => {
+                // the body so far made sheet metal: first its faces cut open along its rip
+                // sketches (each split on the faces the rebuild found the sketch's lines run
+                // across), then the face the rebuild picked, the bends round it, the sheet to the
+                // side it picked
+                let rips: Vec<Value> = pick(&format!("rips:{}", f.name)).and_then(Value::as_array).cloned().unwrap_or_default();
+                for r in &rips {
+                    let (Some(sk), Some(faces)) = (r[0].as_str().and_then(|s| ids.get(s)), r[1].as_array()) else { continue };
+                    if faces.is_empty() {
+                        continue;
+                    }
+                    out.push(json!({"id": nid, "name": format!("{} ({})", f.name, r[0].as_str().unwrap_or("")), "type": "split_face",
+                                    "suppressed": false, "faces": faces, "sketch": sk,
+                                    // (the plane SolidCraft keeps beside a split by a sketch, unused)
+                                    "plane": {"name": "XY", "type": "origin"}}));
+                    nid += 1;
                 }
-                first = false;
+                let Some(got) = pick(&format!("convert:{}", f.name)).cloned() else {
+                    return pending(name, feats, planes, choices, constraints, &selected, &face_of, loose_curves(out, &ids, &sk_of), nid, &feats[fi].name.clone());
+                };
+                let body = out.iter().find_map(|x| x.get("body_names").and_then(|b| b.get(0)).cloned());
+                if got["recognize"].as_bool() == Some(true) {
+                    // (a body bent already, its bends not read: taken as it is)
+                    let rule = feats.iter().find(|x| x.kind == "sheetrule").map(|x| x.name.clone());
+                    out.push(json!({"id": nid, "name": f.name, "type": "sheet_recognize", "suppressed": false,
+                                    "body": body.unwrap_or(json!("Body1")), "rule": rule}));
+                } else {
+                    out.push(json!({"id": nid, "name": f.name, "type": "sheet_convert", "suppressed": false,
+                                    "body": body.unwrap_or(json!("Body1")), "face": got["face"], "bends": got["bends"],
+                                    "direction": got["direction"]}));
+                }
             }
             "shell" => {
                 let Some(got) = pick(&format!("shell:{}", f.name)) else {
-                    return pending(name, feats, planes, choices, constraints, &selected, &face_of, out, nid, &feats[fi].name.clone());
+                    return pending(name, feats, planes, choices, constraints, &selected, &face_of, loose_curves(out, &ids, &sk_of), nid, &feats[fi].name.clone());
                 };
                 out.push(json!({"id": nid, "name": f.name, "type": "shell", "suppressed": false,
                                 "faces": got, "thickness": repr(f.thin_mm.unwrap_or(0.0))}));
@@ -1752,7 +2244,7 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                 let (prof, path) = (prof.unwrap_or_default(), path.unwrap_or_default());
                 let psk = &sk_of[&path];
                 let mut path_curves: Vec<String> = (0..psk.lines.len()).filter(|n| !psk.construction.contains(n)).map(|n| format!("l{}", n + 1)).collect();
-                path_curves.extend((0..psk.arcs.len()).map(|n| format!("a{}", n + 1)));
+                path_curves.extend((0..psk.arcs.len()).filter(|n| !construction_arc(psk, *n)).map(|n| format!("a{}", n + 1)));
                 let op = if first { "new_body" } else if f.kind == "sweepcut" { "cut" } else { "join" };
                 let perp = if f.kind == "sweepcut" && !first { sweep_perp_profile(&sk_of[&prof], psk) } else { None };
                 if let Some((origin, x_dir, y_dir, [cx, cy], rad, path_ids)) = perp {
@@ -1801,9 +2293,30 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                         "bodies": body.map_or(vec![], |b| vec![b]), "translate": t.map(|x| repr(round(x, 9)))}));
                 }
             }
+            "thicken" => {
+                // a closed surface's volume taken out of (or added to) a solid: the surface sewn
+                // into a solid, then combined with the one it works on (as the rebuild found them)
+                let Some(got) = pick(&format!("thicken:{}", f.name)).cloned() else {
+                    return pending(name, feats, planes, choices, constraints, &selected, &face_of, loose_curves(out, &ids, &sk_of), nid, &feats[fi].name.clone());
+                };
+                out.push(json!({"id": nid, "name": format!("{} (stitch)", f.name), "type": "stitch", "suppressed": false,
+                                "bodies": [got["tool"]], "tolerance": "0"}));
+                nid += 1;
+                out.push(json!({"id": nid, "name": f.name, "type": "combine", "suppressed": false, "target": got["target"],
+                                "tools": [got["tool"]], "operation": got["op"], "keep_tools": false}));
+            }
+            "deletebody" => {
+                // the bodies the rebuild found it removes (either search pick: `delete:` or
+                // `deletebody:`)
+                let Some(got) = pick(&format!("delete:{}", f.name)).or_else(|| pick(&format!("deletebody:{}", f.name))).cloned() else {
+                    return pending(name, feats, planes, choices, constraints, &selected, &face_of, loose_curves(out, &ids, &sk_of), nid, &feats[fi].name.clone());
+                };
+                let bodies = if got.is_array() { got } else { json!([got]) };
+                out.push(json!({"id": nid, "name": f.name, "type": "remove", "suppressed": false, "bodies": bodies}));
+            }
             "scale" => {
                 let Some(got) = pick(&format!("scale:{}", f.name)).cloned() else {
-                    return pending(name, feats, planes, choices, constraints, &selected, &face_of, out, nid, &feats[fi].name.clone());
+                    return pending(name, feats, planes, choices, constraints, &selected, &face_of, loose_curves(out, &ids, &sk_of), nid, &feats[fi].name.clone());
                 };
                 let body = out.iter().find_map(|x| x.get("body_names").and_then(|b| b.get(0)).cloned());
                 let [sx, sy, sz] = f.scale.unwrap_or([1.0; 3]);
@@ -1818,7 +2331,7 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
             }
             "dome" => {
                 let Some(got) = pick(&format!("dome:{}", f.name)).and_then(Value::as_array).cloned() else {
-                    return pending(name, feats, planes, choices, constraints, &selected, &face_of, out, nid, &feats[fi].name.clone());
+                    return pending(name, feats, planes, choices, constraints, &selected, &face_of, loose_curves(out, &ids, &sk_of), nid, &feats[fi].name.clone());
                 };
                 // SolidCraft has no dome feature; it makes domes as a revolve of an arc: a quarter
                 // profile on a plane through the face's axis, turned about it
@@ -1873,15 +2386,53 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
             }
             "pattern" => {
                 let Some(got) = pick(&format!("pattern:{}", f.name)).and_then(Value::as_array).cloned() else {
-                    return pending(name, feats, planes, choices, constraints, &selected, &face_of, out, nid, &feats[fi].name.clone());
+                    return pending(name, feats, planes, choices, constraints, &selected, &face_of, loose_curves(out, &ids, &sk_of), nid, &feats[fi].name.clone());
                 };
-                let bn = by_name(&out);
-                let feats_ids: Vec<Value> = got[1].as_array().map_or(vec![], |w| w.iter().filter_map(|n| bn.get(n.as_str().unwrap_or("")).cloned()).collect());
-                out.push(json!({"id": nid, "name": f.name, "type": "pattern", "suppressed": false, "features": feats_ids, "pattern": got[0]}));
+                let moves = row_moves(&got[0]);
+                let mut g = json!({"id": nid, "name": f.name, "type": "pattern", "suppressed": false, "features": [], "pattern": got[0]});
+                let put = repeat_sheet(&mut out, &mut ids, &mut sk_of, &mut copies, &mut repeats, &mut nid, &g, &got[1], &moves, &idle(&f.name));
+                let mut feats_ids = repeated_by_solidcraft(&out, &got[1], put.as_deref());
+                // (the rounds among them on their own, after the pattern: one for each copy, as
+                // SolidCraft fails on all of them at once)
+                let mut rounds: Vec<Value> = Vec::new();
+                let how = pick(&format!("rounds:{}", f.name)).and_then(Value::as_str);
+                if how.is_some() {
+                    rounds = out.iter().filter(|x| feats_ids.contains(&x["id"]) && matches!(x["type"].as_str(), Some("fillet" | "chamfer"))).cloned().collect();
+                    feats_ids.retain(|id| !rounds.iter().any(|x| x["id"] == *id));
+                }
+                if put.is_none() || !feats_ids.is_empty() {
+                    g["id"] = json!(nid);
+                    g["features"] = json!(feats_ids);
+                    let rows = if pick(&format!("split:{}", f.name)).is_some() { both_rows(&g, nid + 1) } else { None };
+                    if let Some(rows) = rows {
+                        nid += 1;
+                        out.extend(rows);
+                    } else {
+                        out.push(g);
+                    }
+                }
+                for x in rounds.into_iter().filter(|_| how != Some("none")) {
+                    let mut seen: Vec<[f64; 3]> = vec![[0.0; 3]];
+                    for mv in &moves {
+                        let by = mv.point([0.0; 3]);
+                        if seen.iter().any(|s| (0..3).all(|k| (s[k] - by[k]).abs() < 1e-6)) {
+                            continue;
+                        }
+                        seen.push(by);
+                        nid += 1;
+                        let mut c = x.clone();
+                        c["id"] = json!(nid);
+                        let n = if seen.len() == 2 { String::new() } else { format!(" {}", seen.len() - 1) };
+                        c["name"] = json!(format!("{} {}{n}", x["name"].as_str().unwrap_or(""), f.name));
+                        c["edges"] = json!(x["edges"].as_array().map_or(vec![], |e| e.iter().map(|p| mv.point(v3_of(p))).collect::<Vec<_>>()));
+                        c["edge_names"] = json!([]);
+                        out.push(c);
+                    }
+                }
             }
             "thread" => {
                 let Some(got) = pick(&format!("thread:{}", f.name)).and_then(Value::as_array).cloned() else {
-                    return pending(name, feats, planes, choices, constraints, &selected, &face_of, out, nid, &feats[fi].name.clone());
+                    return pending(name, feats, planes, choices, constraints, &selected, &face_of, loose_curves(out, &ids, &sk_of), nid, &feats[fi].name.clone());
                 };
                 let t = &f.thread;
                 let num = |k: &str| t.get(k).and_then(Value::as_f64).unwrap_or(0.0);
@@ -1896,24 +2447,29 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
             }
             "mirror" => {
                 let Some(got) = pick(&format!("mirror:{}", f.name)).and_then(Value::as_array).cloned() else {
-                    return pending(name, feats, planes, choices, constraints, &selected, &face_of, out, nid, &feats[fi].name.clone());
+                    return pending(name, feats, planes, choices, constraints, &selected, &face_of, loose_curves(out, &ids, &sk_of), nid, &feats[fi].name.clone());
                 };
                 let (plane, what) = (&got[0], &got[1]);
+                let (x, y) = (v3_of(&plane["x_dir"]), v3_of(&plane["y_dir"]));
+                let mv = Move::Mirror(v3_of(&plane["origin"]), [x[1] * y[2] - x[2] * y[1], x[2] * y[0] - x[0] * y[2], x[0] * y[1] - x[1] * y[0]]);
                 let mut g = json!({"id": nid, "name": f.name, "type": "mirror", "suppressed": false, "plane": {"type": "custom", "plane": plane}});
+                let put = repeat_sheet(&mut out, &mut ids, &mut sk_of, &mut copies, &mut repeats, &mut nid, &g, what, &[mv], &idle(&f.name));
+                g["id"] = json!(nid);
                 if what.as_str() == Some("body") {
                     let body = out.iter().find_map(|x| x.get("body_names").and_then(|b| b.get(0)).cloned());
                     g["features"] = json!([]);
                     g["bodies"] = json!(body.map_or(vec![], |b| vec![b]));
                     g["combine"] = json!(true);
                 } else {
-                    let bn = by_name(&out);
-                    g["features"] = json!(what.as_array().map_or(vec![], |w| w.iter().filter_map(|n| bn.get(n.as_str().unwrap_or("")).cloned()).collect::<Vec<_>>()));
+                    g["features"] = json!(repeated_by_solidcraft(&out, what, put.as_deref()));
                 }
-                out.push(g);
+                if put.is_none() || g["features"].as_array().is_some_and(|a| !a.is_empty()) {
+                    out.push(g);
+                }
             }
             "split" => {
                 let Some(got) = pick(&format!("split:{}", f.name)).and_then(Value::as_array).cloned() else {
-                    return pending(name, feats, planes, choices, constraints, &selected, &face_of, out, nid, &feats[fi].name.clone());
+                    return pending(name, feats, planes, choices, constraints, &selected, &face_of, loose_curves(out, &ids, &sk_of), nid, &feats[fi].name.clone());
                 };
                 let (tool, keep) = (&got[0], got[1].as_i64());
                 let body = out.iter().find_map(|x| x.get("body_names").and_then(|b| b.get(0)).and_then(Value::as_str).map(str::to_string)).unwrap_or_default();
@@ -1949,13 +2505,6 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                     nid += 1;
                 }
                 nid -= 1; // the shared increment below counts the last one
-            }
-            "deletebody" => {
-                let Some(gone) = pick(&format!("deletebody:{}", f.name)).cloned() else {
-                    return pending(name, feats, planes, choices, constraints, &selected, &face_of, out, nid, &feats[fi].name.clone());
-                };
-                let bodies = if gone.is_array() { gone } else { json!([gone]) };
-                out.push(json!({"id": nid, "name": f.name, "type": "remove", "suppressed": false, "bodies": bodies}));
             }
             "hole" => {
                 let (through, flip) = match pick(&format!("hole:{}", f.name)).and_then(Value::as_array) {
@@ -2013,9 +2562,11 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                 }
                 // its only point the sketch's origin (a hole on a part's axis): SolidCraft's fixed origin point
                 let origin_only = pids.is_empty() && sk.points.contains_key(&1);
+                // (its sketch moved in its plane, mm: see the sketch's)
+                let mv = pick(&format!("shift:{prof}")).and_then(Value::as_array).map_or((0.0, 0.0), |s| (s[0].as_f64().unwrap_or(0.0), s[1].as_f64().unwrap_or(0.0)));
                 let position: Value = if let Some(q) = pids.first() {
                     let (u, v) = sk.points[q];
-                    json!((0..3).map(|k| t[k] * 1000.0 + u * 1000.0 * px[k] + v * 1000.0 * py[k]).collect::<Vec<f64>>())
+                    json!((0..3).map(|k| t[k] * 1000.0 + (u * 1000.0 + mv.0) * px[k] + (v * 1000.0 + mv.1) * py[k]).collect::<Vec<f64>>())
                 } else if origin_only {
                     json!((0..3).map(|k| t[k] * 1000.0).collect::<Vec<f64>>())
                 } else {
@@ -2029,8 +2580,14 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                 if flip {
                     points["flip"] = json!(true);
                 }
+                let mut direction = json!([-nrm[0], -nrm[1], -nrm[2]]);
+                // one point of a 3D sketch: a single hole, drilled into the face the point is on
+                if let Some(ax) = pick(&format!("holedir:{}", f.name)).filter(|_| pids.len() == 1) {
+                    points["single"] = json!(true);
+                    direction = ax.clone();
+                }
                 let mut g = json!({"id": nid, "name": f.name, "type": "hole", "suppressed": false,
-                                   "diameter": param_name(&f.name, "diameter"), "direction": [-nrm[0], -nrm[1], -nrm[2]],
+                                   "diameter": param_name(&f.name, "diameter"), "direction": direction,
                                    "position": position, "points": points});
                 if h.contains_key("depth") && !through {
                     g["depth"] = json!(param_name(&f.name, "depth"));
@@ -2045,6 +2602,76 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                     g["hole"] = json!({"type": "drilled", "tip_angle": format!("{} deg", deg(h.get("tip_angle"), ""))});
                 }
                 out.push(g);
+            }
+            "sheetbase" | "sheettab" => {
+                let prof = f.profile.clone().unwrap_or_default();
+                let Some(sk) = sk_of.get(&prof) else {
+                    nid += 1;
+                    continue;
+                };
+                let lps = profile_loops(sk);
+                // how the search placed it: [extent, orientation] for a contour, [flip] for a plate
+                let how: Vec<Value> = pick(&format!("sheet:{}", f.name)).and_then(Value::as_array).cloned().unwrap_or_default();
+                let mut g = json!({"id": nid, "name": f.name, "suppressed": false, "sketch": ids[&prof]});
+                if f.kind == "sheettab" && how.first().and_then(Value::as_str) == Some("split") && lps.len() > 1 {
+                    // its outlines on faces of their own (SolidCraft takes a tab's outlines to one
+                    // face): a tab for each
+                    for (k, lp) in lps.iter().enumerate() {
+                        if k > 0 {
+                            nid += 1;
+                        }
+                        let nm = if k == 0 { f.name.clone() } else { format!("{} ({})", f.name, k + 1) };
+                        out.push(json!({"id": nid, "name": nm, "suppressed": false, "sketch": ids[&prof], "type": "sheet_tab",
+                                        "profiles": {"type": "curves", "loops": [lp]}}));
+                    }
+                    first = false;
+                    nid += 1;
+                    if Some(f.name.as_str()) == upto {
+                        break;
+                    }
+                    continue;
+                } else if let (Some(way), true) = (&block, f.kind == "sheettab") {
+                    let thick = feats.iter().find(|x| x.kind == "sheetrule").and_then(|x| x.thin_mm).unwrap_or(1.0);
+                    g["type"] = json!("extrude");
+                    g["operation"] = json!("join");
+                    g["profiles"] = json!({"type": "curves", "loops": lps});
+                    g["extent"] = json!({"convention": "total_distance", "direction": way, "distance": repr(round(thick, 9))});
+                } else if f.kind == "sheettab" {
+                    g["type"] = json!("sheet_tab");
+                    g["profiles"] = json!({"type": "all"});
+                } else if !lps.is_empty() {
+                    g["type"] = json!("sheet_base");
+                    // the loops read, or (where SolidCraft closes the sketch's profiles otherwise)
+                    // every profile, nested ones as holes
+                    g["profiles"] = if how.get(1).and_then(Value::as_str) == Some("all") {
+                        json!({"type": "all"})
+                    } else {
+                        json!({"type": "curves", "loops": lps})
+                    };
+                    g["flip"] = json!(how.first().and_then(Value::as_bool).unwrap_or(false));
+                    g["body_names"] = json!([f.name]);
+                } else {
+                    let mut cur: Vec<String> = (0..sk.lines.len()).filter(|n| !sk.construction.contains(n)).map(|n| format!("l{}", n + 1)).collect();
+                    cur.extend((0..sk.arcs.len()).filter(|n| !construction_arc(sk, *n)).map(|n| format!("a{}", n + 1)));
+                    let cur = main_chain(sk, cur);
+                    let extent = how.first().and_then(Value::as_str).unwrap_or("symmetric");
+                    let depth = f.depth_mm.unwrap_or(0.0);
+                    let (dist, sym, rev) = match extent {
+                        "symmetric" => (depth / 2.0, true, false),
+                        "symmetric_each" => (depth, true, false),
+                        "negative" => (depth, false, true),
+                        _ => (depth, false, false),
+                    };
+                    g["type"] = json!("sheet_contour");
+                    g["curves"] = json!(cur);
+                    g["distance"] = json!(repr(round(dist, 9)));
+                    g["symmetric"] = json!(sym);
+                    g["reverse"] = json!(rev);
+                    g["orientation"] = json!(how.get(1).and_then(Value::as_str).unwrap_or("side1"));
+                    g["body_names"] = json!([f.name]);
+                }
+                out.push(g);
+                first = false;
             }
             "import" => {
                 // the body as it was imported, the features after it built on it
@@ -2071,7 +2698,404 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
             break;
         }
     }
-    design_tail(name, feats, out, nid)
+    if let Some(at) = early {
+        before_solid(&mut out, &mut copies, at);
+    }
+    // the features after a solid copy name it where they name the body it was made of
+    for (from, body, copy) in &copies {
+        for v in out.iter_mut().skip(*from) {
+            rename_body(v, body, copy);
+        }
+    }
+    design_tail(name, feats, loose_curves(out, &ids, &sk_of), nid)
+}
+
+/// The features from `at` on, and the sketches they are drawn on, moved ahead of the last solid copy
+/// of the sheet.
+fn before_solid(out: &mut Vec<Value>, copies: &mut [(usize, String, String)], at: usize) {
+    let Some(to) = out[..at.min(out.len())].iter().rposition(|g| g["type"].as_str() == Some("box") && g["name"].as_str().is_some_and(|n| n.ends_with(" (solid)"))) else { return };
+    let moved: Vec<Value> = out.drain(at..).collect();
+    let drawn: Vec<i64> = moved.iter().filter_map(|g| g["sketch"].as_i64()).collect();
+    let mut first: Vec<Value> = Vec::new();
+    for k in (to..out.len()).rev() {
+        if out[k]["id"].as_i64().is_some_and(|id| drawn.contains(&id)) {
+            first.insert(0, out.remove(k));
+        }
+    }
+    first.extend(moved);
+    for c in copies.iter_mut().filter(|c| c.0 > to) {
+        c.0 += first.len();
+    }
+    out.splice(to..to, first);
+}
+
+/// Where a mirror or a pattern puts what it copies.
+#[derive(Clone, Copy, Debug)]
+enum Move {
+    /// Mirrored about the plane through this point with this normal.
+    Mirror([f64; 3], [f64; 3]),
+    /// Moved by this.
+    Shift([f64; 3]),
+}
+
+impl Move {
+    fn dir(&self, v: [f64; 3]) -> [f64; 3] {
+        match self {
+            Move::Mirror(_, n) => {
+                let d: f64 = (0..3).map(|k| v[k] * n[k]).sum();
+                [0, 1, 2].map(|k| v[k] - 2.0 * d * n[k])
+            }
+            Move::Shift(_) => v,
+        }
+    }
+    fn point(&self, p: [f64; 3]) -> [f64; 3] {
+        match self {
+            Move::Mirror(o, _) => {
+                let v = self.dir([0, 1, 2].map(|k| p[k] - o[k]));
+                [0, 1, 2].map(|k| o[k] + v[k])
+            }
+            Move::Shift(s) => [0, 1, 2].map(|k| p[k] + s[k]),
+        }
+    }
+}
+
+/// The moves to each copy of a row or grid (the seed itself left out).
+fn row_moves(pattern: &Value) -> Vec<Move> {
+    let num = |k: &str| pattern[k].as_str().and_then(|s| s.parse::<f64>().ok());
+    if pattern["type"].as_str() != Some("rectangular") {
+        return vec![];
+    }
+    let (Some(n1), Some(s1)) = (num("count1"), num("spacing1")) else { return vec![] };
+    let (n2, s2) = (num("count2").unwrap_or(1.0), num("spacing2").unwrap_or(0.0));
+    let (a, b) = (v3_of(&pattern["dir1"]), if pattern["dir2"].is_array() { v3_of(&pattern["dir2"]) } else { [0.0; 3] });
+    let skipped = skipped_steps(pattern);
+    let mut out = Vec::new();
+    for j in 0..n2.max(1.0) as i64 {
+        for i in 0..n1.max(1.0) as i64 {
+            if i + j > 0 && !skipped.contains(&(i, j)) {
+                out.push(Move::Shift([0, 1, 2].map(|k| i as f64 * s1 * a[k] + j as f64 * s2 * b[k])));
+            }
+        }
+    }
+    out
+}
+
+/// The copies a pattern leaves out, as its steps along each direction (SolidCraft's `skip`: each
+/// `[[0, i, j]]`).
+fn skipped_steps(pattern: &Value) -> Vec<(i64, i64)> {
+    pattern["skip"].as_array().into_iter().flatten().filter_map(|s| s.get(0).and_then(Value::as_array)).filter_map(|s| Some((s.get(1)?.as_i64()?, s.get(2)?.as_i64()?))).collect()
+}
+
+/// Where a row or grid puts its copies (microns, in order), the same for every way of writing it:
+/// both its directions swapped, or a row both ways begun at its other side. None for another.
+pub(crate) fn copies_at(pattern: &Value) -> Option<Vec<[i64; 3]>> {
+    let mut at: Vec<[i64; 3]> = row_moves(pattern).iter().map(|m| m.point([0.0; 3]).map(|x| (x * 1000.0).round() as i64)).collect();
+    at.sort();
+    at.dedup();
+    (!at.is_empty()).then_some(at)
+}
+
+/// Feature types SolidCraft's own mirror and pattern don't take ("cannot be patterned or mirrored
+/// yet"), that a copy of them moved does as well.
+const COPIED: &[&str] = &["sheet_tab", "sheet_flange"];
+
+/// The features named, for SolidCraft's mirror or pattern: where those it doesn't take are put down
+/// as copies, without them and without those `put` says are repeated already. A row both ways put
+/// down as two (`both_rows`) is both.
+fn repeated_by_solidcraft(out: &[Value], what: &Value, put: Option<&[i64]>) -> Vec<Value> {
+    let bn: HashMap<&str, &Value> = out.iter().map(|x| (x["name"].as_str().unwrap_or(""), x)).collect();
+    what.as_array().map_or(vec![], |w| {
+        w.iter().filter_map(Value::as_str).flat_map(|n| [bn.get(n), bn.get(format!("{n} (back)").as_str())]).flatten().filter(|g| put.is_none_or(|p| !COPIED.contains(&g["type"].as_str().unwrap_or("")) && !p.contains(&g["id"].as_i64().unwrap_or(0)))).map(|g| g["id"].clone()).collect()
+    })
+}
+
+/// A row both ways from its seed as two rows, the second numbered `id`: as one grid, SolidCraft
+/// makes copies that fall on each other and on the seed, and its cuts can fail on them.
+fn both_rows(g: &Value, id: i64) -> Option<[Value; 2]> {
+    let p = &g["pattern"];
+    if !p["dir2"].is_array() {
+        return None;
+    }
+    // (each row with the copies left out along it)
+    let skipped = skipped_steps(p);
+    let row = |dir: &str, count: &str, spacing: &str, second: bool| {
+        let mut r = json!({"type": "rectangular", "dir1": p[dir], "count1": p[count], "spacing1": p[spacing]});
+        let skip: Vec<Value> = skipped.iter().filter(|(i, j)| if second { *i == 0 && *j > 0 } else { *j == 0 && *i > 0 }).map(|(i, j)| json!([[0, i.max(j), 0]])).collect();
+        if !skip.is_empty() {
+            r["skip"] = json!(skip);
+        }
+        r
+    };
+    let (mut one, mut back) = (g.clone(), g.clone());
+    one["pattern"] = row("dir1", "count1", "spacing1", false);
+    back["pattern"] = row("dir2", "count2", "spacing2", true);
+    back["id"] = json!(id);
+    back["name"] = json!(format!("{} (back)", g["name"].as_str().unwrap_or("")));
+    Some([one, back])
+}
+
+/// Puts down a copy of every tab and edge flange among the features `what` names, for each of
+/// `moves`: a tab as the same outline on its sketch's plane moved, a flange at its edges moved.
+/// A copy goes last, or, where its original was built before a cut on a solid copy of the sheet,
+/// just before that (the solid takes no tab). Those numbered in `idle` are left out. The
+/// features among them built before the first tab or flange (a cut that makes room for it) are
+/// repeated before the copies, by SolidCraft's own, as `own` says (its mirror or pattern). Returns
+/// those, or None where there was nothing to copy.
+#[allow(clippy::too_many_arguments)]
+fn repeat_sheet(out: &mut Vec<Value>, ids: &mut HashMap<String, i64>, sk_of: &mut HashMap<String, Sketch>, copies: &mut [(usize, String, String)], repeats: &mut HashMap<String, Vec<i64>>, nid: &mut i64, own: &Value, what: &Value, moves: &[Move], idle: &[i64]) -> Option<Vec<i64>> {
+    let name = own["name"].as_str().unwrap_or("");
+    let mut from: Vec<i64> = Vec::new();
+    for s in what.as_array().into_iter().flatten().filter_map(Value::as_str) {
+        // (a feature put down as several has the others numbered: `Tab1 (2)`)
+        let more = format!("{s} (");
+        from.extend(out.iter().filter(|g| COPIED.contains(&g["type"].as_str().unwrap_or("")) && g["name"].as_str().is_some_and(|n| n == s || (n.starts_with(&more) && n[more.len()..].trim_end_matches(')').parse::<u32>().is_ok()))).filter_map(|g| g["id"].as_i64()));
+        from.extend(repeats.get(s).into_iter().flatten());
+    }
+    if from.is_empty() || moves.is_empty() {
+        return None;
+    }
+    // where an original's copy goes
+    let place = |out: &[Value], at: usize| out[at..].iter().position(|g| g["type"].as_str() == Some("box") && g["name"].as_str().is_some_and(|n| n.ends_with(" (solid)"))).map_or(out.len(), |k| at + k);
+    let mut before: Vec<i64> = Vec::new();
+    if let Some(at) = from.iter().filter_map(|id| out.iter().position(|g| g["id"].as_i64() == Some(*id))).min() {
+        before = repeated_by_solidcraft(&out[..at], what, Some(&[])).iter().filter_map(Value::as_i64).collect();
+        if !before.is_empty() {
+            let mut g = own.clone();
+            g["id"] = json!(*nid);
+            g["name"] = json!(format!("{name} (before)"));
+            g["features"] = json!(before);
+            *nid += 1;
+            let to = place(out, at);
+            for c in copies.iter_mut().filter(|c| c.0 > to) {
+                c.0 += 1;
+            }
+            out.insert(to, g);
+        }
+    }
+    let mut put: Vec<i64> = Vec::new();
+    for (m, mv) in moves.iter().enumerate() {
+        // what each original's copy is, for a flange standing on a copied tab
+        let mut now: Vec<(i64, i64)> = Vec::new();
+        for &id in &from {
+            let Some(at) = out.iter().position(|g| g["id"].as_i64() == Some(id)) else { continue };
+            let mut g = out[at].clone();
+            let num = *nid + if g["type"].as_str() == Some("sheet_tab") { 1 } else { 0 };
+            if idle.contains(&num) {
+                *nid = num + 1;
+                continue;
+            }
+            let label = |n: &str| if m == 0 { format!("{n} {name}") } else { format!("{n} {name} {}", m + 1) };
+            let mut new: Vec<Value> = Vec::new();
+            if g["type"].as_str() == Some("sheet_tab") {
+                let Some(sk) = out.iter().find(|x| x["id"] == g["sketch"]) else { continue };
+                let mut sk = sk.clone();
+                let old = sk["name"].as_str().unwrap_or("").to_string();
+                let p = &mut sk["plane"]["plane"];
+                p["origin"] = json!(mv.point(v3_of(&p["origin"])));
+                p["x_dir"] = json!(mv.dir(v3_of(&p["x_dir"])));
+                p["y_dir"] = json!(mv.dir(v3_of(&p["y_dir"])));
+                sk["id"] = json!(*nid);
+                sk["name"] = json!(label(&old));
+                g["sketch"] = json!(*nid);
+                if let Some(s) = sk_of.get(&old).cloned() {
+                    sk_of.insert(label(&old), s);
+                    ids.insert(label(&old), *nid);
+                }
+                now.push((out.iter().find(|x| x["name"] == json!(old)).and_then(|x| x["id"].as_i64()).unwrap_or(0), *nid));
+                *nid += 1;
+                new.push(sk);
+            } else {
+                g["edges"] = json!(g["edges"].as_array().map_or(vec![], |e| e.iter().map(|p| mv.point(v3_of(p))).collect::<Vec<_>>()));
+                // (its edges named after the tab it stands on: after the tab's copy)
+                let names: Vec<Option<String>> = g["edge_names"].as_array().map_or(vec![], |e| e.iter().map(|n| renumbered(n.as_str().unwrap_or(""), &now)).collect());
+                g["edge_names"] = json!(names.into_iter().collect::<Option<Vec<String>>>().unwrap_or_default());
+                if matches!(mv, Move::Mirror(..)) {
+                    // walked the other way round, the edge starts where it ended
+                    let o = g.as_object_mut().unwrap();
+                    for (a, b) in [("start_setback", "end_setback"), ("start_extension", "end_extension")] {
+                        let (x, y) = (o.remove(a), o.remove(b));
+                        if let Some(y) = y {
+                            o.insert(a.into(), y);
+                        }
+                        if let Some(x) = x {
+                            o.insert(b.into(), x);
+                        }
+                    }
+                }
+            }
+            g["name"] = json!(label(g["name"].as_str().unwrap_or("")));
+            g["id"] = json!(*nid);
+            now.push((id, *nid));
+            put.push(*nid);
+            *nid += 1;
+            new.push(g);
+            let to = place(out, at);
+            for c in copies.iter_mut().filter(|c| c.0 > to) {
+                c.0 += new.len();
+            }
+            out.splice(to..to, new);
+        }
+    }
+    repeats.insert(name.to_string(), put);
+    Some(before)
+}
+
+/// An edge's name with the features it is named after (`F12:…`) replaced as `now` says; None where
+/// it names another.
+fn renumbered(name: &str, now: &[(i64, i64)]) -> Option<String> {
+    let mut out = String::new();
+    let mut rest = name;
+    let mut start = true;
+    while let Some(c) = rest.chars().next() {
+        let digits = rest[c.len_utf8()..].chars().take_while(char::is_ascii_digit).count();
+        if c == 'F' && start && digits > 0 {
+            let id: i64 = rest[1..1 + digits].parse().ok()?;
+            out.push_str(&format!("F{}", now.iter().find(|x| x.0 == id)?.1));
+            rest = &rest[1 + digits..];
+            start = false;
+        } else {
+            out.push(c);
+            start = !c.is_alphanumeric();
+            rest = &rest[c.len_utf8()..];
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// Every string in `v` that is `from` made `to` (a body's name, in a feature naming it).
+fn rename_body(v: &mut Value, from: &str, to: &str) {
+    match v {
+        Value::String(s) if s == from => *s = to.to_string(),
+        Value::Array(a) => a.iter_mut().for_each(|x| rename_body(x, from, to)),
+        Value::Object(o) => o.iter_mut().filter(|(k, _)| k.as_str() != "name").for_each(|(_, x)| rename_body(x, from, to)),
+        _ => {}
+    }
+}
+
+/// `loose_curves_construction` on a design so far, at its end or where it stops for a pick (the
+/// edges a fillet there could take are those of the solid built with it).
+fn loose_curves(mut out: Vec<Value>, ids: &HashMap<String, i64>, sk_of: &HashMap<String, Sketch>) -> Vec<Value> {
+    loose_curves_construction(&mut out, ids, sk_of);
+    out
+}
+
+/// Whether a path of segments runs both inside and outside a closed polygon (by points along it,
+/// its ends left out: one that only touches the polygon doesn't cross it).
+fn crosses(path: &[(f64, f64)], poly: &Poly) -> bool {
+    let at: Vec<bool> = path
+        .windows(2)
+        .flat_map(|s| (0..32).map(move |i| {
+            let t = (i as f64 + 0.5) / 32.0;
+            (s[0].0 + (s[1].0 - s[0].0) * t, s[0].1 + (s[1].1 - s[0].1) * t)
+        }))
+        .map(|p| inside(p, poly))
+        .collect();
+    at.contains(&true) && at.contains(&false)
+}
+
+/// In a sketch only extrudes and base flanges from its loops use, a line or arc in no closed loop
+/// that crosses a hole of the profile (a helper from a hole's centre to a side, say) is made
+/// construction: SolidCraft (0.57 on) otherwise takes the loops it crosses for no holes. One that
+/// stays inside a hole, or crosses only the profile's own loop, is left: SolidCraft builds with it.
+fn loose_curves_construction(out: &mut [Value], ids: &HashMap<String, i64>, sk_of: &HashMap<String, Sketch>) {
+    fn mentions(v: &Value, id: i64) -> bool {
+        match v {
+            Value::Object(m) => m.iter().any(|(k, x)| (k.contains("sketch") && x.as_i64() == Some(id)) || mentions(x, id)),
+            Value::Array(a) => a.iter().any(|x| mentions(x, id)),
+            _ => false,
+        }
+    }
+    for (name, &id) in ids {
+        let Some(sk) = sk_of.get(name) else { continue };
+        let users: Vec<&Value> = out.iter().filter(|g| g["type"] != "sketch" && mentions(g, id)).collect();
+        let from_loops = |g: &&Value| matches!(g["type"].as_str(), Some("extrude" | "sheet_base")) && g["profiles"]["type"] == "curves";
+        if users.is_empty() || !users.iter().all(from_loops) {
+            continue;
+        }
+        let named: BTreeSet<String> = users
+            .iter()
+            .flat_map(|g| g["profiles"]["loops"].as_array().into_iter().flatten())
+            .flat_map(|lp| lp.as_array().into_iter().flatten().filter_map(Value::as_str).map(String::from))
+            .collect();
+        let all = loops(sk);
+        // (and every curve a profile names: an open chain closed on a side, say)
+        let used: BTreeSet<String> = all.iter().flat_map(|(c, _)| c.iter().cloned()).chain(named.iter().cloned()).collect();
+        let holes: Vec<&Poly> = all.iter().filter(|(c, _)| !c.iter().any(|x| named.contains(x))).map(|(_, p)| p).collect();
+        let path = |cid: &str| -> Option<Poly> {
+            let n: usize = cid[1..].parse::<usize>().ok()?.checked_sub(1)?;
+            match &cid[..1] {
+                "l" => sk.lines.get(n).map(|&(a, b)| vec![sk.points[&a], sk.points[&b]]),
+                "a" => sk.arcs.get(n).map(|&(a, c, ctr)| arc_poly(sk, a, c, ctr)),
+                _ => None,
+            }
+        };
+        let through_hole = |cid: &str| path(cid).is_some_and(|pt| holes.iter().any(|h| crosses(&pt, h)));
+        let Some(curves) = out.iter_mut().find(|g| g["type"] == "sketch" && g["id"] == id).and_then(|g| g["sketch"]["curves"].as_array_mut()) else { continue };
+        for c in curves.iter_mut() {
+            let cid = c["id"].as_str().unwrap_or("").to_string();
+            if matches!(c["type"].as_str(), Some("line" | "arc")) && !used.contains(&cid) && through_hole(&cid) {
+                c["construction"] = json!(true);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod loose_curves_tests {
+    use super::*;
+
+    #[test]
+    fn a_line_through_a_hole_of_a_profile_is_construction() {
+        // a square with a hole in it and a line from the hole's centre to the square's side
+        let mut sk = Sketch::new("S1", 0);
+        for (k, p) in [(1, (0.0, 0.0)), (2, (0.04, 0.0)), (3, (0.04, 0.04)), (4, (0.0, 0.04)), (5, (0.02, 0.02)), (6, (0.04, 0.02))] {
+            sk.points.insert(k, p);
+        }
+        sk.lines.extend([(1, 2), (2, 3), (3, 4), (4, 1), (5, 6)]);
+        sk.circles.push((5, 0.005));
+        let curves = |n: usize| (1..=n).map(|k| json!({"id": format!("l{k}"), "type": "line", "construction": false})).chain([json!({"id": "c1", "type": "circle", "construction": false})]).collect::<Vec<_>>();
+        let made = |sk: &Sketch, user: Value| {
+            let mut out = vec![json!({"id": 1, "type": "sketch", "sketch": {"curves": curves(5)}}), user];
+            loose_curves_construction(&mut out, &HashMap::from([("S1".to_string(), 1)]), &HashMap::from([("S1".to_string(), sk.clone())]));
+            out[0]["sketch"]["curves"].as_array().unwrap().iter().filter(|c| c["construction"] == true).map(|c| c["id"].as_str().unwrap().to_string()).collect::<Vec<_>>()
+        };
+        let extrude = json!({"id": 2, "type": "extrude", "sketch": 1, "profiles": {"type": "curves", "loops": [["l1", "l2", "l3", "l4"]]}});
+        assert_eq!(made(&sk, extrude.clone()), vec!["l5"]);
+        // a sketch something else uses as well (an axis, a path) is left as it is
+        let revolve = json!({"id": 2, "type": "revolve", "sketch": 1, "axis": "l5", "profiles": {"type": "curves", "loops": [["l1", "l2", "l3", "l4"]]}});
+        assert!(made(&sk, revolve).is_empty());
+        // a line that stays inside the hole is left: SolidCraft builds with it
+        sk.points.insert(6, (0.022, 0.02));
+        assert!(made(&sk, extrude).is_empty());
+        // and so is one that crosses the circle the profile is made of
+        sk.points.insert(6, (0.04, 0.02));
+        let boss = json!({"id": 2, "type": "extrude", "sketch": 1, "profiles": {"type": "curves", "loops": [["c1"]]}});
+        assert!(made(&sk, boss).is_empty());
+    }
+}
+
+/// The part's sheet metal settings as the design's sheet metal rule, where it has any.
+pub fn sheet_rules(feats: &[Feature]) -> Option<Value> {
+    let f = feats.iter().find(|f| f.kind == "sheetrule")?;
+    // (each value as read with the feature, else from its sheet metal rule record)
+    let rec = f.rule.as_ref();
+    // a part that bends by a bend table or deduction keeps no K-factor: the folded part doesn't
+    // depend on it, only its flat pattern; SolidWorks' default (0.5) stands in
+    let k = f.k_factor.or(rec.map(|r| r.k_factor)).unwrap_or(0.5);
+    // a sharp bend (radius 0) SolidCraft takes as a tiny radius, as its own message says
+    let radius = f.radius_mm.or(rec.map(|r| r.bend_radius)).unwrap_or(0.0).max(0.001);
+    let thickness = f.thin_mm.or(rec.map(|r| r.thickness)).unwrap_or(1.0);
+    let mut rule = json!({"name": f.name, "thickness": repr(round(thickness, 9)),
+                          "bend_radius": repr(round(radius, 9)), "k_factor": repr(round(k, 9))});
+    // the gap an edge flange's flanges leave where they meet at a corner (its D8; SolidCraft
+    // keeps it as the rule's, for all corners: the first edge flange's that gives one)
+    if let Some(g) = feats.iter().filter(|x| x.kind == "sheetedge").find_map(|x| x.hole.get("gap_mm").and_then(Value::as_f64)) {
+        rule["gap"] = json!(repr(round(g, 9)));
+        // and SolidWorks closes such a corner without cutting a relief there (the bends run on
+        // to the corner; a relief there is a cut of its own): SolidCraft's tear, not its notch
+        rule["corner_relief_shape"] = json!("tear");
+    }
+    Some(json!({"rules": [rule], "active": f.name}))
 }
 
 /// The design from its features: the model parameters the sketches' dimensions, the extrudes'
@@ -2085,7 +3109,10 @@ pub fn design_tail(name: &str, feats: &[Feature], mut out: Vec<Value>, nid: i64)
     for f in feats.iter().filter(|f| (f.kind == "fillet" || f.kind == "chamfer") && written.contains(&f.name)) {
         params.push(json!({"name": param_name(&f.name, "D1"), "expr": repr(round(f.radius_mm.unwrap_or(0.0), 9)), "model": true, "unit": "mm"}));
     }
-    for f in feats.iter().filter(|f| f.kind == "draft" && written.contains(&f.name)) {
+    // (a draft's angle as its parameter only where it was written so: one placed by its pick's
+    // faces writes it as it is)
+    let by_param = |f: &Feature| out.iter().any(|g| g["name"].as_str() == Some(f.name.as_str()) && g["angle"].as_str() == Some(param_name(&f.name, "D1").as_str()));
+    for f in feats.iter().filter(|f| f.kind == "draft" && written.contains(&f.name) && by_param(f)) {
         params.push(json!({"name": param_name(&f.name, "D1"), "expr": format!("{} deg", repr(round(f.draft_deg.unwrap_or(0.0), 9))), "model": true, "unit": "deg"}));
     }
     for f in feats.iter().filter(|f| f.kind == "moveface" && written.contains(&f.name)) {
@@ -2120,17 +3147,9 @@ pub fn design_tail(name: &str, feats: &[Feature], mut out: Vec<Value>, nid: i64)
             }
         }
     }
-    for f in feats.iter().filter(|f| f.kind == "sheetbase" && written.contains(&f.name)) {
-        params.push(json!({"name": param_name(&f.name, "D2"), "expr": repr(round(f.depth_mm.unwrap_or(0.0), 9)), "model": true, "unit": "mm"}));
-    }
     let mut d = json!({"format": "solidcraft/55", "name": name, "units": "mm", "params": params, "features": out, "next_id": nid});
-    let rules: Vec<&Feature> = feats.iter().filter(|f| f.kind == "sheetrule" && f.rule.is_some()).collect();
-    if !rules.is_empty() {
-        d["sheet"] = json!({"rules": rules.iter().map(|f| {
-            let r = f.rule.as_ref().unwrap();
-            json!({"name": f.name, "thickness": format!("{} mm", repr(round(r.thickness, 9))),
-                   "k_factor": repr(round(r.k_factor, 9)), "bend_radius": format!("{} mm", repr(round(r.bend_radius, 9)))})
-        }).collect::<Vec<Value>>(), "active": rules[0].name});
+    if let Some(sheet) = sheet_rules(feats) {
+        d["sheet"] = sheet;
     }
     d
 }
@@ -2666,5 +3685,57 @@ mod tests {
         sk.dims[0].value += 1e-6;
         let _d = sketch_feature(&mut sk, 1, true);
         assert!(sk.params.is_empty());
+    }
+
+    #[test]
+    fn one_row_written_two_ways() {
+        use super::copies_at;
+        let p = |a: i64, n: &str, b: i64, m: &str| serde_json::json!({"type": "rectangular", "dir1": [0, a, 0], "count1": n, "spacing1": "420", "dir2": [0, b, 0], "count2": m, "spacing2": "420"});
+        assert_eq!(copies_at(&p(1, "3", -1, "3")), copies_at(&p(-1, "3", 1, "3")));
+        assert_ne!(copies_at(&p(1, "3", -1, "2")), copies_at(&p(-1, "3", 1, "2")));
+        assert_eq!(copies_at(&serde_json::json!({"type": "circular"})), None);
+    }
+
+    #[test]
+    fn a_row_both_ways_as_two() {
+        use super::{both_rows, repeated_by_solidcraft};
+        use serde_json::json;
+        let g = json!({"id": 5, "name": "P", "type": "pattern", "features": [2], "pattern": {"type": "rectangular", "dir1": [0, 1, 0], "count1": "3", "spacing1": "420", "dir2": [0, -1, 0], "count2": "2", "spacing2": "420"}});
+        let [a, b] = both_rows(&g, 6).unwrap();
+        assert_eq!(a["pattern"], json!({"type": "rectangular", "dir1": [0, 1, 0], "count1": "3", "spacing1": "420"}));
+        assert_eq!((b["id"].as_i64(), b["name"].as_str()), (Some(6), Some("P (back)")));
+        assert_eq!(b["pattern"], json!({"type": "rectangular", "dir1": [0, -1, 0], "count1": "2", "spacing1": "420"}));
+        assert!(both_rows(&a, 7).is_none());
+        // what repeats the pattern repeats both
+        assert_eq!(repeated_by_solidcraft(&[a, b], &json!(["P"]), None), vec![json!(5), json!(6)]);
+    }
+
+    #[test]
+    fn the_copies_of_a_grid() {
+        let at = |p: &serde_json::Value| super::row_moves(p).iter().map(|m| m.point([1.0, 0.0, 0.0])).collect::<Vec<_>>();
+        let g = serde_json::json!({"type": "rectangular", "dir1": [0, 1, 0], "count1": "2", "spacing1": "10.0", "dir2": [1, 0, 0], "count2": "2", "spacing2": "5.0"});
+        assert_eq!(at(&g), vec![[1.0, 10.0, 0.0], [6.0, 0.0, 0.0], [6.0, 10.0, 0.0]]);
+        assert!(at(&serde_json::json!({"type": "circular"})).is_empty());
+    }
+
+    #[test]
+    fn a_mirrored_point_and_an_edge_named_after_the_copy() {
+        let m = super::Move::Mirror([5.0, 0.0, 0.0], [1.0, 0.0, 0.0]);
+        assert_eq!(m.point([1.0, 2.0, 3.0]), [9.0, 2.0, 3.0]);
+        assert_eq!(super::renumbered("F12:far|F12:end0", &[(12, 40)]).as_deref(), Some("F40:far|F40:end0"));
+        assert_eq!(super::renumbered("F12:far|F7:top", &[(12, 40)]), None);
+    }
+
+    #[test]
+    fn a_tab_put_before_the_solid_copy() {
+        let mut out: Vec<serde_json::Value> = [
+            serde_json::json!({"id": 1, "name": "Plate", "type": "sheet_base"}),
+            serde_json::json!({"id": 2, "name": "Cut (solid)", "type": "box"}),
+            serde_json::json!({"id": 3, "name": "Cut", "type": "extrude"}),
+            serde_json::json!({"id": 4, "name": "Sketch", "type": "sketch"}),
+            serde_json::json!({"id": 5, "name": "Tab", "type": "sheet_tab", "sketch": 4}),
+        ].to_vec();
+        super::before_solid(&mut out, &mut [], 4);
+        assert_eq!(out.iter().map(|g| g["id"].as_i64().unwrap()).collect::<Vec<_>>(), vec![1, 4, 5, 2, 3]);
     }
 }

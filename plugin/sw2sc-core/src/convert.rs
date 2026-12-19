@@ -30,7 +30,7 @@ pub struct Report {
 }
 
 impl Report {
-    fn item(&mut self, severity: &str, title: &str, subject: &str, message: &str, code: &str) {
+    pub fn item(&mut self, severity: &str, title: &str, subject: &str, message: &str, code: &str) {
         self.items.push((severity.into(), title.into(), subject.into(), message.into(), code.into()));
     }
 
@@ -102,8 +102,86 @@ fn identity() -> Value {
     json!([[1.0, 0, 0, 0], [0, 1.0, 0, 0], [0, 0, 1.0, 0], [0, 0, 0, 1.0]])
 }
 
-/// The part as SolidCraft design JSON, with the loss report.
+/// The part as SolidCraft design JSON, with the loss report: its solid or its rebuilt tree,
+/// then its properties and material (`props`).
 pub fn convert_part(sw: &SwFile, name: &str, file_name: &str, ev: &mut dyn Evaluator) -> Result<(Value, Report), String> {
+    let (mut design, mut rep) = convert_shape(sw, name, file_name, ev)?;
+    let bodies = ev.evaluate(&design).map(|e| e.names).unwrap_or_default();
+    if !rep.tree {
+        // a sheet metal part whose tree didn't rebuild: its solid recognised as sheet metal, so
+        // it has its flat pattern, bend table and DXF (its flanges aren't features to edit)
+        if let Some(mut feats) = read(sw) {
+            // the thickness read first, then the other one the file states
+            let mut rules: Vec<Value> = crate::design::sheet_rules(&feats).into_iter().collect();
+            if let Some(r) = feats.iter_mut().find(|f| f.kind == "sheetrule" && f.alt_thin_mm.is_some()) {
+                r.thin_mm = r.alt_thin_mm;
+                rules.extend(crate::design::sheet_rules(&feats));
+            }
+            let kept = recognise_sheet(&mut design, &bodies, &rules, ev);
+            if !kept.is_empty() {
+                rep.item("info", "Recognised as sheet metal", name, &format!("{}: flat pattern, bend table and DXF available; its flanges aren't editable features", kept.join(", ")), "sheet_recognised");
+                rep.summary = format!("{}; recognised as sheet metal", rep.summary);
+            }
+        }
+    }
+    let done = crate::props::apply(sw, &mut design, &bodies, METADATA_KEY);
+    if !done.is_empty() {
+        rep.item("info", "Properties taken over", name, &done.join(", "), "properties");
+    }
+    Ok((design, rep))
+}
+
+/// How far (a fraction of the volume) recognising sheet metal may change the solid.
+const RECOGNISE_TOL: f64 = 0.01;
+
+/// Adds SolidCraft's "recognise sheet metal" for each body, with the part's own sheet metal rule
+/// (its thickness, bend radius and K-factor, so the flat pattern comes out as SolidWorks'); a
+/// body SolidCraft can't take as sheet metal (two thicknesses, …) is left as it is, and so is
+/// one the rule would change by more than RECOGNISE_TOL (SolidCraft remakes the body at the
+/// rule's thickness: a rule whose thickness isn't the body's would change the part). `rules` are
+/// the candidates; the one changing the volume least is kept. Returns the bodies recognised.
+fn recognise_sheet(design: &mut Value, bodies: &[String], rules: &[Value], ev: &mut dyn Evaluator) -> Vec<String> {
+    let mut kept: Vec<String> = Vec::new();
+    let Some(before) = ev.evaluate(design).and_then(|e| e.volume).filter(|v| *v > 0.0) else { return kept };
+    // SolidCraft remakes the bends as it takes them (a few tenths of a percent of the volume on
+    // the parts tried); a rule of the wrong thickness changes it by far more
+    let off = |v: f64| (v - before).abs() / before.abs().max(1.0);
+    for b in bodies {
+        let mut best: Option<(f64, Value)> = None;
+        for rules in rules {
+            let Some(rule) = rules["active"].as_str() else { continue };
+            let mut trial = design.clone();
+            let next = trial["next_id"].as_i64().unwrap_or(4);
+            let mut feats = trial["features"].as_array().cloned().unwrap_or_default();
+            feats.push(json!({"id": next, "name": format!("Sheet metal ({b})"), "suppressed": false, "component": 1,
+                              "type": "sheet_recognize", "body": b, "rule": rule}));
+            trial["features"] = json!(feats);
+            trial["next_id"] = json!(next + 1);
+            trial["sheet"] = rules.clone();
+            // the format that knows sheet metal
+            if trial["format"].as_str().is_some_and(|f| f < "solidcraft/55") {
+                trial["format"] = json!("solidcraft/55");
+            }
+            let got = ev.evaluate(&trial);
+            if std::env::var_os("SW2SC_TRACE").is_some() {
+                let t = rules["rules"][0]["thickness"].clone();
+                eprintln!("trace: recognise {b} at {t}: volume {:?} (solid {before}), errors {:?}", got.as_ref().and_then(|e| e.volume), got.as_ref().map(|e| &e.errors));
+            }
+            if let Some(o) = got.filter(|e| e.errors.is_empty()).and_then(|e| e.volume).map(off).filter(|o| *o <= RECOGNISE_TOL) {
+                if best.as_ref().is_none_or(|(bo, _)| o < *bo) {
+                    best = Some((o, trial));
+                }
+            }
+        }
+        if let Some((_, trial)) = best {
+            *design = trial;
+            kept.push(b.clone());
+        }
+    }
+    kept
+}
+
+fn convert_shape(sw: &SwFile, name: &str, file_name: &str, ev: &mut dyn Evaluator) -> Result<(Value, Report), String> {
     let mut rep = Report::default();
     let (step, warnings, left_out) = part_to_step(sw, name);
     for w in warnings.iter().filter(|w| !w.starts_with("face ")) {
@@ -147,14 +225,18 @@ pub fn convert_part(sw: &SwFile, name: &str, file_name: &str, ev: &mut dyn Evalu
     let (built, outcome): (Option<Value>, Outcome) = if decoded { rebuild(&mut feats, &design, name, ev) } else { (None, Outcome::default()) };
     rep.details = json!({
         "feature_tree": summary,
-        "rebuild": {"tries": outcome.tries, "timed_out": outcome.timed_out,
+        "rebuild": {"tries": outcome.tries, "timed_out": outcome.timed_out, "gave_up": outcome.gave_up, "stuck": outcome.stuck, "refused": outcome.refused,
                     "closest": if built.is_none() && decoded { json!(mismatch_signature(outcome.closest.as_ref(), outcome.reference.as_ref())) } else { Value::Null }},
     });
     let Some(built) = built else {
         if decoded {
             rep.summary = format!("{name}: its solid, with the feature tree in the metadata (the tree's rebuild didn't match the solid)");
             rep.item("degraded", "Feature tree read but not used", name,
-                     &format!("its rebuild didn't match the part's own solid: {}", mismatch_signature(outcome.closest.as_ref(), outcome.reference.as_ref())),
+                     &match (&outcome.closest, &outcome.stuck) {
+                         // no whole build to compare: where it got no further says more
+                         (None, Some(at)) => format!("its rebuild stops at {at}"),
+                         _ => format!("its rebuild didn't match the part's own solid: {}", mismatch_signature(outcome.closest.as_ref(), outcome.reference.as_ref())),
+                     },
                      "tree_mismatch");
         } else if feats.iter().all(|f| ["import", "sketch", "plane", "absorbed"].contains(&f.kind.as_str()))
             && (feats.is_empty() || feats.iter().any(|f| f.kind == "import"))
@@ -177,10 +259,17 @@ pub fn convert_part(sw: &SwFile, name: &str, file_name: &str, ev: &mut dyn Evalu
     params.extend(built["params"].as_array().cloned().unwrap_or_default());
     final_design["params"] = json!(params);
     final_design["features"] = json!(feats_out);
+    if let Some(sheet) = built.get("sheet").filter(|s| !s.is_null()) {
+        // sheet metal's rule goes with the flanges that use it
+        final_design["sheet"] = sheet.clone();
+    }
     // the final design, components and all, must still match the imported solid
     let a = ev.evaluate(&design);
     let b = ev.evaluate(&final_design);
     if !same(b.as_ref(), a.as_ref()) {
+        if std::env::var_os("SW2SC_TRACE").is_some() {
+            eprintln!("trace: placed in its component: {:?}, the solid {:?}", b.as_ref().map(|e| (e.volume, e.area, e.com, &e.errors)), a.as_ref().map(|e| (e.volume, e.area, e.com)));
+        }
         rep.summary = format!("{name}: its solid, with the feature tree in the metadata (the rebuilt design didn't match)");
         rep.item("degraded", "Feature tree read but not used", name, "the rebuilt design, placed in its component, didn't match the solid", "tree_mismatch");
         return Ok((design, rep));
@@ -205,11 +294,10 @@ pub fn convert_part(sw: &SwFile, name: &str, file_name: &str, ev: &mut dyn Evalu
 
 /// The rebuilt features, renumbered after the part's own ids and placed in its component. Every
 /// reference a feature makes to another feature follows the renumbering: its sketch, a hole's
-/// sketch, a fillet's edge names, and a mirror's or pattern's repeated features.
+/// sketch, a fillet's edge names (`renamed_edge`), and a mirror's or pattern's repeated features.
 pub fn renumbered_features(built: &Value, base_id: i64) -> Vec<Value> {
     let bf = built["features"].as_array().cloned().unwrap_or_default();
     let remap: HashMap<i64, i64> = bf.iter().enumerate().map(|(i, f)| (f["id"].as_i64().unwrap_or(0), base_id + i as i64)).collect();
-    let fref = regex::Regex::new(r"F(\d+):").unwrap();
     let mut feats_out = Vec::new();
     for f in &bf {
         let mut g = f.clone();
@@ -222,17 +310,7 @@ pub fn renumbered_features(built: &Value, base_id: i64) -> Vec<Value> {
         }
         if let Some(names) = g.get("edge_names").and_then(Value::as_array).cloned() {
             // a fillet's edges are named after the features that made them
-            let renamed: Vec<Value> = names
-                .iter()
-                .map(|n| {
-                    let n = n.as_str().unwrap_or("");
-                    json!(fref.replace_all(n, |c: &regex::Captures| {
-                        let id: i64 = c[1].parse().unwrap_or(0);
-                        format!("F{}:", remap.get(&id).copied().unwrap_or(id))
-                    }).into_owned())
-                })
-                .collect();
-            g["edge_names"] = json!(renamed);
+            g["edge_names"] = json!(names.iter().map(|n| renamed_edge(n.as_str().unwrap_or(""), &remap)).collect::<Vec<_>>());
         }
         if let Some(ids) = g.get("features").and_then(Value::as_array).cloned() {
             // a mirror's or pattern's features are the features they repeat
@@ -246,6 +324,31 @@ pub fn renumbered_features(built: &Value, base_id: i64) -> Vec<Value> {
         feats_out.push(g);
     }
     feats_out
+}
+
+/// An edge's name with the features in it numbered anew, wherever they stand in it: the one that
+/// made a face (`F26:bottom`), the mirror or pattern that copied it (`@F64.1`), a face recognised
+/// as sheet metal (`F50/face83`).
+fn renamed_edge(name: &str, remap: &HashMap<i64, i64>) -> String {
+    let fref = regex::Regex::new(r"\bF(\d+)\b").unwrap();
+    fref.replace_all(name, |c: &regex::Captures| {
+        let id: i64 = c[1].parse().unwrap_or(0);
+        format!("F{}", remap.get(&id).copied().unwrap_or(id))
+    })
+    .into_owned()
+}
+
+#[cfg(test)]
+mod report_tests {
+    use super::renamed_edge;
+
+    #[test]
+    fn every_feature_in_an_edges_name_is_renumbered() {
+        let remap = [(26, 29), (64, 67), (50, 53)].into_iter().collect();
+        assert_eq!(renamed_edge("F26:bottom@F64.1|F26:side:l2@F64.1", &remap), "F29:bottom@F67.1|F29:side:l2@F67.1");
+        assert_eq!(renamed_edge("F50/face83|F50:end0#[F26:top]", &remap), "F53/face83|F53:end0#[F29:top]");
+        assert_eq!(renamed_edge("F7:top", &remap), "F7:top");
+    }
 }
 
 #[cfg(test)]

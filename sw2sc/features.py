@@ -1015,11 +1015,12 @@ def _hole_from_name(name: str) -> float | None:
     """A hole's diameter (mm) from the size in the name the Hole Wizard gives it, where the
     record names none: `M3 Clearance Hole1` (ISO 273 normal fit), `M3 Tapped Hole1` and
     `Tap Drill for M3 Tap1` (the tap drill: the major diameter less the coarse pitch, or the pitch
-    the name gives, `M3x0.5`). The rebuild check says whether it's right (a name can be changed)."""
-    m = re.match(r"M(\d+(?:\.\d+)?)(?:x(\d+(?:\.\d+)?))?\s+Clearance Hole", name)
+    the name gives, `M3x0.5`); in German `M3 Durchgangsbohrung1` and `M3 Gewindebohrung1`. The
+    rebuild check says whether it's right (a name can be changed)."""
+    m = re.match(r"M(\d+(?:\.\d+)?)(?:x(\d+(?:\.\d+)?))?\s+(?:Clearance Hole|Durchgangsbohrung)", name)
     if m:
         return _ISO_CLEARANCE.get(float(m.group(1)))
-    m = re.match(r"(?:Tap Drill for )?M(\d+(?:\.\d+)?)(?:x(\d+(?:\.\d+)?))?\s+(?:Tapped Hole|Tap)", name)
+    m = re.match(r"(?:Tap Drill for )?M(\d+(?:\.\d+)?)(?:x(\d+(?:\.\d+)?))?\s+(?:Tapped Hole|Tap|Gewindebohrung)", name)
     if m:
         d = float(m.group(1))
         p = float(m.group(2)) if m.group(2) else _ISO_PITCH.get(d)

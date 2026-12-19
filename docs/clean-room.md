@@ -64,7 +64,20 @@ Record each new finding here.
   fixed run of fields, `00 00 F0 3F 1E 00` and the point's x and y as doubles in the sketch
   plane (metres). Here the points were (0.05, 0.05), (−0.05, −0.05), (−0.05, 0.05) and
   (0.05, −0.05). Point id 1 is the sketch's origin (0, 0). Newer files (SolidWorks version
-  15000) put 8 more zero bytes between `F0 3F` and `1E 00`.
+  15000) put 8 more zero bytes between `F0 3F` and `1E 00`. A dimension's or relation's point
+  handle h names point h + 1 (handle 0 the origin). Some sketches number their points one
+  later (no point 3, point 1 a point on a circle, point 2 at the origin): there handle h names
+  point h + 2. Found on a plate whose two 20 and 45 mm point-to-point dimensions measure 28
+  and 43 mm read as h + 1 and exactly 20 and 45 as h + 2 (41 of 1408 sketches in the private
+  set).
+- **Ellipses (`sgEllipseHandle`):** only the points on an ellipse list its handle: one point on
+  a whole ellipse, the two ends of a partial one. Its centre and the four ends of its axes are
+  points of their own, listing nothing. Its record (a segment record like a line's) names its
+  start and end point ids (equal on a whole ellipse) and, after a `F0 BF` double, further point
+  ids that include the centre and the axes' ends; their order isn't decoded, so the ellipse is
+  found from the points: a centre with two pairs of points opposite across it, at right angles,
+  through the points on it. Found on two parts (a whole ellipse 300 × 80 mm cut from a door
+  panel, a tab outlined by part of the same ellipse and a chord).
 - **Lines come from the points:** after its x and y, each point lists the lines it lies on,
   as `<class tag> <u16 line id> FF FF FF FF 00 00 00 00` per line. The first point's first line
   sits right after the `sgLineHandle` class header (its `03 00` is line 3). Two points that list
@@ -94,7 +107,16 @@ Record each new finding here.
   u32 curve id, `FF FF 1F 00 03`, …, `F0 3F`, 8 zero bytes, u16 start and u16 end point (point id
   − 1), u16 flag (0 = construction). Holds in some sketches only; used where at least half of a
   sketch's records give the ends of curves already read. Gives the construction lines a centre
-  rectangle's relations name (Part K: the origin on both diagonals).
+  rectangle's relations name (Part K: the origin on both diagonals). A record's curve id isn't
+  always the handle's: in an arc slot the centre arc's and the two lines' records say flag 0
+  with ends that match those curves, ids one later; matched by their ends, these are
+  construction.
+- **Slots:** a straight slot's two end arcs and an arc slot's arcs list a handle tag the sketch
+  doesn't know as an arc's (sgArcHandle brought in inline in an earlier sketch, the tag numbered
+  as another class here). Each lists two points, and a point of the sketch lies as far from
+  one as from the other: read as arcs. Their centres: the point the neighbouring curves say
+  (a line from an end to it, or a neighbouring arc tangent there). Found on parts with a 33 ×
+  8 mm slot and arc slots (centre arc 20 and 42 mm, width 8 mm).
 - **Offset dimension (`sgSkOffsetDim`):** a value and no handles; the offset loop is the one its
   curves' relations don't hold. Written as parallel + distance and concentric + tangent.
 
@@ -261,6 +283,74 @@ Record each new finding here.
   feature's sketch, a hole's sketch, a fillet's edge names, and a mirror's or pattern's repeated
   features. The repeated-features list was the one reference not remapped; it is a fixed layout
   rule of the converter's own design JSON, not new file decoding.
+- **Sheet metal (2019-2022 files, from studying the user's own parts and SolidCraft's output):**
+  KeyWords lists the template's (`moTemplateSheetMetal_c`) thickness under a name in the
+  document's language, the bend radius as `R<value>`, the K-factor as a fraction; the first
+  `moSheetMetal_c` lists the body's thickness where it overrides the template's. A base flange
+  (`moSMBaseFlange_c`) uses the sketch before it; D2 is an open contour's depth both ways. An edge
+  flange (`moEdgeFlange_c`) lists its angle (`90°`) and height; its edge is named by the face
+  references of the bend after it (`moThinOffsetSurfIdRep_c` + `moThinClosingSurfIdRep_c` on an
+  open contour, `moEndFaceSurfIdRep_c` + `moFromSktEntSurfIdRep_c` on a plate). Evidence: the
+  rebuilt parts match the solids SolidWorks saved (volume, area, box).
+- **Sheet metal without a template (older files):** some parts have no `moTemplateSheetMetal_c`;
+  the first `moSheetMetal_c`, before the base flange, holds the only settings. KeyWords lists its
+  bend radius as `R<value>` and its thickness under the document's own name for it (`R11`, `6`).
+  Evidence: of the first 80 parts of the private set, 21 are such parts; all list both values.
+- **Edge flange on a tab:** its references name the tab's faces (the tab is a plate of its
+  own), and each group may name the side from the tab's sketch first, then the sheet face
+  (`moFromSktEntSurfIdRep_c`, `moEndFaceSurfIdRep_c`, then the two faces at the edge's ends);
+  the first group shows which order the flange uses.
+- **Class count drift:** a type in KeyWords read as several classes shows records given the
+  wrong class: in a quarter of the private set, 4 tabs read as sketch bends, 4 edge flanges as
+  base flanges, one as a fillet. In one part the count was 11 short before the base flange, and
+  the correction for drift moved the nearest class (a sketch bend) onto the tab's number instead
+  of the base flange class.
+- **Name stems tell the class:** SolidWorks names a feature after its type and a count
+  (`Base-Flange1`, `Base-Flange2`), so a named object under a tag the count doesn't know is of
+  the class whose objects share its name's first word, where the count is short of it. The drift
+  then happened after the last class an object confirmed (an object of the right kind under the
+  tag the count gave that class), and every class brought in since moves. Two classes can share
+  a stem (an attribute and its body: `BodyAttrib`), so only a count that is short is corrected
+  this way. A record named as a dimension (`D2`) that KeyWords doesn't list as a feature is a
+  dimension's object under a drifted tag. Evidence: on a quarter of the private set, features
+  not read fell from 144 to 80 and classes that don't fit KeyWords' type from 28 to 13.
+- **The type tells the class too:** KeyWords' type for a feature name (`R8` is a `Fillet`)
+  joins names that share no stem. A fillet named `Fillet1` was written under a tag 43
+  classes past the count's `Fillet_c`, with the same bytes after its name as the class's first
+  object (`R8`); the count gave that tag to `edgeRadiusObject_c`, whose objects never carry a
+  name. So a named object under the tag of a class that never shows names, whose type is an
+  earlier class's, marks drift as well (in one part 123 classes short at a linear pattern). A
+  folder's end marker (`Annotations1___EndTag___`) has the folder's type but a class of its own.
+- **Closed corner (`moCornerFeat_c`):** KeyWords lists no dimension for it, and its record's
+  numbers are the same in every part studied (8 corners in 6 parts); its gap and kind aren't
+  read. The faces it extends are referenced after it (`moEndFaceSurfIdRep_c` and the like, of the
+  flanges and tabs it joins). Evidence for the geometry, from a part with one edge flange (30°)
+  on four edges and four closed corners, against SolidCraft's own corner closing: the flanges'
+  end faces match exactly; SolidWorks also carries the bends past the plate's edge (about 1.4 mm
+  each) and shortens the legs by as much.
+- **Face records with the axes as columns:** some sketch face records (`moFaceRefPlnData_c`)
+  write the sketch's axes as the matrix's columns: the x read is not in the face. Evidence: the
+  rows of the transposed matrix give x in the face and the record's own normal as the third.
+- **Assembly mates (`Contents/Config-<n>-MatesList`):** an MFC archive that goes on from the
+  feature stream's count. A mate is an object of a class named after its kind (`moMateCoincident`,
+  `moMateConcentric`, `moMateParallel`, `moMateDistanceDim_c`, `moMateSlot`,
+  `moMatePlanarAngleDim_c`, `moMateSymmetric` …), followed by its feature part and its name. For
+  each side it names, a face description (`moFacetedData_c`: the face's id in the part's history,
+  such as `moFromSktEntSurfIdRep_c,<feature>,<sketch entity>`, and the instance as it was named
+  when mated, `part-1@assembly`) and the geometry: a plane (`moAbsoluteRefPlnData_c`: a point and
+  the normal in metres, in the assembly's frame, then the same in the part's frame) or a cylinder
+  (`moRefCylinder_c`: a point on the axis, the axis, the radius). The distance or angle and which
+  way the faces look follow from the two geometries: on a test assembly with 11 mates (built by
+  hand in SolidCraft beforehand), every kind, side, offset (3, 3, 10, 22 mm) and orientation read
+  this way matched. The walk through this stream misses objects, and its count falls short by up
+  to 65 classes, never past: so a mate is found by its pattern (a tag, the feature part's tag as
+  the first mate shows it, its name; a dimension's object, named `D1`, has the same pattern under
+  its own class), and a tag is the mate class brought in last before it whose number the tag is at
+  or past. Planes and cylinders are found by their tag the same way: of the tags at or a little
+  past the class's number, the one the geometry follows most often. Over 436 assemblies, 9,447
+  mates: 6,595 (70 %) read with both sides. Most of the rest name a reference plane (a part's or
+  the assembly's front, top or right plane) on one side, written as a different structure that
+  isn't read yet.
 
 ### Opposing boss depths in the public Ampoule issue
 

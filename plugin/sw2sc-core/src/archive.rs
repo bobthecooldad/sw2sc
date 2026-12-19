@@ -111,6 +111,52 @@ pub fn old_start_number(stream: &[u8], outside: Option<&HashSet<i64>>) -> Option
 }
 
 pub const RESYNC_MAX: i64 = 6;
+/// How far a class may have drifted when an object's name says which class it is.
+pub const RESYNC_STEM_MAX: i64 = 48;
+/// How far below the class a name says (in class numbers) the last confirmed class may be for
+/// the classes between to move with it.
+pub const RESYNC_CONFIRMED_NEAR: i64 = 24;
+/// How far a class may have drifted when an object's feature type (KeyWords) says which it is.
+pub const RESYNC_TYPE_MAX: i64 = 160;
+
+/// Feature types (KeyWords, German and English) whose objects are of one class.
+const SAME_CLASS: &[&[&str]] = &[&["Basis-Blech", "Zunge", "Base-Flange", "Tab"]];
+
+/// The name of the object whose node tag starts at `at` (`<node> 80 FF FE FF len`, UTF-16).
+fn name_at(s: &[u8], at: usize) -> Option<String> {
+    if s.get(at + 1) != Some(&0x80) || s.get(at + 2..at + 5) != Some(&[0xff, 0xfe, 0xff][..]) {
+        return None;
+    }
+    let len = *s.get(at + 5)? as usize;
+    let raw = s.get(at + 6..at + 6 + 2 * len)?;
+    let units: Vec<u16> = raw.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+    String::from_utf16(&units).ok()
+}
+
+/// What the name of the object at `at` says about its class: its stem, the name without its
+/// trailing number (`Base-Flange2` -> `Base-Flange`; SolidWorks names a feature after its type
+/// and a count, so objects of one class share a stem), and the feature type KeyWords gives the
+/// name (`types`: name -> type), which also covers a name of the user's own (`R8`). Empty for a
+/// name that says nothing (a dimension's `D2`).
+fn name_keys_at(s: &[u8], at: usize, types: Option<&HashMap<String, String>>) -> HashSet<String> {
+    let Some(name) = name_at(s, at) else { return HashSet::new() };
+    let mut keys = HashSet::new();
+    // (its first word: in a German part the three planes share it, so they are one class)
+    let first = name.split_whitespace().next().unwrap_or("");
+    let stem = first.trim_end_matches(|c: char| c.is_ascii_digit()).to_string();
+    if stem.chars().count() >= 3 && stem.chars().any(char::is_alphabetic) {
+        keys.insert(stem);
+    }
+    // (a folder's end marker, `Annotations1___EndTag___`, has the folder's type but a class of its own)
+    if let Some(t) = types.and_then(|t| t.get(&name)).filter(|_| !name.contains("___EndTag___")) {
+        keys.insert(format!("type:{t}"));
+        // types SolidWorks builds with one class: a tab is a base flange on a sheet
+        if let Some(c) = SAME_CLASS.iter().find(|g| g.contains(&t.as_str())) {
+            keys.insert(format!("type:{}", c[0]));
+        }
+    }
+    keys
+}
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Kind {
@@ -150,6 +196,19 @@ fn intro(out: &[Record], number: i64) -> usize {
     out.iter().find(|r| r.new_class && r.number - 1 == number).map_or(0, |r| r.offset)
 }
 
+/// Corrects a drifted count: the classes numbered from `start` on, and the records since the
+/// first of them came in, move by `delta`.
+fn shift_classes(classes: &mut BTreeMap<i64, String>, out: &mut [Record], num: &mut i64, start: i64, delta: i64) {
+    *classes = std::mem::take(classes).into_iter().map(|(c, nm)| (if c >= start { c + delta } else { c }, nm)).collect();
+    let from = intro(out, start);
+    for r in out.iter_mut() {
+        if r.number - i64::from(r.new_class) >= start && r.offset >= from {
+            r.number += delta;
+        }
+    }
+    *num += delta;
+}
+
 /// Every record that can be told apart by its tag, in order, with its number.
 ///
 /// `start` is the number the stream carries on from; by default the header's (2015+), else 0.
@@ -158,6 +217,12 @@ fn intro(out: &[Record], number: i64) -> usize {
 /// `start` is taken as such a class. `resync`: where a real object starts under a tag the count
 /// doesn't give a class, the count has drifted and is shifted to fit.
 pub fn records(stream: &[u8], start: Option<i64>, outside: Option<&HashSet<i64>>, resync: bool) -> Vec<Record> {
+    records_typed(stream, start, outside, resync, None)
+}
+
+/// [`records`], with the feature types KeyWords gives the part's feature names (name -> type)
+/// to tell an object's class by.
+pub fn records_typed(stream: &[u8], start: Option<i64>, outside: Option<&HashSet<i64>>, resync: bool, types: Option<&HashMap<String, String>>) -> Vec<Record> {
     let header = start_number(stream);
     let start = start.or(header);
     let mut pos = if header.is_some() {
@@ -174,6 +239,11 @@ pub fn records(stream: &[u8], start: Option<i64>, outside: Option<&HashSet<i64>>
     let st = start.unwrap_or(0);
     let mut classes: BTreeMap<i64, String> = BTreeMap::new();
     let mut out: Vec<Record> = Vec::new();
+    // the name stems each class's named objects have shown, and the highest class number an
+    // object has confirmed (a named object under that tag, where the count had it)
+    let mut stems: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut verified: i64 = st - 1;
+    let trace = std::env::var("SW2SC_TRACE_RESYNC").is_ok();
     let n = stream.len();
     while pos + 1 < n {
         if stream[pos] == 0xFF && stream[pos + 1] == 0xFF && pos + 6 < n {
@@ -185,6 +255,10 @@ pub fn records(stream: &[u8], start: Option<i64>, outside: Option<&HashSet<i64>>
                 let nm = String::from_utf8_lossy(name).into_owned();
                 classes.insert(num, nm.clone());
                 num += 1;
+                let keys = name_keys_at(stream, pos + 6 + ln, types);
+                if !keys.is_empty() {
+                    stems.entry(nm.clone()).or_default().extend(keys);
+                }
                 out.push(Record { offset: pos, number: num, cls: nm, new_class: true });
                 pos += 6 + ln;
                 continue;
@@ -194,31 +268,113 @@ pub fn records(stream: &[u8], start: Option<i64>, outside: Option<&HashSet<i64>>
         let k = (tag & 0x7FFF) as i64;
         let real_tag = tag & 0x8000 != 0 && tag != 0xFFFF;
         let kind = if resync && real_tag && !classes.contains_key(&k) { anchored(stream, pos) } else { None };
+        // a named object under a tag the count gives a class no named object has shown, whose
+        // feature type (KeyWords) is an earlier class's: the count is short by the difference.
+        // (A type is the user's word for the feature, so it is trusted further than a stem)
+        let typed_drift = if resync && real_tag && types.is_some() && classes.contains_key(&k) && !stems.contains_key(&classes[&k]) && anchored(stream, pos) == Some(Kind::Named) {
+            let keys: HashSet<String> = name_keys_at(stream, pos + 2, types).into_iter().filter(|s| s.starts_with("type:")).collect();
+            classes
+                .iter()
+                .filter(|(c, nm)| kind_fits(Kind::Named, nm) && **c >= st && **c < k && k - **c <= RESYNC_TYPE_MAX && stems.get(*nm).is_some_and(|x| !x.is_disjoint(&keys)))
+                .map(|(c, _)| *c)
+                .max()
+        } else {
+            None
+        };
+        if let Some(x) = typed_drift {
+            if trace {
+                eprintln!("resync at {pos}: tag {k} is {}, which shows no names; the type says {}@{x}", classes[&k], classes[&x]);
+            }
+            let start = if x - verified <= RESYNC_CONFIRMED_NEAR {
+                classes.keys().copied().filter(|c| *c > verified && *c >= st && *c <= x).min().unwrap_or(x)
+            } else {
+                x
+            };
+            shift_classes(&mut classes, &mut out, &mut num, start, k - x);
+            verified = verified.max(k);
+        }
         if let Some(kind) = kind {
             // a real object starts here, so k is a class number: the count has drifted (tag-like
-            // bytes inside data were counted). Shift the nearest class of the right kind and all
-            // later ones.
-            let near = classes
+            // bytes inside data were counted, or objects missed). The class it is: one whose
+            // named objects share this one's name stem, else the nearest of the right kind
+            let stem = if kind == Kind::Named { name_keys_at(stream, pos + 2, types) } else { HashSet::new() };
+            let shares = |nm: &String| stems.get(nm).is_some_and(|x| !x.is_disjoint(&stem));
+            let by_stem = classes
                 .iter()
-                .filter(|(c, nm)| kind_fits(kind, nm) && **c >= st)
+                // (only where the count is short: objects it missed; two classes can share a
+                // stem, an attribute's and its body's, and a count too long is the nearest's)
+                .filter(|(c, nm)| kind_fits(kind, nm) && **c >= st && **c < k && k - **c <= RESYNC_STEM_MAX && shares(nm))
                 .map(|(c, _)| *c)
                 .min_by_key(|c| ((c - k).abs(), *c));
-            if let Some(near) = near {
-                if 0 < (near - k).abs() && (near - k).abs() <= RESYNC_MAX {
-                    let delta = k - near;
-                    classes = classes.into_iter().map(|(c, nm)| (if c >= near { c + delta } else { c }, nm)).collect();
-                    let from = intro(&out, near);
-                    for r in out.iter_mut() {
-                        if r.number - i64::from(r.new_class) >= near && r.offset >= from {
-                            r.number += delta;
-                        }
-                    }
-                    num += delta;
+            // near it, either way, a class whose objects share the stem; then the nearest
+            let near = classes
+                .iter()
+                .filter(|(c, nm)| kind_fits(kind, nm) && **c >= st && (**c - k).abs() <= RESYNC_MAX)
+                .map(|(c, nm)| (*c, shares(nm)))
+                .min_by_key(|(c, same)| (!*same, (c - k).abs(), *c))
+                .map(|(c, _)| c);
+            if trace {
+                let cands: Vec<String> = classes
+                    .iter()
+                    .filter(|(c, nm)| kind_fits(kind, nm) && **c >= st && (**c - k).abs() <= RESYNC_STEM_MAX)
+                    .map(|(c, nm)| format!("{nm}@{c}"))
+                    .collect();
+                eprintln!("resync at {pos}: tag {k} unknown ({kind:?}, stem {stem:?}); by stem {by_stem:?}, nearest {near:?}; verified {verified}; candidates {cands:?}");
+            }
+            if let Some(x) = by_stem.or(near).filter(|x| *x != k) {
+                // with the name to go by, the drift happened after the last class confirmed:
+                // every class brought in since moves (without, only the class taken and later).
+                // Only where that confirmation is near: objects of few kinds confirm, and an old
+                // one says little (a sketch read right before would move too)
+                let start = if by_stem.is_some() && x - verified <= RESYNC_CONFIRMED_NEAR {
+                    classes.keys().copied().filter(|c| *c > verified && *c >= st && *c <= x).min().unwrap_or(x)
+                } else {
+                    x
+                };
+                shift_classes(&mut classes, &mut out, &mut num, start, k - x);
+                if by_stem.is_some() {
+                    verified = verified.max(k);
                 }
             }
         }
         let k_known = classes.contains_key(&k);
         let k_outside = st != 0 && 0 < k && k < st && outside.is_none_or(|o| o.contains(&k));
+        if resync && real_tag && !k_known && !k_outside && types.is_some() && anchored(stream, pos) == Some(Kind::Named) {
+            // a named object under a tag no class has, too far off for the count to be moved: where
+            // its feature type (KeyWords) is one class's alone, it is an object of that class (the
+            // count is left as it is)
+            let keys: HashSet<String> = name_keys_at(stream, pos + 2, types).into_iter().filter(|s| s.starts_with("type:")).collect();
+            let by_type: Vec<&String> = classes.values().filter(|nm| kind_fits(Kind::Named, nm) && stems.get(*nm).is_some_and(|x| !x.is_disjoint(&keys))).collect();
+            if !keys.is_empty() && by_type.len() == 1 {
+                if trace {
+                    eprintln!("resync at {pos}: tag {k} unknown; its type {keys:?} is {}'s", by_type[0]);
+                }
+                out.push(Record { offset: pos, number: num, cls: by_type[0].clone(), new_class: false });
+                pos += 2;
+                continue;
+            }
+        }
+        if resync && real_tag && k_known && k > verified {
+            // an object of the right kind where the count expects its class confirms the count
+            // up to where that class came in; a named one, unless its name is another class's
+            match anchored(stream, pos) {
+                Some(Kind::Named) if kind_fits(Kind::Named, &classes[&k]) => {
+                    let s = name_keys_at(stream, pos + 2, types);
+                    let other = stems.iter().any(|(c, x)| *c != classes[&k] && !x.is_disjoint(&s));
+                    if !other {
+                        stems.entry(classes[&k].clone()).or_default().extend(s);
+                        verified = k;
+                    }
+                }
+                Some(kd) if kd != Kind::Named && kind_fits(kd, &classes[&k]) => verified = k,
+                _ => {}
+            }
+        } else if resync && real_tag && k_known {
+            let s = name_keys_at(stream, pos + 2, types);
+            if !s.is_empty() && !stems.iter().any(|(c, x)| *c != classes[&k] && !x.is_disjoint(&s)) {
+                stems.entry(classes[&k].clone()).or_default().extend(s);
+            }
+        }
         if real_tag && (k_known || k_outside) {
             num += 1;
             let cls = classes.get(&k).cloned().unwrap_or_else(|| format!("pre{k}"));

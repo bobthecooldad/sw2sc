@@ -1,5 +1,5 @@
 //! Converts one part as the plugin does (solidcraft-cli standing in for the host) and prints the
-//! import report: convert_one PART.SLDPRT [--design-out DESIGN.solidcraft]
+//! import report: convert_one PART.SLDPRT [--design-out DESIGN.solidcraft | DESIGN.solidcraft]
 use sw2sc_core::cli::CliEvaluator;
 use sw2sc_core::convert::convert_part;
 use sw2sc_core::swfile::SwFile;
@@ -11,6 +11,9 @@ fn main() {
     while let Some(arg) = args.next() {
         if arg == "--design-out" {
             design_out = args.next();
+        } else if design_out.is_none() {
+            // the design file given on its own
+            design_out = Some(arg);
         }
     }
     let path = std::path::Path::new(&p);
@@ -21,7 +24,7 @@ fn main() {
     match convert_part(&sw, &name, &file, &mut ev) {
         Ok((d, rep)) => {
             if let Some(out) = design_out {
-                std::fs::write(out, serde_json::to_vec(&d).unwrap()).unwrap();
+                std::fs::write(out, serde_json::to_vec(&d).unwrap()).expect("write the design");
             }
             println!("{}", serde_json::to_string_pretty(&rep.to_json()).unwrap());
         }

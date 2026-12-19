@@ -1,0 +1,1898 @@
+//! A SolidWorks assembly as a SolidCraft design (port of `sw2sc/model.py`'s tree and
+//! `sw2sc/solidcraft.py`'s assembly conversion): each part or subassembly a component, each
+//! placed instance an occurrence where SolidWorks placed it, each part's solid an import feature.
+//!
+//! `swXmlContents/COMPINSTANCETREE` holds the whole nested tree: the files referenced, every part
+//! and subassembly definition (`swModel`) and each instance placed in a definition
+//! (`swReference`, with its 4Ã—4 transform in metres and its suppressed and hidden flags). The
+//! transform is four groups of four: the images of X, Y and Z, then the translation; SolidCraft's
+//! occurrence transform has the same layout (`m[column][row]`) in millimetres.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use regex::Regex;
+use serde_json::{json, Value};
+
+use crate::convert::{Report, FORMAT, METADATA_KEY};
+use crate::features::read::unescape;
+use crate::mates::Entity;
+use crate::step::{part_to_step, VERSION};
+use crate::swfile::SwFile;
+
+/// One placed instance inside a definition.
+#[derive(Clone, Debug)]
+pub struct Instance {
+    pub name: String,
+    pub number: i64,
+    /// The definition placed (`swModel` id).
+    pub model: String,
+    pub suppressed: bool,
+    pub hidden: bool,
+    /// 16 numbers as stored (metres).
+    pub transform: Vec<f64>,
+}
+
+/// A part or subassembly definition.
+#[derive(Clone, Debug)]
+pub struct Model {
+    pub id: String,
+    pub name: String,
+    pub configuration: String,
+    /// The file as SolidWorks saved its path (another computer's, mostly).
+    pub file: String,
+    /// `PART` or `ASSEMBLY`.
+    pub doc_type: String,
+    pub instances: Vec<Instance>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Tree {
+    pub models: HashMap<String, Model>,
+    pub root: String,
+}
+
+fn attrs(tag: &str) -> HashMap<String, String> {
+    let re = Regex::new(r#"(\w+)="([^"]*)""#).unwrap();
+    re.captures_iter(tag).map(|c| (c[1].to_string(), unescape(&c[2]))).collect()
+}
+
+/// The assembly's component tree, or None when the file has none.
+pub fn tree(sw: &SwFile) -> Option<Tree> {
+    parse_tree(&sw.xml("swXmlContents/COMPINSTANCETREE")?)
+}
+
+pub fn parse_tree(xml: &str) -> Option<Tree> {
+    let files: HashMap<String, HashMap<String, String>> = Regex::new(r"<swFile\b[^>]*>").unwrap().find_iter(xml).map(|m| attrs(m.as_str())).filter_map(|a| Some((a.get("id")?.clone(), a))).collect();
+    let mut models = HashMap::new();
+    let model_re = Regex::new(r"(?s)<swModel\b([^>]*?)(/>|>(.*?)</swModel>)").unwrap();
+    let ref_re = Regex::new(r"<swReference\b[^>]*>").unwrap();
+    for m in model_re.captures_iter(xml) {
+        let a = attrs(&m[1]);
+        let f = a.get("swFileRef").and_then(|r| files.get(r));
+        let instances = m.get(3).map_or(vec![], |body| {
+            ref_re
+                .find_iter(body.as_str())
+                .map(|r| {
+                    let r = attrs(r.as_str());
+                    let t: Vec<f64> = r.get("swTransform").map_or(vec![], |s| s.split_whitespace().filter_map(|x| x.parse().ok()).collect());
+                    Instance {
+                        name: r.get("swName").cloned().unwrap_or_default(),
+                        number: r.get("swReferenceNumber").and_then(|n| n.parse().ok()).unwrap_or(0),
+                        model: r.get("swModelRef").cloned().unwrap_or_default(),
+                        suppressed: r.get("swSuppressed").map(String::as_str) == Some("YES"),
+                        hidden: r.get("swHidden").map(String::as_str) == Some("YES"),
+                        transform: if t.len() == 16 { t } else { vec![] },
+                    }
+                })
+                .collect()
+        });
+        let md = Model {
+            id: a.get("id").cloned().unwrap_or_default(),
+            name: a.get("swName").cloned().unwrap_or_default(),
+            configuration: a.get("swConfigurationName").cloned().unwrap_or_default(),
+            file: f.and_then(|f| f.get("swPath")).cloned().unwrap_or_default(),
+            doc_type: f.and_then(|f| f.get("swDocType")).cloned().unwrap_or_default(),
+            instances,
+        };
+        models.insert(md.id.clone(), md);
+    }
+    // the root: the most recent configuration's model, else the one nobody places
+    let confs: Vec<HashMap<String, String>> = Regex::new(r"<swConfiguration\b[^>]*>").unwrap().find_iter(xml).map(|m| attrs(m.as_str())).collect();
+    let root = confs
+        .iter()
+        .find(|c| c.get("swMostRecentConfiguration").map(String::as_str) == Some("YES") && c.get("swModelRef").is_some_and(|m| models.contains_key(m)))
+        .or_else(|| confs.iter().find(|c| c.get("swModelRef").is_some_and(|m| models.contains_key(m))))
+        .and_then(|c| c.get("swModelRef").cloned())
+        .or_else(|| {
+            let used: Vec<&String> = models.values().flat_map(|m| m.instances.iter().map(|i| &i.model)).collect();
+            models.keys().find(|k| !used.contains(k)).cloned()
+        })?;
+    Some(Tree { models, root })
+}
+
+/// The streams of an assembly file its conversion reads: its tree and features
+/// (`swXmlContents/...`), its properties (`docProps/...`) and its mates (`...MatesList`). The
+/// rest (display data, previews) can run to hundreds of megabytes.
+pub fn assembly_stream(name: &str) -> bool {
+    name.starts_with("swXmlContents/") || name.starts_with("docProps/") || name.ends_with("MatesList")
+}
+
+/// The file name of a path SolidWorks saved (with either kind of slash).
+pub fn basename(path: &str) -> &str {
+    path.rsplit(['\\', '/']).next().unwrap_or(path)
+}
+
+/// Where to look below the assembly's folder for a file SolidWorks saved outside it: the saved
+/// path's ends with at least one folder, longest first, without its drive (`…\bought\maker\
+/// a.sldprt`: `…/bought/maker/a.sldprt` … `maker/a.sldprt`). The assembly and its parts are
+/// often saved in folder trees that share nothing but the drive (a synced desktop, a document
+/// library), so where both meet tells nothing.
+pub fn saved_path_ends(file: &str) -> Vec<String> {
+    let f: Vec<&str> = file.split(['\\', '/']).filter(|s| !s.is_empty() && !s.ends_with(':')).collect();
+    (0..f.len().saturating_sub(1)).map(|k| f[k..].join("/")).collect()
+}
+
+/// Where to look below the root assembly's folder for a file its tree names, in turn: the
+/// file's path below the root's folder when SolidWorks saved it there, the saved path's ends
+/// (`saved_path_ends`), its bare name. A name can stand for different files in different
+/// folders (a copy of a subassembly with older parts); the saved path tells which one
+/// SolidWorks opened.
+pub fn lookup_paths(root_file: &str, file: &str) -> Vec<String> {
+    let root_dir = root_file.rsplit_once(['\\', '/']).map_or(String::new(), |(d, _)| d.to_lowercase().replace('/', "\\"));
+    let lower = file.to_lowercase().replace('/', "\\");
+    let mut out = Vec::new();
+    if !root_dir.is_empty() && lower.starts_with(&format!("{root_dir}\\")) {
+        out.push(file[root_dir.len() + 1..].replace('\\', "/"));
+    }
+    out.extend(saved_path_ends(file));
+    out.push(basename(file).to_string());
+    out
+}
+
+/// The parts not found, as (those SolidWorks saved outside the assembly's folder, each with the
+/// folder it was saved in; the others' file names), each sorted and once.
+fn split_missing(root_file: &str, missing: Vec<String>) -> (Vec<String>, Vec<String>) {
+    let dir_of = |p: &str| -> Vec<String> {
+        let mut v: Vec<String> = p.split(['\\', '/']).filter(|s| !s.is_empty()).map(String::from).collect();
+        v.pop();
+        v
+    };
+    let root = dir_of(root_file);
+    let (mut outside, mut absent) = (Vec::new(), Vec::new());
+    for f in missing {
+        let dir = dir_of(&f);
+        let common = root.iter().zip(&dir).take_while(|(a, b)| a.to_lowercase() == b.to_lowercase()).count();
+        // (outside: below a folder the assembly isn't in, where both paths share the drive)
+        if !root.is_empty() && common > 0 && common < root.len() {
+            outside.push(format!("{} (saved in {})", basename(&f), dir.join("\\")));
+        } else {
+            absent.push(basename(&f).to_string());
+        }
+    }
+    for v in [&mut outside, &mut absent] {
+        v.sort();
+        v.dedup();
+    }
+    (outside, absent)
+}
+
+fn stem(path: &str) -> String {
+    let b = basename(path);
+    b.rsplit_once('.').map_or(b, |(s, _)| s).to_string()
+}
+
+/// SolidWorks' transform as SolidCraft's occurrence transform (mm), made orthonormal where the
+/// stored numbers carry noise; None when it isn't a placement (a scale or a mirror).
+pub fn placement(t: &[f64]) -> Option<Value> {
+    if t.len() != 16 {
+        return Some(json!([[1.0, 0, 0, 0], [0, 1.0, 0, 0], [0, 0, 1.0, 0], [0, 0, 0, 1.0]]));
+    }
+    let col = |c: usize| [t[4 * c], t[4 * c + 1], t[4 * c + 2]];
+    let norm = |v: [f64; 3]| {
+        let n = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+        (n > 0.0).then(|| v.map(|x| x / n))
+    };
+    let x = norm(col(0))?;
+    let y0 = col(1);
+    let d = x[0] * y0[0] + x[1] * y0[1] + x[2] * y0[2];
+    let y = norm([y0[0] - d * x[0], y0[1] - d * x[1], y0[2] - d * x[2]])?;
+    let z = [x[1] * y[2] - x[2] * y[1], x[2] * y[0] - x[0] * y[2], x[0] * y[1] - x[1] * y[0]];
+    // the stored z must be the right-handed one: a mirror is not a placement
+    let z0 = col(2);
+    if z[0] * z0[0] + z[1] * z0[1] + z[2] * z0[2] < 0.9 || t[12..15].iter().any(|v| !v.is_finite() || v.abs() > 1e6) {
+        return None;
+    }
+    Some(json!([[x[0], x[1], x[2], 0.0], [y[0], y[1], y[2], 0.0], [z[0], z[1], z[2], 0.0], [t[12] * 1000.0, t[13] * 1000.0, t[14] * 1000.0, 1.0]]))
+}
+
+const MAX_DEPTH: usize = 32;
+const MAX_OCCURRENCES: usize = 100_000;
+/// How many evaluations the search for joints that would move parts may take.
+const MAX_CHECKS: usize = 60;
+/// The same on the stand-in of small cubes, where a check is quick.
+const MAX_PROXY_CHECKS: usize = 600;
+/// How much of the parts' solids (STEP text) one design may carry: a plugin hands over at most
+/// 256 MiB, and the rest of the design and the joints take some room too.
+const STEP_BUDGET: usize = 236 << 20;
+
+/// The largest design SolidCraft's `evaluate` stages (256 MiB), with room to spare.
+pub const EVAL_LIMIT: usize = 240 << 20;
+
+/// Whether the design is too large to be evaluated whole: its parts' solids (STEP text) alone
+/// come near the limit.
+fn too_large(design: &Value) -> bool {
+    step_bytes(design["features"].as_array().map_or(&[], |v| v.as_slice()), None) + (8 << 20) > EVAL_LIMIT
+}
+
+/// The STEP text of the features (of one component's, where given).
+fn step_bytes(feats: &[Value], component: Option<i64>) -> usize {
+    feats.iter().filter(|f| component.is_none_or(|c| f["component"] == c)).filter_map(|f| f["step"].as_str()).map(str::len).sum()
+}
+
+/// About how long (seconds) a rebuild of solids from this much STEP takes: reading the STEP is
+/// most of it (84 MB in 137 s, with or without SMLib's check).
+fn rebuild_seconds(step: usize) -> f64 {
+    step as f64 / 1e6 * 1.7
+}
+
+/// A part whose solid is more STEP than this (a bought-in model, most likely) has its mates'
+/// sides on frames rather than on its faces: reading its faces would take a minute or more.
+const BIG_PART_BYTES: usize = 8 << 20;
+/// Faces of parts are read until this far into the import (seconds); later sides go on frames.
+const FACES_UNTIL_SECONDS: f64 = 240.0;
+
+/// How long the joints may be checked (seconds): the plugin has ten minutes for the whole import.
+const JOINT_CHECK_SECONDS: f64 = 240.0;
+/// By when (seconds into the import) a check of the whole design has to be done: one of a design
+/// with large bought-in parts takes minutes, and the plugin's ten minutes must hold the rest too.
+const LAST_CHECK_SECONDS: f64 = 420.0;
+/// A design whose evaluation takes longer than this (seconds) isn't checked whole where the
+/// stand-in can check it.
+const SLOW_EVAL_SECONDS: f64 = 30.0;
+/// How many seeds one component pattern is taken with at most.
+const MAX_PATTERN_SEEDS: usize = 50;
+/// How many instance names the mates use that the assembly doesn't hold are looked for by
+/// their faces.
+const MAX_RENAMED: usize = 200;
+
+/// The assembly as design JSON. `open` gives a referenced file by the path SolidWorks saved
+/// (the caller finds it next to the assembly, by its name); a part not found keeps its place in
+/// the structure without geometry.
+pub fn convert_assembly(sw: &SwFile, name: &str, open: &mut dyn FnMut(&str) -> Option<SwFile>) -> Result<(Value, Report), String> {
+    let tree = tree(sw).ok_or("the assembly has no component tree")?;
+    let mut rep = Report::default();
+    let mut next = 1i64;
+    let mut nid = || {
+        next += 1;
+        next - 1
+    };
+    let mut components: Vec<Value> = Vec::new();
+    let mut occurrences: Vec<Value> = Vec::new();
+    let mut features: Vec<Value> = Vec::new();
+    let mut comp_of: HashMap<String, i64> = HashMap::from([(tree.root.clone(), 0)]);
+    let mut hidden: Vec<(i64, i64)> = Vec::new();
+    let mut missing: Vec<String> = Vec::new();
+    let (mut parts, mut solids) = (0usize, 0usize);
+    // breadth first, so each component's parent is where it is first placed
+    let mut queue = std::collections::VecDeque::from([(tree.root.clone(), 0i64, 0usize)]);
+    let mut expanded = std::collections::HashSet::new();
+    while let Some((mid, comp, depth)) = queue.pop_front() {
+        if !expanded.insert(mid.clone()) || depth > MAX_DEPTH {
+            continue;
+        }
+        let Some(md) = tree.models.get(&mid) else { continue };
+        for inst in &md.instances {
+            let Some(child) = tree.models.get(&inst.model) else {
+                rep.item("degraded", "Instances without a definition", &md.name, &format!("{}<{}>", inst.name, inst.number), "missing_definition");
+                continue;
+            };
+            let cid = match comp_of.get(&inst.model) {
+                Some(&c) => c,
+                None => {
+                    let cid = nid();
+                    comp_of.insert(inst.model.clone(), cid);
+                    let short = if child.file.is_empty() { child.name.clone() } else { stem(&child.file) };
+                    let mut c = json!({"id": cid, "name": short, "parent": comp,
+                                       "metadata": {METADATA_KEY: {"file": basename(&child.file), "configuration": child.configuration, "document_type": child.doc_type}}});
+                    if child.doc_type != "ASSEMBLY" {
+                        parts += 1;
+                        match open(&child.file) {
+                            Some(part) => {
+                                // the part's properties and material, as a part conversion takes them
+                                let mut one = json!({"components": [{"id": 1}], "metadata": {}});
+                                crate::props::apply(&part, &mut one, &[], METADATA_KEY);
+                                for k in ["metadata", "properties"] {
+                                    if let Some(o) = one["components"][0].get(k).and_then(Value::as_object) {
+                                        for (key, v) in o {
+                                            c[k][key] = v.clone();
+                                        }
+                                    }
+                                }
+                                let (step, _w, _left) = part_to_step(&part, &short);
+                                match step {
+                                    Some(step) => {
+                                        // (smaller: a whole machine's parts must fit what a
+                                        // plugin may hand over)
+                                        let step = crate::step::compact(&step);
+                                        solids += 1;
+                                        features.push(json!({"id": nid(), "name": short, "suppressed": false, "component": cid,
+                                                             "type": "import", "file": basename(&child.file), "step": step}));
+                                    }
+                                    // (a colour, `RAL 7016 - Anthrazitgrau`: taken as the finish of
+                                    // what it is placed in, below)
+                                    None if colour_of(&c).is_some() => parts -= 1,
+                                    None => rep.item("degraded", "Parts without geometry", &short, "no solid in the part file", "no_geometry"),
+                                }
+                            }
+                            None => missing.push(child.file.clone()),
+                        }
+                    } else if let Some(sub) = open(&child.file) {
+                        // a subassembly's own properties (its part number and description)
+                        let mut one = json!({"components": [{"id": 1}], "metadata": {}});
+                        crate::props::apply(&sub, &mut one, &[], METADATA_KEY);
+                        for k in ["metadata", "properties"] {
+                            if let Some(o) = one["components"][0].get(k).and_then(Value::as_object) {
+                                for (key, v) in o {
+                                    if !(k == "metadata" && key == METADATA_KEY) {
+                                        c[k][key] = v.clone();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    components.push(c);
+                    cid
+                }
+            };
+            let Some(m) = placement(&inst.transform) else {
+                rep.item("degraded", "Instances not placed", &md.name, &format!("{}<{}>: the transform is not a placement", inst.name, inst.number), "not_placed");
+                continue;
+            };
+            let oid = nid();
+            occurrences.push(json!({"id": oid, "component": cid, "parent": comp, "name": format!("{}:{}", inst.name, inst.number), "transform": m, "grounded": comp == 0}));
+            if occurrences.len() > MAX_OCCURRENCES {
+                return Err("too many instances".into());
+            }
+            if inst.suppressed || inst.hidden {
+                hidden.push((comp, oid));
+            }
+            queue.push_back((inst.model.clone(), cid, depth + 1));
+        }
+    }
+    // hidden placements: SolidCraft wants each one's whole path from the top
+    let parent_of: HashMap<i64, Vec<(i64, i64)>> = occurrences.iter().fold(HashMap::new(), |mut m, o| {
+        m.entry(o["component"].as_i64().unwrap_or(0)).or_default().push((o["parent"].as_i64().unwrap_or(0), o["id"].as_i64().unwrap_or(0)));
+        m
+    });
+    fn paths(c: i64, up: &HashMap<i64, Vec<(i64, i64)>>, depth: usize) -> Vec<Vec<i64>> {
+        if c == 0 {
+            return vec![vec![]];
+        }
+        if depth > MAX_DEPTH {
+            return vec![];
+        }
+        up.get(&c).map_or(vec![], |v| v.iter().flat_map(|(p, o)| paths(*p, up, depth + 1).into_iter().map(move |mut q| {
+            q.push(*o);
+            q
+        })).take(10_000).collect())
+    }
+    let hidden_paths: Vec<Vec<i64>> = hidden.iter().flat_map(|(c, o)| paths(*c, &parent_of, 0).into_iter().map(move |mut p| {
+        p.push(*o);
+        p
+    })).take(10_000).collect();
+    // A part SolidWorks saved outside the assembly's folder can't be read (an importer reads
+    // the assembly's folder and below): said apart from the parts the data doesn't hold.
+    let (outside, missing) = split_missing(&tree.models.get(&tree.root).map_or(String::new(), |m| m.file.clone()), missing);
+    if !outside.is_empty() {
+        rep.item("degraded", "Parts outside the assembly's folder (import from a folder that holds them too)", name, &outside.join(", "), "part_outside");
+    }
+    if !missing.is_empty() {
+        rep.item("degraded", "Parts not found next to the assembly", name, &missing.join(", "), "part_missing");
+    }
+    // A plugin hands over a design of at most 256 MiB: where the parts' solids come to more,
+    // the largest (detailed bought-in models, mostly) stay placements without their solid,
+    // named in the report, so that the rest comes over whole.
+    let mut sizes: Vec<(usize, usize)> = features.iter().enumerate().filter_map(|(i, f)| f["step"].as_str().map(|s| (s.len(), i))).collect();
+    let mut total: usize = sizes.iter().map(|s| s.0).sum();
+    if total > STEP_BUDGET {
+        sizes.sort_by(|a, b| b.cmp(a));
+        let mut drop: Vec<usize> = Vec::new();
+        for (len, i) in sizes {
+            if total <= STEP_BUDGET {
+                break;
+            }
+            total -= len;
+            drop.push(i);
+        }
+        let mut names: Vec<String> = drop.iter().map(|&i| format!("{} ({} MB)", features[i]["name"].as_str().unwrap_or(""), features[i]["step"].as_str().map_or(0, str::len) >> 20)).collect();
+        names.sort();
+        solids -= drop.len();
+        drop.sort_by(|a, b| b.cmp(a));
+        for i in drop {
+            features.remove(i);
+        }
+        rep.item("degraded", "Parts placed without their solid (the assembly's solids are more than SolidCraft takes from a plugin at once)", name, &names.join(", "), "part_too_large");
+    }
+    let mut design = json!({
+        "format": FORMAT, "name": name, "units": "mm", "params": [],
+        "metadata": {METADATA_KEY: {"converter": format!("sw2sc {} (plugin)", VERSION.trim())}},
+        "components": components, "occurrences": occurrences, "features": features,
+        "next_id": next,
+    });
+    if !hidden_paths.is_empty() {
+        design["visibility"] = json!({"hidden_occurrences": hidden_paths});
+    }
+    // the assembly's own part number and description, as the design's
+    {
+        let mut one = json!({"components": [], "metadata": {}});
+        crate::props::apply(sw, &mut one, &[], METADATA_KEY);
+        if let Some(o) = one["metadata"].as_object() {
+            for (k, v) in o {
+                design["metadata"][k] = v.clone();
+            }
+        }
+    }
+    take_colours(&mut design, &mut rep);
+    let n_occ = design["occurrences"].as_array().map_or(0, Vec::len);
+    rep.summary = format!("{name}: {} components, {n_occ} placements; {solids} of {parts} parts with their solid", design["components"].as_array().map_or(0, Vec::len));
+    Ok((design, rep))
+}
+
+/// The colour a part without a solid stands for, where its name or description names a RAL
+/// colour (`RAL 7016 - Anthrazitgrau`, `Farbton - RAL 1003 Signalgelb`): SolidWorks
+/// assemblies place such a part to say what they are painted.
+fn colour_of(component: &Value) -> Option<String> {
+    static RAL: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = RAL.get_or_init(|| regex::Regex::new(r"RAL\s*(\d{4})\s*(?:-\s*)?(\S.*)?$").unwrap());
+    let texts = [component["name"].as_str(), component["properties"]["Benennung"].as_str(), component["metadata"]["description"].as_str()];
+    texts.into_iter().flatten().find_map(|t| {
+        let c = re.captures(t.trim())?;
+        Some(match c.get(2) {
+            Some(n) => format!("RAL {} {}", &c[1], n.as_str().trim()),
+            None => format!("RAL {}", &c[1]),
+        })
+    })
+}
+
+/// Colour parts (`colour_of`, no solid) taken as the finish of each component they are placed
+/// in (its `finish` property, as SolidCraft's bill of materials shows it; the design's own where
+/// they are placed in it), and listed in the design's metadata. They stay placed.
+fn take_colours(design: &mut Value, rep: &mut Report) {
+    let solid: HashSet<i64> = design["features"].as_array().map_or(HashSet::new(), |fs| fs.iter().filter_map(|f| f["component"].as_i64()).collect());
+    let colours: HashMap<i64, String> = design["components"]
+        .as_array()
+        .map(|cs| cs.iter().filter(|c| c["id"].as_i64().is_some_and(|id| !solid.contains(&id))).filter_map(|c| Some((c["id"].as_i64()?, colour_of(c)?))).collect())
+        .unwrap_or_default();
+    if colours.is_empty() {
+        return;
+    }
+    // what each colour is placed in (a component, or the design: 0)
+    let mut finish: BTreeMap<i64, Vec<String>> = BTreeMap::new();
+    for o in design["occurrences"].as_array().into_iter().flatten() {
+        if let Some(c) = o["component"].as_i64().and_then(|c| colours.get(&c)) {
+            let into = finish.entry(o["parent"].as_i64().unwrap_or(0)).or_default();
+            if !into.contains(c) {
+                into.push(c.clone());
+            }
+        }
+    }
+    let mut painted: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (into, cs) in &finish {
+        let text = cs.join(", ");
+        let target = design["components"].as_array_mut().and_then(|v| v.iter_mut().find(|c| c["id"].as_i64() == Some(*into)));
+        let who = match target {
+            Some(c) => {
+                c["properties"]["finish"] = json!(text);
+                c["name"].as_str().unwrap_or("").to_string()
+            }
+            None => {
+                design["metadata"]["finish"] = json!(text);
+                design["name"].as_str().unwrap_or("").to_string()
+            }
+        };
+        for c in cs {
+            painted.entry(c.clone()).or_default().push(who.clone());
+        }
+    }
+    let mut all: Vec<&String> = colours.values().collect();
+    all.sort();
+    all.dedup();
+    design["metadata"]["colours"] = json!(all);
+    for (c, who) in &painted {
+        rep.item("info", "Colours taken as the finish of what they are placed in", c, &who.join(", "), "colour_taken");
+    }
+}
+
+/// Rotates `v` by the occurrence transform's rotation, transposed (world to part).
+fn to_local(m: &Value, v: [f64; 3], point: bool) -> [f64; 3] {
+    let c = |i: usize, k: usize| m[i][k].as_f64().unwrap_or(if i == k { 1.0 } else { 0.0 });
+    let w = if point { [v[0] - c(3, 0), v[1] - c(3, 1), v[2] - c(3, 2)] } else { v };
+    [0, 1, 2].map(|i| (0..3).map(|k| c(i, k) * w[k]).sum())
+}
+
+/// A point or direction of the part in the assembly's frame.
+fn to_world(m: &Value, v: [f64; 3], point: bool) -> [f64; 3] {
+    let c = |i: usize, k: usize| m[i][k].as_f64().unwrap_or(if i == k { 1.0 } else { 0.0 });
+    [0, 1, 2].map(|k| (0..3).map(|i| c(i, k) * v[i]).sum::<f64>() + if point { c(3, k) } else { 0.0 })
+}
+
+fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+/// A unit direction across `z`.
+fn across(z: [f64; 3]) -> [f64; 3] {
+    let e = if z[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+    let x = cross(z, e);
+    let n = dot(x, x).sqrt();
+    x.map(|v| v / n)
+}
+
+fn v3(v: &Value) -> Option<[f64; 3]> {
+    let a = v.as_array()?;
+    Some([a.first()?.as_f64()?, a.get(1)?.as_f64()?, a.get(2)?.as_f64()?])
+}
+
+fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+/// Where SolidCraft puts a joint on a planar face (`face_center`): the centre of the area its
+/// outer boundary encloses, holes not taken off (`model.faces`' centroid takes them off). Found
+/// from the face's edges (`model.edges`: start, middle and end, a curved one taken as the arc of
+/// a circle through them), chained into loops; the outer loop is the one enclosing the most.
+/// None where the edges don't close into loops.
+fn outer_centre(face: &Value, edges: &[Value]) -> Option<[f64; 3]> {
+    let name = face["name"].as_str()?;
+    let (n, c0) = (v3(&face["plane_normal"])?, v3(&face["centroid"])?);
+    let (u, v) = (across(n), cross(n, across(n)));
+    let flat = |p: [f64; 3]| -> [f64; 2] {
+        let w = [p[0] - c0[0], p[1] - c0[1], p[2] - c0[2]];
+        [dot(w, u), dot(w, v)]
+    };
+    let close = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).hypot(a[1] - b[1]) < 1e-4;
+    // each edge as points along it, in the face's plane
+    let mut pieces: Vec<Vec<[f64; 2]>> = Vec::new();
+    for g in edges.iter().filter(|g| g["name"].as_str().is_some_and(|x| x.split('|').any(|p| p == name))) {
+        let (s, m, e) = (flat(v3(&g["start"])?), flat(v3(&g["mid"])?), flat(v3(&g["end"])?));
+        let full = close(s, e);
+        let chord = [e[0] - s[0], e[1] - s[1]];
+        let off = if full { f64::INFINITY } else { ((m[0] - s[0]) * chord[1] - (m[1] - s[1]) * chord[0]).abs() / chord[0].hypot(chord[1]) };
+        if off < 1e-6 {
+            pieces.push(vec![s, e]);
+            continue;
+        }
+        // the circle through the three points (a whole circle: its middle across from its start)
+        let (centre, r) = if full {
+            let c = [(s[0] + m[0]) / 2.0, (s[1] + m[1]) / 2.0];
+            (c, (s[0] - c[0]).hypot(s[1] - c[1]))
+        } else {
+            let (ax, ay, bx, by, cx, cy) = (s[0], s[1], m[0], m[1], e[0], e[1]);
+            let d = 2.0 * (ax * (by - cy) + bx * (cy - ay) + cx * (ay - by));
+            if d.abs() < 1e-12 {
+                return None;
+            }
+            let (a2, b2, c2) = (ax * ax + ay * ay, bx * bx + by * by, cx * cx + cy * cy);
+            let c = [(a2 * (by - cy) + b2 * (cy - ay) + c2 * (ay - by)) / d, (a2 * (cx - bx) + b2 * (ax - cx) + c2 * (bx - ax)) / d];
+            (c, (ax - c[0]).hypot(ay - c[1]))
+        };
+        let ang = |p: [f64; 2]| (p[1] - centre[1]).atan2(p[0] - centre[0]);
+        let (a0, am) = (ang(s), ang(m));
+        let tau = std::f64::consts::TAU;
+        // the sweep from start through the middle to the end (a whole turn for a circle)
+        let sweep = if full {
+            tau * if (am - a0).rem_euclid(tau) < std::f64::consts::PI { 1.0 } else { -1.0 }
+        } else {
+            let (to_m, to_e) = ((am - a0).rem_euclid(tau), (ang(e) - a0).rem_euclid(tau));
+            if to_m < to_e { to_e } else { to_e - tau }
+        };
+        let k = 256;
+        pieces.push((0..=k).map(|i| {
+            let t = a0 + sweep * i as f64 / k as f64;
+            [centre[0] + r * t.cos(), centre[1] + r * t.sin()]
+        }).collect());
+    }
+    // chained into loops, end to start (an edge may run either way)
+    let mut loops: Vec<Vec<[f64; 2]>> = Vec::new();
+    while let Some(first) = pieces.pop() {
+        let mut lp = first;
+        while !close(lp[0], *lp.last().unwrap()) {
+            let end = *lp.last().unwrap();
+            let k = pieces.iter().position(|p| close(p[0], end) || close(*p.last().unwrap(), end))?;
+            let mut p = pieces.swap_remove(k);
+            if !close(p[0], end) {
+                p.reverse();
+            }
+            lp.extend(p.into_iter().skip(1));
+        }
+        loops.push(lp);
+    }
+    // each loop's area and centre (shoelace); the outer one encloses the most
+    let (mut best, mut most) = (None, 0.0f64);
+    for lp in &loops {
+        let (mut a, mut cx, mut cy) = (0.0, 0.0, 0.0);
+        for w in lp.windows(2) {
+            let cr = w[0][0] * w[1][1] - w[1][0] * w[0][1];
+            a += cr;
+            cx += (w[0][0] + w[1][0]) * cr;
+            cy += (w[0][1] + w[1][1]) * cr;
+        }
+        if a.abs() > most {
+            most = a.abs();
+            best = Some([cx / (3.0 * a), cy / (3.0 * a)]);
+        }
+    }
+    let b = best?;
+    Some([0, 1, 2].map(|k| c0[k] + b[0] * u[k] + b[1] * v[k]))
+}
+
+/// The face of a part (as `model.faces` gives them, in the part's frame) a mate names: a plane
+/// through the point with the normal, or a cylinder of the radius about the axis; the nearest.
+fn face_for(faces: &[Value], e: &Entity, p: [f64; 3], d: [f64; 3]) -> Option<Value> {
+    let tol = 0.01;
+    faces
+        .iter()
+        .filter_map(|f| {
+            let c = v3(&f["centroid"])?;
+            if e.kind == "plane" {
+                let n = v3(&f["plane_normal"])?;
+                (dot(n, d).abs() > 1.0 - 1e-6 && dot([c[0] - p[0], c[1] - p[1], c[2] - p[2]], d).abs() < tol).then_some(())?;
+            } else {
+                let cy = &f["cylinder"];
+                let (o, a, r) = (v3(&cy["origin"])?, v3(&cy["axis"])?, cy["radius"].as_f64()?);
+                let w = [p[0] - o[0], p[1] - o[1], p[2] - o[2]];
+                let along = dot(w, a);
+                let off = (dot(w, w) - along * along).max(0.0).sqrt();
+                (dot(a, d).abs() > 1.0 - 1e-6 && off < tol && (r - e.radius.unwrap_or(0.0)).abs() < tol).then_some(())?;
+            }
+            let gap = (0..3).map(|k| (c[k] - p[k]).powi(2)).sum::<f64>();
+            Some((gap, f.clone()))
+        })
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|x| x.1)
+}
+
+/// The placements a mate's instance name means, from the top down: `part-1@assembly` (as it was
+/// named when mated) is the top level's placement of that number whose name is or holds the
+/// part's name (parts renamed since keep their old name in the mate); `sub-1@top/part-1@sub` is
+/// that placement inside the subassembly's. None when no single one does.
+fn occurrence_for(occs: &[Value], component: &str) -> Option<Vec<Value>> {
+    let mut path: Vec<Value> = Vec::new();
+    let mut parent = json!(0);
+    // (a part renamed since the mate was made keeps its old name in the mate: a drawing-type
+    // prefix such as `F-001-` changed to `A-001-`, with the number after it the same)
+    let core = |s: &str| -> String {
+        let b = s.as_bytes();
+        let pre = b.len() > 6 && b[0].is_ascii_uppercase() && b[1] == b'-' && b[2..5].iter().all(u8::is_ascii_digit) && b[5] == b'-';
+        if pre { s[6..].to_string() } else { s.to_string() }
+    };
+    for seg in component.split('/') {
+        let inst = seg.rsplit_once('@').map_or(seg, |x| x.0);
+        let (base, n) = inst.rsplit_once('-')?;
+        let n: i64 = n.parse().ok()?;
+        let named = |o: &&Value, loose: bool| {
+            let name = o["name"].as_str().unwrap_or("");
+            let (iname, num) = name.rsplit_once(':').unwrap_or((name, ""));
+            num.parse::<i64>().ok() == Some(n) && (iname == base || iname.contains(base) || base.contains(iname) || (loose && core(iname) == core(base)))
+        };
+        let mut found: Vec<&Value> = occs.iter().filter(|o| o["parent"] == parent).filter(|o| named(o, false)).collect();
+        if found.is_empty() {
+            found = occs.iter().filter(|o| o["parent"] == parent).filter(|o| named(o, true)).collect();
+        }
+        if found.len() != 1 {
+            if std::env::var_os("SW2SC_TRACE_LEFT").is_some() {
+                let names: Vec<&str> = occs.iter().filter(|o| o["parent"] == parent).filter_map(|o| o["name"].as_str()).collect();
+                eprintln!("trace-left: {component} | seg {seg} -> {} found among {:?}", found.len(), names);
+            }
+            return None;
+        }
+        parent = found[0]["component"].clone();
+        path.push(found[0].clone());
+    }
+    Some(path)
+}
+
+/// The placement a joint side holds for a SolidWorks instance (None: the assembly itself): the
+/// part's own where it is placed in the assembly, or the subassembly it is in, which moves as one
+/// (`id`, `path`, `top`, `transform`). None when the instance isn't in the assembly.
+fn side_occurrence(occs: &[Value], renamed: &HashMap<String, Vec<Value>>, component: Option<&str>) -> Option<Value> {
+    let Some(c) = component else {
+        return Some(json!({"id": 0, "path": [0], "top": 0, "transform": [[1.0, 0, 0, 0], [0, 1.0, 0, 0], [0, 0, 1.0, 0], [0, 0, 0, 1.0]]}));
+    };
+    let chain = occurrence_for(occs, c).or_else(|| renamed.get(c).cloned())?;
+    let top = &chain[0];
+    Some(json!({"id": top["id"], "path": [top["id"]], "top": top["id"], "transform": top["transform"]}))
+}
+
+/// Of what a mate's record reads as planes and cylinders, the first two that meet as the mate
+/// says (coincident planes in one plane, a distance's that far apart, concentric axes on one
+/// line, parallel or perpendicular ones so, an angle's at its angle), sides of two different
+/// instances first.
+fn meeting_pair(ents: &[Entity], kind: &str, value: Option<f64>) -> Option<(usize, usize)> {
+    let meets = |a: &Entity, b: &Entity| -> bool {
+        if a.kind != b.kind {
+            return false;
+        }
+        let c = dot(a.dir, b.dir);
+        let par = c.abs() > 1.0 - 1e-6;
+        let w = [0, 1, 2].map(|k| b.point[k] - a.point[k]);
+        match (kind, a.kind) {
+            ("Coincident", "plane") => par && dot(w, a.dir).abs() < 1e-3,
+            ("Distance", "plane") => par && value.is_none_or(|v| (dot(w, a.dir).abs() - v).abs() < 1e-3),
+            ("Parallel", "plane") => par,
+            ("Perpendicular", "plane") => c.abs() < 1e-6,
+            ("PlanarAngle", "plane") => value.is_some_and(|v| {
+                let g = c.clamp(-1.0, 1.0).acos().to_degrees();
+                (g - v).abs() < 1e-2 || (180.0 - g - v).abs() < 1e-2
+            }),
+            ("Concentric", "cylinder") => {
+                let along = dot(w, a.dir);
+                par && (dot(w, w) - along * along).max(0.0).sqrt() < 1e-3
+            }
+            _ => false,
+        }
+    };
+    let pairs: Vec<(usize, usize)> = (0..ents.len()).flat_map(|i| (i + 1..ents.len()).map(move |j| (i, j))).filter(|&(i, j)| meets(&ents[i], &ents[j])).collect();
+    pairs.iter().find(|&&(i, j)| ents[i].component != ents[j].component).or(pairs.first()).copied()
+}
+
+/// The faces of a part component, in its own frame (evaluated alone, once).
+fn part_faces(cid: i64, feats: &[Value], next: i64, ev: &mut dyn crate::verify::Evaluator, cache: &mut HashMap<i64, Vec<Value>>) -> Vec<Value> {
+    if cid == 0 {
+        return vec![];
+    }
+    if !cache.contains_key(&cid) {
+        if !faces_worth_reading(cid, feats, &*ev) {
+            return vec![];
+        }
+        let one: Vec<Value> = feats.iter().filter(|f| f["component"] == cid).cloned().collect();
+        let d = json!({"format": FORMAT, "name": "part", "units": "mm", "params": [],
+                       "components": [{"id": cid, "name": "part", "parent": 0}],
+                       "occurrences": [{"id": next + 1, "component": cid, "parent": 0, "name": "part:1",
+                                        "transform": [[1.0, 0, 0, 0], [0, 1.0, 0, 0], [0, 0, 1.0, 0], [0, 0, 0, 1.0]], "grounded": true}],
+                       "features": one, "next_id": next + 2});
+        cache.insert(cid, ev.faces(&d).and_then(|v| v.as_array().cloned()).unwrap_or_default());
+    }
+    cache[&cid].clone()
+}
+
+/// Whether a part's faces and edges are read: not a part of more STEP than `BIG_PART_BYTES`,
+/// nor once the import is `FACES_UNTIL_SECONDS` in (its mates' sides go on frames).
+fn faces_worth_reading(cid: i64, feats: &[Value], ev: &dyn crate::verify::Evaluator) -> bool {
+    step_bytes(feats, Some(cid)) <= BIG_PART_BYTES && ev.now() < FACES_UNTIL_SECONDS
+}
+
+/// The edges of a part component, in its own frame (evaluated alone, once).
+fn part_edges(cid: i64, feats: &[Value], next: i64, ev: &mut dyn crate::verify::Evaluator, cache: &mut HashMap<i64, Vec<Value>>) -> Vec<Value> {
+    if cid == 0 {
+        return vec![];
+    }
+    if !cache.contains_key(&cid) {
+        if !faces_worth_reading(cid, feats, &*ev) {
+            return vec![];
+        }
+        let one: Vec<Value> = feats.iter().filter(|f| f["component"] == cid).cloned().collect();
+        let d = json!({"format": FORMAT, "name": "part", "units": "mm", "params": [],
+                       "components": [{"id": cid, "name": "part", "parent": 0}],
+                       "occurrences": [{"id": next + 1, "component": cid, "parent": 0, "name": "part:1",
+                                        "transform": [[1.0, 0, 0, 0], [0, 1.0, 0, 0], [0, 0, 1.0, 0], [0, 0, 0, 1.0]], "grounded": true}],
+                       "features": one, "next_id": next + 2});
+        cache.insert(cid, ev.edges(&d).and_then(|v| v.as_array().cloned()).unwrap_or_default());
+    }
+    cache[&cid].clone()
+}
+
+/// Instances the mates name that the assembly holds under another name (a part renamed or
+/// replaced after the mates were made keeps its old name in them): each is the placement among
+/// its parent's whose part has a face where most of what its mates name lies, when exactly one
+/// has the most and they are at least four in five.
+fn renamed_instances(mates: &[crate::mates::Mate], occs: &[Value], feats: &[Value], next: i64, ev: &mut dyn crate::verify::Evaluator, cache: &mut HashMap<i64, Vec<Value>>) -> HashMap<String, Vec<Value>> {
+    let mut unknown: Vec<(String, Vec<Entity>)> = Vec::new();
+    for e in mates.iter().flat_map(|m| m.entities.iter()) {
+        let Some(c) = &e.component else { continue };
+        if occurrence_for(occs, c).is_some() {
+            continue;
+        }
+        match unknown.iter_mut().find(|u| &u.0 == c) {
+            Some(u) => u.1.push(e.clone()),
+            None => unknown.push((c.clone(), vec![e.clone()])),
+        }
+    }
+    // (name, placement chain, share of its faces found, how many)
+    let mut picks: Vec<(String, Vec<Value>, f64, usize)> = Vec::new();
+    for (c, es) in unknown.iter().take(MAX_RENAMED) {
+        let (prefix, parent) = match c.rsplit_once('/') {
+            None => (vec![], json!(0)),
+            Some((p, _)) => match occurrence_for(occs, p) {
+                Some(ch) => {
+                    let par = ch.last().unwrap()["component"].clone();
+                    (ch, par)
+                }
+                None => continue,
+            },
+        };
+        let mut scored: Vec<(usize, Vec<Value>)> = Vec::new();
+        for o in occs.iter().filter(|o| o["parent"] == parent) {
+            let cid = o["component"].as_i64().unwrap_or(0);
+            if !feats.iter().any(|f| f["component"] == cid) {
+                continue;
+            }
+            let mut chain = prefix.clone();
+            chain.push(o.clone());
+            let placed = chain[1..].iter().fold(chain[0]["transform"].clone(), |acc, o| compose(&acc, &o["transform"]));
+            let faces = part_faces(cid, feats, next, ev, cache);
+            let hits = es.iter().filter(|e| face_for(&faces, e, to_local(&placed, e.point, true), to_local(&placed, e.dir, false)).is_some()).count();
+            scored.push((hits, chain));
+        }
+        scored.sort_by_key(|s| std::cmp::Reverse(s.0));
+        let need = (es.len() * 4).div_ceil(5).max(1);
+        if scored.first().is_some_and(|s| s.0 >= need) && scored.get(1).is_none_or(|s| s.0 < scored[0].0) {
+            let (hits, chain) = scored.swap_remove(0);
+            picks.push((c.clone(), chain, hits as f64 / es.len() as f64, hits));
+        }
+    }
+    // two names are two instances: a placement goes to the name it fits best, the surest first
+    picks.sort_by(|a, b| b.2.total_cmp(&a.2).then(b.3.cmp(&a.3)));
+    let mut out = HashMap::new();
+    let mut taken: Vec<Value> = Vec::new();
+    for (c, chain, share, hits) in picks {
+        let id = chain.last().unwrap()["id"].clone();
+        if taken.contains(&id) {
+            continue;
+        }
+        if std::env::var_os("SW2SC_TRACE_LEFT").is_some() {
+            eprintln!("trace-renamed: {c} -> {} ({hits}, {:.0} %)", chain.last().unwrap()["name"], share * 100.0);
+        }
+        taken.push(id);
+        out.insert(c, chain);
+    }
+    out
+}
+
+/// A placement inside another, in the outer one's parent's frame (both `m[column][row]`).
+fn compose(outer: &Value, inner: &Value) -> Value {
+    let c = |m: &Value, i: usize, k: usize| m[i][k].as_f64().unwrap_or(if i == k { 1.0 } else { 0.0 });
+    let cols: Vec<Value> = (0..4)
+        .map(|i| {
+            let col: Vec<f64> = (0..4).map(|k| (0..4).map(|j| c(outer, j, k) * c(inner, i, j)).sum()).collect();
+            json!(col)
+        })
+        .collect();
+    Value::Array(cols)
+}
+
+/// Adds the assembly's own mates as SolidCraft joints, each side on the face its geometry
+/// names (in the part's frame); the values a mate keeps (a distance, an angle) become
+/// parameters named after it (`Distance1_D1`). Returns how many were taken and the mates left
+/// out, with why.
+pub fn add_joints(sw: &SwFile, design: &mut Value, ev: &mut dyn crate::verify::Evaluator) -> (usize, Vec<(String, String)>) {
+    let mates = crate::mates::read(sw);
+    // (the searches for joints that move parts stop here: what they haven't checked then is left
+    // out, or kept on frames)
+    let t_end = ev.now() + JOINT_CHECK_SECONDS;
+    let occs = design["occurrences"].as_array().cloned().unwrap_or_default();
+    let feats = design["features"].as_array().cloned().unwrap_or_default();
+    let mut next = design["next_id"].as_i64().unwrap_or(1);
+    let mut faces_of: HashMap<i64, Vec<Value>> = HashMap::new();
+    let mut edges_of: HashMap<i64, Vec<Value>> = HashMap::new();
+    let renamed = renamed_instances(&mates, &occs, &feats, next, ev, &mut faces_of);
+    let (mut joints, mut params, mut skipped) = (Vec::new(), Vec::new(), Vec::new());
+    let mut pjoints: Vec<Value> = Vec::new();
+    // the top-level placements each joint holds (a subassembly moves as a whole)
+    let mut jtops: Vec<[i64; 2]> = Vec::new();
+    for m in &mates {
+        let kind = m.kind.as_str();
+        // a mate with one side read: for coincident and parallel planes and concentric axes the
+        // other side lies in the same plane or on the same axis (parallel: any plane that way), on
+        // the other instance the mate names
+        let mut ents = m.entities.clone();
+        // more than two read (data that reads as a plane or cylinder by chance among them): the
+        // two that meet as the mate says
+        if ents.len() > 2 {
+            if let Some((i, j)) = meeting_pair(&ents, kind, m.value) {
+                ents = vec![ents[i].clone(), ents[j].clone()];
+            } else {
+                // (none: what follows a side on the same face of the same instance is that data)
+                let mut kept: Vec<Entity> = Vec::new();
+                for e in ents {
+                    if !kept.iter().any(|k| k.component == e.component && k.face == e.face) {
+                        kept.push(e);
+                    }
+                }
+                ents = kept;
+            }
+        }
+        // (a distance's other side: the plane that far off, on whichever side meets a face of
+        // the other part; the alternatives are tried where the side is placed)
+        let mut alt: Vec<Entity> = Vec::new();
+        if ents.len() == 1 && kind == "Distance" && ents[0].kind == "plane" {
+            if let Some(v) = m.value {
+                let others: Vec<&String> = m.instances.iter().filter(|i| Some(i.as_str()) != ents[0].component.as_deref()).collect();
+                if others.len() <= 1 {
+                    for s in [1.0, -1.0] {
+                        let mut e = ents[0].clone();
+                        e.component = others.first().map(|o| (*o).clone());
+                        e.face = Some("(distance)".into());
+                        e.point = [0, 1, 2].map(|k| ents[0].point[k] + s * v * ents[0].dir[k]);
+                        alt.push(e);
+                    }
+                    ents.push(alt[0].clone());
+                }
+            }
+        }
+        if ents.len() == 1 && matches!((kind, ents[0].kind), ("Coincident" | "Parallel", "plane") | ("Concentric", "cylinder")) {
+            let others: Vec<&String> = m.instances.iter().filter(|i| Some(i.as_str()) != ents[0].component.as_deref()).collect();
+            // (no other instance named: the assembly's own plane or axis)
+            if others.len() <= 1 {
+                let mut e = ents[0].clone();
+                e.component = others.first().map(|o| (*o).clone());
+                e.face = None;
+                ents.push(e);
+            }
+        }
+        // a slot: the pin (a cylinder) turns about its axis and slides along the slot (the plane
+        // of its wall, across the axis): a pin-slot joint whose frames lie on the pin's axis, x
+        // along the slot, on the part with the slot (a) and the part with the pin (b)
+        if kind == "Slot" {
+            // the slot is its flat wall (the slot runs along it, across the pin), or its round end
+            // (a cylinder about the pin's axis: the slot runs from it to the pin; SolidWorks lists
+            // the pin first there)
+            let slot = match ents.as_slice() {
+                [p, w] if p.kind == "cylinder" && w.kind == "plane" => Some((p, w, cross(p.dir, w.dir))),
+                [w, p] if p.kind == "cylinder" && w.kind == "plane" => Some((p, w, cross(p.dir, w.dir))),
+                [p, e] if p.kind == "cylinder" && e.kind == "cylinder" && dot(p.dir, e.dir).abs() > 1.0 - 1e-6 => {
+                    let w = [0, 1, 2].map(|k| e.point[k] - p.point[k]);
+                    let along = dot(w, p.dir);
+                    Some((p, e, [0, 1, 2].map(|k| w[k] - along * p.dir[k])))
+                }
+                _ => None,
+            };
+            let Some((pin, wall, x)) = slot else {
+                skipped.push((m.name.clone(), "its sides aren't read (a slot is taken from a pin and the slot's wall or end)".into()));
+                continue;
+            };
+            let l = dot(x, x).sqrt();
+            if (wall.kind == "plane" && dot(pin.dir, wall.dir).abs() > 1e-3) || l < 1e-2 {
+                let why = if l < 1e-2 { "the pin sits in the slot's end, so the way the slot runs isn't saved" } else { "its saved sides don't meet as the mate says (left over or not solved)" };
+                skipped.push((m.name.clone(), why.into()));
+                continue;
+            }
+            let (Some(oa), Some(ob)) = (side_occurrence(&occs, &renamed, wall.component.as_deref()), side_occurrence(&occs, &renamed, pin.component.as_deref())) else {
+                skipped.push((m.name.clone(), "left over: it names an instance the assembly no longer holds".into()));
+                continue;
+            };
+            if oa["top"] == ob["top"] {
+                skipped.push((m.name.clone(), "both its sides are in one subassembly, which stays rigid".into()));
+                continue;
+            }
+            let z = pin.dir;
+            let x = x.map(|v| v / l);
+            let frame = |o: &Value| {
+                let t = &o["transform"];
+                let mut side = json!({"occurrence": o["id"], "snap": {"type": "frame", "origin": to_local(t, pin.point, true), "z": to_local(t, z, false), "x": to_local(t, x, false)}});
+                if o["path"].as_array().is_some_and(|p| p.len() > 1) {
+                    side["path"] = o["path"].clone();
+                }
+                side
+            };
+            // (a slot whose place along it is held, by a distance or a share of its length,
+            // keeps its dimension: the slide stays where it is)
+            let slide = if m.value.is_some() { json!([0.0, 0.0]) } else { Value::Null };
+            let j = json!({"id": next, "name": m.name, "kind": "pin_slot", "a": frame(&oa), "b": frame(&ob), "flip": true,
+                           "values": [0.0, 0.0], "limits": [Value::Null, slide], "offset": 0.0, "offset_xy": [0.0, 0.0], "angle": 0.0});
+            pjoints.push(j.clone());
+            joints.push(j);
+            next += 1;
+            jtops.push([oa["top"].as_i64().unwrap_or(0), ob["top"].as_i64().unwrap_or(0)]);
+            continue;
+        }
+        // a lock: the two placements it names held together where they are (a rigid joint, b's
+        // frame its own origin, a's the same place in a's frame)
+        if kind == "Lock" {
+            let names: Vec<&String> = m.instances.iter().filter(|i| occurrence_for(&occs, i).or_else(|| renamed.get(*i).cloned()).is_some()).collect();
+            let sides: Vec<Value> = names.iter().filter_map(|i| side_occurrence(&occs, &renamed, Some(i))).collect();
+            let mut tops: Vec<Value> = Vec::new();
+            for s in &sides {
+                if !tops.iter().any(|t| t["top"] == s["top"]) {
+                    tops.push(s.clone());
+                }
+            }
+            if tops.len() != 2 {
+                skipped.push((m.name.clone(), "its two sides aren't found (left over, or both in one subassembly)".into()));
+                continue;
+            }
+            let (oa, ob) = (&tops[0], &tops[1]);
+            let tb = &ob["transform"];
+            let (o, z, x) = (to_world(tb, [0.0; 3], true), to_world(tb, [0.0, 0.0, 1.0], false), to_world(tb, [1.0, 0.0, 0.0], false));
+            let ta = &oa["transform"];
+            let j = json!({"id": next, "name": m.name, "kind": "rigid", "flip": true, "values": [], "limits": [], "offset": 0.0, "offset_xy": [0.0, 0.0], "angle": 0.0,
+                           "a": {"occurrence": oa["id"], "snap": {"type": "frame", "origin": to_local(ta, o, true), "z": to_local(ta, z, false), "x": to_local(ta, x, false)}},
+                           "b": {"occurrence": ob["id"], "snap": {"type": "frame", "origin": [0.0, 0.0, 0.0], "z": [0.0, 0.0, 1.0], "x": [1.0, 0.0, 0.0]}}});
+            pjoints.push(j.clone());
+            joints.push(j);
+            next += 1;
+            jtops.push([oa["top"].as_i64().unwrap_or(0), ob["top"].as_i64().unwrap_or(0)]);
+            continue;
+        }
+        // a cylinder's axis at a distance from a plane (coincident: on it; tangent: its radius
+        // off): a line-on-plane relation, the plane first
+        let axis_on_plane = ents.len() == 2 && matches!(kind, "Distance" | "Coincident" | "Tangent") && {
+            let k: Vec<&str> = ents.iter().map(|e| e.kind).collect();
+            k == ["plane", "cylinder"] || k == ["cylinder", "plane"]
+        };
+        if axis_on_plane && ents[0].kind == "cylinder" {
+            ents.swap(0, 1);
+        }
+        let (constraint, jkind, n) = match (kind, ents.first().map(|e| e.kind)) {
+            _ if axis_on_plane => (if kind == "Distance" { "distance" } else { "" }, "line_on_plane", 4),
+            ("Coincident", Some("plane")) => ("", "planar", 3),
+            ("Distance", Some("plane")) => ("distance", "planar", 3),
+            ("Parallel", Some("plane")) => ("parallel", "parallel", 4),
+            ("Concentric", Some("cylinder")) => ("concentric", "cylindrical", 2),
+            ("PlanarAngle", Some("plane")) => ("angle", "angle", 5),
+            ("Perpendicular", Some("plane")) => ("perpendicular", "perpendicular", 5),
+            _ => {
+                skipped.push((m.name.clone(), format!("{kind} mates aren't taken yet")));
+                continue;
+            }
+        };
+        if ents.len() != 2 || (!axis_on_plane && ents.iter().any(|e| e.kind != ents[0].kind)) {
+            skipped.push((m.name.clone(), "its sides aren't read".into()));
+            continue;
+        }
+        // the mate as SolidWorks solved it: its two sides where the assembly has them (a mate left
+        // over from an earlier state, or not solved, would pull the parts elsewhere)
+        let (a0, b0) = (&ents[0], &ents[1]);
+        let par = dot(a0.dir, b0.dir).abs() > 1.0 - 1e-6;
+        let holds = match kind {
+            // (the axis along the plane, on it, its radius or the distance off)
+            _ if axis_on_plane => {
+                let off = dot([0, 1, 2].map(|k| b0.point[k] - a0.point[k]), a0.dir).abs();
+                dot(a0.dir, b0.dir).abs() < 1e-6
+                    && match kind {
+                        "Coincident" => off < 1e-3,
+                        "Tangent" => b0.radius.is_some_and(|r| (off - r).abs() < 1e-3),
+                        _ => true,
+                    }
+            }
+            "Coincident" => par && crate::mates::offset(a0, b0).abs() < 1e-3,
+            "Concentric" => {
+                let w = [b0.point[0] - a0.point[0], b0.point[1] - a0.point[1], b0.point[2] - a0.point[2]];
+                let along = dot(w, a0.dir);
+                par && (dot(w, w) - along * along).max(0.0).sqrt() < 1e-3
+            }
+            "Perpendicular" => dot(a0.dir, b0.dir).abs() < 1e-6,
+            // (an angle: the one between the planes, or its supplement, as the mate keeps it)
+            "PlanarAngle" => m.value.is_none_or(|v| {
+                let g = dot(a0.dir, b0.dir).clamp(-1.0, 1.0).acos().to_degrees();
+                (g - v).abs() < 1e-2 || (180.0 - g - v).abs() < 1e-2
+            }),
+            _ => par,
+        };
+        if !holds {
+            skipped.push((m.name.clone(), "its saved sides don't meet as the mate says (left over or not solved)".into()));
+            continue;
+        }
+        let mut sides = Vec::new();
+        let mut why: Option<String> = None;
+        for e in &ents {
+            // a side that names no instance is the assembly's own (one of its planes): the root
+            let root = json!({"id": 0, "component": 0, "transform": [[1.0, 0, 0, 0], [0, 1.0, 0, 0], [0, 0, 1.0, 0], [0, 0, 0, 1.0]]});
+            let Some(chain) = (match e.component.as_deref() { Some(c) => occurrence_for(&occs, c).or_else(|| renamed.get(c).cloned()), None => Some(vec![root]) }) else {
+                why = Some("left over: it names an instance the assembly no longer holds".to_string());
+                break;
+            };
+            // a part inside a subassembly: the joint holds the subassembly, which moves as one, as
+            // SolidWorks keeps a subassembly rigid; the side is a frame on the subassembly where the
+            // mate's plane or axis lies (in its frame), at any depth and however often it is placed
+            if chain.len() > 1 {
+                let top = &chain[0];
+                let t = &top["transform"];
+                let o = json!({"id": top["id"], "path": [top["id"]], "top": top["id"], "transform": t});
+                sides.push((o, json!({}), to_local(t, e.point, true), to_local(t, e.dir, false), Some(json!({"frame": true}))));
+                continue;
+            }
+            // the part's placement in the assembly: its own inside each subassembly's above it
+            let leaf = chain.last().unwrap();
+            let placed = chain[1..].iter().fold(chain[0]["transform"].clone(), |acc, o| compose(&acc, &o["transform"]));
+            let o = json!({"id": leaf["id"], "path": chain.iter().map(|o| o["id"].clone()).collect::<Vec<_>>(), "top": chain[0]["id"], "transform": placed});
+            let cid = leaf["component"].as_i64().unwrap_or(0);
+            let t = &o["transform"];
+            let (p, d) = (to_local(t, e.point, true), to_local(t, e.dir, false));
+            let faces = part_faces(cid, &feats, next, ev, &mut faces_of);
+            let faces = &faces;
+            if std::env::var_os("SW2SC_TRACE_MATES").is_some() && face_for(faces, e, p, d).is_none() {
+                let near: Vec<String> = faces
+                    .iter()
+                    .filter_map(|g| {
+                        let (c, n) = (v3(&g["centroid"])?, v3(&g["plane_normal"]).unwrap_or([0.0; 3]));
+                        Some(format!("{} n=({:.3},{:.3},{:.3}) off={:.3} cyl={}", g["name"], n[0], n[1], n[2], dot([c[0] - p[0], c[1] - p[1], c[2] - p[2]], d), !g["cylinder"].is_null()))
+                    })
+                    .filter(|s| !s.contains("off=-0.000") || true)
+                    .take(40)
+                    .collect();
+                eprintln!("trace: {} side {:?} {} p=({:.3},{:.3},{:.3}) d=({:.3},{:.3},{:.3}) r={:?}\n    {}", m.name, e.component, e.kind, p[0], p[1], p[2], d[0], d[1], d[2], e.radius, near.join("\n    "));
+            }
+            // a reference plane or axis (the mate names no face of the part), or a face not found
+            // in the part as it is now: the side is a frame on the part where the mate's plane or
+            // axis lies, as the mate keeps it
+            // (a distance's inferred side: the alternative that meets a face of the part)
+            let (e, p, d) = match alt.iter().find(|x| cid != 0 && face_for(faces, x, to_local(t, x.point, true), d).is_some()).filter(|_| std::ptr::eq(e, &ents[1])) {
+                Some(x) => (x, to_local(t, x.point, true), d),
+                None => (e, p, d),
+            };
+            let Some(f) = (if e.face.is_some() && cid != 0 { face_for(faces, e, p, d) } else { None }) else {
+                sides.push((o.clone(), json!({}), p, d, Some(json!({"frame": true}))));
+                continue;
+            };
+            // the joint's frame on this side, in the part's frame: a face's origin is its centre
+            // and its z its normal; a cylinder's origin is its axis at the end face it names
+            // (the plane across its axis at its origin), its z that face's normal
+            let side = if e.kind == "plane" {
+                // (the centre of what its outer boundary encloses: SolidCraft's, holes or not)
+                let edges = part_edges(cid, &feats, next, ev, &mut edges_of);
+                let centre = outer_centre(&f, &edges).or_else(|| v3(&f["centroid"]));
+                centre.zip(v3(&f["plane_normal"])).map(|(o, z)| (o, z, None))
+            } else {
+                // (the cylinder's origin is at one of its ends, its axis pointing in: the end's
+                // outward normal is the axis reversed; a pick on the wall right by that end names
+                // the end where no flat face meets it, a chamfer's cone say)
+                let (o, a, r) = (v3(&f["cylinder"]["origin"]), v3(&f["cylinder"]["axis"]), f["cylinder"]["radius"].as_f64());
+                o.zip(a).zip(r).map(|((o, a), r)| {
+                    let end = faces.iter().filter_map(|g| {
+                        let (c, n) = (v3(&g["centroid"])?, v3(&g["plane_normal"])?);
+                        let w = [c[0] - o[0], c[1] - o[1], c[2] - o[2]];
+                        (dot(n, a).abs() > 1.0 - 1e-6 && dot(w, a).abs() < 1e-3).then(|| (dot(w, w), g["name"].clone()))
+                    }).min_by(|x, y| x.0.total_cmp(&y.0)).map(|x| x.1);
+                    let u = across(a);
+                    let pick = [0, 1, 2].map(|k| o[k] + r * u[k] + 0.01 * a[k]);
+                    (o, a.map(|v| -v), Some(json!({"end": end, "pick": pick})))
+                })
+            };
+            let Some((origin, z, end)) = side else { break };
+            if std::env::var_os("SW2SC_TRACE_CHECK").is_some() {
+                eprintln!("trace-face: {} {} {} exact={} area={}", m.name, e.kind, f["name"], f["exact"], f["area"]);
+            }
+            sides.push((o.clone(), f, origin, z, end));
+        }
+        if sides.len() != 2 {
+            skipped.push((m.name.clone(), why.unwrap_or_else(|| "no face found for a side".into())));
+            continue;
+        }
+        // both sides on one placement (two parts of one subassembly, which stays rigid): a joint
+        // of a placement with itself, which SolidCraft won't keep
+        if sides[0].0["top"] == sides[1].0["top"] {
+            skipped.push((m.name.clone(), "both its sides are in one subassembly, which stays rigid".into()));
+            continue;
+        }
+        let (a, b) = (&ents[0], &ents[1]);
+        // the frames in the assembly: a's x any direction across its z, b's x the same in the
+        // world, so the joint's turn is nought
+        let (ta, tb) = (&sides[0].0["transform"], &sides[1].0["transform"]);
+        let (oa, za, ob, zb) = (to_world(ta, sides[0].2, true), to_world(ta, sides[0].3, false), to_world(tb, sides[1].2, true), to_world(tb, sides[1].3, false));
+        let xa = across(za);
+        let ya = cross(za, xa);
+        let dd = [ob[0] - oa[0], ob[1] - oa[1], ob[2] - oa[2]];
+        let mut flip = dot(za, zb) > 0.0;
+        // An angle (perpendicular: one of 90 degrees) leaves b's z tilted from a's by the angle,
+        // from facing it (with flip, from along it) towards a's y, then turned about a's z by
+        // `turn`, then b about its own z by `spin`. b's x is a's x turned by `turn`, so the spin
+        // is nought.
+        let (mut xb, mut tilt, mut turn) = (xa, 0.0f64, 0.0f64);
+        if matches!(jkind, "angle" | "perpendicular") {
+            let c = dot(za, zb);
+            flip = jkind == "angle" && c > 0.0;
+            tilt = c.abs().clamp(0.0, 1.0).acos();
+            if tilt > 1e-9 {
+                let s = if flip { -1.0 } else { 1.0 };
+                turn = (-s * dot(zb, xa)).atan2(s * dot(zb, ya));
+            }
+            xb = [0, 1, 2].map(|k| turn.cos() * xa[k] + turn.sin() * ya[k]);
+        }
+        // A line on a plane leaves b's z (the axis) along a's x turned about a's z by `turn`, b's
+        // x along a's z, then b spun about its own z by `spin`: b's x is a's z, so the spin is
+        // nought; the axis is `offset` off the plane.
+        if jkind == "line_on_plane" {
+            flip = false;
+            turn = dot(zb, ya).atan2(dot(zb, xa));
+            xb = za;
+        }
+        let (xa_l, xb_l) = (to_local(ta, xa, false), to_local(tb, xb, false));
+        let constraint = if constraint.is_empty() { if crate::mates::aligned(a, b) { "flush" } else { "mate" } } else { constraint };
+        let snap = |s: &(Value, Value, [f64; 3], [f64; 3], Option<Value>), x: [f64; 3]| {
+            let mut sn = json!({"face": s.1["name"], "pick": s.1["point"], "type": "face_center", "x": x});
+            if s.4.as_ref().is_some_and(|c| c["frame"] == true) {
+                sn = json!({"type": "frame", "origin": s.2, "z": s.3, "x": x});
+            } else if let Some(c) = &s.4 {
+                sn["type"] = json!("circle_center");
+                sn["pick"] = c["pick"].clone();
+                if !c["end"].is_null() {
+                    sn["end"] = c["end"].clone();
+                }
+            }
+            let mut side = json!({"occurrence": s.0["id"], "snap": sn});
+            if s.0["path"].as_array().is_some_and(|p| p.len() > 1) {
+                side["path"] = s.0["path"].clone();
+            }
+            side
+        };
+        let (along, values) = match jkind {
+            "planar" => (dot(dd, za), json!([dot(dd, xa), dot(dd, ya), 0.0])),
+            "parallel" => (0.0, json!([dot(dd, xa), dot(dd, ya), dot(dd, za), 0.0])),
+            "angle" | "perpendicular" => (0.0, json!([dot(dd, xa), dot(dd, ya), dot(dd, za), turn, 0.0])),
+            "line_on_plane" => (dot(dd, za), json!([dot(dd, xa), dot(dd, ya), turn, 0.0])),
+            _ => (0.0, json!([0.0, dot(dd, za)])),
+        };
+        let mut j = json!({"id": next, "name": m.name, "kind": jkind, "constraint": constraint,
+                           "a": snap(&sides[0], xa_l), "b": snap(&sides[1], xb_l), "angle": if jkind == "angle" { tilt } else { 0.0 }, "offset": along,
+                           "offset_xy": [0.0, 0.0], "limits": vec![Value::Null; n], "values": values});
+        if jkind == "line_on_plane" {
+            j.as_object_mut().map(|o| o.remove("constraint"));
+        }
+        next += 1;
+        if flip {
+            j["flip"] = json!(true);
+        }
+        if constraint == "distance" {
+            let pname = format!("{}_D1", m.name.replace(|c: char| !c.is_alphanumeric(), "_"));
+            params.push(json!({"name": pname, "expr": format!("{} mm", (along.abs() * 1e6).round() / 1e6), "unit": "mm", "model": false}));
+            j["exprs"] = json!({"offset": if along < 0.0 { format!("-{pname}") } else { pname }});
+        }
+        if jkind == "angle" {
+            let pname = format!("{}_D1", m.name.replace(|c: char| !c.is_alphanumeric(), "_"));
+            params.push(json!({"name": pname, "expr": format!("{} deg", (tilt.to_degrees() * 1e6).round() / 1e6), "unit": "deg", "model": false}));
+            j["exprs"] = json!({"angle": pname});
+        }
+        jtops.push([sides[0].0["top"].as_i64().unwrap_or(0), sides[1].0["top"].as_i64().unwrap_or(0)]);
+        // (the same joint on the stand-in the check uses: its sides frames where the faces'
+        // centres and normals are)
+        let mut pj = j.clone();
+        for (k, s, x) in [("a", &sides[0], xa_l), ("b", &sides[1], xb_l)] {
+            pj[k]["snap"] = json!({"type": "frame", "origin": s.2, "z": s.3, "x": x});
+        }
+        pjoints.push(pj);
+        joints.push(j);
+    }
+    let mut taken = 0;
+    if !joints.is_empty() {
+        // the joints hold the parts they join (in the format that keeps joints as SolidCraft
+        // saves them): those come loose, but the first placement (as SolidWorks' first part,
+        // fixed) and every part no joint holds stay grounded
+        let first = occs.iter().find(|o| o["parent"] == 0).and_then(|o| o["id"].as_i64());
+        // (a design too large to evaluate whole, or whose rebuild before and after the joints
+        // won't be done in time, is checked on the stand-in alone, below)
+        let est = rebuild_seconds(step_bytes(&feats, None));
+        let large = too_large(design) || ev.now() + 2.0 * est > LAST_CHECK_SECONDS;
+        let t0 = ev.now();
+        let before = if large { None } else { ev.evaluate(design) };
+        // what a check of the whole design costs, and whether there's time left for one
+        let cost = ev.now() - t0;
+        let slow = cost > SLOW_EVAL_SECONDS;
+        if std::env::var_os("SW2SC_TRACE_CHECK").is_some() {
+            eprintln!("trace-check: at {:.0} s, rebuild about {est:.0} s, large {large}, before took {cost:.0} s", t0);
+        }
+        let room = |ev: &dyn crate::verify::Evaluator| ev.now() + cost < LAST_CHECK_SECONDS;
+        let mut base = design.clone();
+        if base["format"].as_str().is_some_and(|f| f < "solidcraft/74") {
+            base["format"] = json!("solidcraft/74");
+        }
+        let mut ps = base["params"].as_array().cloned().unwrap_or_default();
+        ps.extend(params);
+        base["params"] = Value::Array(ps);
+        base["next_id"] = json!(next);
+        let build = |base: &Value, js: &[Value], set: &[usize]| -> Value {
+            let mut d = base.clone();
+            d["assembly"] = json!({"joints": set.iter().map(|&i| js[i].clone()).collect::<Vec<_>>()});
+            let held: std::collections::HashSet<i64> = set.iter().flat_map(|&i| jtops[i]).collect();
+            if let Some(os) = d["occurrences"].as_array_mut() {
+                for o in os.iter_mut() {
+                    let id = o["id"].as_i64();
+                    if id != first && id.is_some_and(|i| held.contains(&i)) {
+                        o["grounded"] = json!(false);
+                    }
+                }
+            }
+            d
+        };
+        // the check: every part where SolidWorks placed it (each body's centre of mass, and the
+        // box of all of them, as before)
+        let near = |a: Option<[f64; 3]>, b: Option<[f64; 3]>| match (a, b) {
+            (Some(a), Some(b)) => (0..3).all(|k| (a[k] - b[k]).abs() < 1e-3),
+            (None, None) => true,
+            _ => false,
+        };
+        let held = |a: &crate::verify::Eval, b: &crate::verify::Eval| {
+            a.errors.is_empty() && near(a.lo, b.lo) && near(a.hi, b.hi) && near(a.com, b.com) && a.coms.len() == b.coms.len() && a.coms.iter().zip(&b.coms).all(|(x, y)| near(*x, *y))
+                && a.boxes.len() == b.boxes.len() && a.boxes.iter().zip(&b.boxes).all(|(x, y)| match (x, y) { (Some(x), Some(y)) => (0..6).all(|k| (x[k] - y[k]).abs() < 1e-3), (None, None) => true, _ => false })
+        };
+        let all: Vec<usize> = (0..joints.len()).collect();
+        // (a slow design goes to the stand-in at once: its kept joints take one check whole)
+        let full_ok = !large && !slow && room(&*ev) && { before.as_ref().zip(ev.evaluate(&build(&base, &joints, &all)).as_ref()).is_some_and(|(b, a)| held(a, b)) };
+        let good: Vec<usize> = if full_ok {
+            all
+        } else {
+            // The joints that would move a part, found by halves on a stand-in first: each part
+            // a few small cubes, each joint's sides frames where its faces' are, so that a check
+            // takes no rebuild of the parts. The joints kept there are checked on the design.
+            let proxy = proxy_design(&base, next);
+            let pbefore = ev.evaluate(&build(&proxy, &pjoints, &[]));
+            let trace = std::env::var_os("SW2SC_TRACE_CHECK").is_some();
+            if trace {
+                eprintln!("trace-check: stand-in {:?}", pbefore.as_ref().map(|p| (p.errors.clone(), p.coms.len())));
+                if let Ok(p) = std::env::var("SW2SC_TRACE_CHECK") {
+                    let _ = std::fs::write(&p, serde_json::to_string(&build(&proxy, &pjoints, &all)).unwrap_or_default());
+                    let _ = std::fs::write(format!("{p}.joints.json"), serde_json::to_string_pretty(&json!({"faces": joints, "frames": pjoints})).unwrap_or_default());
+                }
+            }
+            // (a stand-in SolidCraft doesn't evaluate, or whose parts come out with errors)
+            let proxy_ok = pbefore.as_ref().is_some_and(|p| p.errors.is_empty() && !p.coms.is_empty());
+            let proxy_why = match &pbefore {
+                None => "not checked: the stand-in the joints are checked on wasn't evaluated".to_string(),
+                Some(p) => format!("not checked: the stand-in the joints are checked on has errors ({})", p.errors.first().map_or("no bodies".to_string(), |e| e.chars().take(160).collect())),
+            };
+            let mut found = None;
+            if let Some(pb) = pbefore.filter(|p| p.errors.is_empty() && !p.coms.is_empty()) {
+                // (the stand-in's checks are quick: a minute of them at least, where the reading
+                // of the parts' faces took the joints' time, within the plugin's ten minutes)
+                let tp_end = t_end.max(ev.now() + 60.0).min(LAST_CHECK_SECONDS + 60.0);
+                let (g, moving, unchecked) = culprits(&all, MAX_PROXY_CHECKS, &mut |set| (ev.now() < tp_end).then(|| ev.evaluate(&build(&proxy, &pjoints, set)).is_some_and(|a| held(&a, &pb))));
+                // (where the time ran out, the joints checked so far are still kept: the rest
+                // are left out as not checked)
+                let whole = !large && room(&*ev);
+                let confirmed = whole && !g.is_empty() && before.as_ref().zip(ev.evaluate(&build(&base, &joints, &g)).as_ref()).is_some_and(|(b, a)| held(a, b));
+                if trace {
+                    eprintln!("trace-check: stand-in kept {} of {}, moving {}, unchecked {}, confirmed {confirmed}", g.len(), all.len(), moving.len(), unchecked.len());
+                }
+                if !whole {
+                    // too large to check where its faces resolve, or no time left for a check of
+                    // the whole design: every joint on frames, where the stand-in has checked
+                    // them (the parts' frames are the design's)
+                    joints = pjoints.clone();
+                    found = Some((g, moving, unchecked));
+                } else if confirmed {
+                    found = Some((g, moving, unchecked));
+                } else if !g.is_empty() {
+                    // The joints hold the parts on the stand-in but not on the design: some faces
+                    // the joints snap to resolve elsewhere than their centres and normals as read
+                    // here. Those joints keep their place on frames instead: the ones whose faces
+                    // hold are found by halves (the rest, unchecked, take frames too).
+                    let mixed = |faced: &[usize]| -> Vec<Value> { (0..joints.len()).map(|i| if faced.contains(&i) { joints[i].clone() } else { pjoints[i].clone() }).collect() };
+                    let framed_ok = !room(&*ev) || before.as_ref().zip(ev.evaluate(&build(&base, &mixed(&[]), &g)).as_ref()).is_some_and(|(b, a)| held(a, b));
+                    if framed_ok {
+                        let (faced, _, _) = culprits(&g, MAX_CHECKS, &mut |set| (ev.now() < t_end && room(&*ev)).then(|| before.as_ref().zip(ev.evaluate(&build(&base, &mixed(set), &g)).as_ref()).is_some_and(|(b, a)| held(a, b))));
+                        if trace {
+                            let framed: Vec<&str> = g.iter().filter(|i| !faced.contains(i)).filter_map(|&i| joints[i]["name"].as_str()).collect();
+                            eprintln!("trace-check: on frames {:?}", framed);
+                        }
+                        joints = mixed(&faced);
+                        found = Some((g, moving, unchecked));
+                    }
+                }
+            }
+            // (else on the design itself: a large assembly is rebuilt whole for each check)
+            let (g, moving, unchecked) = match found {
+                Some(f) => f,
+                // (nothing to check them on)
+                None if large || !room(&*ev) => (vec![], vec![], all.clone()),
+                None => culprits(&all, MAX_CHECKS, &mut |set| (ev.now() < t_end && room(&*ev)).then(|| before.as_ref().zip(ev.evaluate(&build(&base, &joints, set)).as_ref()).is_some_and(|(b, a)| held(a, b)))),
+            };
+            for i in moving {
+                skipped.push((joints[i]["name"].as_str().unwrap_or("").to_string(), "it would move a part from where SolidWorks placed it".into()));
+            }
+            for i in unchecked {
+                skipped.push((joints[i]["name"].as_str().unwrap_or("").to_string(), if proxy_ok || !large { "not checked: the search for the joints that would move parts stopped".to_string() } else { proxy_why.clone() }));
+            }
+            g
+        };
+        taken = good.len();
+        *design = build(&base, &joints, &good);
+        if taken == 0 {
+            design.as_object_mut().map(|o| o.remove("assembly"));
+        }
+    }    (taken, skipped)
+}
+
+/// The joints of `all` that keep every part in place together, found by halves: a chunk is
+/// kept where it adds to those kept without moving anything, else halved, down to the single
+/// joints that move a part. At most `cap` checks, and none once `stays` says the time is up
+/// (None). Returns the joints kept, those that move a part, and those not checked.
+fn culprits(all: &[usize], cap: usize, stays: &mut dyn FnMut(&[usize]) -> Option<bool>) -> (Vec<usize>, Vec<usize>, Vec<usize>) {
+    let (mut good, mut moving, mut unchecked) = (Vec::new(), Vec::new(), Vec::new());
+    let mut queue: std::collections::VecDeque<Vec<usize>> = std::collections::VecDeque::new();
+    let mid = all.len() / 2;
+    queue.push_back(all[..mid].to_vec());
+    queue.push_back(all[mid..].to_vec());
+    let mut checks = 0usize;
+    while let Some(chunk) = queue.pop_front() {
+        if chunk.is_empty() {
+            continue;
+        }
+        checks += 1;
+        if checks > cap {
+            unchecked.extend(chunk);
+            continue;
+        }
+        let mut trial = good.clone();
+        trial.extend(&chunk);
+        let Some(ok) = stays(&trial) else {
+            unchecked.extend(chunk);
+            continue;
+        };
+        if ok {
+            good = trial;
+        } else if chunk.len() == 1 {
+            moving.push(chunk[0]);
+        } else {
+            let h = chunk.len() / 2;
+            queue.push_front(chunk[h..].to_vec());
+            queue.push_front(chunk[..h].to_vec());
+        }
+    }
+    (good, moving, unchecked)
+}
+
+/// The design with each part's solid replaced by one body of three small cubes (not in a line,
+/// so that any move of the part moves its centre of mass or its box), for checking where joints leave the parts without
+/// rebuilding them. Component patterns stay; every other feature goes.
+fn proxy_design(base: &Value, next: i64) -> Value {
+    // (everything but the features, which can be hundreds of megabytes of solids)
+    let mut d = Value::Object(base.as_object().map(|o| o.iter().filter(|(k, _)| *k != "features").map(|(k, v)| (k.clone(), v.clone())).collect()).unwrap_or_default());
+    let feats: &[Value] = base["features"].as_array().map_or(&[], |v| v.as_slice());
+    let mut comps: Vec<i64> = feats.iter().filter(|f| f["type"] != "pattern").filter_map(|f| f["component"].as_i64()).filter(|c| *c != 0).collect();
+    comps.sort();
+    comps.dedup();
+    let mut out: Vec<Value> = Vec::new();
+    let mut id = next.max(base["next_id"].as_i64().unwrap_or(0));
+    for c in comps {
+        // (one body of the three, so that a design of thousands of placements has a body each,
+        // not three: what measuring them gives a plugin back is 1 MiB at most; its centre of
+        // mass and its box together move with any move of the part)
+        let body = format!("stand-in {c}");
+        for (k, corner) in [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 20.0, 0.0]].iter().enumerate() {
+            let mut f = json!({"id": id, "name": format!("stand-in {c}.{k}"), "suppressed": false, "component": c, "type": "box",
+                               "corner": corner, "length": "1", "width": "1", "height": "1", "param_names": []});
+            if k == 0 {
+                f["operation"] = json!("new_body");
+                f["body_names"] = json!([body]);
+            } else {
+                f["operation"] = json!("join");
+                f["targets"] = json!([body]);
+                f["touching"] = json!("one_body");
+            }
+            out.push(f);
+            id += 1;
+        }
+    }
+    out.extend(feats.iter().filter(|f| f["type"] == "pattern").cloned());
+    d["features"] = Value::Array(out);
+    d["next_id"] = json!(id);
+    d
+}
+
+/// A row (`n1` placements `s1` apart) or grid (and `n2` rows `s2` apart) among one component's
+/// placements, turned alike: the seed (the first in order `seed_ok` allows from which one is
+/// found), the copies (each `copy_ok`) and the directions.
+#[allow(clippy::type_complexity)]
+fn find_grid(v: &[&Value], n1: usize, s1: f64, n2: usize, s2: f64, seed_ok: &dyn Fn(i64) -> bool, copy_ok: &dyn Fn(i64) -> bool) -> Option<(i64, Vec<i64>, [f64; 3], Option<[f64; 3]>)> {
+    let id = |o: &Value| o["id"].as_i64().unwrap_or(0);
+    let pos = |o: &Value| -> [f64; 3] { [0, 1, 2].map(|k| o["transform"][3][k].as_f64().unwrap_or(0.0)) };
+    let rot = |o: &Value| -> Vec<f64> { (0..3).flat_map(|i| (0..3).map(move |k| (i, k))).map(|(i, k)| o["transform"][i][k].as_f64().unwrap_or(0.0)).collect() };
+    let dist = |a: [f64; 3], b: [f64; 3]| (0..3).map(|k| (a[k] - b[k]).powi(2)).sum::<f64>().sqrt();
+    let tol = 1e-3 * s1.max(s2).max(1.0);
+    for seed in v.iter().filter(|o| seed_ok(id(o))) {
+        let (p0, r0) = (pos(seed), rot(seed));
+        let alike: Vec<&&Value> = v.iter().filter(|o| id(o) != id(seed) && copy_ok(id(o)) && rot(o).iter().zip(&r0).all(|(a, b)| (a - b).abs() < 1e-6)).collect();
+        // the directions: towards each placement that far off
+        let dirs = |s: f64| -> Vec<[f64; 3]> {
+            alike.iter().map(|o| pos(o)).filter(|q| (dist(*q, p0) - s).abs() <= tol).map(|q| [0, 1, 2].map(|k| (q[k] - p0[k]) / s)).collect()
+        };
+        let d1s = if n1 > 1 { dirs(s1) } else { vec![[1.0, 0.0, 0.0]] };
+        for d1 in d1s {
+            let d2s: Vec<Option<[f64; 3]>> = if n2 > 1 { dirs(s2).into_iter().filter(|d| n1 == 1 || dot(*d, d1).abs() < 1.0 - 1e-6).map(Some).collect() } else { vec![None] };
+            for d2 in d2s {
+                let mut outs = Vec::new();
+                for j in 0..n2 {
+                    for i in 0..n1 {
+                        if i == 0 && j == 0 {
+                            continue;
+                        }
+                        let want = [0, 1, 2].map(|k| p0[k] + i as f64 * s1 * d1[k] + d2.map_or(0.0, |d| j as f64 * s2 * d[k]));
+                        if let Some(o) = alike.iter().find(|o| dist(pos(o), want) < tol) {
+                            outs.push(id(o));
+                        }
+                    }
+                }
+                if outs.len() == n1 * n2 - 1 {
+                    return Some((id(seed), outs, d1, d2));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// `n` placements of one component round an axis, `step` degrees apart, turned with it: the seed
+/// (the first `seed_ok` allows from which they are found), the copies in order round the axis
+/// (each `copy_ok`), a point on the axis and its direction (the copies turn about it the right
+/// way round).
+#[allow(clippy::type_complexity)]
+fn find_ring(v: &[&Value], n: usize, step: f64, seed_ok: &dyn Fn(i64) -> bool, copy_ok: &dyn Fn(i64) -> bool) -> Option<(i64, Vec<i64>, [f64; 3], [f64; 3])> {
+    let id = |o: &Value| o["id"].as_i64().unwrap_or(0);
+    let pos = |o: &Value| -> [f64; 3] { [0, 1, 2].map(|k| o["transform"][3][k].as_f64().unwrap_or(0.0)) };
+    // the turn as rows (`m[row][col]`; the transform keeps columns)
+    let rot = |o: &Value| -> [[f64; 3]; 3] { [0, 1, 2].map(|r| [0, 1, 2].map(|c| o["transform"][c][r].as_f64().unwrap_or(0.0))) };
+    let mul = |a: &[[f64; 3]; 3], b: &[[f64; 3]; 3]| -> [[f64; 3]; 3] { [0, 1, 2].map(|r| [0, 1, 2].map(|c| (0..3).map(|k| a[r][k] * b[k][c]).sum())) };
+    let tr = |a: &[[f64; 3]; 3]| -> [[f64; 3]; 3] { [0, 1, 2].map(|r| [0, 1, 2].map(|c| a[c][r])) };
+    let apply = |a: &[[f64; 3]; 3], p: [f64; 3]| -> [f64; 3] { [0, 1, 2].map(|r| (0..3).map(|k| a[r][k] * p[k]).sum()) };
+    let same = |a: &[[f64; 3]; 3], b: &[[f64; 3]; 3]| (0..3).all(|r| (0..3).all(|c| (a[r][c] - b[r][c]).abs() < 1e-6));
+    let theta = step.to_radians();
+    for seed in v.iter().filter(|o| seed_ok(id(o))) {
+        let (rs, ps) = (rot(seed), pos(seed));
+        for cand in v.iter().filter(|o| id(o) != id(seed) && copy_ok(id(o))) {
+            // the turn from the seed to this one: by the step, about some axis
+            let r = mul(&rot(cand), &tr(&rs));
+            let ang = (((r[0][0] + r[1][1] + r[2][2]) - 1.0) / 2.0).clamp(-1.0, 1.0).acos();
+            if (ang - theta).abs() > 1e-5 || ang.sin().abs() < 1e-6 {
+                continue;
+            }
+            let s2 = 2.0 * ang.sin();
+            let a = [(r[2][1] - r[1][2]) / s2, (r[0][2] - r[2][0]) / s2, (r[1][0] - r[0][1]) / s2];
+            // the axis's point: p' = R (p - c) + c, solved across the axis
+            let pc = pos(cand);
+            let rp = apply(&r, ps);
+            let b = [0, 1, 2].map(|k| pc[k] - rp[k]);
+            let u = across(a);
+            let w = cross(a, u);
+            let (al, be) = (1.0 - ang.cos(), ang.sin());
+            let (bu, bw) = (dot(b, u), dot(b, w));
+            let d = al * al + be * be;
+            let (cu, cw) = ((al * bu - be * bw) / d, (be * bu + al * bw) / d);
+            let along = dot(ps, a);
+            let c = [0, 1, 2].map(|k| cu * u[k] + cw * w[k] + along * a[k]);
+            // every copy where the turn by k steps puts the seed
+            let size = [0, 1, 2].map(|k| ps[k] - c[k]);
+            let tol = 1e-3 * dot(size, size).sqrt().max(1.0);
+            let mut rk = r;
+            let mut outs = Vec::new();
+            for _ in 1..n {
+                let want_r = mul(&rk, &rs);
+                let q = apply(&rk, size);
+                let want_p = [0, 1, 2].map(|k| q[k] + c[k]);
+                let Some(o) = v.iter().find(|o| id(o) != id(seed) && copy_ok(id(o)) && same(&rot(o), &want_r) && (0..3).all(|k| (pos(o)[k] - want_p[k]).abs() < tol)) else { break };
+                outs.push(id(o));
+                rk = mul(&r, &rk);
+            }
+            if outs.len() == n - 1 {
+                return Some((id(seed), outs, c, a));
+            }
+        }
+    }
+    None
+}
+
+/// The assembly's own linear component patterns (`Local Linear
+/// Pattern`: KeyWords gives the count as D1 and the spacing as D3), each as a SolidCraft
+/// component pattern: the instances it made are the placements of one component in a row, the
+/// seed's spacing apart; the pattern keeps them, with its count and spacing as parameters
+/// (`<pattern>_D1`, `<pattern>_D3`). A pattern of two directions, of a component also placed
+/// elsewhere, or whose row isn't found is left as placements. Returns the patterns taken and the
+/// ones left, with why.
+pub fn add_patterns(sw: &SwFile, design: &mut Value, ev: &mut dyn crate::verify::Evaluator) -> (Vec<String>, Vec<(String, String)>) {
+    let (mut taken, mut left) = (Vec::new(), Vec::new());
+    let Some(kw) = sw.xml("swXmlContents/KeyWords") else { return (taken, left) };
+    let feat_re = Regex::new(r"(?s)<Feature\b([^>]*?)(/>|>(.*?)</Feature>)").unwrap();
+    let dim_re = Regex::new(r#"<Dimension Name="(D\d+)">([^<]*)<"#).unwrap();
+    let occs = design["occurrences"].as_array().cloned().unwrap_or_default();
+    let mut used: std::collections::HashSet<i64> = std::collections::HashSet::new();
+    let mut next = design["next_id"].as_i64().unwrap_or(1);
+    let (mut feats, mut params): (Vec<Value>, Vec<Value>) = (Vec::new(), Vec::new());
+    // each pattern taken: its name, its features and parameters, the placements it makes
+    #[allow(clippy::type_complexity)]
+    let mut groups: Vec<(String, std::ops::Range<usize>, std::ops::Range<usize>, Vec<i64>)> = Vec::new();
+    let pos = |o: &Value| -> [f64; 3] { [0, 1, 2].map(|k| o["transform"][3][k].as_f64().unwrap_or(0.0)) };
+    let rot = |o: &Value| -> Vec<f64> { (0..3).flat_map(|i| (0..3).map(move |k| (i, k))).map(|(i, k)| o["transform"][i][k].as_f64().unwrap_or(0.0)).collect() };
+    // the top-level placements a mate names (directly, or a part inside them)
+    let mates = crate::mates::read(sw);
+    let mated: std::collections::HashSet<i64> = mates
+        .iter()
+        .flat_map(|m| m.instances.iter().cloned().chain(m.entities.iter().filter_map(|e| e.component.clone())))
+        .filter_map(|i| occurrence_for(&occs, &i).and_then(|ch| ch[0]["id"].as_i64()))
+        .collect();
+    // (without mates read, nothing tells a pattern's copies from other placements)
+    let relaxed = !mates.is_empty();
+    for c in feat_re.captures_iter(&kw) {
+        let a = attrs(&c[1]);
+        let (name, ty) = (a.get("Name").cloned().unwrap_or_default(), a.get("Type").cloned().unwrap_or_default());
+        let linear = ty.contains("lineares Muster") || ty.contains("Linear Pattern") || ty.contains("LPattern");
+        let circular = ty.contains("Kreismuster") || ty.contains("Circular Pattern") || ty.contains("CirPattern");
+        if !ty.starts_with("Lokales") && !ty.starts_with("Local") || !(linear || circular) {
+            continue;
+        }
+        if circular {
+            // the count (D1) and the angle between copies (D2) or the whole angle shared evenly
+            // (D3; 360°: all round)
+            let raw: HashMap<String, f64> = dim_re
+                .captures_iter(c.get(3).map_or("", |m| m.as_str()))
+                .filter_map(|d| Some((d[1].to_string(), d[2].trim().trim_end_matches('°').trim().replace(',', ".").parse().ok()?)))
+                .collect();
+            let Some(n) = raw.get("D1").map(|v| v.round() as usize).filter(|n| *n >= 2) else { continue };
+            let (step, whole) = match (raw.get("D2"), raw.get("D3")) {
+                (Some(&s), _) => (s, if (s * n as f64 - 360.0).abs() < 1e-6 { 360.0 } else { s * (n - 1) as f64 }),
+                (None, Some(&t)) => (if (t - 360.0).abs() < 1e-6 { t / n as f64 } else { t / (n - 1) as f64 }, t),
+                _ => continue,
+            };
+            let mut by_comp: Vec<(i64, Vec<&Value>)> = Vec::new();
+            for o in occs.iter().filter(|o| o["parent"] == 0 && !used.contains(&o["id"].as_i64().unwrap_or(0))) {
+                let cid = o["component"].as_i64().unwrap_or(0);
+                match by_comp.iter_mut().find(|c| c.0 == cid) {
+                    Some(c) => c.1.push(o),
+                    None => by_comp.push((cid, vec![o])),
+                }
+            }
+            by_comp.sort_by_key(|c| (c.1.len() != n, c.0));
+            let mut ring = None;
+            for (cid, mut v) in by_comp.into_iter().filter(|(_, v)| v.len() >= n) {
+                v.sort_by_key(|o| o["name"].as_str().and_then(|s| s.rsplit_once(':')).and_then(|x| x.1.parse::<i64>().ok()).unwrap_or(0));
+                let first = occs.iter().find(|o| o["component"].as_i64() == Some(cid)).and_then(|o| o["id"].as_i64());
+                let exact = v.len() == n;
+                // (as for rows: from its first placement, copies no mate names, unless the
+                // component is placed exactly that often)
+                let found = find_ring(&v, n, step, &|id| !used.contains(&id) && (exact || Some(id) == first), &|id| !used.contains(&id) && (exact || !(relaxed && mated.contains(&id))));
+                if let Some(r) = found.filter(|_| exact || relaxed) {
+                    ring = Some((cid, r));
+                    break;
+                }
+            }
+            let Some((cid, (_seed, outs, origin, axis))) = ring else {
+                left.push((name, "its placements round an axis aren't found".into()));
+                continue;
+            };
+            let (f0, q0) = (feats.len(), params.len());
+            let p = name.replace(|ch: char| !ch.is_alphanumeric(), "_");
+            let (pn, pa) = (format!("{p}_D1"), format!("{p}_angle"));
+            params.push(json!({"name": pn, "expr": format!("{n}"), "unit": "", "model": false, "comment": format!("{name}: count")}));
+            params.push(json!({"name": pa, "expr": format!("{} deg", (whole * 1e6).round() / 1e6), "unit": "deg", "model": false, "comment": format!("{name}: angle")}));
+            feats.push(json!({"id": next, "name": name, "suppressed": false, "type": "pattern", "features": [],
+                              "pattern": {"type": "circular", "origin": origin, "axis": axis, "count": pn, "angle": pa},
+                              "components": [cid], "occurrences": outs}));
+            next += 1;
+            used.extend(outs.iter().copied());
+            groups.push((name.clone(), f0..feats.len(), q0..params.len(), outs));
+            continue;
+        }
+        let dims: HashMap<String, f64> = dim_re.captures_iter(c.get(3).map_or("", |m| m.as_str())).filter_map(|d| Some((d[1].to_string(), d[2].trim().replace(',', ".").parse().ok()?))).collect();
+        let (Some(&n1), Some(&s1)) = (dims.get("D1"), dims.get("D3")) else { continue };
+        // a second direction: count D2, spacing D4
+        let (n2, s2) = (dims.get("D2").copied().unwrap_or(1.0), dims.get("D4").copied().unwrap_or(0.0));
+        let (n1, n2) = (n1.round() as usize, n2.round().max(1.0) as usize);
+        if n1 < 1 || n1 * n2 < 2 || (n1 > 1 && s1 <= 0.0) || (n2 > 1 && s2 <= 0.0) {
+            continue;
+        }
+        let total = n1 * n2;
+        // a component placed n1 Ã— n2 times at the top level, on a grid s1 and s2 apart from the
+        // placement SolidWorks numbered first (the seed), its placements turned alike
+        let mut by_comp: HashMap<i64, Vec<&Value>> = HashMap::new();
+        for o in occs.iter().filter(|o| o["parent"] == 0 && !used.contains(&o["id"].as_i64().unwrap_or(0))) {
+            by_comp.entry(o["component"].as_i64().unwrap_or(0)).or_default().push(o);
+        }
+        let mut found: Option<(i64, Vec<i64>, [f64; 3], Option<[f64; 3]>)> = None;
+        let mut comps: Vec<_> = by_comp.into_iter().filter(|(_, v)| v.len() == total).collect();
+        comps.sort_by_key(|c| c.0);
+        let dist = |a: [f64; 3], b: [f64; 3]| (0..3).map(|k| (a[k] - b[k]).powi(2)).sum::<f64>().sqrt();
+        for (cid, mut v) in comps {
+            v.sort_by_key(|o| o["name"].as_str().and_then(|s| s.rsplit_once(':')).and_then(|x| x.1.parse::<i64>().ok()).unwrap_or(0));
+            let p0 = pos(v[0]);
+            // a direction: towards the nearest other placement that far off (and across `not`)
+            let dir_at = |s: f64, not: Option<[f64; 3]>| -> Option<[f64; 3]> {
+                v[1..].iter().map(|o| pos(o)).filter(|q| (dist(*q, p0) - s).abs() <= 1e-3 * s.max(1.0)).find_map(|q| {
+                    let d = [q[0] - p0[0], q[1] - p0[1], q[2] - p0[2]].map(|x| x / s);
+                    not.is_none_or(|n| dot(n, d).abs() < 1.0 - 1e-6).then_some(d)
+                })
+            };
+            let Some(d1) = (if n1 > 1 { dir_at(s1, None) } else { Some([1.0, 0.0, 0.0]) }) else { continue };
+            let d2 = if n2 > 1 { match dir_at(s2, (n1 > 1).then_some(d1)) { Some(d) => Some(d), None => continue } } else { None };
+            let r0 = rot(v[0]);
+            let mut outs = Vec::new();
+            for j in 0..n2 {
+                for i in 0..n1 {
+                    if i == 0 && j == 0 {
+                        continue;
+                    }
+                    let want = [0, 1, 2].map(|k| p0[k] + i as f64 * s1 * d1[k] + d2.map_or(0.0, |d| j as f64 * s2 * d[k]));
+                    let tol = 1e-3 * s1.max(s2).max(1.0);
+                    if let Some(o) = v[1..].iter().find(|o| dist(pos(o), want) < tol && rot(o).iter().zip(&r0).all(|(a, b)| (a - b).abs() < 1e-6)) {
+                        outs.push(o["id"].as_i64().unwrap_or(0));
+                    }
+                }
+            }
+            if outs.len() == total - 1 {
+                found = Some((cid, outs, d1, d2));
+                break;
+            }
+        }
+        // Else a component placed elsewhere too, or a pattern of several seeds: every row or grid
+        // among a component's placements whose copies no mate names (SolidWorks drives a
+        // pattern's copies by the pattern: they have no mates of their own).
+        let mut grids: Vec<(i64, Vec<i64>, [f64; 3], Option<[f64; 3]>)> = found.into_iter().collect();
+        if grids.is_empty() && relaxed {
+            let mut by_comp: Vec<(i64, Vec<&Value>)> = Vec::new();
+            for o in occs.iter().filter(|o| o["parent"] == 0 && !used.contains(&o["id"].as_i64().unwrap_or(0))) {
+                let cid = o["component"].as_i64().unwrap_or(0);
+                match by_comp.iter_mut().find(|c| c.0 == cid) {
+                    Some(c) => c.1.push(o),
+                    None => by_comp.push((cid, vec![o])),
+                }
+            }
+            by_comp.sort_by_key(|c| c.0);
+            for (cid, mut v) in by_comp.into_iter().filter(|(_, v)| v.len() >= total) {
+                v.sort_by_key(|o| o["name"].as_str().and_then(|s| s.rsplit_once(':')).and_then(|x| x.1.parse::<i64>().ok()).unwrap_or(0));
+                let mut taken_here: Vec<i64> = Vec::new();
+                // (SolidCraft patterns a component from its first placement: the seed must be it)
+                let first = occs.iter().find(|o| o["component"].as_i64() == Some(cid)).and_then(|o| o["id"].as_i64());
+                loop {
+                    let free = |id: i64| !taken_here.contains(&id) && !used.contains(&id);
+                    let Some((seed, outs, d1, d2)) = find_grid(&v, n1, s1, n2, s2, &|id| free(id) && Some(id) == first, &|id| free(id) && !mated.contains(&id)) else { break };
+                    taken_here.extend(outs.iter().copied());
+                    taken_here.push(seed);
+                    grids.push((cid, outs, d1, d2));
+                    if grids.len() >= MAX_PATTERN_SEEDS {
+                        break;
+                    }
+                }
+            }
+        }
+        if grids.is_empty() {
+            left.push((name, "its placements on a row or grid aren't found (a component placed elsewhere too, or several seeds)".into()));
+            continue;
+        }
+        // the count and spacing as parameters, once; a SolidCraft pattern per seed on them
+        let (f0, q0) = (feats.len(), params.len());
+        let mut gouts: Vec<i64> = Vec::new();
+        let p = name.replace(|ch: char| !ch.is_alphanumeric(), "_");
+        let (pn, ps, qn, qs) = (format!("{p}_D1"), format!("{p}_D3"), format!("{p}_D2"), format!("{p}_D4"));
+        params.push(json!({"name": pn, "expr": format!("{n1}"), "unit": "", "model": false, "comment": format!("{name}: count")}));
+        params.push(json!({"name": ps, "expr": format!("{} mm", (s1 * 1e6).round() / 1e6), "unit": "mm", "model": false, "comment": format!("{name}: spacing")}));
+        if n2 > 1 {
+            params.push(json!({"name": qn, "expr": format!("{n2}"), "unit": "", "model": false, "comment": format!("{name}: count, second direction")}));
+            params.push(json!({"name": qs, "expr": format!("{} mm", (s2 * 1e6).round() / 1e6), "unit": "mm", "model": false, "comment": format!("{name}: spacing, second direction")}));
+        }
+        for (k, (cid, outs, dir, dir2)) in grids.into_iter().enumerate() {
+            let mut pat = json!({"type": "rectangular", "dir1": dir, "count1": pn, "spacing1": ps});
+            if let Some(d2) = dir2 {
+                pat["dir2"] = json!(d2);
+                pat["count2"] = json!(qn);
+                pat["spacing2"] = json!(qs);
+            }
+            let fname = if k == 0 { name.clone() } else { format!("{name} ({})", k + 1) };
+            feats.push(json!({"id": next, "name": fname, "suppressed": false, "type": "pattern", "features": [],
+                              "pattern": pat, "components": [cid], "occurrences": outs}));
+            next += 1;
+            used.extend(outs.iter().copied());
+            gouts.extend(outs.iter().copied());
+        }
+        groups.push((name.clone(), f0..feats.len(), q0..params.len(), std::mem::take(&mut gouts)));
+    }
+    if !groups.is_empty() {
+        // the check: the placements the patterns make are where SolidWorks has them (each body's
+        // centre of mass and the box of all as before); a pattern that would move them stays
+        // placements
+        // (on the design's stand-in of small cubes: where a placement goes doesn't hang on the
+        // part's solid, and a check of the whole design can take minutes)
+        let base = proxy_design(design, next);
+        let before = ev.evaluate(&base);
+        let apply = |set: &[usize]| -> Value {
+            let mut d = base.clone();
+            let outs: std::collections::HashSet<i64> = set.iter().flat_map(|&g| groups[g].3.iter().copied()).collect();
+            if let Some(os) = d["occurrences"].as_array_mut() {
+                for o in os.iter_mut().filter(|o| outs.contains(&o["id"].as_i64().unwrap_or(0))) {
+                    o["grounded"] = json!(false);
+                }
+            }
+            if let Some(fs) = d["features"].as_array_mut() {
+                fs.extend(set.iter().flat_map(|&g| feats[groups[g].1.clone()].iter().cloned()));
+            }
+            if let Some(ps) = d["params"].as_array_mut() {
+                ps.extend(set.iter().flat_map(|&g| params[groups[g].2.clone()].iter().cloned()));
+            }
+            d["next_id"] = json!(next);
+            d
+        };
+        let near = |a: Option<[f64; 3]>, b: Option<[f64; 3]>| a.zip(b).is_some_and(|(a, b)| (0..3).all(|k| (a[k] - b[k]).abs() < 1e-3));
+        let mut stays = |set: &[usize]| -> bool {
+            let after = ev.evaluate(&apply(set));
+            before.as_ref().zip(after.as_ref()).is_some_and(|(b, a)| {
+                a.errors.is_empty() && near(a.lo, b.lo) && near(a.hi, b.hi) && near(a.com, b.com) && a.coms.len() == b.coms.len() && a.coms.iter().zip(&b.coms).all(|(x, y)| x.is_none() && y.is_none() || near(*x, *y))
+                    && a.boxes.len() == b.boxes.len() && a.boxes.iter().zip(&b.boxes).all(|(x, y)| match (x, y) { (Some(x), Some(y)) => (0..6).all(|k| (x[k] - y[k]).abs() < 1e-3), (None, None) => true, _ => false })
+            })
+        };
+        let all: Vec<usize> = (0..groups.len()).collect();
+        let mut keep = all.clone();
+        if !stays(&all) {
+            keep.clear();
+            for g in all {
+                let mut t = keep.clone();
+                t.push(g);
+                if stays(&t) {
+                    keep = t;
+                } else {
+                    left.push((groups[g].0.clone(), "the pattern would move its placements from where SolidWorks has them".to_string()));
+                }
+            }
+        }
+        // the design itself with the patterns kept (the stand-in's cubes only checked them)
+        if let Some(os) = design["occurrences"].as_array_mut() {
+            let outs: std::collections::HashSet<i64> = keep.iter().flat_map(|&g| groups[g].3.iter().copied()).collect();
+            for o in os.iter_mut().filter(|o| outs.contains(&o["id"].as_i64().unwrap_or(0))) {
+                o["grounded"] = json!(false);
+            }
+        }
+        if let Some(fs) = design["features"].as_array_mut() {
+            fs.extend(keep.iter().flat_map(|&g| feats[groups[g].1.clone()].iter().cloned()));
+        }
+        if let Some(ps) = design["params"].as_array_mut() {
+            ps.extend(keep.iter().flat_map(|&g| params[groups[g].2.clone()].iter().cloned()));
+        }
+        design["next_id"] = json!(next);
+        taken = keep.iter().map(|&g| groups[g].0.clone()).collect();
+    }
+    (taken, left)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{lookup_paths, outer_centre, saved_path_ends, split_missing};
+    use serde_json::json;
+
+    #[test]
+    fn a_part_saved_elsewhere_is_looked_for_by_its_path_ends() {
+        assert_eq!(saved_path_ends(r"C:\Data\bought\maker\a.SLDPRT"), vec!["Data/bought/maker/a.SLDPRT", "bought/maker/a.SLDPRT", "maker/a.SLDPRT"]);
+        assert_eq!(saved_path_ends(r"a.SLDPRT"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_part_is_looked_for_at_its_saved_path_before_its_name() {
+        // (a copy of the part with the same name in a subfolder must not win)
+        assert_eq!(
+            lookup_paths(r"C:\data\machine\top.SLDASM", r"C:\Data\Machine\a.SLDPRT"),
+            vec!["a.SLDPRT", "Data/Machine/a.SLDPRT", "Machine/a.SLDPRT", "a.SLDPRT"]
+        );
+        assert_eq!(lookup_paths(r"C:\data\machine\top.SLDASM", r"D:\x\a.SLDPRT"), vec!["x/a.SLDPRT", "a.SLDPRT"]);
+        assert_eq!(lookup_paths("", "a.SLDPRT"), vec!["a.SLDPRT"]);
+    }
+
+    #[test]
+    fn parts_saved_outside_the_assembly_folder_are_said_apart() {
+        let (out, gone) = split_missing(
+            r"C:\data\machine\top.SLDASM",
+            vec![r"C:\data\bought\maker\a.sldprt".into(), r"C:\data\machine\sub\b.SLDPRT".into(), r"D:\elsewhere\c.SLDPRT".into(), r"C:\data\d.SLDPRT".into(), r"C:\data\bought\maker\a.sldprt".into()],
+        );
+        assert_eq!(out, vec![r"a.sldprt (saved in C:\data\bought\maker)".to_string(), r"d.SLDPRT (saved in C:\data)".to_string()]);
+        assert_eq!(gone, vec!["b.SLDPRT".to_string(), "c.SLDPRT".to_string()]);
+    }
+
+    #[test]
+    fn a_face_is_snapped_at_the_centre_of_its_outer_boundary() {
+        // a 100 x 100 plate with a hole of radius 20 off its middle (as SolidCraft gives them)
+        let face = json!({"name": "F1:+z", "plane_normal": [0.0, 0.0, 1.0], "centroid": [47.1467, 47.1467, 5.0]});
+        let e = |n: &str, s: [f64; 3], m: [f64; 3], t: [f64; 3]| json!({"name": n, "start": s, "mid": m, "end": t});
+        let edges = vec![
+            e("F1:+z|F1:-x", [0.0, 100.0, 5.0], [0.0, 50.0, 5.0], [0.0, 0.0, 5.0]),
+            e("F1:+z|F1:-y", [0.0, 0.0, 5.0], [50.0, 0.0, 5.0], [100.0, 0.0, 5.0]),
+            e("F1:+x|F1:+z", [100.0, 0.0, 5.0], [100.0, 50.0, 5.0], [100.0, 100.0, 5.0]),
+            e("F1:+y|F1:+z", [100.0, 100.0, 5.0], [50.0, 100.0, 5.0], [0.0, 100.0, 5.0]),
+            e("F1:+z|F2:side", [86.3574, 81.5081, 5.0], [53.6426, 58.4919, 5.0], [86.3574, 81.5081, 5.0]),
+            e("F1:-z|F1:-x", [0.0, 100.0, 0.0], [0.0, 50.0, 0.0], [0.0, 0.0, 0.0]),
+        ];
+        let c = outer_centre(&face, &edges).unwrap();
+        assert!((c[0] - 50.0).abs() < 1e-6 && (c[1] - 50.0).abs() < 1e-6 && (c[2] - 5.0).abs() < 1e-9, "{c:?}");
+        // an L: the centre of its area, not of its box
+        let face = json!({"name": "F1:+z", "plane_normal": [0.0, 0.0, 1.0], "centroid": [35.0, 25.0, 5.0]});
+        let pts = [[0.0, 0.0], [100.0, 0.0], [100.0, 20.0], [20.0, 20.0], [20.0, 80.0], [0.0, 80.0]];
+        let edges: Vec<_> = (0..6).map(|i| {
+            let (a, b) = (pts[i], pts[(i + 1) % 6]);
+            e("F1:+z|F1:s", [a[0], a[1], 5.0], [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0, 5.0], [b[0], b[1], 5.0])
+        }).collect();
+        let c = outer_centre(&face, &edges).unwrap();
+        assert!((c[0] - 35.0).abs() < 1e-6 && (c[1] - 25.0).abs() < 1e-6, "{c:?}");
+    }
+}

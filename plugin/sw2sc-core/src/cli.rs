@@ -1,8 +1,10 @@
 //! [`Evaluator`] over `solidcraft-cli`, for running the converter natively (tests, comparing
 //! with the Python). The plugin uses the host's `evaluate` interface instead.
 
+use std::collections::HashSet;
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::time::Instant;
 
 use serde_json::{json, Value};
@@ -14,13 +16,181 @@ pub struct CliEvaluator {
     dir: PathBuf,
     start: Instant,
     n: u64,
+    session: Option<Session>,
+    /// How often a session failed; after a few, each design is opened whole as before.
+    broken: usize,
+}
+
+/// Fewer features than this open as fast whole as in a session.
+const SESSION_FEATURES: usize = 3;
+/// Features added to one session before it is started anew, to keep its memory in bounds.
+const SESSION_ADDS: usize = 2000;
+/// Sessions that may fail before none is started any more.
+const SESSION_FAILURES: usize = 3;
+
+/// One feature as a session adds it, with the parameters it is the first to use.
+#[derive(PartialEq)]
+struct Step {
+    feature: Value,
+    params: Vec<Value>,
+}
+
+/// A SolidCraft kept running with a design open. The search's designs mostly differ in their last
+/// features only: those are taken back and the new ones added, so SolidCraft builds just them
+/// instead of the whole tree.
+struct Session {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+    id: u64,
+    /// The design without its features, parameters and name (its units, its sheet rules …).
+    head: Value,
+    steps: Vec<Step>,
+    adds: usize,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// The design without what a session adds step by step, or None for one with more in it than a
+/// part has (an assembly's joints …), which is opened whole.
+fn head_of(design: &Value) -> Option<Value> {
+    let mut o = design.as_object()?.clone();
+    if o.keys().any(|k| !["format", "name", "units", "params", "features", "next_id", "sheet"].contains(&k.as_str())) {
+        return None;
+    }
+    for k in ["name", "params", "features", "next_id"] {
+        o.remove(k);
+    }
+    Some(Value::Object(o))
+}
+
+/// The design's features with their parameters, each parameter with the first feature that names
+/// it (or names one whose expression does).
+fn steps_of(design: &Value) -> Option<Vec<Step>> {
+    let no = vec![];
+    let params = design["params"].as_array().unwrap_or(&no);
+    let mut done: HashSet<usize> = HashSet::new();
+    let mut out = Vec::new();
+    for f in design["features"].as_array()? {
+        let mut text = f.to_string();
+        let mut mine: Vec<usize> = Vec::new();
+        loop {
+            let more: Vec<usize> = (0..params.len()).filter(|k| !done.contains(k) && params[*k]["name"].as_str().is_some_and(|n| text.contains(n))).collect();
+            if more.is_empty() {
+                break;
+            }
+            for k in more {
+                done.insert(k);
+                mine.push(k);
+                text.push_str(params[k]["expr"].as_str().unwrap_or(""));
+            }
+        }
+        mine.sort_unstable();
+        let mut ps = Vec::new();
+        for k in mine {
+            let mut p = json!({"name": params[k]["name"], "expression": params[k]["expr"]});
+            for key in ["unit", "comment"] {
+                if params[k][key].is_string() {
+                    p[key] = params[k][key].clone();
+                }
+            }
+            ps.push(p);
+        }
+        out.push(Step { feature: f.clone(), params: ps });
+    }
+    Some(out)
+}
+
+impl Session {
+    fn start(cli: &Path, dir: &Path, design: &Value, head: Value) -> Option<Self> {
+        let mut base = design.clone();
+        base["params"] = json!([]);
+        base["features"] = json!([]);
+        base["next_id"] = json!(1);
+        let p = dir.join("session.solidcraft");
+        std::fs::write(&p, serde_json::to_vec(&base).ok()?).ok()?;
+        let mut child = Command::new(cli)
+            .args(["mcp", "--headless", "--structured", "--compact", "--in"])
+            .arg(&p)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        let (stdin, stdout) = (child.stdin.take()?, BufReader::new(child.stdout.take()?));
+        let mut s = Session { child, stdin, stdout, id: 0, head, steps: Vec::new(), adds: 0 };
+        s.request("initialize", json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "client", "version": "1"}}))?;
+        writeln!(s.stdin, "{}", json!({"jsonrpc": "2.0", "method": "notifications/initialized"})).ok()?;
+        Some(s)
+    }
+
+    fn request(&mut self, method: &str, params: Value) -> Option<Value> {
+        self.id += 1;
+        writeln!(self.stdin, "{}", json!({"jsonrpc": "2.0", "id": self.id, "method": method, "params": params})).ok()?;
+        self.stdin.flush().ok()?;
+        let mut line = String::new();
+        loop {
+            line.clear();
+            if self.stdout.read_line(&mut line).ok()? == 0 {
+                return None;
+            }
+            let Ok(mut v) = serde_json::from_str::<Value>(&line) else { continue };
+            if v["id"].as_u64() == Some(self.id) {
+                return v.get_mut("result").map(Value::take);
+            }
+        }
+    }
+
+    /// A command's reply, or None when it is refused.
+    fn run(&mut self, command: &str, params: Value) -> Option<Value> {
+        let mut r = self.request("tools/call", json!({"name": "execute", "arguments": {"command": command, "params": params}}))?;
+        if r["isError"] == json!(true) {
+            return None;
+        }
+        r["structuredContent"].get_mut("result").map(Value::take)
+    }
+
+    /// The design with these steps, from the one open now; Some(false) where SolidCraft doesn't
+    /// take a step as it is, and the design is to be opened whole.
+    fn to(&mut self, steps: Vec<Step>) -> Option<bool> {
+        let same = self.steps.iter().zip(&steps).take_while(|(a, b)| a == b).count();
+        while self.steps.len() > same {
+            self.run("edit.undo", json!({}))?;
+            self.steps.pop();
+        }
+        for s in steps.into_iter().skip(same) {
+            let r = self.request("tools/call", json!({"name": "execute", "arguments": {"command": "timeline.add", "params": {"feature": s.feature, "params": s.params}}}))?;
+            if r["isError"] == json!(true) {
+                return Some(false);
+            }
+            self.adds += 1;
+            self.steps.push(s);
+        }
+        Some(true)
+    }
+
+    /// What `eval` says of the design open now: its bodies, their total and the timeline.
+    fn measure(&mut self) -> Option<Value> {
+        let doc = self.run("document.inspect", json!({"timeline": "summary", "bodies": false}))?;
+        let timeline = doc["timeline"].as_array()?;
+        if timeline.len() != self.steps.len() {
+            return None;
+        }
+        let m = self.run("inspect.measure", json!({}))?;
+        Some(json!({"bodies": m["bodies"], "total": m["total"], "timeline": timeline}))
+    }
 }
 
 impl CliEvaluator {
     pub fn new(cli: impl Into<PathBuf>) -> Self {
         let dir = std::env::temp_dir().join(format!("sw2sc-rs-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
-        CliEvaluator { cli: cli.into(), dir, start: Instant::now(), n: 0 }
+        CliEvaluator { cli: cli.into(), dir, start: Instant::now(), n: 0, session: None, broken: 0 }
     }
 
     /// SOLIDCRAFT_CLI, else the installed app's.
@@ -47,8 +217,50 @@ impl CliEvaluator {
         serde_json::from_slice(&out.stdout).ok()
     }
 
+    /// The session with this design open, or None where it is to be opened whole.
+    fn session(&mut self, design: &Value) -> Option<&mut Session> {
+        if self.broken >= SESSION_FAILURES || design["features"].as_array().map_or(0, Vec::len) < SESSION_FEATURES {
+            return None;
+        }
+        let head = head_of(design)?;
+        let steps = steps_of(design)?;
+        if self.session.as_ref().is_none_or(|s| s.head != head || s.adds > SESSION_ADDS) {
+            self.session = Session::start(&self.cli, &self.dir, design, head);
+        }
+        match self.session.as_mut().and_then(|s| s.to(steps)) {
+            Some(true) => self.session.as_mut(),
+            Some(false) => None,
+            None => {
+                self.fail_session("it ended or a step couldn't be taken back");
+                None
+            }
+        }
+    }
+
+    fn fail_session(&mut self, why: &str) {
+        if std::env::var_os("SW2SC_TRACE").is_some() {
+            eprintln!("trace: session: {why}");
+        }
+        self.session = None;
+        self.broken += 1;
+    }
+
     /// `model.<what>` for each body of the design, the results joined.
     fn per_body(&mut self, design: &Value, what: &str, key: &str) -> Option<Value> {
+        if let Some(s) = self.session(design) {
+            let all = (|| {
+                let m = s.measure()?;
+                let mut all = Vec::new();
+                for b in m["bodies"].as_array()?.iter().filter(|b| b["name"].is_string()) {
+                    all.extend(s.run(&format!("model.{what}"), json!({"body": b["name"]}))?[key].as_array().cloned().unwrap_or_default());
+                }
+                Some(all)
+            })();
+            match all {
+                Some(all) => return (!all.is_empty()).then_some(Value::Array(all)),
+                None => self.fail_session("its edges or faces couldn't be read"),
+            }
+        }
         let src = self.write(design);
         let ev = self.eval_raw(&src, None)?;
         let names: Vec<String> = ev["bodies"].as_array()?.iter().filter_map(|b| b["name"].as_str().map(String::from)).collect();
@@ -69,6 +281,12 @@ impl CliEvaluator {
 
 impl Evaluator for CliEvaluator {
     fn evaluate(&mut self, design: &Value) -> Option<Eval> {
+        if let Some(s) = self.session(design) {
+            match s.measure() {
+                Some(d) => return Some(eval_from(&d)),
+                None => self.fail_session("it couldn't be measured"),
+            }
+        }
         let p = self.write(design);
         self.eval_raw(&p, None).map(|d| eval_from(&d))
     }

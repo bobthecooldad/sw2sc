@@ -19,3 +19,6 @@ pub mod xtgeom;
 pub mod step;
 pub mod colours;
 pub mod convert;
+pub mod props;
+pub mod mates;
+pub mod assembly;
