@@ -17,6 +17,10 @@ use crate::features::Feature;
 
 pub const REL: f64 = 1e-3;
 pub const SAME: f64 = 1e-6;
+/// What either solid may leave of the other, as a share of the reference's volume. Two solids that
+/// are one leave nothing but rounding (a few 1e-7 of the volume at most); a small hole, slot or
+/// notch that is missing or elsewhere leaves 1e-4 and more, which [`REL`] would let through.
+pub const SHAPE_REL: f64 = 1e-5;
 pub const MAX_FILLET_CHOICES: usize = 10;
 /// Seconds a part's rebuild search may take; past it the part keeps its solid.
 pub const TIME_BUDGET: f64 = 300.0;
@@ -149,10 +153,20 @@ pub fn same(a: Option<&Eval>, b: Option<&Eval>) -> bool {
     true
 }
 
+/// Whether the two volumes agree within [`SHAPE_REL`]. The two differences add up to at least the
+/// gap between the volumes, so a wider gap shows a difference that was measured as nothing (a
+/// boolean that left the result empty) and the shape is not shown to match. An open shell has no
+/// volume: two of them agree, and `same` keeps them from matching a solid.
+pub fn same_volume(a: Option<&Eval>, b: Option<&Eval>) -> bool {
+    let (Some(a), Some(b)) = (a, b) else { return false };
+    let (a, b) = (a.volume.unwrap_or(0.0), b.volume.unwrap_or(0.0));
+    (a - b).abs() <= SHAPE_REL * b.abs().max(1.0)
+}
+
 /// Both directions must be checked and within the same relative volume tolerance.
 pub fn shape_differences_within(extra: Option<f64>, missing: Option<f64>, reference_volume: f64) -> bool {
     let (Some(extra), Some(missing)) = (extra, missing) else { return false };
-    let tolerance = REL * reference_volume.abs().max(1.0);
+    let tolerance = SHAPE_REL * reference_volume.abs().max(1.0);
     extra.abs() <= tolerance && missing.abs() <= tolerance
 }
 
@@ -165,7 +179,7 @@ pub fn same_shape<E: Evaluator + ?Sized>(ev: &mut E, reference: &Value, candidat
     };
     let extra = ev.difference_volume(candidate, reference);
     let missing = ev.difference_volume(reference, candidate);
-    let tolerance = REL * volume.abs().max(1.0);
+    let tolerance = SHAPE_REL * volume.abs().max(1.0);
     if extra.is_some_and(|v| v.abs() > tolerance) || missing.is_some_and(|v| v.abs() > tolerance) {
         return false;   // a measured mismatch is never overridden by the inspection fallback
     }
@@ -344,7 +358,8 @@ pub fn mismatch_signature(ours: Option<&Eval>, rf: Option<&Eval>) -> String {
             }
         }
     }
-    format!("close but not within 0.1 %: volume {}, area {}", pct(dv, 2), pct(da, 2))
+    // (the totals agree within REL; the shape is matched within SHAPE_REL, so show the gaps finer)
+    format!("totals, box and centre of mass agree, the shape doesn't (it must match within 1e-5 of the volume): volume {}, area {}", pct(dv, 4), pct(da, 4))
 }
 
 #[cfg(test)]
@@ -384,9 +399,11 @@ mod tests {
     fn shape_differences_require_both_directions_within_tolerance() {
         assert!(!shape_differences_within(None, None, 1.0));
         assert!(!shape_differences_within(Some(0.0), None, 1000.0));
-        assert!(shape_differences_within(Some(0.5), Some(0.5), 1000.0));
+        assert!(shape_differences_within(Some(0.005), Some(0.005), 1000.0));
         assert!(!shape_differences_within(Some(2.0), Some(0.0), 1000.0));
         assert!(!shape_differences_within(Some(0.0), Some(-2.0), 1000.0));
+        // (half a thousandth of the volume each way is a small feature somewhere else, not rounding)
+        assert!(!shape_differences_within(Some(0.5), Some(0.5), 1000.0));
     }
 
     #[derive(Default)]
@@ -429,6 +446,43 @@ mod tests {
         let (a, b, c) = (canonical_face(&face).unwrap(), canonical_face(&equivalent).unwrap(), canonical_face(&shifted).unwrap());
         assert!(geometry_close(&a, &b, "", 100.0));
         assert!(!geometry_close(&a, &c, "", 100.0));
+    }
+
+    #[test]
+    fn same_shape_rejects_a_small_feature_the_differences_leave() {
+        // (a slot missing from a large part: equal totals within 0.1 %, but the slot is left over)
+        let mut ev = DifferenceEval { differences: VecDeque::from([Some(0.0), Some(0.5)]), ..Default::default() };
+        assert!(!same_shape(&mut ev, &json!({"id": "reference"}), &json!({"id": "candidate"})));
+        let mut ev = DifferenceEval { differences: VecDeque::from([Some(1e-4), Some(1e-4)]), ..Default::default() };
+        assert!(same_shape(&mut ev, &json!({"id": "reference"}), &json!({"id": "candidate"})));
+    }
+
+    #[test]
+    fn volumes_agree_within_the_shape_tolerance_only() {
+        let v = |x: f64| Eval { volume: Some(x), ..Default::default() };
+        assert!(same_volume(Some(&v(100_000.0)), Some(&v(100_000.5))));
+        assert!(!same_volume(Some(&v(100_000.0)), Some(&v(100_004.0))));
+        assert!(!same_volume(None, Some(&v(1.0))));
+        let shell = Eval { volume: None, ..Default::default() };
+        assert!(same_volume(Some(&shell), Some(&shell)));
+        assert!(same_volume(Some(&v(0.0)), Some(&shell)));
+    }
+
+    /// A rebuild 2e-5 short whose totals, box and centre agree failed on its shape: the note says
+    /// so, with the gap to four places, not "not within 0.1 %" at +0.00 %.
+    #[test]
+    fn mismatch_within_the_totals_names_the_shape() {
+        let e = |volume: f64| Eval {
+            volume: Some(volume),
+            area: Some(6_000.0),
+            lo: Some([0.0, 0.0, 0.0]),
+            hi: Some([100.0, 50.0, 20.0]),
+            com: Some([50.0, 25.0, 10.0]),
+            ..Default::default()
+        };
+        let note = mismatch_signature(Some(&e(99_998.0)), Some(&e(100_000.0)));
+        assert!(note.starts_with("totals, box and centre of mass agree, the shape doesn't"), "{note}");
+        assert!(note.contains("volume -0.0020%, area +0.0000%"), "{note}");
     }
 
     #[test]

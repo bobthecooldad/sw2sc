@@ -196,6 +196,14 @@ Each release has a survey log in `logs/survey-<version>.md`.
 
 - Require geometric evidence for rebuilt solids after metric agreement. Rank ambiguous sketch
   frames by reference edges and try recorded hole placements before singleton point sets.
+- Measure the two volumes a rebuild and the saved solid leave of each other within 1e-5 of the
+  part's volume, not the 0.1 % its totals are compared within: a solid measured against itself
+  leaves a few 1e-7 at most, while a small slot, notch or hole missing or elsewhere leaves 1e-4
+  and more, and passed. The volumes themselves must agree as closely: a boolean that leaves
+  nothing where the volumes are apart has missed the difference.
+- A rebuild whose totals, box and centre of mass agree but whose shape doesn't now says so, with
+  the volume and area gaps to four places, instead of "close but not within 0.1 %" at +0.00 %
+  (Rust converter; the Python keeps the old note).
 - Match angular sketch dimensions across reversed line orders and rays. Require unique parallel sources for sketch offset partners in Python and Rust.
 - Recover a missing construction line for line-distance dimensions when two independently dimensioned symmetric pairs establish the same midline. Both readers apply the same checks.
 - Retain independently verified straight 3D sketch segments when an unrelated point record is damaged. Lines named by a damaged record remain unresolved.

@@ -15,7 +15,7 @@ use crate::features::{Feature, Sketch};
 
 use crate::fillets::{self, Amap};
 use crate::pyfmt::{g, repr, round};
-use crate::verify::{fully_decoded, gap, same, Eval, Evaluator, MAX_FILLET_CHOICES, REL, SAME, TIME_BUDGET};
+use crate::verify::{fully_decoded, gap, same, same_volume, Eval, Evaluator, MAX_FILLET_CHOICES, REL, SAME, TIME_BUDGET};
 
 pub const MAX_TRIES: usize = 120;
 
@@ -368,7 +368,7 @@ impl Ctx<'_> {
                 self.out.closest = Some(r.clone());
             }
         }
-        if !same(r.as_ref(), self.rf.as_ref()) {
+        if !same(r.as_ref(), self.rf.as_ref()) || !same_volume(r.as_ref(), self.rf.as_ref()) {
             return false;
         }
         // Totals and centres can agree for different solids. Require a geometric check after
@@ -4785,13 +4785,16 @@ mod rebuild_tests {
     struct ShapeEvidence {
         difference: Option<f64>,
         shifted_face: bool,
+        /// mm³ the candidate lacks, whatever its differences say
+        short: f64,
     }
 
     impl Evaluator for ShapeEvidence {
-        fn evaluate(&mut self, _design: &Value) -> Option<Eval> {
+        fn evaluate(&mut self, design: &Value) -> Option<Eval> {
+            let volume = if design["id"] == "candidate" { 1000.0 - self.short } else { 1000.0 };
             Some(crate::verify::eval_from(&json!({
-                "total": {"volume_mm3": 1000.0, "area_mm2": 600.0},
-                "bodies": [{"name": "Body", "volume_mm3": 1000.0,
+                "total": {"volume_mm3": volume, "area_mm2": 600.0},
+                "bodies": [{"name": "Body", "volume_mm3": volume,
                     "bbox": {"min": [0, 0, 0], "max": [10, 10, 10]},
                     "center_of_mass": [5, 5, 5]}],
                 "timeline": []
@@ -4826,10 +4829,27 @@ mod rebuild_tests {
 
     #[test]
     fn judge_requires_geometric_evidence_even_when_all_metrics_match() {
-        assert!(!judge_shape_evidence(&mut ShapeEvidence { difference: None, shifted_face: true }));
-        assert!(!judge_shape_evidence(&mut ShapeEvidence { difference: Some(2.0), shifted_face: false }));
-        assert!(judge_shape_evidence(&mut ShapeEvidence { difference: Some(0.0), shifted_face: false }));
-        assert!(judge_shape_evidence(&mut ShapeEvidence { difference: None, shifted_face: false }));
+        assert!(!judge_shape_evidence(&mut ShapeEvidence { difference: None, shifted_face: true, short: 0.0 }));
+        assert!(!judge_shape_evidence(&mut ShapeEvidence { difference: Some(2.0), shifted_face: false, short: 0.0 }));
+        assert!(judge_shape_evidence(&mut ShapeEvidence { difference: Some(0.0), shifted_face: false, short: 0.0 }));
+        assert!(judge_shape_evidence(&mut ShapeEvidence { difference: None, shifted_face: false, short: 0.0 }));
+    }
+
+    /// Half a thousandth of the volume left either way is a small slot or hole missing or
+    /// elsewhere, within the 0.1 % the totals are compared in; rounding leaves far less.
+    #[test]
+    fn judge_rejects_a_small_feature_the_differences_leave() {
+        assert!(!judge_shape_evidence(&mut ShapeEvidence { difference: Some(0.5), shifted_face: false, short: 0.0 }));
+        assert!(judge_shape_evidence(&mut ShapeEvidence { difference: Some(0.005), shifted_face: false, short: 0.0 }));
+    }
+
+    /// A candidate 0.04 mm³ short (4e-5 of its volume) whose differences both come back as
+    /// nothing: the differences add up to at least the gap between the volumes, so the boolean
+    /// missed it.
+    #[test]
+    fn judge_rejects_a_volume_gap_the_differences_miss() {
+        assert!(!judge_shape_evidence(&mut ShapeEvidence { difference: Some(0.0), shifted_face: false, short: 0.04 }));
+        assert!(!judge_shape_evidence(&mut ShapeEvidence { difference: None, shifted_face: false, short: 0.04 }));
     }
 
     struct AcceptInspectedShape;
