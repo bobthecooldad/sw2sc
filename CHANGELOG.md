@@ -6,6 +6,37 @@ Each release has a survey log in `logs/survey-<version>.md`.
 ## [Unreleased]
 
 ### Changed
+- Mirror the tighter Boolean shape and volume checks in Python. Direct shape
+  checks also reject inconsistent volumes. Face inspection remains approximate.
+- Preserve a complete, explicitly referenced open chain of straight sketch lines
+  as a split tool in both converters when the chain is unambiguous.
+- Recover additional point dimensions from independently corroborated raw record
+  positions, retaining earlier resolutions and leaving ambiguous arc endpoints open.
+- Prefer complete face-plane frames corroborated by the stored normal and inverse translation.
+- Recover corroborated named-plane origins and spatial line point IDs in both readers.
+- Rank distinct rebuilt fillet edges ahead of collapsed selections, then use
+  source endpoint faces to rank the remaining candidates.
+- Search individual nonconstruction split curves and leave untyped extrusions
+  unresolved when their operation lacks independent evidence.
+- Retain the identity of a corroborated untyped extrusion as a TBD so
+  later face references remain available in both readers.
+- Consider bounded coplanar cap aliases for straight edges on joined pads.
+- Corrected drifted feature classes when independent class introductions
+  establish unique ownership in both readers. Unresolved operations remain TBD.
+- Recovered construction lines corroborated by saved segment numbering, direction and
+  point incidence in both readers. Both writers retain a sole full-circle sweep path.
+- Recovered validated legacy sketch dimensions from saved curve references and retained
+  additional face-frame orientations in both readers.
+- Scoped variable-fillet dimensions to their own feature. Added bounded joined-pad
+  face candidates and checked split-tool references using the rebuilt prefix.
+- Removed the fillet search shortcut that constructed edge selections from the
+  reference solid. The rebuilt geometry remains subject to verification.
+- Reused existing edges for attached sketch lines and checked independent line
+  pairs against their associated saved distances in both readers.
+- Aligned Python with Rust for undimensioned through-cut records that retain a
+  default length.
+- Treated a sheet cut's thickness reference as part of the sheet rule in Python,
+  matching the Rust reader.
 - Aligned Python sketch, blend, sheet-feature and placement handling with Rust in supported cases.
   Assembly references retain their saved paths when names repeat. Remaining reader, search and
   joint differences are tracked in the roadmap.

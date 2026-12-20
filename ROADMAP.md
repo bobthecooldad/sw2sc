@@ -19,6 +19,7 @@ required checks.
 
 | Work | Result |
 |---|---|
+| Shape verification | Both converters apply the tighter directed-difference and volume checks from [PR #18](https://github.com/bobthecooldad/sw2sc/pull/18). Face-only inspection remains approximate and needs further evidence. |
 | [Issue #5](https://github.com/bobthecooldad/sw2sc/issues/5) | Point, plane and offset end references rebuild in the checked point, plane and offset layouts. |
 | [Issue #6](https://github.com/bobthecooldad/sw2sc/issues/6) and [#12](https://github.com/bobthecooldad/sw2sc/issues/12) | Opposing blind depths rebuild in the checked unequal and equal cases. |
 | [Issue #7](https://github.com/bobthecooldad/sw2sc/issues/7) | The supplied up-to-next cut rebuilds with a parallel end face. |
@@ -37,6 +38,27 @@ required checks.
 | B-028, F-038 | Completed directed-angle matching and unique parallel offset validation. Four dimensions were recovered in two public sketches, with their recorded points unchanged. |
 | Reader and writer integration | Repeated Rust dimension handles restore the original curve mapping. Python reader and writer imports work in either order. |
 | F-056 | Python now reads and writes supported sheet features, blends, assembly joints and patterns, and checks bounded search candidates. Remaining differences are tracked below. |
+| F-056 | Python now handles the same undimensioned through-cut record as Rust. The saved default length is ignored for this record layout, and named depths remain intact. |
+| F-056 | Python now distinguishes a sheet cut's thickness reference from a thin extrusion, matching Rust's prior-sheet check. |
+| F-038 | Attached sketch lines reuse existing edges in either direction. Independent line pairs are checked against their own saved distances, including distances to resolved lines. Synthetic tests cover ambiguous and contradictory references. |
+| F-038, B-028 | Legacy dimension references to saved curve records are validated in both readers. In the paired public census, delivered dimensions rose from 2,748 to 2,774 of 3,579 and geometric constraints from 12,280 to 12,297. No sketch lost a delivered count. |
+| B-028, F-038 | Corroborated raw point-record order recovered 14 further dimensions in the paired public census, with no lost or changed existing assignments. Raw-derived pairs of arc endpoints remain unresolved. |
+| F-036, F-047 | Both readers retain valid column-oriented face frames and reject truncated plane references. Two checked sketches gained reference-edge alignment. Full-part matches did not increase in the 11-part bounded comparison. |
+| F-032, F-044 | Scoped variable-fillet dimensions to their own feature and added bounded coplanar joined-pad edge candidates from the rebuilt prefix. A synthetic SolidCraft rebuild verified the retained-face case. |
+| F-034 | Both readers resolve checked split-profile references and retain supported face references. The search uses an unambiguous plane on the rebuilt prefix. Explicit open chains of straight sketch lines are written together. General face, surface and other multi-curve tools remain open. |
+| F-034 | Straight, uniformly spaced curve patterns require an explicit profile reference. Both writers retain a sole full-circle sweep path. The synthetic circular sweep rebuilds in SolidCraft. |
+| F-036, F-047 | Complete face-plane transforms confirm their column axes through the stored normal and inverse translation. Both readers prefer this frame while keeping earlier candidates. |
+| F-032, F-044 | A later joined pad can retain an earlier cap name. Both writers offer a bounded cap alias for a single convex straight profile and a straight rebuilt edge contained in the cap. |
+| B-019 | Both readers correct a drifted feature class when unique, independently introduced classes establish the owners of both types. The checked Thicken operation remains unresolved. |
+| F-006 | Both readers retain a corroborated untyped extrusion as a TBD with its source ID. Later face references can be read without guessing the operation. Typed and class-backed extrusions remain supported. |
+| F-036, F-047 | A named plane with matching axes and an independently confirmed inverse translation is preferred. Six checked sketch placements moved to the corroborated origin. |
+| F-032, F-044 | Straight rebuilt edges can be associated with a later joined pad when they overlap its bounded planar side or convex cap. A synthetic fillet passed two-way shape comparison. |
+| F-034 | A unique named curved face on a rebuilt single body can be used as a split tool. Synthetic cylindrical splits passed SolidCraft checks at two sizes. |
+| F-034 | A single decoded arc or circle can be searched as a split tool. Straight pattern paths use the sole nonconstruction line and reject additional active curves. Synthetic splits passed SolidCraft checks. |
+| F-006, F-036 | Corroborated point IDs recover spatial line construction flags when they identify more complete line handles than record positions. Ten additional lines were verified in the bounded public scan. |
+| F-032, F-044, F-045 | Source endpoint-face references can rank segments of a split edge when its rebuilt face pair alone is ambiguous. Synthetic fillet and chamfer shapes passed two-way comparison. |
+
+| F-032, F-044, F-045 | Distinct rebuilt edges rank ahead of collapsed selections. The bounded host case retained its complete editable tree and matched the baseline shape. |
 
 The checked issue layouts and opposing-depth cases passed the native and plugin
 host geometry checks. These results cover the verified layouts. Angled or curved end faces
@@ -65,16 +87,16 @@ These tasks normally change `sw2sc/features.py`, the corresponding modules under
 
 | Issues | Work still to do | Status |
 |---|---|---|
-| F-032 | Variable fillets retain named radii and selected face pairs. Establish the radius-to-edge-end association and verify the rebuilt geometry. | TBD |
-| F-032, F-044, F-045 | Remaining constant-radius fillet and chamfer selections, merged faces and full-round fillets. The wider-spaced groups are already fixed. Distinguish unread selections from kernel-rejected fillet surfaces. | TBD |
-| F-049 | Two public sketch cases have a unique point ID under a joint line-incidence hypothesis. The unresolved line identity and relation interpretation still need independent confirmation. | TBD |
+| F-032 | Both readers retain ordered radius and centre controls for selected faces. Associate controls with rebuilt edge orientation and establish the source transition law before verifying variable-fillet geometry. | TBD |
+| F-032, F-044, F-045 | Remaining constant-radius fillet and chamfer selections, merged faces and full-round fillets. Bounded coplanar joined-pad sides and convex caps use positive straight-edge overlap. Distinct rebuilt edges rank ahead of collapsed selections. Distinguish unread selections from kernel-rejected fillet surfaces. | TBD |
+| F-049 | A stored construction segment is recovered when its numbering, direction and point incidence agree. Missing segments still need independent identity evidence. Coincident existing lines can give the same incidence and direction. | TBD |
 | F-038 | Two independently dimensioned symmetric pairs establish a construction midline in the checked case. Other missing handles still require record evidence. | TBD |
-| B-028, F-038 | Investigate remaining ambiguous dimension references and sketch offsets. Angular dimensions now handle both line orders and the reversed ray. Offset partners require parallel, uniquely matched lines. The public audit delivered 637 of 796 dimensions, up from 633. | TBD |
-| F-006, F-036 | General 3D sketches (`mo3DProfileFeature_c`): circular arc centres and endpoints occur in a public sample. Sweep orientation, incomplete handles and path selections still need record evidence. | TBD |
-| B-019, B-020 | Investigate remaining class-tag drift and ambiguous arc centres in older records. Segment endpoint numbering and construction centrelines are verified under F-039. | TBD |
-| F-036, F-047 | Both readers recover named plane records when class numbering drifts. External and derived sketch planes, sketch blocks, missing arc endpoints and centre selection remain to be verified. | TBD |
-| F-034 | Curve patterns with genuinely curved paths or no saved spacing. Straight, uniformly spaced one-line paths are done; do not map other cases to linear patterns by guessing. | TBD |
-| F-034 | Split tools stored as face/surface references. The single checked `moCompProfile_c` layout is documented; most unread splits do not use it. | TBD |
+| B-028, F-038 | Investigate remaining ambiguous dimension references and sketch offsets. Angular dimensions now handle both line orders and the reversed ray. Offset partners require parallel, uniquely matched lines. The paired public audit delivered 2,788 of 3,579 decoded dimensions, up from 2,748. Geometric constraints rose from 12,280 to 12,298. Other reference cases remain open. | TBD |
+| F-006, F-036 | General 3D sketches (`mo3DProfileFeature_c`): Point handles provide candidate arc centres and endpoints. Both adjoining lines corroborate three candidate arcs in a checked sketch. Construction flags, whole-sketch sweep references and incomplete handles remain unverified. | TBD |
+| B-019, B-020 | Investigate remaining class-tag drift and ambiguous arc centres in older records. The bounded class-owner correction is verified. Checked reference edges support the original centre in seven cases and leave one ambiguous. Segment endpoint numbering and construction centrelines are verified under F-039. | TBD |
+| F-036, F-047 | Both readers recover named planes when class numbering drifts, use corroborated absolute-plane origins and prefer complete face frames confirmed by their normal and inverse translation. Named origins confirmed by inverse transforms are preferred. External and derived sketch planes, sketch blocks, missing arc endpoints and centre selection remain to be verified. | TBD |
+| F-034 | Straight, uniformly spaced one-line paths are done. Three no-spacing, two-instance records have a unique recorded straight path frame. Their seed selections and complete rebuilds remain unverified. Curved paths remain open. | TBD |
+| F-034 | Split tools stored as face/surface references. Checked profile and face-reference layouts are retained. Explicit open straight-line chains are written together and verified synthetically. A unique curved face on a single rebuilt body is supported. Ambiguous face planes, other multi-curve tools and surface references remain unresolved. The full prefix of the checked multi-line example is blocked by an earlier sheet operation. | TBD |
 | F-034 and related classes | Other mirrors/patterns, sweeps, helical threads, combine/cavity, surfaces and sheet metal, in blocker-count order. Sheet metal is a large separate effort, not a quick reader fix. | TBD |
 
 Sketch text is a known limitation rather than a straightforward reader task: SolidWorks stores the
@@ -89,7 +111,7 @@ code and `tools/rebuild_triage.py`. Preserve every previously matching regressio
 | Issues | Work still to do | Status |
 |---|---|---|
 | F-006 | Equal and unequal opposing blind boss depths are supported by checked native and WASM builds. Check depth echoes across other layouts and end conditions. | TBD |
-| F-035 | Surface and offset end references and angled ends remain open. A checked prefix builds while its later surface termination needs independent verification. | TBD |
+| F-035 | Surface and offset end references and angled ends remain open. Checked plane references resolve, while a single-face reference still needs a verified mapping to the rebuilt prefix. Subtype meaning and full-solid checks remain open. | TBD |
 | F-006 | A fully decoded layout times out. Profile the search and prune impossible prefixes. | TBD |
 | F-006, F-035 | A fully decoded layout misses all evaluated builds. Recheck after end-condition work, then compare holes and cuts against the saved solid. | TBD |
 | F-006 | General no-build cases: use `FACE_ID_2001`, mismatch signatures and prefix pruning for reproducible diagnoses. Some decoded fillet cases time out before a complete candidate and need prefix profiling. | TBD |

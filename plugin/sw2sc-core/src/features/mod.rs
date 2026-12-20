@@ -168,14 +168,23 @@ impl FaceRef {
 
 pub type Edge = (FaceRef, FaceRef);
 
-pub fn straight_pattern_directions(sk: &Sketch, choice: usize) -> Vec<V3> {
-    if sk.lines.len() != 1 || sk.planes.is_empty() {
-        return Vec::new();
+/// The sole nonconstruction line of a straight pattern path.
+pub fn straight_pattern_line(sk: &Sketch) -> Option<((f64, f64), (f64, f64))> {
+    if !sk.dropped.is_empty() || !sk.spatial_lines.is_empty() || !sk.ellipses.is_empty() || !sk.conics.is_empty() {
+        return None;
     }
-    let (a, c) = sk.lines[0];
-    let (Some(&p), Some(&q)) = (sk.points.get(&a), sk.points.get(&c)) else {
-        return Vec::new();
-    };
+    let curves = split_curve_ids(sk);
+    if curves.len() != 1 || !curves[0].starts_with('l') { return None; }
+    let index = curves[0][1..].parse::<usize>().ok()?.checked_sub(1)?;
+    let &(a, c) = sk.lines.get(index)?;
+    let (&p, &q) = (sk.points.get(&a)?, sk.points.get(&c)?);
+    let length = (q.0 - p.0).hypot(q.1 - p.1);
+    (length.is_finite() && length >= 1e-12).then_some((p, q))
+}
+
+pub fn straight_pattern_directions(sk: &Sketch, choice: usize) -> Vec<V3> {
+    if sk.planes.is_empty() { return Vec::new(); }
+    let Some((p, q)) = straight_pattern_line(sk) else { return Vec::new() };
     let frame = sk.planes[choice.min(sk.planes.len() - 1)].0.0;
     let (du, dv) = (q.0 - p.0, q.1 - p.1);
     let length = du.hypot(dv);
@@ -375,6 +384,8 @@ pub struct Feature {
     pub profile: Option<String>,
     /// Contours this feature uses, confirmed by its saved faces.
     pub selected_loops: Option<Vec<Vec<String>>>,
+    /// The split uses a complete, explicitly referenced open chain of sketch lines.
+    pub split_chain: bool,
     pub reason: String,
     /// A plane feature's placement.
     pub frame: Option<Frame>,
@@ -405,6 +416,9 @@ pub struct Feature {
     pub variable_edge_ids: Vec<u32>,
     /// Repeated model-space points accompanying the named radii, in metres.
     pub variable_radius_points: Vec<(String, [f64; 3])>,
+    /// Face id and its two ordered (dimension name, radius in mm, center in m) controls.
+    /// Empty if the records do not establish a complete association.
+    pub variable_edge_controls: Vec<(u32, Vec<(String, f64, [f64; 3])>)>,
     /// A chamfer's angle (None: its second distance is chamfer_mm2).
     pub chamfer_deg: Option<f64>,
     pub chamfer_mm2: Option<f64>,
@@ -528,10 +542,158 @@ pub(crate) fn find_in(b: &[u8], needle: &[u8], lo: usize, hi: usize) -> Option<u
     memchr::memmem::find(&b[lo..hi], needle).map(|i| i + lo)
 }
 
+/// Sketch curves that SolidCraft can use individually as split tools.
+pub fn split_curve_ids(sk: &Sketch) -> Vec<String> {
+    let mut ids = Vec::new();
+    ids.extend((0..sk.lines.len()).filter(|i| !sk.construction.contains(i)).map(|i| format!("l{}", i + 1)));
+    ids.extend((0..sk.arcs.len()).filter(|i| !sk.construction_arcs.contains(i) && !sk.arc_construction.contains(i)).map(|i| format!("a{}", i + 1)));
+    ids.extend((0..sk.circles.len()).filter(|i| !sk.construction_circles.contains(i)).map(|i| format!("c{}", i + 1)));
+    ids
+}
+
+pub fn single_split_curve(sk: &Sketch) -> bool {
+    split_curve_ids(sk).len() == 1 && sk.spatial_lines.is_empty() && sk.ellipses.is_empty() && sk.conics.is_empty()
+        && sk.dropped.is_empty() && sk.region.is_empty() && sk.chain.is_empty()
+}
+
+/// Return one open, non-self-intersecting chain of all nonconstruction sketch lines.
+/// Ambiguous endpoints, branches, closed loops and missing geometry remain unresolved.
+pub fn split_curve_chain(sk: &Sketch) -> Vec<String> {
+    const EPS: f64 = 1e-9;
+    if !sk.dropped.is_empty() || !sk.region.is_empty() || !sk.chain.is_empty() || !sk.spatial_lines.is_empty() || !sk.ellipses.is_empty() || !sk.conics.is_empty()
+        || (0..sk.arcs.len()).any(|i| !sk.construction_arcs.contains(&i) && !sk.arc_construction.contains(&i))
+        || (0..sk.circles.len()).any(|i| !sk.construction_circles.contains(&i)) {
+        return vec![];
+    }
+    let lines: Vec<_> = sk.lines.iter().enumerate().filter(|(i, _)| !sk.construction.contains(i)).collect();
+    if !(2..=512).contains(&lines.len()) { return vec![]; }
+    let dist = |a: (f64, f64), b: (f64, f64)| (a.0-b.0).hypot(a.1-b.1);
+    let mut pts = Vec::new();
+    for (_, &(a, b)) in &lines {
+        let (Some(&p), Some(&q)) = (sk.points.get(&a), sk.points.get(&b)) else { return vec![] };
+        if ![p.0, p.1, q.0, q.1].iter().all(|v| v.is_finite()) || dist(p, q) <= EPS { return vec![]; }
+        pts.extend([p, q]);
+    }
+    let near: Vec<Vec<usize>> = pts.iter().map(|&p| pts.iter().enumerate()
+        .filter_map(|(j, &q)| (dist(p, q) <= EPS).then_some(j)).collect()).collect();
+    if near.iter().any(|n| !(1..=2).contains(&n.len()) || n.iter().any(|&j| near[j] != *n)) { return vec![]; }
+    let ends: Vec<_> = near.iter().enumerate().filter_map(|(i, n)| (n.len() == 1).then_some(i)).collect();
+    if ends.len() != 2 { return vec![]; }
+    let mut used = vec![false; lines.len()];
+    let mut order = Vec::new();
+    let mut at = ends[0];
+    loop {
+        let line = at / 2;
+        if used[line] { return vec![]; }
+        used[line] = true;
+        order.push(line);
+        let other = at ^ 1;
+        if near[other].len() == 1 { break; }
+        let Some(&next) = near[other].iter().find(|&&j| j != other) else { return vec![] };
+        at = next;
+    }
+    if order.len() != lines.len() { return vec![]; }
+    let on = |p: (f64, f64), a: (f64, f64), b: (f64, f64)| {
+        let (dx, dy) = (b.0-a.0, b.1-a.1);
+        let length = dx.hypot(dy);
+        let cross = dx*(p.1-a.1)-dy*(p.0-a.0);
+        let along = ((p.0-a.0)*dx+(p.1-a.1)*dy)/length;
+        cross.abs() <= EPS*length && along >= -EPS && along <= length+EPS
+    };
+    let side = |p: (f64, f64), a: (f64, f64), b: (f64, f64)| {
+        let (dx, dy) = (b.0-a.0, b.1-a.1);
+        let v = (dx*(p.1-a.1)-dy*(p.0-a.0))/dx.hypot(dy);
+        if v > EPS { 1 } else if v < -EPS { -1 } else { 0 }
+    };
+    for i in 0..lines.len() {
+        let (a,b) = (pts[2*i], pts[2*i+1]);
+        for j in i+1..lines.len() {
+            let (c,d) = (pts[2*j], pts[2*j+1]);
+            let shared = [2*i, 2*i+1].iter().any(|&l| [2*j, 2*j+1].iter().any(|k| near[l].contains(k)));
+            if shared {
+                if [a,b].iter().any(|&p| on(p,c,d) && dist(p,c)>EPS && dist(p,d)>EPS)
+                    || [c,d].iter().any(|&p| on(p,a,b) && dist(p,a)>EPS && dist(p,b)>EPS) { return vec![]; }
+            } else if (side(a,c,d)*side(b,c,d)<0 && side(c,a,b)*side(d,a,b)<0)
+                || [a,b].iter().any(|&p| on(p,c,d)) || [c,d].iter().any(|&p| on(p,a,b)) {
+                return vec![];
+            }
+        }
+    }
+    order.iter().map(|&i| format!("l{}", lines[i].0 + 1)).collect()
+}
+
 /// Python's `round(x, nd)`: the nearest decimal with `nd` places, as formatted.
 pub fn py_round(x: f64, nd: usize) -> f64 {
     if !x.is_finite() {
         return x;
     }
     format!("{x:.nd$}").parse().unwrap_or(x)
+}
+
+#[cfg(test)]
+mod split_chain_tests {
+    use super::{split_curve_chain, Sketch};
+
+    fn sketch(points: &[(f64, f64)], lines: &[(u32, u32)]) -> Sketch {
+        let mut s = Sketch::new("Sketch", 0);
+        s.points.extend(points.iter().enumerate().map(|(i, &p)| (i as u32 + 1, p)));
+        s.lines.extend_from_slice(lines);
+        s
+    }
+
+    #[test]
+    fn lists_curved_split_tools_without_construction() {
+        let mut s = sketch(&[(0., 0.), (1., 0.), (0., 1.)], &[(1, 2)]);
+        s.construction.insert(0);
+        s.arcs = vec![(1, 2, 3)];
+        s.circles = vec![(1, 1.)];
+        s.construction_circles.insert(0);
+        assert_eq!(super::split_curve_ids(&s), ["a1"]);
+        assert!(super::single_split_curve(&s));
+        s.arc_construction.insert(0);
+        assert!(super::split_curve_ids(&s).is_empty());
+        s.construction_circles.clear();
+        assert_eq!(super::split_curve_ids(&s), ["c1"]);
+        assert!(super::single_split_curve(&s));
+        s.dropped.push("incomplete".into());
+        assert!(!super::single_split_curve(&s));
+    }
+
+    #[test]
+    fn orders_all_lines_and_ignores_construction() {
+        let mut s = sketch(&[(0.,0.), (1.,0.), (1.,1.), (2.,1.), (5.,5.), (6.,6.)],
+                           &[(2,3), (4,3), (2,1), (5,6)]);
+        s.construction.insert(3);
+        assert_eq!(split_curve_chain(&s), ["l2", "l1", "l3"]);
+        s.arcs.push((1,2,3));
+        assert!(split_curve_chain(&s).is_empty());
+        s.construction_arcs.insert(0);
+        assert_eq!(split_curve_chain(&s), ["l2", "l1", "l3"]);
+        s.circles.push((1, 1.));
+        assert!(split_curve_chain(&s).is_empty());
+        s.construction_circles.insert(0);
+        assert_eq!(split_curve_chain(&s), ["l2", "l1", "l3"]);
+    }
+
+    #[test]
+    fn rejects_closed_disconnected_branched_crossing_and_degenerate() {
+        let cases = [
+            (vec![(0.,0.), (1.,0.), (1.,1.), (0.,1.)], vec![(1,2),(2,3),(3,4),(4,1)]),
+            (vec![(0.,0.), (1.,0.), (2.,0.), (3.,0.)], vec![(1,2),(3,4)]),
+            (vec![(0.,0.), (1.,0.), (2.,0.), (1.,1.)], vec![(1,2),(2,3),(2,4)]),
+            (vec![(0.,0.), (2.,2.), (0.,2.), (2.,0.)], vec![(1,2),(2,3),(3,4)]),
+            (vec![(0.,0.), (2.,0.), (1.,0.)], vec![(1,2),(2,3)]),
+            (vec![(0.,0.), (1.,0.)], vec![(1,2),(2,3)]),
+            (vec![(0.,0.), (1.,0.)], vec![(1,2),(2,2)]),
+        ];
+        for (points, lines) in cases {
+            assert!(split_curve_chain(&sketch(&points, &lines)).is_empty());
+        }
+        let mut s = sketch(&[(0.,0.), (1.,0.), (1.,1.)], &[(1,2),(2,3)]);
+        s.region.push(("line".into(), 1));
+        assert!(split_curve_chain(&s).is_empty());
+        s.region.clear();
+        s.dropped.push("missing".into());
+        assert!(split_curve_chain(&s).is_empty());
+    }
 }

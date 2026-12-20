@@ -166,18 +166,28 @@ Record each new finding here.
   spacing and the next number is the instance count: 20 mm and 2 throughout. The reader accepts only
   one consecutive numeric pair with a positive spacing and a positive integer count, so unrelated or
   ambiguous `FIX_n` records stay unread. Found from the public sample files; no external code used.
-- **Split-tool profile references:** a split can contain a `moCompProfile_c` whose feature reference
-  names its sketch (at +106 bytes from the object record in the checked public sample). This confirms
-  the sketch association directly rather than inferring it from proximity. Only one of the 15 unread
-  split features in the full public batch has this layout, so it is recorded as evidence but not yet
-  made a production shortcut. The others need their face/surface tool references decoded instead.
+- **Split-tool profile references:** in the checked direct `moCompProfile_c` layout, a class
+  tag and the `02 00` marker precede a record marker of 18000 at +81 bytes and the referenced
+  feature id at +85. Both readers accept a unique earlier sketch with that id and a usable
+  straight line. An extra class tag, unknown marker, conflicting reference or missing sketch
+  leaves the tool unresolved. A newly resolved earlier sketch is searched only when it has
+  one straight non-construction line and no arcs or circles. Existing last-sketch paths remain
+  available. A `moSingleFaceRef_w` wrapper can name a face of an earlier feature. The search
+  uses the corresponding planar face of the rebuilt prefix and accepts a single distinct plane.
+  End indices are checked against the start or far end for extrusions and revolutions.
+  Ambiguous planes and unknown references remain unresolved. Rebuilt geometry and piece
+  selection remain subject to the normal verification gate.
 - **Straight, uniformly spaced curve patterns:** `moCurvePattern_c` uses KeyWords' `D1` instance
   count and `D3` spacing in the two checked public cases. Each pattern record directly references
   the feature id of an earlier, otherwise-unused sketch containing exactly one nonzero line and no
-  arcs or circles. Accept only a unique referenced candidate. The line and its selected sketch plane
+  arcs or circles. The observed profile reference contains a class tag, version 2, 39 zero bytes and
+  the sketch ID. Accept only a unique candidate with that record layout. An ID appearing elsewhere
+  in the feature does not establish a path. Read dimensions only from the pattern's own KeyWords
+  element. The line and its selected sketch plane
   give the model-space direction; forward and reverse are both candidates. These straight paths are
   equivalent to a linear rectangular pattern, not a general curve-driven pattern. Two other public
-  cases have a count but no spacing and remain TBD. Found from the public records; no external code.
+  cases have a count but no spacing and reference a line rather than an eligible bounded sketch.
+  Their spacing and orientation remain unresolved. Found from the public records; no external code.
 - **Saved arc sense and repeated-sketch contours (B-026):** cadkit-kernel's
   `crates/ck-sldprt/src/sketch.rs` explicitly says arc direction is not stored in the checked raw
   records; its `sense` field is not that direction. I resolve direction only from the part's own
@@ -427,8 +437,13 @@ record. A UTF-16 name tag followed by seven zero bytes, a 0x40 or 0xC0 flag
 and a 16-bit id supplies a candidate. The name must end at that tail and be
 within the reader's bounded name window. A stored orthonormal frame supplies
 the placement when present. Sketch ids are excluded from the plane map. This
-recovery is used for the checked NIST layouts and remains subject to rebuild
-verification.
+recovery remains subject to rebuild verification.
+
+A named plane can have an adjacent absolute-plane origin and normal followed
+by a rigid transform. Its final three transform values can be inverse-frame
+translation. Both readers take the absolute origin when the adjacent record,
+unit normal, orthonormal axes and inverse translation agree. Uncorroborated
+records retain the previous reading.
 
 In the checked public 3D sketches, point records carry model-space
 coordinates and `sgLineHandle` references. A line is retained only when its
@@ -436,23 +451,63 @@ handle occurs at two distinct points and a segment record for that endpoint
 pair marks it as non-construction. Segment and point-handle numbering can
 differ. Conflicting flags, incomplete handles and other curves remain unresolved.
 The writer emits the verified lines as component-space wires, and the sketch
-stays partial until its other entities and path selections are decoded. One
-public example contains segment records with a centre and two equidistant ends.
-SolidCraft supports analytic 3D arcs, but the records' sweep orientation still
-needs verification before the reader can emit an arc. In the checked public
-example, two quarter-circle candidates have equal endpoint radii. One endpoint
-also meets a verified straight segment tangentially, while the other candidate
-has no such corroboration. Tangency alone does not establish the saved sweep
-direction for every arc.
+stays partial until its other entities and path selections are decoded. Point
+handle readings in one public example suggest two sets of equidistant ends.
+Their segment association has not been established.
+SolidCraft supports analytic 3D arcs. In a checked public sketch, three
+arc-handle endpoint pairs each have a unique candidate centre with a centre-use count of
+one and equal distances to both endpoints. Both adjoining straight segments
+are tangent to each candidate's minor arc. Alternate centres fail the
+tangency checks. The arc handles lack an explicit construction flag, and the
+whole-sketch sweep references remain unverified. The saved solid's boundary
+edges do not confirm these internal paths. The reader therefore leaves the
+arcs unresolved.
+
+### Feature class ownership
+
+A named feature can carry a class tag associated with another feature type.
+Both readers use the saved feature type and independently introduced classes
+to correct a non-introduction record only when the intended class has a
+unique type and the conflicting class has a different established owner.
+Ambiguous introductions and unknown classes remain unchanged. Correcting
+the class alone does not decode the operation.
+
+### Joint construction-line relations
+
+Some sketches number segment records and line handles differently. Both readers
+infer an offset only when at least three distinct existing lines agree on one
+unique offset. A missing line must have a stored construction segment at that
+position, a direction relation to an existing line and a point-incidence relation
+corroborated by an existing line. All candidate point readings consistent with
+the existing lines must lie on the stored segment's line. Contradictory relations,
+dimension references and ambiguous numbering leave the segment unresolved.
+
+### Full-circle sweep paths
+
+A path sketch containing one valid nonconstruction circle and no other path
+curves can be written using its existing circle reference. The synthetic
+SolidCraft check verifies the swept volume at several section orientations.
+The existing search still selects the profile and path.
+
+### Two-instance curve-pattern evidence
+
+Some no-spacing, two-instance records contain a length, model-space start
+and unit tangent. Three checked records match a unique decoded straight
+sketch line. The resulting translations agree with reference geometry in the
+bounded checks. The seed associations and full rebuilt solids remain
+unverified, so this layout is still pending.
 
 ### Variable-fillet record evidence
 
 Some variable-fillet records list an own face id followed by the two selected
-face references for each edge. The reader checks the complete id range before
-retaining the pairs. Each named radius also has a matching scalar and two
-equal model-space points in its record. The points are retained for analysis.
-Their association with an edge endpoint still needs verification against the
-rebuilt prefix, so the variable fillet remains pending.
+face references for each edge. The readers retain complete ordered pairs of
+named radius controls and model-space centres when the face ids, counts and
+names agree. Independent measurements of the saved blend surfaces support
+the centres as rolling-ball centres. The centres lie away from the original sharp
+edges. Their orientation and association with independently rebuilt edges
+require verification. The checked interior radii also differ from a linear
+two-point transition, and the source transition law remains unverified.
+The variable fillet remains pending.
 
 ### Body move record candidates
 
@@ -536,6 +591,13 @@ faces of the body built so far. Offset candidates use the recorded distance in
 both directions. A full geometry comparison is required before accepting a result.
 The original face identifier still needs to be resolved across layouts.
 
+In a small set of independently inspected records, a surface end named either
+a plane or a single face. An offset end named a plane after intervening records.
+The reader scans within the feature's end specification, so the distance to the
+reference alone does not establish a failure. The observed surface-end subtype
+words differed across the two layouts. Their meaning remains unconfirmed.
+Through-all controls had no surface reference in the inspected excerpts.
+
 An extrude's stored class and feature name can suggest different operations.
 When both are present, the search tries the operation suggested by the name first
 and retains the class operation as a fallback. The recorded sketch and depth are
@@ -549,6 +611,17 @@ class is accepted as an end-face reference when all its occurrences match
 signatures of the declared end-face class in the same selection. A class
 with a different value or trailing word remains unclassified by this rule.
 Class numbers are local to the stream and are never used as fixed identifiers.
+
+### Coplanar pad sides
+
+When joined pads share a side plane, a rebuilt body's edge can retain the
+earlier pad's side name. The selection search also considers the later pad's
+straight sketch segments where the rebuilt face is planar and coplanar with
+the swept segment. The edge midpoint must lie within the segment's bounded
+extrusion. Only curves in the selected profile are considered. The ordinary
+assignments remain available, and the completed solid must pass the usual
+geometry checks. Thin, unbounded and curved sweeps remain unresolved by this
+rule.
 
 ### Planar Move Face selections
 
@@ -592,3 +665,153 @@ is already in the face. The rebuilt solid determines which candidate fits.
 
 A projected frame can restore a nearly degenerate sketch direction. The
 rebuilt prefix and full solid remain the checks for the resulting placement.
+
+### Corroborated face frames
+
+A complete face-plane record can store its rotation in columns and its
+translation in the inverse frame. The readers prefer this frame only when the
+axes are orthonormal and right-handed, the third axis agrees with the recorded
+normal, and the translation agrees with the negative projection of the origin
+onto each axis. Earlier candidate frames remain available.
+
+### Joined-pad caps
+
+A joined pad can leave an earlier cap name on a rebuilt face. The fillet
+search considers a later cap only for a single convex straight-line profile
+with zero start offset. The face must be coplanar, and the rebuilt edge must
+be straight and contained within the cap. The final solid still requires the
+normal geometry comparison.
+
+### Undimensioned cuts and attached sketch lines
+
+Some cut records contain a saved length even though their KeyWords extrusion
+element has no dimensions and closes immediately. The readers treat that
+combination as a through cut when there is no alternate operation. A cut with a
+named depth dimension retains that dimension, and a boss retains its saved depth.
+The rebuilt solid still has to pass the normal checks.
+
+In a sheet model, a plain cut can carry a thin-offset surface record that refers
+to the sheet thickness. The readers use the preceding sheet rule, base or
+conversion to distinguish this from a thin extrusion. Outside a sheet model,
+the record still requires a readable wall thickness.
+
+An attached dimension can name a line whose endpoints already form a sketch
+edge. The Python reader reuses that edge in either direction and retains its
+construction status. When recovering two missing line references, the readers
+check each proposed pair against the saved distances that involve either member.
+Independent pairs are evaluated separately. Missing or contradictory references
+remain unresolved.
+
+### Point handles in raw record order
+
+Some point handles index the raw point records, including gaps. A fallback can
+use this order after the ordinary point and curve searches fail. The sketch
+must contain at least three distinct point pairs and two distinct saved
+measures, and every applicable pair must agree with its saved measure. Earlier
+resolutions remain unchanged. A pair whose points are both arc endpoints is
+left unresolved because the target solver can select a different arc branch.
+Coincident point records are treated as the same endpoint for this check.
+
+### Missing construction operands
+
+An incidence and a direction can establish a line's geometric locus without
+establishing the identity of its endpoints. In the checked cases, existing
+profile or construction lines occupy the same locus. A trial that joined the
+incident points changed the written relations and introduced endpoint
+incidences on the new line. The isolated solids matched, but the record evidence
+did not distinguish the possible line identities. A new segment needs an
+independent segment or reference record to establish the mapping.
+
+### Point-to-line and line-to-line dimension ambiguity
+
+A numbering shift can reproduce several saved distances while selecting different
+points and lines from the ones already written for those controls. A matching
+value alone does not establish operand identity. A shared numbering rule needs
+independent controls that agree on the actual operands as well as the measures.
+The checked shifted interpretation failed that identity check, so it remains a
+research candidate.
+
+### Open sketch chains used as split tools
+
+A checked split record wraps one sketch-profile reference in a general-curve
+reference. The referenced sketch contains an open chain of straight segments.
+The readers accept the complete chain only when the wrapper is unique, the
+sketch has no selected region or missing curves, and all nonconstruction lines
+join end to end without branches, crossings or overlaps. The writers preserve
+the sketch frame and pass the ordered line IDs together to the split tool.
+
+A synthetic SolidCraft check distinguishes the complete bent chain from a
+single extended line. The full prefix of the checked source remains blocked
+by an earlier sheet operation, so the source's final solid match is unverified.
+Other curve types and ambiguous surface references remain open.
+
+### Named planes and inverse reference translations
+
+Some plane references store a translation in the inverse frame. When a named
+plane independently supplies the same axes and its origin agrees with the
+inverse translation, both readers prefer that origin and retain the recorded
+translation as an alternative. Missing names, conflicting axes and unmatched
+translations leave the original reading unchanged. In five public inputs six
+first-choice sketch frames changed to the corroborated origin. Twelve isolated
+SolidCraft extrusions preserved their volumes and shifted their bounds by the
+expected displacement. Full-part matches were not established.
+
+### Joined edges and curved split faces
+
+A merged body can retain the name of an earlier pad on a straight edge that
+overlaps a later pad. Both writers test positive overlap with the bounded
+planar side or convex cap. Contact at a single point is insufficient. A
+synthetic joined-pad fillet matched an independently built reference in both
+directions using SolidCraft shape differences.
+
+A split can name a curved face of a rebuilt body. Both writers accept a unique
+face with a finite surface point on a successfully rebuilt single body.
+Multiple faces and mixed planar and curved candidates remain unresolved.
+Synthetic cylindrical splits at two sizes produced the expected pieces.
+The checked public prefixes did not establish a full-part match.
+
+### Endpoint references on split edges
+
+A rebuilt face intersection can be divided into several edges by later cuts.
+The edges can share the same pair of source faces. When the source also names
+the endpoint faces, both writers rank existing candidates by the incidence
+of those faces at the rebuilt vertices. Closed or unread edges do not provide
+distinct vertices for this check. Candidate ordering still requires the normal
+shape verification.
+
+When several source picks map to the same rebuilt edge, both writers prefer
+a selection with distinct physical edges before applying endpoint scores.
+Collapsed selections remain available for genuinely merged edges.
+
+A single nonconstruction arc or circle can be searched as a split tool.
+A straight pattern path can contain construction geometry alongside its sole
+active line. Additional active curves and incomplete paths remain unresolved.
+
+### Spatial line point numbering
+
+Spatial segment endpoints can use point IDs or point-record positions.
+Both readers compare each interpretation with complete line handles and
+nonconstruction segment flags. The ID interpretation requires at least two
+corroborating lines and a higher score. Explicit ID flags take precedence.
+Where the ID interpretation has no segment evidence, the positional reading
+is retained. Conflicting flags remain unresolved.
+
+Across 20 checked public spatial windows, the emitted line count rose from
+eight to eighteen with no previously emitted line lost. A SolidCraft
+round trip preserved all seventeen wire IDs and fit coordinates in the
+affected sketch. General spatial arcs still lack independently confirmed
+centre and sweep evidence.
+
+### Untyped extrusion records
+
+An unnumbered extrusion can lack both a direction in its name and a class
+whose ownership has been established independently. The record alone cannot
+distinguish a boss from a cut. Both readers leave the operation unresolved
+unless the type, class or name supplies that evidence. Removing the Rust
+fallback that assumed a cut restored the checked feature count to agreement
+with Python. Typed and independently class-backed records remain supported.
+
+A complete named record can still establish the identity of an untyped extrusion.
+Both readers retain it as a TBD when the fixed prefix and bounded nonzero
+ID agree. Later face references can use that ID. The TBD prevents a full
+feature-tree match from being claimed until the operation is resolved.

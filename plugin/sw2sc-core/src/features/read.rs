@@ -357,6 +357,40 @@ fn says_boss(nm: &str) -> bool {
 /// (record index or None, record, name)
 type Named = (Option<usize>, Record, String);
 
+/// Correct a drifted tag only when distinct class introductions establish ownership.
+/// A feature type may have multiple classes, so preserve ambiguous introductions.
+fn recover_class_owners(named: Vec<Named>, by_name: &HashMap<&str, (&str, Option<&str>)>) -> Vec<Named> {
+    let wants: Vec<Option<String>> = {
+        let mut by_type: HashMap<&str, HashSet<&str>> = HashMap::new();
+        let mut by_class: HashMap<&str, HashSet<&str>> = HashMap::new();
+        for (k, r, name) in &named {
+            if k.is_some() && r.new_class {
+                if let Some(&(element, Some(kind))) = by_name.get(name.as_str()) {
+                    if element == "Feature" {
+                        by_type.entry(kind).or_default().insert(r.cls.as_str());
+                        by_class.entry(r.cls.as_str()).or_default().insert(kind);
+                    }
+                }
+            }
+        }
+        named.iter().map(|(k, r, name)| {
+            let &(element, kind) = by_name.get(name.as_str())?;
+            let kind = kind?;
+            if k.is_none() || r.new_class || element != "Feature" { return None; }
+            let choices = by_type.get(kind)?;
+            if choices.len() != 1 { return None; }
+            let want = *choices.iter().next()?;
+            if by_class.get(want)?.len() == 1 && !by_class.get(r.cls.as_str())?.contains(kind) {
+                Some(want.to_string())
+            } else { None }
+        }).collect()
+    };
+    named.into_iter().zip(wants).map(|((k, mut r, name), want)| {
+        if let Some(cls) = want { r.cls = cls; }
+        (k, r, name)
+    }).collect()
+}
+
 /// Sketch name tails can resemble plane frames. A sketch id cannot name a reference plane.
 fn exclude_sketch_plane_ids(by_id: &mut planes::ById, b: &[u8], named: &[Named]) {
     for (_, record, _) in named {
@@ -374,6 +408,7 @@ fn recover(b: &[u8], named: Vec<Named>, kw: &str) -> Vec<Named> {
     for (e, n, t) in &listed {
         by_name.insert(n.as_str(), (e.as_str(), t.as_deref())); // (later wins, as a dict)
     }
+    let named = recover_class_owners(named, &by_name);
     let mut fixed = Vec::new();
     for (k, mut r, nm) in named {
         if let Some((e, t)) = by_name.get(nm.as_str()) {
@@ -471,15 +506,12 @@ fn recover(b: &[u8], named: Vec<Named>, kw: &str) -> Vec<Named> {
             if b[at - 1] & 0x80 != 0 && b[at - 3] & 0x80 != 0 && !taken.contains(&(at - 4)) {
                 let mut c = cls.clone().or_else(|| tag_cls.get(&u16_at(b, at - 4)).map(|s| s.to_string()));
                 if (e == "Extrusion" || e == "Cut") && !matches!(c.as_deref(), Some(BOSS) | Some(CUT) | Some("moCut_c")) {
-                    // an extrude is a boss or a cut, whatever a drifted tag says
-                    // (a name of the user's own that says neither, `Bracket`: an extrude KeyWords
-                    // gives no type is nearly always a cut through the sheet; a boss is tried too)
+                    // An untyped extrusion can be a boss or a cut. A name or
+                    // an independently identified class must establish its kind.
                     c = if e == "Cut" || says_cut(nm) {
                         Some(CUT.into())
                     } else if says_boss(nm) {
                         Some(BOSS.into())
-                    } else if e == "Extrusion" && t.is_none() {
-                        Some(CUT.into())
                     } else {
                         None
                     };
@@ -488,6 +520,10 @@ fn recover(b: &[u8], named: Vec<Named>, kw: &str) -> Vec<Named> {
                     if is_feature_class(&c) {
                         extra.push((None, Record { offset: at - 4, number: -1, cls: c, new_class: false }, nm.clone()));
                     }
+                } else if e == "Extrusion" && t.is_none() && untyped_extrusion_id(b, at).is_some() {
+                    // The named record identifies an operation and can be referenced by later
+                    // features even when its direction is unknown. Retain its boundary and ID.
+                    extra.push((None, Record { offset: at - 4, number: -1, cls: String::new(), new_class: false }, nm.clone()));
                 }
                 break;
             }
@@ -497,6 +533,19 @@ fn recover(b: &[u8], named: Vec<Named>, kw: &str) -> Vec<Named> {
     let mut all: Vec<Named> = named.into_iter().chain(extra).collect();
     all.sort_by_key(|x| x.1.offset); // stable
     all
+}
+
+/// The ID after a named object's fixed prefix. An incomplete or malformed record cannot
+/// establish an untyped extrusion's identity.
+fn untyped_extrusion_id(b: &[u8], name_at: usize) -> Option<u32> {
+    let n = *b.get(name_at + 3)? as usize;
+    let tail = name_at + 4 + 2 * n;
+    let prefix = b.get(tail..tail + 12)?;
+    if prefix[..4] != [0; 4] {
+        return None;
+    }
+    let id = u32::from_le_bytes(prefix[8..12].try_into().ok()?);
+    (id > 0 && id <= u16::MAX as u32).then_some(id)
 }
 
 /// A feature's id: the u16 8 bytes after its name (7 zero bytes and a flag byte between).
@@ -691,8 +740,28 @@ fn variable_edge_refs(b: &[u8], recs: &[Record], start: usize, end: usize, own: 
     groups.into_iter().map(|(id, refs)| (id, (face(refs[0]), face(refs[1])))).collect()
 }
 
-/// Retain the repeated model-space point beside each named radius. Its role
-/// as an edge endpoint still needs verification against a rebuilt prefix.
+/// Pair complete named controls with their selected face in record order.
+/// The stored centres require orientation against the rebuilt sharp edge.
+fn variable_edge_controls(ids: &[u32], radii: &[(String, f64)], points: &[(String, [f64; 3])])
+    -> Vec<(u32, Vec<(String, f64, [f64; 3])>)> {
+    if ids.is_empty() || ids.iter().collect::<HashSet<_>>().len() != ids.len()
+        || radii.len() != 2 * ids.len() || points.len() != radii.len() { return Vec::new(); }
+    for (i, ((name, radius), (point_name, point))) in radii.iter().zip(points).enumerate() {
+        let expected = if i == 0 { "D0".to_string() } else { format!("D0{i}") };
+        if *name != expected || point_name != name || !radius.is_finite() || *radius <= 0.0
+            || !point.iter().all(|v| v.is_finite()) { return Vec::new(); }
+    }
+    let mut out = Vec::new();
+    for (i, &id) in ids.iter().enumerate() {
+        let a = 2 * i;
+        if points[a].1 == points[a + 1].1 { return Vec::new(); }
+        let controls = (a..=a + 1).map(|j| (radii[j].0.clone(), radii[j].1, points[j].1)).collect();
+        out.push((id, controls));
+    }
+    out
+}
+
+/// Retain the repeated model-space centre beside each named radius.
 fn variable_radius_points(b: &[u8], start: usize, end: usize, radii: &[(String, f64)]) -> Vec<(String, [f64; 3])> {
     let end = end.min(b.len());
     let mut out = Vec::new();
@@ -1063,19 +1132,83 @@ fn end_type(b: &[u8], recs: &[Record], k: usize, end: usize) -> Option<u32> {
     None
 }
 
+/// Read the feature id in a split's profile wrapper, within its own record range.
+/// Other wrapper layouts remain unresolved until their references are confirmed.
+/// The first valid face in a split's face wrapper names the selected face.
+/// Further references in the wrapper describe adjacent faces.
+fn split_face_ref(b: &[u8], recs: &[Record], k: usize, end: usize, feats: &[Feature]) -> (bool, Option<FaceRef>) {
+    let mut present = false;
+    let mut refs: Vec<(bool, u32, u32)> = Vec::new();
+    for r in &recs[k + 1..] {
+        if r.offset >= end { break; }
+        if r.cls != "moSingleFaceRef_w" { continue; }
+        present = true;
+        let p = data_start(b, r);
+        let hi = end.min(p + 256);
+        let mut at = p;
+        let mut found = None;
+        while let Some((_tag, fid, v, nxt, pos)) = face_ref_at(b, hi, at) {
+            at = pos + 24;
+            if fid == 0 || v >= 65536 { continue; }
+            if feats.iter().filter(|f| f.fid == fid && !matches!(f.kind.as_str(), "sketch" | "tbd" | "absorbed")).count() != 1 {
+                return (true, None);
+            }
+            found = Some((!((v == 0 || v == 1) && (nxt < 16 || nxt == 100000)), fid, v));
+            break;
+        }
+        let Some(face) = found else { return (true, None) };
+        refs.push(face);
+    }
+    if !present || refs.iter().any(|f| *f != refs[0]) { return (present, None); }
+    let (side, fid, v) = refs[0];
+    (true, Some(FaceRef { side, fid, v }))
+}
+
+fn split_whole_profile(recs: &[Record], k: usize, end: usize) -> bool {
+    let records: Vec<_> = recs[k + 1..].iter().take_while(|r| r.offset < end)
+        .filter(|r| !r.cls.starts_with("pre")).collect();
+    let profiles: Vec<_> = records.iter().enumerate().filter_map(|(i, r)| (r.cls == "moCompProfile_c").then_some(i)).collect();
+    if profiles.len() != 1 || profiles[0] == 0 || records[profiles[0]-1].cls != "moGeneralCurveRef_w"
+        || records.iter().filter(|r| r.cls == "moGeneralCurveRef_w").count() != 1 { return false; }
+    !records.iter().any(|r| (r.cls.ends_with("Ref_w") || r.cls.ends_with("Ref_c")) && r.cls != "moGeneralCurveRef_w")
+}
+
+fn split_profile(b: &[u8], recs: &[Record], k: usize, end: usize, feats: &[Feature]) -> (bool, Option<String>) {
+    let mut present = false;
+    let mut refs = Vec::new();
+    for r in &recs[k + 1..] {
+        if r.offset >= end { break; }
+        if r.cls != "moCompProfile_c" { continue; }
+        present = true;
+        let p = data_start(b, r);
+        if p + 4 > end || end > b.len() { return (true, None); }
+        if b[p + 1] & 0x80 == 0 || b[p + 2..p + 4] != [2, 0] { return (true, None); }
+        if p + 89 > end { return (true, None); }
+        let (marker, fid) = (u32_at(b, p + 81), u32_at(b, p + 85));
+        if marker != 18000 || fid == 0 { return (true, None); }
+        refs.push(fid);
+    }
+    if !present { return (false, None); }
+    if refs.iter().any(|id| *id != refs[0]) { return (true, None); }
+    let matches: Vec<_> = feats.iter().filter(|f| f.kind == "sketch" && f.fid == refs[0]
+        && f.sketch.as_ref().is_some_and(|s| !split_curve_ids(s).is_empty())).collect();
+    (true, (matches.len() == 1).then(|| matches[0].name.clone()))
+}
+
 fn straight_pattern_path(b: &[u8], start: usize, end: usize, feats: &[Feature]) -> Option<String> {
     let mut found = Vec::new();
     for f in feats {
         let Some(sk) = &f.sketch else { continue };
-        if f.kind != "sketch" || sk.used || sk.lines.len() != 1 || !sk.arcs.is_empty() || !sk.circles.is_empty() || f.fid == 0 {
+        if f.kind != "sketch" || sk.used || f.fid == 0 || straight_pattern_line(sk).is_none() {
             continue;
         }
-        let (a, c) = sk.lines[0];
-        let (Some(&p), Some(&q)) = (sk.points.get(&a), sk.points.get(&c)) else { continue };
-        if (q.0 - p.0).hypot(q.1 - p.1) < 1e-12 {
-            continue;
-        }
-        if b[start..end].windows(4).any(|w| w == f.fid.to_le_bytes()) {
+        // The curve-profile reference has a class tag, version 2, 39 zero
+        // bytes and the sketch ID. An ID elsewhere need not be the path.
+        if b[start..end].windows(49).any(|w| {
+            let tag = u16::from_le_bytes([w[0], w[1]]);
+            tag & 0x8000 != 0 && tag != 0xffff && w[2..6] == [2, 0, 0, 0]
+                && w[6..45].iter().all(|&v| v == 0) && w[45..49] == f.fid.to_le_bytes()
+        }) {
             found.push(f.name.clone());
         }
     }
@@ -1258,7 +1391,10 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
         let hole_3d = cls == SKETCH && k0.is_none() && nm.starts_with("3D") && out.last().is_some_and(|x| x.cls == HOLE);
         let last_name = last_sketch.map(|i| out[i].name.clone());
         let mut f: Feature;
-        if cls == SKETCH && !hole_3d {
+        if cls.is_empty() {
+            f = Feature::new("tbd", nm, r.offset, cls);
+            f.reason = "extrusion kind not read".into();
+        } else if cls == SKETCH && !hole_3d {
             let k = k.unwrap();
             let mut sk = Sketch::new(nm, r.offset);
             sk.end = end;
@@ -1745,7 +1881,8 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
             // Keep the named radii and selected faces until their endpoint associations are read.
             f = Feature::new("tbd", nm, r.offset, cls);
             f.reason = "variable fillet edge and radius associations unresolved".into();
-            let mut dims = kw_feature(&kw, nm).map(|v| kw_dims(&v)).unwrap_or_default();
+            // A self-closing feature must not borrow the following feature's dimensions.
+            let mut dims = kw_feature_own(&kw, nm).map(|v| kw_dims(&v)).unwrap_or_default();
             dims.sort_by_key(|(name, _)| name.strip_prefix('D').and_then(|n| n.parse::<u32>().ok()).unwrap_or(u32::MAX));
             let mut radius_unit = unit;
             for (name, value) in dims {
@@ -1768,6 +1905,8 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
                         f.variable_edge_ids.push(id);
                         f.edges.push(edge);
                     }
+                    f.variable_edge_controls = variable_edge_controls(
+                        &f.variable_edge_ids, &f.variable_radii_mm, &f.variable_radius_points);
                 }
             }
         } else if cls == CHAMFER || is_fillet_class(cls, kw_saved_types.get(nm).map(String::as_str)) {
@@ -2055,7 +2194,7 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
             // counts and spacings are KeyWords' dimensions: D1 count, D3 spacing / angle, D2 the
             // second count, D4 the second spacing
             f = Feature::new("pattern", nm, r.offset, cls);
-            let dims: Vec<(String, String)> = kw_feature(&kw, nm).map(|i| kw_pattern_dims(&i)).unwrap_or_default();
+            let dims: Vec<(String, String)> = kw_feature_own(&kw, nm).map(|i| kw_pattern_dims(&i)).unwrap_or_default();
             let mut dmap: HashMap<String, String> = dims.iter().cloned().collect();
             if kind == "linear" {
                 if let Some((count, spacing)) = fixed_pattern_dims(&dims) {
@@ -2145,13 +2284,28 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
                     None => {}
                 }
             }
-            let sk_ok = last_sketch.and_then(|li| out[li].sketch.as_ref().map(|s| !s.used && !s.lines.is_empty()).filter(|x| *x).map(|_| li));
             if f.mirror_planes.is_empty() {
-                if let Some(li) = sk_ok {
-                    f.profile = Some(out[li].name.clone());
-                } else {
+                let (explicit, profile) = k.map_or((false, None), |k| split_profile(b, &recs, k, end, &out));
+                let (face_present, face) = k.map_or((false, None), |k| split_face_ref(b, &recs, k, end, &out));
+                if explicit {
+                    let same = last_sketch.is_some_and(|i| Some(&out[i].name) == profile.as_ref()
+                        && out[i].sketch.as_ref().is_some_and(|s| !s.used));
+                    let source = profile.as_ref().and_then(|p| out.iter().find(|x| &x.name == p))
+                        .and_then(|x| x.sketch.as_ref());
+                    let single = source.is_some_and(single_split_curve);
+                    let whole = k.is_some_and(|k| split_whole_profile(&recs, k, end));
+                    let chain = whole && source.is_some_and(|s| !split_curve_chain(s).is_empty());
+                    f.split_chain = chain;
+                    f.profile = if single || chain || (same && !whole) { profile } else { None };
+                }
+                else if face_present { f.mirror_face = face; }
+                else {
+                    f.profile = last_sketch.and_then(|li| out[li].sketch.as_ref()
+                        .filter(|s| !s.used && !split_curve_ids(s).is_empty()).map(|_| out[li].name.clone()));
+                }
+                if f.profile.is_none() && f.mirror_face.is_none() {
                     f.kind = "tbd".into();
-                    f.reason = "split's tool (plane or sketch) not read".into();
+                    f.reason = "split's tool (plane, sketch or face) not read".into();
                 }
             }
         } else if IMPORTED.contains(&cls) {
@@ -4221,6 +4375,184 @@ fn body_move(b: &[u8], s: usize, e: usize) -> Option<([f64; 9], [f64; 3])> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn split_face_uses_the_first_named_face() {
+        use super::*;
+        fn face(fid: u32, v: u32, next: u32) -> Vec<u8> {
+            let mut out = vec![0x11, 0x80, 0, 0, 0x22, 0x80, 0, 0];
+            for x in [fid, 0, v, next] { out.extend(x.to_le_bytes()); }
+            out
+        }
+        let mut a = Feature::new("boss", "first", 0, "boss"); a.fid = 11;
+        let mut c = Feature::new("cut", "second", 0, "cut"); c.fid = 12;
+        let fs = vec![a, c];
+        let mut recs = vec![
+            Record { offset: 0, number: 0, cls: "moSplit_c".into(), new_class: false },
+            Record { offset: 4, number: 1, cls: "moSingleFaceRef_w".into(), new_class: false },
+        ];
+        let mut b = vec![0; 6]; b.extend(face(11, 0, 0)); b.extend(face(12, 4, 0));
+        let (present, found) = split_face_ref(&b, &recs, 0, b.len(), &fs);
+        let found = found.unwrap();
+        assert!(present && !found.side && found.fid == 11 && found.v == 0);
+        assert!(split_face_ref(&b, &recs, 0, 15, &fs).1.is_none());
+        assert!(split_face_ref(&b, &recs, 0, b.len(), &fs[1..]).1.is_none());
+        recs.push(Record { offset: b.len(), number: 2, cls: "moSingleFaceRef_w".into(), new_class: false });
+        b.extend([0; 2]); b.extend(face(12, 4, 0));
+        assert!(split_face_ref(&b, &recs, 0, b.len(), &fs).1.is_none());
+    }
+    #[test]
+    fn split_whole_profile_requires_one_direct_general_curve_reference() {
+        use super::*;
+        let record = |offset, cls: &str| Record { offset, number: offset as i64, cls: cls.into(), new_class: false };
+        let recs = vec![record(0, "moSplit_c"), record(10, "moGeneralCurveRef_w"),
+                        record(20, "moCompProfile_c"), record(30, "moFeatureDimHandle_c")];
+        assert!(split_whole_profile(&recs, 0, 40));
+        assert!(!split_whole_profile(&recs, 0, 20));
+        let mut conflict = recs.clone();
+        conflict.push(record(35, "moEdgeRef_c"));
+        assert!(!split_whole_profile(&conflict, 0, 40));
+        conflict[4] = record(35, "moGeneralCurveRef_w");
+        assert!(!split_whole_profile(&conflict, 0, 40));
+    }
+    #[test]
+    fn split_profile_uses_only_a_unique_recorded_sketch() {
+        use super::*;
+        fn wrapper(id: u32, nested: bool, marker: u32) -> Vec<u8> {
+            let mut v = vec![0; 89 + if nested { 2 } else { 0 }];
+            let p = if nested { v[..2].copy_from_slice(&[0x82, 0x82]); 2 } else { 0 };
+            v[p..p+4].copy_from_slice(&[0x2e, 0x80, 2, 0]);
+            v[p+81..p+85].copy_from_slice(&marker.to_le_bytes());
+            v[p+85..p+89].copy_from_slice(&id.to_le_bytes());
+            v
+        }
+        let feature = |name: &str, id| {
+            let mut f = Feature::new("sketch", name, 0, "sketch");
+            let mut sk = Sketch::new(name, 0);
+            sk.lines.push((1, 2));
+            f.sketch = Some(sk);
+            f.fid = id;
+            f
+        };
+        let fs = vec![feature("first", 11), feature("last", 12)];
+        let records = vec![
+            Record { offset: 0, number: 0, cls: "moSplit_c".into(), new_class: false },
+            Record { offset: 4, number: 1, cls: "moCompProfile_c".into(), new_class: false },
+        ];
+        for nested in [false, true] {
+            let mut b = vec![0; 6];
+            b.extend(wrapper(11, nested, 18000));
+            assert_eq!(split_profile(&b, &records, 0, b.len(), &fs),
+                       (true, if nested { None } else { Some("first".into()) }));
+            assert_eq!(split_profile(&b, &records, 0, 30, &fs), (true, None));
+        }
+        for (id, marker) in [(99, 18000), (11, 7)] {
+            let mut b = vec![0; 6];
+            b.extend(wrapper(id, false, marker));
+            assert_eq!(split_profile(&b, &records, 0, b.len(), &fs), (true, None));
+        }
+        let mut b = vec![0; 6];
+        b.extend(wrapper(11, false, 18000));
+        let mut conflicting = records.clone();
+        conflicting.push(Record { offset: b.len(), number: 2, cls: "moCompProfile_c".into(), new_class: false });
+        b.extend([0; 2]);
+        b.extend(wrapper(12, false, 18000));
+        assert_eq!(split_profile(&b, &conflicting, 0, b.len(), &fs), (true, None));
+    }
+    #[test]
+    fn untyped_extrusions_require_a_known_class_or_direction() {
+        use super::*;
+
+        let mut b = vec![0x20, 0x80, 0x01, 0x80, 0x20, 0x80, 0x02, 0x80, 0xff, 0xfe, 0xff, 5];
+        for c in "Plain".encode_utf16() { b.extend(c.to_le_bytes()); }
+        let unknown = r#"<Extrusion Name="Plain"/>"#;
+        assert!(recover(&b, vec![], unknown).is_empty());
+
+        for (kw, expected) in [
+            (r#"<Extrusion Name="Plain" Type="Boss-Extrude"/>"#, BOSS),
+            (r#"<Extrusion Name="Plain" Type="Cut-Extrude"/>"#, CUT),
+            (r#"<Cut Name="Plain"/>"#, CUT),
+        ] {
+            let records = recover(&b, vec![], kw);
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0].1.cls, expected);
+        }
+
+        let known = (Some(0), Record { offset: 0, number: 1, cls: CUT.into(), new_class: false }, "Known".into());
+        let records = recover(&b, vec![known], r#"<Feature id="1" Name="Known" Type="Control"/><Extrusion Name="Plain"/>"#);
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[1].1.cls, CUT);
+    }
+    #[test]
+    fn untyped_extrusion_identity_can_be_referenced_without_guessing_direction() {
+        use super::*;
+
+        let mut head = vec![0x20, 0x80, 0x01, 0x80, 0x20, 0x80, 0x02, 0x80, 0xff, 0xfe, 0xff, 5];
+        for c in "Plain".encode_utf16() { head.extend(c.to_le_bytes()); }
+        let mut data = head.clone();
+        data.extend([0; 4]);
+        data.extend([0; 4]);
+        data.extend(37u32.to_le_bytes());
+        let kw = r#"<Extrusion Name="Plain"/>"#;
+        let records = recover(&data, vec![], kw);
+        assert_eq!(records.len(), 1);
+        assert!(records[0].1.cls.is_empty());
+        let id = fid(&data, &records[0].1);
+        assert_eq!(id, 37);
+        let mut refs = vec![4, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0];
+        for v in [2u32, 3, 0, 1] {
+            for w in [0x8001u16, 0, 0x8002, 0] { refs.extend(w.to_le_bytes()); }
+            for w in [id, 0, v, 0] { refs.extend(w.to_le_bytes()); }
+        }
+        assert!(edge_refs(&refs, &[], None, refs.len(), &HashSet::new(), 999, 0, true).is_empty());
+        assert_eq!(edge_refs(&refs, &[], None, refs.len(), &HashSet::from([id]), 999, 0, true).len(), 1);
+
+        let mut bad_prefix = data.clone();
+        bad_prefix[head.len()] = 1;
+        let mut zero_id = data.clone();
+        zero_id[head.len() + 8..].copy_from_slice(&0u32.to_le_bytes());
+        let mut wide_id = data.clone();
+        wide_id[head.len() + 8..].copy_from_slice(&0x10000u32.to_le_bytes());
+        for bad in [&data[..head.len() + 8], &bad_prefix, &zero_id, &wide_id] {
+            assert!(recover(bad, vec![], kw).is_empty());
+        }
+        assert!(recover(&data, vec![], r#"<Feature id="1" Name="Plain" Type="Other"/>"#).is_empty());
+    }
+
+    #[test]
+    fn class_ownership_requires_unique_independent_introductions() {
+        use super::*;
+        fn named(offset: usize, cls: &str, new_class: bool, name: &str) -> Named {
+            (Some(offset), Record { offset, number: offset as i64 + 1, cls: cls.into(), new_class }, name.into())
+        }
+        let records = vec![named(1, "AlphaClass", true, "First"), named(2, "BetaClass", true, "Second"),
+            named(3, "BetaClass", false, "Third"), named(4, "UnknownClass", false, "Fourth")];
+        let mut types = HashMap::from([("First", ("Feature", Some("Alpha"))), ("Second", ("Feature", Some("Beta"))),
+            ("Third", ("Feature", Some("Alpha"))), ("Fourth", ("Feature", Some("Alpha")))]);
+        let recovered = recover_class_owners(records.clone(), &types);
+        assert_eq!(recovered.iter().map(|x| x.1.cls.as_str()).collect::<Vec<_>>(),
+            ["AlphaClass", "BetaClass", "AlphaClass", "UnknownClass"]);
+        assert_eq!(recovered[2].1.offset, records[2].1.offset);
+        assert_eq!(recovered[2].1.number, records[2].1.number);
+        let kw = r#"<Feature id="1" Name="First" Type="Alpha"/><Feature id="2" Name="Second" Type="Beta"/>
+            <Feature id="3" Name="Third" Type="Alpha"/><Feature id="4" Name="Fourth" Type="Alpha"/>"#;
+        assert_eq!(recover(&[], records.clone(), kw), recovered);
+
+        let mut ambiguous = records.clone();
+        ambiguous[2].1.new_class = true;
+        ambiguous[2].1.cls = "OtherAlphaClass".into();
+        assert_eq!(recover_class_owners(ambiguous.clone(), &types), ambiguous);
+        types.insert("Third", ("Feature", Some("Gamma")));
+        types.insert("Fourth", ("Extrusion", Some("Alpha")));
+        assert_eq!(recover_class_owners(ambiguous.clone(), &types), ambiguous);
+        types.insert("Fourth", ("Feature", Some("Alpha")));
+        types.insert("Second", ("Feature", Some("Alpha")));
+        assert_eq!(recover_class_owners(ambiguous.clone(), &types), ambiguous);
+        types.insert("Second", ("Feature", Some("Beta")));
+        let mut synthetic = records;
+        synthetic[3].0 = None;
+        assert_eq!(recover_class_owners(synthetic.clone(), &types), synthetic);
+    }
+
+    #[test]
     fn body_move_skips_frames_and_nonfinite_candidates() {
         use super::*;
         fn zone(t: [f64; 3]) -> Vec<u8> {
@@ -4397,6 +4729,37 @@ mod tests {
         let mut local = imported;
         local.import_body = Some(vec![1]);
         assert_eq!(standalone_import_index(&[local]), None);
+    }
+
+    #[test]
+    fn variable_fillet_dimensions_stay_in_the_named_feature() {
+        let kw = r#"<Feature id="1" Name="Empty" Type="Fillet"/><Feature id="2" Name="Round &amp; Blend" Type="Fillet"><Dimension Name="D0">1.25</Dimension><Dimension Name="D01">2.5</Dimension></Feature>"#;
+        let dims = |name| kw_feature_own(kw, name).map(|v| kw_dims(&v)).unwrap_or_default();
+        assert!(dims("Empty").is_empty());
+        assert!(dims("Missing").is_empty());
+        assert_eq!(dims("Round & Blend"), vec![("D0".to_string(), "1.25".to_string()), ("D01".to_string(), "2.5".to_string())]);
+    }
+
+    #[test]
+    fn variable_controls_require_complete_ordered_distinct_records() {
+        let names = ["D0", "D01", "D02", "D03"];
+        let radii: Vec<_> = names.iter().enumerate().map(|(i, n)| (n.to_string(), (i + 2) as f64)).collect();
+        let points: Vec<_> = names.iter().enumerate().map(|(i, n)| (n.to_string(), [i as f64, 0., 0.])).collect();
+        let controls = variable_edge_controls(&[7, 3], &radii, &points);
+        assert_eq!(controls[0], (7, vec![("D0".into(), 2., [0., 0., 0.]), ("D01".into(), 3., [1., 0., 0.])]));
+        assert_eq!(controls[1].0, 3);
+        assert!(variable_edge_controls(&[7, 7], &radii, &points).is_empty());
+        assert!(variable_edge_controls(&[7], &radii, &points).is_empty());
+        assert!(variable_edge_controls(&[7, 3], &radii, &points[..3]).is_empty());
+        let mut reordered = points.clone();
+        reordered.reverse();
+        assert!(variable_edge_controls(&[7, 3], &radii, &reordered).is_empty());
+        let mut bad = radii.clone();
+        bad[0].1 = f64::NAN;
+        assert!(variable_edge_controls(&[7, 3], &bad, &points).is_empty());
+        let mut coincident = points.clone();
+        coincident[1].1 = coincident[0].1;
+        assert!(variable_edge_controls(&[7, 3], &radii, &coincident).is_empty());
     }
 
     #[test]
@@ -4722,8 +5085,42 @@ mod tests {
         let mut feature = Feature::new("sketch", "Path", 0, SKETCH);
         feature.fid = 42;
         feature.sketch = Some(sk);
-        let raw = 42u32.to_le_bytes();
-        assert_eq!(straight_pattern_path(&raw, 0, raw.len(), &[feature]), Some("Path".into()));
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&0x80cbu16.to_le_bytes());
+        raw.extend_from_slice(&2u32.to_le_bytes());
+        raw.extend_from_slice(&[0; 39]);
+        raw.extend_from_slice(&42u32.to_le_bytes());
+        assert_eq!(straight_pattern_path(&raw, 0, raw.len(), std::slice::from_ref(&feature)), Some("Path".into()));
+        assert_eq!(straight_pattern_path(&raw, 1, raw.len(), std::slice::from_ref(&feature)), None);
+        let decoy = 42u32.to_le_bytes();
+        assert_eq!(straight_pattern_path(&decoy, 0, decoy.len(), &[feature]), None);
+    }
+
+    #[test]
+    fn straight_pattern_uses_only_the_nonconstruction_line() {
+        let mut sk = Sketch::new("Path", 0);
+        sk.points.extend([(1, (0., 0.)), (2, (1., 0.)), (3, (0., 0.)), (4, (0., 1.)), (5, (1., 1.))]);
+        sk.lines = vec![(1, 2), (3, 4)];
+        sk.construction.insert(0);
+        sk.arcs = vec![(2, 4, 5)];
+        sk.construction_arcs.insert(0);
+        sk.planes.push(((FRONT, [0.0; 3]), "synthetic".into()));
+        let mut path = Feature::new("sketch", "Path", 0, SKETCH);
+        path.fid = 42;
+        path.sketch = Some(sk);
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&0x80cbu16.to_le_bytes());
+        raw.extend_from_slice(&2u32.to_le_bytes());
+        raw.extend_from_slice(&[0; 39]);
+        raw.extend_from_slice(&42u32.to_le_bytes());
+        assert_eq!(straight_pattern_path(&raw, 0, raw.len(), std::slice::from_ref(&path)), Some("Path".into()));
+        assert_eq!(straight_pattern_directions(path.sketch.as_ref().unwrap(), 0), [[0., 1., 0.], [0., -1., 0.]]);
+        path.sketch.as_mut().unwrap().construction.insert(1);
+        assert_eq!(straight_pattern_path(&raw, 0, raw.len(), std::slice::from_ref(&path)), None);
+        path.sketch.as_mut().unwrap().construction.remove(&1);
+        path.sketch.as_mut().unwrap().construction_arcs.clear();
+        assert!(straight_pattern_directions(path.sketch.as_ref().unwrap(), 0).is_empty());
+        assert_eq!(straight_pattern_path(&raw, 0, raw.len(), &[path]), None);
     }
 
     #[test]

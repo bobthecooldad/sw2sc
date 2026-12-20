@@ -60,7 +60,7 @@ def py_feature(f):
     }
     out = {
         "kind": f.kind, "name": f.name, "offset": f.offset, "cls": f.cls, "sketch": sk,
-        "depth_mm": f.depth_mm, "profile": f.profile, "selected_loops": f.selected_loops,
+        "depth_mm": f.depth_mm, "profile": f.profile, "selected_loops": f.selected_loops, "split_chain": f.split_chain,
         "reason": f.reason, "frame": frame(f.frame) if f.frame else None,
         "end_type": f.end_type, "end_plane": frame(f.end_plane) if f.end_plane else None, "end_point": f.end_point,
         "through_all": f.through_all, "mid_plane": f.mid_plane, "both_ways": f.both_ways, "depth_sides_mm": f.depth_sides_mm, "angle_deg": f.angle_deg, "fid": f.fid, "radius_mm": f.radius_mm,
@@ -72,6 +72,7 @@ def py_feature(f):
         "draft_deg": f.draft_deg, "draft_selection": f.draft_selection, "move_selection": [list(x) for x in f.move_selection], "move_mm": f.move_mm, "move_translation": f.move_translation,
         "variable_radii_mm": f.variable_radii_mm, "variable_edge_ids": f.variable_edge_ids,
         "variable_radius_points": f.variable_radius_points,
+        "variable_edge_controls": f.variable_edge_controls,
         "edges": [[face(a), face(b)] for a, b in f.edges], "edge_ends": [[face(a), face(b)] for a, b in f.edge_ends],
     }
     if f.rips:

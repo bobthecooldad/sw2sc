@@ -1658,6 +1658,63 @@ fn with_fillets(ctx: &mut Ctx, choices: &Choices, picks: &Picks, sink: &mut Sink
 /// Planes a mirror may be about: those its record names, then the planar faces of the body built
 /// so far whose name fits the face SolidWorks names, then every other planar face, then the
 /// three planes through the origin.
+/// Resolve a named face on the independently rebuilt prefix. An unknown side
+/// index can identify only a unique face, or coplanar fragments of one plane.
+fn split_face_tools(ctx: &mut Ctx, f: &Feature, choices: &Choices, picks: &Picks) -> Vec<Value> {
+    let Some(reference) = f.mirror_face else { return vec![] };
+    let d = ctx.design(choices, picks, Some(&f.name));
+    let want = want_face(ctx, f, &d);
+    let source_kind = ctx.feats.iter().find(|x| x.fid == reference.fid).map(|x| x.kind.clone());
+    let faces: Vec<_> = ctx.body_faces(&d).into_iter().filter(|face| {
+        if !fits_face(face, &want, &d) { return false; }
+        if !reference.side && source_kind.as_deref().is_some_and(|k| matches!(k, "boss" | "cut" | "revolve" | "revcut")) {
+            let named = face["name"].as_str().unwrap_or("");
+            let which = fillets::faces_in(&format!("{named}|{named}"), &d).map(|p| p.0 .2);
+            return which.as_deref().is_some_and(|w| match reference.v {
+                0 => matches!(w, "start" | "bottom"),
+                1 => matches!(w, "top" | "end"),
+                _ => false,
+            });
+        }
+        true
+    }).collect();
+    if faces.is_empty() { return vec![]; }
+    if faces.iter().any(|face| face["plane_normal"].is_null()) {
+        if faces.len() != 1 || faces[0]["surface_type"].as_str().is_none_or(|t| t == "plane") {
+            return vec![];
+        }
+        let Some(point) = faces[0]["point"].as_array().filter(|p| p.len() == 3 && p.iter().all(|x| x.as_f64().is_some_and(f64::is_finite))) else {
+            return vec![];
+        };
+        let Some(result) = ctx.ev.evaluate(&d) else { return vec![] };
+        if !result.errors.is_empty() || result.bodies.len() != 1 { return vec![]; }
+        return vec![json!({"tool": {"body": result.bodies[0], "point": point}})];
+    }
+    let mut out: Vec<Value> = Vec::new();
+    for face in faces {
+        let n = v3(&face["plane_normal"]);
+        let a = if n[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+        let dt = dot(&a, &n);
+        let x = [a[0] - dt * n[0], a[1] - dt * n[1], a[2] - dt * n[2]];
+        let ln = dot(&x, &x).sqrt();
+        if ln < 1e-12 { return vec![]; }
+        let x = x.map(|c| c / ln);
+        let y = [n[1] * x[2] - n[2] * x[1], n[2] * x[0] - n[0] * x[2], n[0] * x[1] - n[1] * x[0]];
+        let pl = json!({"origin": v3(&face["centroid"]).map(|c| round(c, 9)),
+                        "x_dir": x.map(|c| round(c, 12)), "y_dir": y.map(|c| round(c, 12))});
+        let same_plane = |q: &Value| {
+            let x = v3(&q["x_dir"]); let y = v3(&q["y_dir"]);
+            let qn = [x[1]*y[2]-x[2]*y[1], x[2]*y[0]-x[0]*y[2], x[0]*y[1]-x[1]*y[0]];
+            let origin = v3(&q["origin"]); let point = v3(&face["centroid"]);
+            (dot(&n, &qn).abs() - 1.0).abs() < 1e-8
+                && dot(&n, &[0, 1, 2].map(|i| point[i] - origin[i])).abs() < 1e-5
+        };
+        if !out.iter().any(same_plane) { out.push(pl); }
+        if out.len() > 1 { return vec![]; }
+    }
+    out.into_iter().map(|plane| json!({"plane": plane})).collect()
+}
+
 fn mirror_planes(ctx: &mut Ctx, f: &Feature, choices: &Choices, picks: &Picks) -> Vec<Value> {
     let mut out: Vec<Value> = Vec::new();
     let mut add = |origin: [f64; 3], x: [f64; 3], y: [f64; 3]| {
@@ -1719,40 +1776,6 @@ fn mirror_planes(ctx: &mut Ctx, f: &Feature, choices: &Choices, picks: &Picks) -
     out
 }
 
-/// Where the tangents at the ends of an arc of this radius (from `a` to `b` over `m`, less than
-/// half a circle) meet, and the way square to it: the end and the run of the edge it rounds.
-fn rounded_corner(a: &[f64; 3], b: &[f64; 3], m: &[f64; 3], radius: f64) -> Option<([f64; 3], [f64; 3])> {
-    let q = [0, 1, 2].map(|i| (a[i] + b[i]) / 2.0);
-    let (h, s) = (dist(a, b) / 2.0, dist(m, &q));
-    if h < 1e-6 || s < 1e-3 * h || s >= h || ((h * h + s * s) / (2.0 * s) - radius).abs() > 1e-3 * radius {
-        return None;
-    }
-    let up = [0, 1, 2].map(|i| (m[i] - q[i]) / s);
-    let along = [0, 1, 2].map(|i| (b[i] - a[i]) / (2.0 * h));
-    let far = h * h / (radius * radius - h * h).max(1e-12).sqrt();
-    Some(([0, 1, 2].map(|i| q[i] + up[i] * far), cross(&up, &along)))
-}
-
-/// The lines of a design's sketch, construction lines left out: both ends in space and the normal
-/// of its plane.
-fn drawn_lines(sketch: &Value) -> Vec<([f64; 3], [f64; 3], [f64; 3])> {
-    let pl = &sketch["plane"]["plane"];
-    if sketch["plane"]["type"] != "custom" {
-        return vec![];
-    }
-    let (o, x, y) = (v3(&pl["origin"]), v3(&pl["x_dir"]), v3(&pl["y_dir"]));
-    let at = |k: &Value| -> Option<[f64; 3]> {
-        let p = &sketch["sketch"]["points"].get(k.as_u64()? as usize)?["pos"];
-        let (u, v) = (p[0].as_f64()?, p[1].as_f64()?);
-        Some([0, 1, 2].map(|i| o[i] + u * x[i] + v * y[i]))
-    };
-    let curves = sketch["sketch"]["curves"].as_array().into_iter().flatten();
-    curves
-        .filter(|c| c["type"] == "line" && !c["construction"].as_bool().unwrap_or(false))
-        .filter_map(|c| Some((at(&c["a"])?, at(&c["b"])?, cross(&x, &y))))
-        .collect()
-}
-
 /// A fillet or the like on `edges` as `p` picks it, and what it builds. A round SolidCraft can't
 /// keep in a sheet metal part (one on an inside corner, which adds material): the others of the set
 /// without the edges it refuses.
@@ -1775,85 +1798,6 @@ fn rounds_kept(ctx: &mut Ctx, choices: &Choices, p: Picks, f: &Feature, edges: &
     let p = p.with(&f.name, edges_value(&keep));
     let (d, r) = ctx.prefix(choices, &p, &f.name);
     (p, d, r)
-}
-
-/// The edges of the design `d` that the part's own solid has rounds of the fillet's size along:
-/// the straight edges square to an arc of its radius whose ends' tangents meet at an end of the
-/// edge, both ends where enough are. Only where they are as many as the fillet names, of those on
-/// the faces of the features it names (or over the lines those are drawn with, where the edge is
-/// named after what came later: a sheet recognised again), or of all; or, where no fillet of that
-/// size comes after it, all of them, however many it names (edges SolidWorks has in pieces are one
-/// here, and a round another one runs into isn't seen). Rounds the design has already aren't
-/// counted. And whether they are as many as it names.
-fn rounded_in_part(ctx: &mut Ctx, d: &Value, f: &Feature) -> Option<(Vec<(Value, String)>, bool)> {
-    let radius = f.radius_mm.filter(|r| *r > 0.0)?;
-    if f.edges.is_empty() {
-        return None;
-    }
-    load_ref_edges(ctx);
-    // where the arcs' corners were, and the way the edge there ran
-    let mut corners: Vec<([f64; 3], [f64; 3])> = Vec::new();
-    corners.extend(ctx.ref_edges.iter().flatten().filter_map(|(a, b, m)| rounded_corner(a, b, m, radius)));
-    let edges = ctx.ev.edges(d)?;
-    let has: Vec<[f64; 3]> = edges.as_array()?.iter().filter_map(|e| rounded_corner(&v3(&e["start"]), &v3(&e["end"]), &v3(&e["mid"]), radius)).map(|c| c.0).collect();
-    corners.retain(|(c, _)| !has.iter().any(|h| dist(h, c) < 0.01));
-    if corners.is_empty() {
-        return None;
-    }
-    let all = d["features"].as_array()?;
-    let built = |n: &str| all.iter().find(|g| g["name"].as_str() == Some(n));
-    let mut ids: Vec<i64> = Vec::new();
-    let mut lines: Vec<([f64; 3], [f64; 3], [f64; 3])> = Vec::new();
-    for x in f.edges.iter().flat_map(|e| [e.0.fid, e.1.fid]).filter_map(|fid| ctx.feats.iter().find(|x| x.fid == fid)) {
-        let Some(id) = built(&x.name).and_then(|g| g["id"].as_i64()) else { continue };
-        if ids.contains(&id) {
-            continue;
-        }
-        ids.push(id);
-        lines.extend(x.profile.as_deref().and_then(built).map_or(vec![], drawn_lines));
-    }
-    let over = |p: &[f64; 3]| {
-        lines.iter().any(|(a, b, n)| {
-            let up = dot(&[0, 1, 2].map(|i| p[i] - a[i]), n);
-            let q = [0, 1, 2].map(|i| p[i] - up * n[i]);
-            dist(a, &q) + dist(&q, b) - dist(a, b) < 1e-4
-        })
-    };
-    // (both ends at such corners, on a face of those features, the edge)
-    let mut found: Vec<(bool, bool, (Value, String))> = Vec::new();
-    for e in edges.as_array()? {
-        let (a, b, m) = (v3(&e["start"]), v3(&e["end"]), v3(&e["mid"]));
-        let l = dist(&a, &b);
-        if l < 1e-6 || dist(&m, &[0, 1, 2].map(|i| (a[i] + b[i]) / 2.0)) > 1e-4 * l.max(1.0) {
-            continue;
-        }
-        let way = [0, 1, 2].map(|i| (b[i] - a[i]) / l);
-        let at = |p: &[f64; 3]| corners.iter().any(|(c, n)| dist(c, p) < 0.01 && dot(n, &way).abs() > 1.0 - 1e-6);
-        let ends = usize::from(at(&a)) + usize::from(at(&b));
-        if ends == 0 {
-            continue;
-        }
-        let name = e["name"].as_str().unwrap_or("");
-        let own = fillets::faces_in(name, d).is_some_and(|(p, q)| ids.contains(&p.1) || ids.contains(&q.1)) || (over(&a) && over(&b));
-        found.push((ends == 2, own, (e["mid"].clone(), name.to_string())));
-    }
-    let n = f.edges.len();
-    if std::env::var_os("SW2SC_TRACE").is_some() {
-        let count = |both: bool, own: bool| found.iter().filter(|x| (x.0 || !both) && (x.1 || !own)).count();
-        eprintln!("trace: {}: {n} edges named, rounds of the part along {} (its features' {}, with both ends {}, both {})", f.name, count(false, false), count(false, true), count(true, false), count(true, true));
-    }
-    for (both, own) in [(true, true), (true, false), (false, true), (false, false)] {
-        let s: Vec<(Value, String)> = found.iter().filter(|x| (x.0 || !both) && (x.1 || !own)).map(|x| x.2.clone()).collect();
-        if s.len() == n {
-            return Some((s, true));
-        }
-    }
-    let at = ctx.feats.iter().position(|x| x.name == f.name)?;
-    if ctx.feats[at + 1..].iter().any(|x| x.kind == "fillet" && x.radius_mm.is_none_or(|r| (r - radius).abs() < 1e-6)) {
-        return None;
-    }
-    let s: Vec<(Value, String)> = found.into_iter().filter(|x| x.0).map(|x| x.2).collect();
-    (s.len() > 1).then_some((s, false))
 }
 
 fn v3(v: &Value) -> [f64; 3] {
@@ -4148,8 +4092,18 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
                     tools.push(tl);
                 }
             }
+            if f.mirror_face.is_some() {
+                tools.extend(split_face_tools(ctx, &f, choices, picks));
+            }
             if let Some(sk) = f.profile.as_deref().and_then(|p| ctx.by_fname(p)).and_then(|x| x.sketch.clone()) {
-                tools.extend((0..sk.lines.len()).filter(|n| !sk.construction.contains(n)).map(|n| json!({"line": format!("l{}", n + 1)})));
+                if f.split_chain {
+                    let chain = crate::features::split_curve_chain(&sk);
+                    if chain.len() > 1 {
+                        tools.push(json!({"line": chain[0], "curves": &chain[1..]}));
+                    }
+                } else {
+                    tools.extend(crate::features::split_curve_ids(&sk).into_iter().map(|curve| json!({"line": curve})));
+                }
             }
             let mut seen = Vec::new();
             for tool in &tools {
@@ -4360,7 +4314,6 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
                 return false;
             }
             let known = picks.known.clone();
-            let round = if f.kind == "fillet" { rounded_in_part(ctx, &d, &f) } else { None };
             let mut cands = if f.kind == "sheetedge" {
                 sheet_edge_candidates(ctx, &d, &f)
             } else if f.kind == "sheetcorner" {
@@ -4394,33 +4347,6 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
                             cands.push(c);
                         }
                     }
-                }
-            }
-            // the edges the part itself has rounds of this size along come before all of them
-            if let Some((edges, all)) = round {
-                let names = |s: &[(Value, String)]| s.iter().map(|e| e.1.clone()).collect::<BTreeSet<String>>();
-                let want = names(&edges);
-                let at = cands.iter().position(|c| names(&c.0) == want);
-                let c = at.map(|k| cands.remove(k)).unwrap_or_else(|| (edges, known.as_deref().cloned().unwrap_or_default()));
-                cands.insert(0, c);
-                if !all {
-                    // not as many as it names: some may be missing, so the edge sets in the order
-                    // of how much of the part's edges they leave (as they were where that's equal)
-                    // (each set tried edge by edge where the sheet refuses it: slow, so none once
-                    // the time is up, and the second pass is left its share)
-                    cands.truncate(MAX_FILLET_CHOICES);
-                    if ctx.late() {
-                        return false;
-                    }
-                    cands.sort_by_cached_key(|c| {
-                        if ctx.late() {
-                            return i64::MAX;
-                        }
-                        let mut p = picks.with(&f.name, edges_value(&c.0)).with(&format!("flip:{}", f.name), json!(false));
-                        p.known = Some(Rc::new(c.1.clone()));
-                        let (_, d, r) = rounds_kept(ctx, choices, p, &f, &c.0);
-                        if r.is_some_and(|e| e.errors.is_empty()) { edges_off(ctx, &d) } else { i64::MAX }
-                    });
                 }
             }
             // an edge flange: where its bend starts on the edge, and which way it bends
@@ -4731,6 +4657,60 @@ mod rebuild_tests {
         assert!(sets.contains(&[1, 2, 3, 4].into_iter().collect()));
     }
 
+    struct SplitFaceEvidence {
+        faces: Value,
+        bodies: Vec<String>,
+    }
+
+    impl crate::verify::Evaluator for SplitFaceEvidence {
+        fn evaluate(&mut self, _design: &Value) -> Option<crate::verify::Eval> {
+            Some(crate::verify::Eval { bodies: self.bodies.clone(), ..Default::default() })
+        }
+        fn edges(&mut self, _design: &Value) -> Option<Value> { None }
+        fn faces(&mut self, _design: &Value) -> Option<Value> { Some(self.faces.clone()) }
+        fn difference_volume(&mut self, _target: &Value, _tool: &Value) -> Option<f64> { None }
+        fn now(&self) -> f64 { 0.0 }
+    }
+
+    fn split_tools_from_faces(evidence: &mut SplitFaceEvidence) -> Vec<Value> {
+        let mut sk = Sketch::new("Outline", 0);
+        sk.add_plane(&(crate::features::FRONT, [0.0; 3]), "synthetic", false);
+        sk.points.extend([(1, (0., 0.)), (2, (0.01, 0.)), (3, (0., 0.01))]);
+        sk.lines = vec![(1, 2), (2, 3), (3, 1)];
+        let mut sketch = Feature::new("sketch", "Outline", 0, "sketch");
+        sketch.sketch = Some(sk);
+        let mut base = Feature::new("boss", "Base", 1, "boss");
+        base.profile = Some("Outline".into());
+        base.depth_mm = Some(10.);
+        base.fid = 11;
+        let mut split = Feature::new("split", "Split", 2, "split");
+        split.mirror_face = Some(crate::features::FaceRef { side: true, fid: 11, v: 4 });
+        let mut feats = vec![sketch, base, split.clone()];
+        let mut ctx = Ctx {
+            name: "test".into(), feats: &mut feats, planes: HashMap::new(),
+            constraints: false, ev: evidence, rf: None, deadline: Rc::new(std::cell::Cell::new(10.0)),
+            last_deadline: 10.0, out: Outcome::default(), relax_box: false, box_blocked: false,
+            unsupported: HashMap::new(), reach: None, deepest: 0, fails: HashMap::new(),
+            reference: json!({}), ref_planes: None, missed: HashMap::new(), ref_edges: None,
+            solid: false, solid_wanted: false, first_until: 0.0, deep_at: 0.0, patience: 0.0,
+        };
+        split_face_tools(&mut ctx, &split, &Choices::new(), &Picks::new())
+    }
+
+    #[test]
+    fn curved_split_needs_one_face_and_one_body() {
+        let curved = json!({"name": "F2:side:c1", "plane_normal": null,
+                            "surface_type": "cylinder", "point": [2, 0, 3]});
+        let mut evidence = SplitFaceEvidence { faces: json!([curved]), bodies: vec!["Base".into()] };
+        assert_eq!(split_tools_from_faces(&mut evidence), vec![json!({"tool": {"body": "Base", "point": [2, 0, 3]}})]);
+        evidence.bodies.push("Other".into());
+        assert!(split_tools_from_faces(&mut evidence).is_empty());
+        evidence.bodies.pop();
+        evidence.faces = json!([curved, {"name": "F2:side:l1", "plane_normal": [1, 0, 0],
+                                        "centroid": [0, 0, 0], "surface_type": "plane"}]);
+        assert!(split_tools_from_faces(&mut evidence).is_empty());
+    }
+
     struct EvalAll;
     impl crate::verify::Evaluator for EvalAll {
         fn evaluate(&mut self, _design: &Value) -> Option<crate::verify::Eval> {
@@ -4971,7 +4951,7 @@ mod both_ways_spans_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::{on_edges, rounded_corner, Product};
+    use super::{on_edges, Product};
 
     /// The whole product at once, in itertools.product's order (what `Product` replaced).
     fn product(sizes: &[usize]) -> Vec<Vec<usize>> {
@@ -4991,18 +4971,6 @@ mod tests {
         // an arc where it has the same middle, its chord not
         assert_eq!(on_edges(&([20.0, 0.0, 0.0], [40.0, 0.0, 0.0], [30.0, 10.0, 0.0]), 31.4, &part), 31.4);
         assert_eq!(on_edges(&([20.0, 0.0, 0.0], [40.0, 0.0, 0.0], [30.0, 0.0, 0.0]), 20.0, &part), 0.0);
-    }
-
-    #[test]
-    fn the_corner_an_arc_rounds() {
-        let k = 3.0 * (1.0 - std::f64::consts::FRAC_1_SQRT_2);
-        let (a, b, m) = ([10.0, 2.0, 5.0], [7.0, 5.0, 5.0], [10.0 - k, 5.0 - k, 5.0]);
-        let (c, n) = rounded_corner(&a, &b, &m, 3.0).unwrap();
-        assert!((c[0] - 10.0).abs() < 1e-9 && (c[1] - 5.0).abs() < 1e-9 && (c[2] - 5.0).abs() < 1e-9, "{c:?}");
-        assert!((n[2].abs() - 1.0).abs() < 1e-9, "{n:?}");
-        // another size, and a straight edge
-        assert!(rounded_corner(&a, &b, &m, 4.0).is_none());
-        assert!(rounded_corner(&a, &b, &[8.5, 3.5, 5.0], 3.0).is_none());
     }
 
     #[test]

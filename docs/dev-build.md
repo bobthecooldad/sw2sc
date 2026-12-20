@@ -1,5 +1,12 @@
 # Development verification, 2026-12-19
 
+The current Priority 1 work preserves open, straight split-tool chains in both
+converters. Three transformed SolidCraft 0.68.0 checks produced the expected
+split volumes. The full source rebuild remains blocked by an earlier sheet
+operation. The dimension-recovery batch retained 16 of 22 reference matches,
+with no observed losses and one timed-out pair. Five affected full-part checks
+produced no new matches. See the [working log](development-status.md) for scope.
+
 The latest public-fixture Python suite passed 299 pytest cases with eight skipped.
 Unittest ran 248 cases with eight skipped.
 The release Rust suite passed 155 tests. The rebuilt WASM package passed all eight
@@ -29,6 +36,32 @@ and checkout commit with each measurement.
 
 Unset `SOLIDCRAFT_SRC` when running tests that create temporary checkouts so those tests can
 discover their own checkout. Set it for rebuild measurements against the verified release.
+
+The latest raw point-position batch added 14 matching dimensions in Python and
+Rust across 356 readable public pairs. Python rose from 2,774 to 2,788 of 3,579
+and Rust from 2,761 to 2,775. Neither lost or changed an existing assignment.
+Two partial sketches became full in each implementation. Six closed sketch
+extrusions matched their baseline shapes in SolidCraft 0.68.0, and one open
+sketch solved with valid wires. Full-part equivalence remains unverified.
+Python passed 395 tests with 29 skipped, and the Rust release library passed 201.
+
+The preceding Priority 1 batch was checked with SolidCraft 0.68.0. Across 356 readable
+public pairs, delivered sketch dimensions rose from 2,748 to 2,774 of 3,579 and
+geometric constraints from 12,280 to 12,298. The dimension identity comparison
+found no lost or changed existing assignments. The 22-part reference rebuild
+comparison retained 16 matches with no observed gains or losses and one timed-out
+pair. The full NIST set below remains historical.
+
+Python passed 391 pytest cases with 29 skipped. The release Rust library suite
+passed 198 tests and the debug integration suites passed 12. The release WASM
+built, plugin validation reported no errors, and nine host cases passed.
+Validation warned that the plugin requests 4,096 MiB and 10 trillion fuel,
+above the host's default ceilings. The reader comparison found 341 matches,
+21 differences, 30 shared rejections and one timeout. See the
+[working log](development-status.md) for scope and remaining work.
+The bounded design comparison also found 61 differences across 393 inputs,
+with 30 shared rejections and five unverified inputs. Of the differences,
+59 reproduced in both versions and two paired reruns timed out.
 
 A native rebuild now passes the geometry gate after the
 search tries the recorded non-origin hole placements. The candidate's volume and
@@ -67,8 +100,9 @@ Full detail: `CHANGELOG.md` **0.18.0** and `logs/working-log.md` on the dev bran
 
 A part counts as **converted** only when its editable feature tree rebuilds in SolidCraft and
 matches the part's own solid (volume, area and bounding box within 0.1%, followed by geometric
-evidence). Native checks use two-way boolean differences; the read-only host compares exact face
-surfaces, areas and centres. Expected sketch dimensions must also reach the delivered model; report
+evidence). Native checks use two-way boolean differences at the shape tolerance. The read-only
+host compares face surfaces, areas and centres at the metric tolerance. This approximate check
+cannot establish the same volume-difference bound. Expected sketch dimensions must also reach the delivered model; report
 geometric matches and dimension retention separately. An imported-solid fallback is not counted as
 conversion success.
 

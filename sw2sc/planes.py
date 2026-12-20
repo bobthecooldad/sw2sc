@@ -15,6 +15,8 @@ from .features import _data_start, _name, _triads, STANDARD_PLANES, FRONT
 def _plane_record(b: bytes, off: int, is_new: bool):
     """(plane feature id, offset after it) of a moCompRefPlane_c object: tag, `02 00`, 41 zero
     bytes, [16 x FF, zeros, (2018+) a version stamp], u32 id."""
+    if off < 0 or off + (6 if is_new else 2) > len(b):
+        return None
     i = off + (6 + struct.unpack_from("<H", b, off + 4)[0] if is_new else 2)
     # the sub-record's class tag: any class number (high bit set; numbers past 255 give 0x81…)
     if i + 4 > len(b) or not b[i + 1] & 0x80 or b[i + 2:i + 4] != b"\x02\x00":
@@ -41,19 +43,66 @@ def _plane_record(b: bytes, off: int, is_new: bool):
             i += 1
         if b[i:i + 4] == b"\xff\xff\xff\xff":
             return 0xFFFFFFFF, i + 4
+        if i + 4 > len(b):
+            return None
         v = struct.unpack_from("<I", b, i)[0]
         if 7000 <= v <= 40000 and v % 1000 == 0:  # version stamp
             i += 4
+            if i + 4 > len(b):
+                return None
             v = struct.unpack_from("<I", b, i)[0]
         return v, i + 4
+    if i + 4 > len(b):
+        return None
     return struct.unpack_from("<I", b, i)[0], i + 4
+
+
+def _absolute_plane_origin(b: bytes, recs: list, k: int, t: int):
+    """Recover the origin of a named plane from its own absolute-plane record.
+
+    The 12 doubles following the absolute plane's origin, normal and flag hold
+    a rotation and a translation in the inverse frame. The translation is
+    not the model-space origin. Require both representations to agree.
+    """
+    if t < 49 or t + 96 > len(b):
+        return None
+    s = t - 49
+    for j in range(k + 1, len(recs)):
+        r = recs[j]
+        if r.offset > s:
+            break
+        if r.cls.startswith("pre"):
+            continue
+        if r.cls != "moAbsoluteRefPlnData_c" or _data_start(b, r) != s:
+            return None
+        origin_normal = struct.unpack_from("<6d", b, s)
+        origin, normal = origin_normal[:3], origin_normal[3:]
+        v = struct.unpack_from("<12d", b, t)
+        axes = (v[:3], v[3:6], v[6:9])
+        translation = v[9:12]
+        if b[s + 48] not in (0, 1) or not all(math.isfinite(c) and abs(c) < 100 for c in origin_normal + v):
+            return None
+        if any(abs(sum(a * c for a, c in zip(row, row)) - 1) > 1e-9 for row in axes) or \
+                any(abs(sum(a * c for a, c in zip(axes[i], axes[j]))) > 1e-9
+                    for i, j in ((0, 1), (0, 2), (1, 2))):
+            return None
+        if abs(sum(c * c for c in normal) - 1) > 1e-9 or \
+                abs(abs(sum(a * c for a, c in zip(axes[2], normal))) - 1) > 1e-9:
+            return None
+        inverse = tuple(-sum(a * c for a, c in zip(row, origin)) for row in axes)
+        inverse_transposed = tuple(-sum(axes[j][i] * origin[j] for j in range(3)) for i in range(3))
+        tol = 1e-9 * max(1.0, *(abs(c) for c in origin))
+        if min(math.dist(translation, inverse), math.dist(translation, inverse_transposed)) > tol:
+            return None
+        return origin
+    return None
 
 
 def _plane_frames(b: bytes, recs: list) -> tuple[dict, dict]:
     """Feature id -> (rotation, translation) of every named plane, and offset -> the same for
     every plane object (also unnamed ones). A plane square to the model stores no frame."""
     by_id, by_off = {}, {}
-    for r in recs:
+    for k, r in enumerate(recs):
         if r.cls != "moRefPlane_c":
             continue
         s = _data_start(b, r)
@@ -64,7 +113,8 @@ def _plane_frames(b: bytes, recs: list) -> tuple[dict, dict]:
         t = next(_triads(b, end, end + 700), None)
         if t is not None:
             v = struct.unpack_from("<12d", b, t)
-            ft = ((v[0:3], v[3:6], v[6:9]), v[9:12])
+            origin = _absolute_plane_origin(b, recs, k, t)
+            ft = ((v[0:3], v[3:6], v[6:9]), origin if origin is not None else v[9:12])
         else:
             ft = (FRONT, _square_plane_origin(b, recs, r.offset) or (0.0, 0.0, 0.0))
         by_off[r.offset] = ft
@@ -130,6 +180,27 @@ def inverse_rotation_origin(frame, translation):
     return tuple(-sum(a * b for a, b in zip(row, translation)) for row in frame)
 
 
+def _referenced_rotation_frame(b: bytes, t: int, pid: int, by_id: dict):
+    """Prefer a named plane when its axes and inverse translation confirm the reference.
+
+    Some reference transforms store the translation in the inverse frame. Keep
+    the recorded translation as a candidate when the named plane confirms the
+    inverse, and leave references without corroboration unchanged.
+    """
+    v = struct.unpack_from("<12d", b, t)
+    raw = ((v[0:3], v[3:6], v[6:9]), v[9:12])
+    named = by_id.get(pid) if pid != 0xFFFFFFFF else None
+    if named is not None:
+        axes, translation = raw
+        named_axes, origin = named
+        tol = 1e-9 * max(1.0, *(abs(c) for c in origin))
+        same_axes = all(math.dist(a, c) <= 1e-9 for a, c in zip(axes, named_axes))
+        if same_axes and math.dist(translation, origin) > tol and \
+                math.dist(inverse_rotation_origin(axes, translation), origin) <= tol:
+            return [named, raw]
+    return raw
+
+
 def _standard_planes_by_name(b: bytes) -> dict:
     """Where no plane object is numbered (the stream's numbering drifts): the three standard
     planes by their named records alone (`FF FE FF` name, 7 zero bytes, flag 0x40/0xC0, u16 id),
@@ -161,7 +232,47 @@ def _standard_planes_by_name(b: bytes) -> dict:
     return {pid: (fr, (0.0, 0.0, 0.0)) for pid, fr in zip(ids, STANDARD_PLANES)}
 
 
+def _recorded_face_frame(b: bytes, s: int):
+    """Read a face's sketch frame when its inverse translation confirms it.
+
+    The nine values are a matrix with the sketch axes in its columns. The
+    following translation is in the inverse frame, so it must equal -R^T o.
+    """
+    if s < 0 or s + 145 > len(b) or b[s + 48] not in (0, 1):
+        return None
+    v = struct.unpack_from("<6dB12d", b, s)
+    origin, normal, matrix, translation = v[:3], v[3:6], v[7:16], v[16:19]
+    if not all(math.isfinite(c) and abs(c) < 100 for c in origin + normal + matrix + translation):
+        return None
+    rows = (matrix[:3], matrix[3:6], matrix[6:9])
+    axes = tuple(zip(*rows))
+    dot = lambda a, c: sum(x * y for x, y in zip(a, c))  # noqa: E731
+    cross = lambda a, c: (a[1] * c[2] - a[2] * c[1], a[2] * c[0] - a[0] * c[2],
+                          a[0] * c[1] - a[1] * c[0])  # noqa: E731
+    if any(abs(dot(a, a) - 1) > 1e-9 for a in axes) or \
+            any(abs(dot(axes[i], axes[j])) > 1e-9 for i, j in ((0, 1), (0, 2), (1, 2))) or \
+            abs(dot(cross(axes[0], axes[1]), axes[2]) - 1) > 1e-9 or \
+            math.dist(axes[2], normal) > 1e-9:
+        return None
+    expected = tuple(-dot(a, origin) for a in axes)
+    if math.dist(expected, translation) > 1e-9 * max(1., *(abs(c) for c in origin)):
+        return None
+    return axes, origin
+
+
 def _face_frame_at(b: bytes, s0: int):
+    """Prefer the corroborated frame, retaining earlier candidates for verification."""
+    old = _face_frame_candidates_at(b, s0)
+    frame = _recorded_face_frame(b, s0)
+    if not frame or old is None:
+        return old
+    candidates = old if isinstance(old, list) else [old]
+    same = lambda a, c: all(math.dist(x, y) < 1e-9 for x, y in zip(a[0], c[0])) and \
+        math.dist(a[1], c[1]) < 1e-9  # noqa: E731
+    return [frame] + [c for c in candidates if not same(c, frame)] if any(not same(c, frame) for c in candidates) else frame
+
+
+def _face_frame_candidates_at(b: bytes, s0: int):
     """A face-plane record's data at s0: origin, the face's normal, a flag byte, then the sketch's
     x, y and z axes. The sketch faces out of the face: its normal is the face's, y = normal x x."""
     if s0 + 121 > len(b):
@@ -193,6 +304,17 @@ def _face_frame_at(b: bytes, s0: int):
                 continue
             for sign in (1.0, -1.0):
                 u = tuple(sign * c for c in direction)
+                v = (n[1] * u[2] - n[2] * u[1], n[2] * u[0] - n[0] * u[2],
+                     n[0] * u[1] - n[1] * u[0])
+                out.append(((u, v, n), origin))
+        # The stored axes can also be columns of the sketch frame. Projecting
+        # the rows above does not generally recover the column's x direction.
+        tx = (x[0], y[0], z[0])
+        tz = (x[2], y[2], z[2])
+        if abs(dot(tx, n)) < 1e-6 and abs(abs(dot(tz, n)) - 1.0) < 1e-6 and \
+                not any(abs(dot(tx, frame[0][0])) > 1 - 1e-6 for frame in out):
+            for sign in (1.0, -1.0):
+                u = tuple(sign * c for c in tx)
                 v = (n[1] * u[2] - n[2] * u[1], n[2] * u[0] - n[0] * u[2],
                      n[0] * u[1] - n[1] * u[0])
                 out.append(((u, v, n), origin))
@@ -281,8 +403,7 @@ def _plane_from_ref(b, recs, ref, by_id, by_off):
     pid, after = got
     t = next(_triads(b, after, after + 200), None)
     if t is not None:
-        v = struct.unpack_from("<12d", b, t)
-        return ((v[0:3], v[3:6], v[6:9]), v[9:12]), "rotation in the plane reference"
+        return _referenced_rotation_frame(b, t, pid, by_id), "rotation in the plane reference"
     if pid == 0xFFFFFFFF:
         face = _face_plane(b, recs, after)
         if face:
@@ -370,8 +491,7 @@ def _plane_inside(b, recs, s, e, by_id, by_off):
         pid, after = got
         t = next(_triads(b, after, after + 200), None)
         if t is not None:
-            v = struct.unpack_from("<12d", b, t)
-            return ((v[0:3], v[3:6], v[6:9]), v[9:12]), "rotation in its plane reference"
+            return _referenced_rotation_frame(b, t, pid, by_id), "rotation in its plane reference"
         if pid == 0xFFFFFFFF:
             face = _face_plane(b, recs, after)
             if face:
@@ -415,8 +535,7 @@ def _sketch_plane(b, recs, k, by_id, by_off):
     pid, after = got
     t = next(_triads(b, after, after + 200), None)
     if t is not None:
-        v = struct.unpack_from("<12d", b, t)
-        return ((v[0:3], v[3:6], v[6:9]), v[9:12]), "rotation in the plane reference"
+        return _referenced_rotation_frame(b, t, pid, by_id), "rotation in the plane reference"
     if pid == 0xFFFFFFFF:
         face = _face_plane(b, recs, after)
         if face:

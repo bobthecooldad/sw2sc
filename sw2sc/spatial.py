@@ -14,13 +14,13 @@ _POINT = re.compile(rb"\xff\xff[\x07\x1f]\x00")
 _ONE = struct.pack("<d", 1.0)
 
 
-def _line_flags(b: bytes, start: int, end: int) -> dict:
+def _line_flags(b: bytes, start: int, end: int, line_pairs: set) -> dict:
     """Match segment construction flags to their recorded model-space endpoints.
 
     Point-handle ids and segment ids have separate numbering. Keep an endpoint
     pair only when its segment records agree on the flag.
     """
-    points, segments = [], []
+    points, segments, by_id = [], [], {}
     for m in _POINT.finditer(b, max(0, start), end):
         h = m.start()
         if h < 4 or h + 35 > end or b[h + 13:h + 17] != b"\0\0\x80\xbf" or b[h + 33:h + 35] != b"\x80\xbf":
@@ -31,18 +31,37 @@ def _line_flags(b: bytes, start: int, end: int) -> dict:
         t = j + (16 if j + 16 <= end and b[j + 8:j + 16] == bytes(8) else 8)
         if t + 2 <= end and b[t:t + 2] == b"\x0e\0":
             p = struct.unpack_from("<3d", b, t + 2) if t + 26 <= end else None
-            points.append(p if p and all(math.isfinite(v) and abs(v) < 10 for v in p) else None)
+            p = p if p and all(math.isfinite(v) and abs(v) < 10 for v in p) else None
+            points.append(p)
+            pid = struct.unpack_from("<I", b, h - 4)[0]
+            if pid <= 0xffff:
+                # A repeated id with different coordinates cannot identify a point.
+                by_id[pid] = p if pid not in by_id or by_id[pid] == p else None
         elif t + 32 <= end:
             a, c, flag = struct.unpack_from("<3H", b, t)
             if flag in (0, 1) and b[t + 28:t + 32] == b"\xff\xff\x1f\0":
                 segments.append((a, c, flag))
-    flags = {}
-    for a, c, flag in segments:
-        if a >= len(points) or c >= len(points) or points[a] is None or points[c] is None or a == c:
-            continue
-        key = tuple(sorted((points[a], points[c])))
-        flags.setdefault(key, set()).add(flag)
-    return flags
+    def flags_for(resolve):
+        flags = {}
+        for a, c, flag in segments:
+            pa, pc = resolve(a), resolve(c)
+            if pa is None or pc is None or pa == pc:
+                continue
+            key = tuple(sorted((pa, pc)))
+            flags.setdefault(key, set()).add(flag)
+        return flags
+
+    positions = flags_for(lambda i: points[i] if i < len(points) else None)
+    ids = flags_for(lambda i: by_id.get(i + 1))
+    # Some streams number segment endpoints by point id, others by record
+    # position. Switch only when at least two normal segments corroborate
+    # complete line handles and the id interpretation has more support.
+    score = lambda flags: sum(flags.get(pair) == {1} for pair in line_pairs)  # noqa: E731
+    if score(ids) >= 2 and score(ids) > score(positions):
+        # Preserve positional evidence for lines absent from the selected id
+        # mapping. An explicit id flag takes precedence, including conflicts.
+        positions.update(ids)
+    return positions
 
 
 def read_spatial_lines(b: bytes, start: int, end: int, tags: dict) -> list:
@@ -100,7 +119,9 @@ def read_spatial_lines(b: bytes, start: int, end: int, tags: dict) -> list:
                 pts = groups.setdefault(cid, [])
                 if xyz not in pts:
                     pts.append(xyz)
-    flags = _line_flags(b, start, end)
+    pairs = {tuple(sorted(ps)) for cid, ps in groups.items()
+             if cid not in bad and len(ps) == 2 and math.dist(*ps) >= 1e-9}
+    flags = _line_flags(b, start, end, pairs)
     return [(cid, *groups[cid]) for cid in sorted(groups)
             if cid not in bad and len(groups[cid]) == 2 and math.dist(*groups[cid]) >= 1e-9
             and flags.get(tuple(sorted(groups[cid]))) == {1}]

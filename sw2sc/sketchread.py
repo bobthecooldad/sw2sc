@@ -618,6 +618,14 @@ def _read_sketch_once(b: bytes, tags: dict, sk: Sketch, s: int, e: int, learned:
     _recover_attachment_lines(b, sk, s, e)
     _recover_symmetric_dimension_lines(sk)
     _recover_relation_lines(b, sk, s, e)
+    if (any(t == 9 for t, _groups in sk.relations) and
+            any(t in (7, 8) and any(kind == "line" and (kind, h) not in sk.curve_of
+                for g in groups for kind, h in g) for t, groups in sk.relations)):
+        flags = {}
+        for x in _entities(b, s, e):
+            if x[0] == "S":
+                flags[x[1]] = x[4] if x[1] not in flags else None
+        _recover_relation_record_lines(sk, flags)
     _recover_axis_operands(b, sk, s, e)
     _centres_from_relations(sk)
     _symmetric_points(sk)
@@ -1107,11 +1115,15 @@ def _recover_dimension_lines(sk: Sketch) -> None:
         if len(pair) == 2:
             unresolved_pairs.append((d, pair))
     for d, pair in unresolved_pairs:
+        # Validate this pair against its own dimensions. Unrelated pairs have
+        # independent references and cannot be evaluated by this proposal.
+        related = [dim for dim in sk.dims if dim[1] == "sgLLDist" and any(
+            kind == "sgLineHandle" and h in pair for kind, h in dim[3])]
         valid_pairs = []
         for a in candidates[pair[0]]:
             for b in candidates[pair[1]]:
                 proposed = {pair[0]: a, pair[1]: b}
-                if all(valid_distance(x, proposed) for x, _pair in unresolved_pairs):
+                if all(valid_distance(dim, proposed) for dim in related):
                     valid_pairs.append(proposed)
         if len(valid_pairs) == 1:
             accepted.update(valid_pairs[0])
@@ -1965,6 +1977,122 @@ def _recover_relation_lines(b: bytes, sk: Sketch, s: int, e: int) -> None:
             return
 
 
+def _recover_relation_record_lines(sk: Sketch, flags: dict) -> None:
+    """Recover a stored construction line only when independent relations identify it.
+
+    Curve handles and segment records have separate numbering. Infer their offset from
+    already read lines with identical endpoint IDs. Require a unique offset shared by at
+    least three distinct lines, then corroborate a missing record by both a direction
+    relation and a point-on-line relation to an already read line. Ambiguity leaves the
+    original sketch unchanged.
+    """
+    known = {}
+    offsets = None
+    distinct = set()
+    records = {h: tuple(ends[:2]) for (kind, h), ends in sk.srec_geom.items()
+               if kind == "line" and len(ends) == 2}
+    by_ends = {}
+    for r, pair in records.items():
+        by_ends.setdefault(frozenset(pair), []).append(r)
+    for (kind, h), token in sk.curve_of.items():
+        if kind != "line" or not token.startswith("l"):
+            continue
+        try:
+            n = int(token[1:]) - 1
+            if not 0 <= n < len(sk.lines):
+                continue
+            ends = frozenset(sk.lines[n])
+        except ValueError:
+            continue
+        if any(p not in sk.points for p in sk.lines[n]):
+            continue
+        known[h] = sk.lines[n]
+        matches = {r - h for r in by_ends.get(ends, ())}
+        if matches:
+            offsets = matches if offsets is None else offsets & matches
+            distinct.add(ends)
+    if len(distinct) < 3 or offsets is None or len(offsets) != 1:
+        return
+    delta = next(iter(offsets))
+    order = sk.point_order or list(sk.points)
+
+    def points_for(h):
+        ids = {h, h + 1 + sk.handle_shift}
+        if h < len(order):
+            ids.add(order[h])
+        if 0 < h <= len(order):
+            ids.add(order[h - 1])
+        if h < len(sk.raw_point_ids):
+            ids.add(sk.raw_point_ids[h])
+        return [sk.points[p] for p in ids if p in sk.points]
+
+    def direction(ends):
+        a, c = (sk.points[p] for p in ends)
+        return (c[0] - a[0], c[1] - a[1])
+
+    def on_line(p, ends):
+        a = sk.points[ends[0]]
+        u = direction(ends)
+        length = math.hypot(*u)
+        return length >= 1e-12 and abs((p[0] - a[0]) * u[1] - (p[1] - a[1]) * u[0]) <= TOL * length
+
+    groups = [(t, g) for t, gs in sk.relations for g in gs]
+    targets = sorted({h for t, g in groups if t in (7, 8) for kind, h in g
+                      if kind == "line" and h not in known})
+    for h in targets:
+        if not 0 <= h <= 0xFFFF or ("line", h) in sk.curve_of:
+            continue
+        r = h + delta
+        ends = records.get(r)
+        if flags.get(r) != 0 or not ends or any(p not in sk.points for p in ends):
+            continue
+        u = direction(ends)
+        lu = math.hypot(*u)
+        if lu < 1e-12 or any(("sgLineHandle", h) in handles for _n, _c, _v, handles in sk.dims):
+            continue
+        involved = [(t, g) for t, g in groups if ("line", h) in g]
+        valid = True
+        incidence = False
+        parallel = False
+        for t, g in involved:
+            others = [(kind, hid) for kind, hid in g if (kind, hid) != ("line", h)]
+            if len(g) != 2 or len(others) != 1:
+                valid = False
+                break
+            kind, hid = others[0]
+            if t in (7, 8) and kind == "line" and hid in known:
+                v = direction(known[hid])
+                scale = lu * math.hypot(*v)
+                residual = u[0] * v[1] - u[1] * v[0] if t == 7 else u[0] * v[0] + u[1] * v[1]
+                if scale < 1e-24 or abs(residual) > TOL * scale:
+                    valid = False
+                    break
+                parallel = True
+            elif t == 9 and kind == "point":
+                anchors = [known[ln] for k, grp in groups if k == 9 and len(grp) == 2
+                           and ("point", hid) in grp for cls, ln in grp if cls == "line" and ln in known]
+                candidates = [p for p in points_for(hid) if all(on_line(p, anchor) for anchor in anchors)]
+                # Several point numberings can name the same intersection. Do not choose a
+                # point here. Every reading consistent with the existing lines must also
+                # lie on the stored line, or the new line is ambiguous.
+                if not anchors or not candidates or not all(on_line(p, ends) for p in candidates):
+                    valid = False
+                    break
+                incidence = True
+            else:
+                valid = False
+                break
+        if not (valid and incidence and parallel):
+            continue
+        n = next((i for i, pair in enumerate(sk.lines)
+                  if i in sk.construction and frozenset(pair) == frozenset(ends)), None)
+        if n is None:
+            sk.lines.append(ends)
+            n = len(sk.lines) - 1
+            sk.construction.add(n)
+        sk.curve_of[("line", h)] = f"l{n + 1}"
+
+
 def _recover_attachment_lines(b: bytes, sk: Sketch, s: int, e: int) -> None:
     """An sgLLDist whose one line handle names no line read can reference projected model
     geometry: the sketch stores the dimension's attachment — the projected edge's endpoints and
@@ -2010,9 +2138,14 @@ def _recover_attachment_lines(b: bytes, sk: Sketch, s: int, e: int) -> None:
                 nid = max(sk.points) + 1 if sk.points else 1
                 sk.points[nid] = xy
                 ids.append(nid)
-        sk.lines.append((ids[0], ids[1]))
-        sk.construction.add(len(sk.lines) - 1)
-        sk.curve_of[("line", missing[0])] = f"l{len(sk.lines)}"
+        # An attachment may name an edge already read under another handle.
+        # Preserve that edge's index and construction status.
+        existing = next((i for i, edge in enumerate(sk.lines) if set(edge) == set(ids)), None)
+        if existing is None:
+            sk.lines.append((ids[0], ids[1]))
+            existing = len(sk.lines) - 1
+            sk.construction.add(existing)
+        sk.curve_of[("line", missing[0])] = f"l{existing + 1}"
 
 
 def _attachment_lines(b: bytes, s: int, e: int, v: float) -> list:
@@ -2081,7 +2214,7 @@ def _legacy_dimension_points(b, tags, j, end, raw_points, order, points, cls, va
     return [('sgPointHandle', i) for i in ids] if abs(measure - value) < 1e-9 else []
 
 
-def _legacy_dimension_lines(b, tags, j, end, raw_points, order, sk, cls, value):
+def _legacy_dimension_lines(b, tags, j, end, raw_points, order, sk, cls, value, records=False):
     """Resolve older line references only when one recorded pair fits the measure."""
     m = _LEGACY_DIM_POINTS.search(b, j, min(end, j + 110))
     if not m:
@@ -2095,7 +2228,15 @@ def _legacy_dimension_lines(b, tags, j, end, raw_points, order, sk, cls, value):
             if cid.startswith('l') and cid[1:].isdigit() and 0 < int(cid[1:]) <= len(sk.lines):
                 a, c = sk.lines[int(cid[1:]) - 1]
                 if a in sk.points and c in sk.points:
-                    yield hid, cid, sk.points[a], sk.points[c]
+                    yield hid, tuple(sorted((a, c))) if records else cid, sk.points[a], sk.points[c]
+        # The saved curve records have a separate numbering from the point handles.
+        # Keep their original id so the writer can materialise the recorded line in
+        # its dimension-only pass. The measured distance below must corroborate it.
+        geom = getattr(sk, 'srec_geom', {}).get(('line', h)) if records else None
+        if geom and len(geom) == 2:
+            a, c = geom
+            if a != c and a in sk.points and c in sk.points:
+                yield h, tuple(sorted((a, c))), sk.points[a], sk.points[c]
 
     matches = {}
     if cls == 'sgLLDist' and all(kind == 'sgLineHandle' for kind, _h in refs):
@@ -2125,6 +2266,10 @@ def _legacy_dimension_lines(b, tags, j, end, raw_points, order, sk, cls, value):
             distance = abs((p[0] - a[0])*dy - (p[1] - a[1])*dx) / length if length else -1
             if abs(distance - value) < 1e-9:
                 matches.setdefault(cid, [('sgPointHandle', pos), ('sgLineHandle', hid)])
+    if not matches and not records:
+        # Preserve the established point-handle reading whenever it validates.
+        # Only then try the independent saved-curve numbering.
+        return _legacy_dimension_lines(b, tags, j, end, raw_points, order, sk, cls, value, records=True)
     return next(iter(matches.values())) if len(matches) == 1 else []
 
 
@@ -2460,6 +2605,32 @@ def _kw_features(kw: str) -> list:
 _ORIGIN_NAMES = {"Origin", "Origine", "Ursprung", "Origen", "Исходная точка"}
 
 
+def _recover_class_owners(named: list, by_name: dict) -> list:
+    """Correct a drifted tag only when two distinct class introductions establish ownership.
+
+    A saved feature type can have multiple legitimate classes. Require one introduced
+    class for the type and one type for that class, and an independently introduced
+    owner for the conflicting class. Preserve introductions and ambiguous cases.
+    """
+    by_type, by_class = {}, {}
+    for k, r, name in named:
+        element, kind = by_name.get(name, (None, None))
+        if k is not None and r.new_class and element == "Feature" and kind:
+            by_type.setdefault(kind, set()).add(r.cls)
+            by_class.setdefault(r.cls, set()).add(kind)
+    out = []
+    for k, r, name in named:
+        element, kind = by_name.get(name, (None, None))
+        choices = by_type.get(kind, set())
+        if k is not None and not r.new_class and element == "Feature" and len(choices) == 1:
+            want = next(iter(choices))
+            if (by_class.get(want) == {kind} and by_class.get(r.cls)
+                    and kind not in by_class[r.cls]):
+                r = archive.Record(r.offset, r.number, want, r.new_class)
+        out.append((k, r, name))
+    return out
+
+
 def _recover(b: bytes, named: list, kw: str) -> list:
     """Features KeyWords lists that the record numbering missed (where it drifts, a feature's
     class tag isn't recognised), found by their name: `<class tag> <node tag> FF FE FF` length,
@@ -2470,6 +2641,7 @@ def _recover(b: bytes, named: list, kw: str) -> list:
     said. Returned with the rest, in stream order."""
     listed = _kw_features(kw)
     by_name = {n: (e, t) for e, n, t in listed}
+    named = _recover_class_owners(named, by_name)
     # correct boss / cut where KeyWords says which
     fixed = []
     for k, r, nm in named:
@@ -2519,9 +2691,23 @@ def _recover(b: bytes, named: list, kw: str) -> list:
                     c = CUT if e == "Cut" or re.search(r"cut|вырез|enl|corte|cortar|schnitt|taglio|řez", nm, re.I) else BOSS if re.search(r"boss|бобышка|ressalto|saliente|aufsatz|estrusione|bossage|výstupek", nm, re.I) else None
                 if c and is_feature_class(c):
                     extra.append((None, archive.Record(i - 4, -1, c, False), nm))
+                elif c is None and e == "Extrusion" and t is None and _untyped_extrusion_id(b, i) is not None:
+                    # Keep the named boundary and ID without assigning a boss or cut class.
+                    extra.append((None, archive.Record(i - 4, -1, "", False), nm))
                 break
             i = b.find(needle, i + 1)
     return sorted(named + extra, key=lambda x: x[1].offset)
+
+
+def _untyped_extrusion_id(b: bytes, name_at: int) -> int | None:
+    """The ID of a complete named object record, if its fixed prefix is present."""
+    if name_at + 4 > len(b):
+        return None
+    tail = name_at + 4 + 2 * b[name_at + 3]
+    if tail + 12 > len(b) or b[tail:tail + 4] != bytes(4):
+        return None
+    fid = struct.unpack_from("<I", b, tail + 8)[0]
+    return fid if 0 < fid <= 0xffff else None
 
 
 def _fid(b: bytes, r: archive.Record) -> int:

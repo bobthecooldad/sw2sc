@@ -5,6 +5,145 @@ lists open work and [clean-room notes](clean-room.md) describe the format eviden
 Keep detailed local diagnostics in the ignored working log. Describe inputs by their
 record structure and behavior. Avoid file-specific tests, identifiers and expectations.
 
+## 2026-12-20 — Shape verification integration
+
+- Integrated the directed-difference and volume checks from PR #18 and
+  mirrored them in Python. The original commits retain their authorship.
+  Direct shape checks also reject inconsistent volumes.
+- Face-only inspection retains its existing metric tolerance and cannot
+  establish the Boolean volume bound. A trial with much tighter coordinate
+  matching increased one host run from about 21 seconds to over six minutes.
+  That trial was stopped and the tighter face tolerance was withdrawn.
+- Further face-only evidence is needed before changing that tolerance. Record
+  the limitation when comparing native and host conversion results.
+- The combined checks passed 401 pytest cases with 29 skipped, 224 Rust
+  release tests and all nine SolidCraft host smoke cases. The release WASM
+  built and plugin validation passed with configurable resource-limit warnings.
+  The full-part corpus has yet to be compared under the new gate.
+
+## 2026-12-20 — Open split chains and verification limits
+
+- Both converters retain a complete, directly referenced open chain of straight
+  sketch lines as a split tool. Branches, crossings, closed loops and incomplete
+  geometry remain unresolved. Python and Rust agreed on all 31 checked split
+  records across nine public inputs.
+- Three transformed synthetic SolidCraft 0.68.0 checks produced the expected
+  1,650 and 2,350 mm³ pieces. An earlier sheet operation blocked the checked
+  full-part rebuild, so a conversion-rate gain for this split case remains unverified.
+- The paired 22-part comparison for the dimension-recovery batch retained 16
+  matches, with no observed gains or losses and one timed-out pair. Five affected
+  full-part checks produced no new matches. The sketch dimension gains are
+  recorded separately below.
+
+## 2026-12-20 — Corroborated raw point dimensions
+
+- After ordinary dimension resolution, raw point positions can recover a pair
+  when at least three distinct stored pairs and two measures agree with the
+  recorded geometry. Pairs involving two arc endpoints remain unresolved because
+  the solver can change the arc branches. Both writers use the same rule.
+- Across 356 readable public inputs, Python delivered 2,788 of 3,579 dimensions,
+  up from 2,774. Rust delivered 2,775, up from 2,761. All 14 added assignments
+  matched between implementations. Neither implementation lost or changed an
+  existing assignment. Two partial sketches became full in each implementation.
+  Existing differences between the implementations remain open.
+- Six affected closed sketches rebuilt as isolated SolidCraft 0.68.0 extrusions
+  with matching geometry against their baseline. One affected open sketch
+  solved with valid wires and had no closed profile to compare. Full-part
+  equivalence remains unverified for this batch.
+- Python passed 395 tests with 29 skipped. The Rust release library passed 201
+  tests. The public privacy check passed.
+
+## 2026-12-20 — Face frames and joined caps
+
+- Complete face-plane records confirmed the column-oriented frame against the
+  stored normal and inverse translation in 140 public records. Both readers
+  prefer the corroborated frame and retain the previous candidates. Three
+  checked sketch profiles rebuilt as isolated SolidCraft extrusions. Their
+  mean distances to reference edges fell from 34.91, 41.08 and 36.18 mm to
+  1.93, 1.95 and 0.69 mm respectively. Full-part equivalence remains unverified.
+- Joined-pad fillet selection now considers a retained coplanar cap when a
+  single convex straight profile and a straight rebuilt edge establish the
+  bounded alias. A synthetic joined-pad fillet rebuilt successfully.
+- The paired public census delivered 2,774 of 3,579 dimensions, up from 2,748,
+  and 12,298 geometric constraints, up from 12,280. Across 356 readable pairs,
+  the dimension identity comparison found 26 gains, zero losses and zero
+  changed existing assignments. Eleven affected sketches solved in SolidCraft.
+  Three of four closed-profile comparisons matched in shape. The fourth had
+  equal metrics and a different placement after the face-frame correction.
+  Its full geometric equivalence remains unverified.
+- Python passed 391 pytest cases with 29 skipped. The release Rust library
+  passed 198 tests and the debug integration suites passed 12. The release
+  WASM built and nine host cases passed. The paired 22-part rebuild retained
+  16 matches with no observed gains or losses and one timeout. Plugin validation
+  reported two resource-limit warnings.
+- The public reader comparison retained 341 matches, 21 differences, 30 shared
+  rejections and one timeout. Matching projections include inputs without a
+  decoded tree. A public issue rebuild matched the reference metrics and exact
+  face evidence. One of the two boolean differences could not be measured.
+- The bounded design comparison attempted 393 public inputs and reported 299
+  Python designs, 61 differences, 30 shared rejections and five unverified inputs.
+  A paired baseline rerun of the 61 differences found 59 different in both
+  versions and two timed out in both. Two first-difference details changed after
+  dimension recovery. Design parity remains incomplete.
+- Additional investigations of missing construction segments, external planes,
+  sweep selection and class ownership found insufficient independent evidence
+  for further generic changes. A raw point-position experiment was withheld
+  after a SolidCraft sketch check produced a crossing outline.
+
+## 2026-12-20 — Remaining pattern and fillet evidence
+
+- Three no-spacing, two-instance pattern records contain a length, start and
+  unit tangent that match a decoded straight sketch line. A synthetic oblique
+  cut pattern passed SolidCraft comparison. The actual seed associations and
+  full rebuilds remain unverified, so the experimental writer was withheld.
+- A synthetic variable fillet built in both orientations. Measured interior
+  radii in the checked reference differed from a linear transition. The
+  source transition law remains open and the experimental writer was withheld.
+
+## 2026-12-20 — Absolute sketch planes
+
+- Both readers now recover the recorded model-space origin of a named plane
+  when its adjacent absolute-plane record and inverse transform agree.
+- Seven named frames changed in a ten-record public audit. The first-choice
+  sketch frames in that subset were unchanged. A synthetic SolidCraft
+  extrusion on a corrected frame passed the volume and bounding-box checks.
+  Other derived and external plane references remain open.
+
+## 2026-12-20 — Variable-fillet controls
+
+- Both readers preserve complete ordered radius and centre controls for each
+  selected face. Synthetic checks reject incomplete, repeated and non-finite
+  records. A public-record comparison agreed on all twelve control pairs.
+- Independent measurements against the saved blend surfaces support the
+  rolling-ball centre interpretation. The rebuilt sharp-edge orientation and
+  variable-fillet geometry remain unverified.
+
+## 2026-12-20 — Priority 1 follow-up
+
+- Recovered validated legacy curve dimension references and corroborated
+  construction lines in both readers. A paired audit of 356 readable public
+  inputs covered 1,834 sketches. Delivered dimensions rose from 2,748 to 2,774
+  of 3,579 decoded dimensions, and written geometric constraints rose from
+  12,280 to 12,298. No sketch lost either count. The number of fully delivered
+  sketches remained 796. The audit measures sketch delivery, not full-part
+  conversion. One input timed out and 36 could not be read in both versions.
+- Retained additional face-frame orientations, bounded split-face and joined-pad
+  edge candidates, and explicit straight curve-pattern references. A synthetic
+  full-circle sweep rebuilt at the expected volume in SolidCraft.
+- The release WASM passed nine host cases. Plugin validation reported no
+  errors and warned that its requested fuel and memory exceed the host
+  defaults. A public issue part opened with eight editable features and
+  matched the reference metrics and exact face check. One boolean difference
+  could not be measured.
+- Python passed 387 tests with 29 skipped. The release Rust library suite
+  passed 194 tests. The public reader comparison found 335 matching decoded
+  inputs, 21 existing differences, six inputs with no decoded tree, 30
+  rejected by both readers and one timeout. No completed matching input
+  became different.
+- The paired 22-part rebuild retained 16 matches with no gains or losses.
+  One candidate timed out. The later class correction left the Python reader
+  projection unchanged across all 22 inputs.
+
 ## 2026-12-20 — PR 17 integration and verification
 
 - Aligned the Python reader and writer with the Rust implementations for supported
@@ -36,9 +175,121 @@ record structure and behavior. Avoid file-specific tests, identifiers and expect
   the same number of advanced faces in that case, with different edge counts.
   The cause and geometric equivalence remain unverified.
 
+## 2026-12-20 — follow-up reader work
+
+- Python now follows Rust for undimensioned through cuts with a retained default
+  length and for plain sheet cuts carrying a sheet thickness reference. Named
+  depths and thin extrusions outside a sheet model retain their existing handling.
+- Python reuses an existing sketch edge for an attached line in either direction.
+  Both readers check independent missing line pairs against the saved distances
+  involving each pair, including distances to resolved lines. Synthetic tests cover
+  the independent and contradictory cases.
+- These changes improve reader agreement. The full solid remains the acceptance
+  check for geometric conversion. The remaining sketch and design differences
+  continue under F-038 and F-056.
+- A paired inventory of 393 public inputs resolved six feature-projection
+  differences and two design-projection differences relative to the PR 17 merge.
+  No previously matching completed input became different. The feature comparison
+  agreed on 341 inputs, differed on 21, was unreadable on 30 and had one timeout.
+  The design projection agreed on 297 inputs, differed on 64, was unreadable on
+  30 and had two timeouts. Design projection agreement checks structure and STEP
+  entity sequences.
+- Four affected undimensioned-cut cases did not establish a geometric match in
+  the focused rebuild run. Three pairs included a timeout. Their full solids
+  remain unverified pending longer or more targeted checks.
+- The final paired 22-part regression retained 16 matches, with no lost or
+  gained matches and no unverified pairs. Six parts remain unmatched.
+- A local research review compared surface and offset end records from five
+  public inputs, including two controls. Plane references resolved in the checked
+  layouts. A single-face reference remains unresolved. The evidence does not
+  establish a general face mapping or subtype meaning. Depth alone cannot
+  identify an offset end's target, so no new fallback was added.
+
 ## Open verification
 
 - Continue Python and Rust alignment with synthetic record and geometry tests.
 - Investigate differing STEP shell edge topology and measurement failures.
 - Verify source-face associations and full solids for surface ends, variable fillets
   and general Move Face operations. Retain the imported solid until the full gate passes.
+
+## 2026-12-20 — Named plane origins, joined edges and curved splits
+
+- Five public inputs contained named plane references whose axes and inverse
+  translations confirmed an independently decoded origin. Six first-choice
+  sketch frames changed. Twelve isolated SolidCraft 0.68.0 extrusions retained
+  their volumes and shifted their bounds by the expected displacement.
+  Bounded full-part searches found no new matches.
+- A straight rebuilt edge can overlap a later joined pad even when its
+  midpoint lies outside that pad. Both writers now clip against bounded planar
+  sides and convex caps. A synthetic fillet matched an independently built
+  reference using two-way SolidCraft shape differences.
+- Both writers can pass a unique curved face of a rebuilt single body to a
+  split. Two synthetic cylindrical cases produced the expected pieces.
+  Earlier unresolved features blocked the checked public prefixes.
+- Variable-fillet transition laws and the remaining ambiguous selections
+  remain unverified. The corresponding roadmap entries stay open.
+
+## 2026-12-20 — Split curves and edge endpoint evidence
+
+- Both writers search individual nonconstruction arcs and circles as split
+  tools. Synthetic SolidCraft splits produced the expected pieces. A straight
+  pattern path now ignores construction geometry and requires one active line.
+- When source endpoint faces distinguish edges with the same rebuilt face pair,
+  both writers rank the corresponding existing edge candidates first. Synthetic
+  fillet and chamfer builds passed two-way shape comparison and rejected the
+  wrong segment. The candidate list remains available for verification.
+
+- Distinct rebuilt edges now rank ahead of collapsed selections. A bounded
+  SolidCraft host check recovered the complete editable tree after the earlier
+  candidate exceeded its time limit. Two-way shape comparison against the
+  baseline host output passed.
+- A bounded public scan found endpoint references in 85 inputs. The checked
+  default prefixes did not establish a full-part conversion gain.
+
+## 2026-12-20 — Spatial point IDs and bounded rebuild reporting
+
+- Spatial line flags now use corroborated point IDs when that numbering has
+  stronger support than record positions. Twenty public windows yielded ten
+  additional lines and no lost lines. A SolidCraft round trip preserved all
+  seventeen wires in the changed sketch.
+- General 3D arc centres and sweep directions remain unverified.
+- The rebuild comparison now reports timed-out or unavailable checks as
+  unverified and identifies inputs by their full paths. It continues to write
+  its report when a worker fails. Synthetic tests cover duplicate filenames,
+  timeouts and missing reference solids.
+
+## 2026-12-20 — Feature parity and bounded rebuild comparison
+
+- Rust previously guessed a cut for untyped extrusions whose names and
+  classes did not identify a direction. Both readers now leave such records
+  unresolved. Typed and independently class-backed cases remain tested.
+- A complete named record retains its source ID as a TBD when the fixed
+  prefix and bounded nonzero ID agree. Later fillet references can then
+  be read in both languages. The unresolved operation still blocks a full
+  editable rebuild.
+- A paired 14-input SolidCraft comparison retained all seven baseline
+  matches. Five inputs timed out in both runs and two lacked a measurable
+  reference solid. No additional full-part matches were established.
+
+## 2026-12-20 — Integrated verification
+
+- The public reader comparison examined 393 inputs. Both versions completed
+  360, rejected 30 as unreadable and timed out on three. Python/Rust feature
+  projection agreement rose from 339 to 341 of the 360 completed inputs.
+  Design projection agreement rose from 297 to 298. No completed match became
+  a mismatch. One existing feature mismatch changed after retaining an
+  unresolved extrusion identity, and three Python-only sketches remain.
+- The Rust release suite passed 237 tests. Pytest passed 421 with 29 skipped,
+  and unittest ran 295 with 29 skipped. The WASM build and plugin check passed.
+  The plugin check reported the existing configurable fuel and memory warnings.
+- All nine SolidCraft host cases passed. A bounded edge-selection check
+  retained the complete editable tree and passed a shape comparison against
+  the previous PR commit. The original collapsed-edge ordering exceeded the
+  time limit and is no longer preferred.
+- A paired rebuild comparison of 14 selected public inputs retained seven
+  matches. Five pairs timed out and two lacked a measurable reference solid.
+  No new complete match was established in that comparison.
+- The 19-part NIST comparison on SolidCraft 0.68.0 retained one match and
+  11 completed non-matches. Seven pairs timed out on both revisions at
+  150 seconds. No completed pair gained or lost a match. The candidate ran
+  with four workers, and one watchdog error was retried with two.

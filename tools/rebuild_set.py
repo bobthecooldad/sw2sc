@@ -79,6 +79,27 @@ def one(path: str, images=None) -> dict:
     return res
 
 
+def compare_results(before: list[dict], after: list[dict]) -> tuple[list[str], list[str], list[str]]:
+    """Separate confirmed changes from baseline matches without a completed check."""
+    def identity(path):
+        return os.path.normcase(os.path.abspath(path))
+    previous = {identity(r["file"]): r for r in before}
+    current = {identity(r["file"]): r for r in after}
+    lost, gained, unverified = [], [], []
+    for name, old in previous.items():
+        new = current.get(name)
+        if old.get("match"):
+            if new is None or new.get("error") or new.get("status") == "no solid":
+                unverified.append(name)
+            elif not new.get("match"):
+                lost.append(name)
+        elif new and not new.get("error") and new.get("match"):
+            gained.append(name)
+    gained.extend(name for name, new in current.items()
+                  if name not in previous and not new.get("error") and new.get("match"))
+    return sorted(lost), sorted(gained), sorted(unverified)
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("parts", nargs="*")
@@ -104,7 +125,8 @@ def main(argv=None) -> int:
     results, bad = run_parts(paths, lambda p: cmd + [p], jobs=a.jobs, timeout=a.timeout,
                              memory_mb=a.memory_mb, out=jsonl)
     for r in results:
-        print(f"{r['seconds']:6.0f}s {'MATCH' if r['match'] else 'no   '} {os.path.basename(r['file'])}"
+        state = "ERROR" if r.get("error") else "MATCH" if r.get("match") else "no   "
+        print(f"{r['seconds']:6.0f}s {state} {os.path.basename(r['file'])}"
               + (f"  ({r['error']})" if r.get("error") else ""))
     nosolid = [r for r in results if r.get("status") == "no solid"]
     n = sum(bool(r.get("match")) for r in results)
@@ -114,16 +136,14 @@ def main(argv=None) -> int:
         print("no solid in file: " + ", ".join(sorted(os.path.basename(r["file"]) for r in nosolid)))
     if a.out:
         json.dump(results, open(a.out, "w", encoding="utf-8"), indent=1)
-    lost = []
+    lost, unverified = [], []
     if a.baseline and os.path.exists(a.baseline):
-        before = {os.path.basename(r["file"]): r["match"] for r in json.load(open(a.baseline, encoding="utf-8"))}
-        now = {os.path.basename(r["file"]): (False if r.get("status") == "no solid" else r["match"])
-               for r in results}
-        skip = {os.path.basename(r["file"]) for r in nosolid}
-        lost = sorted(k for k, v in before.items() if v and not now.get(k) and k not in skip)
-        gained = sorted(k for k, v in now.items() if v and not before.get(k))
-        print(f"against the baseline: {len(gained)} more, {len(lost)} lost" + (f": {', '.join(lost)}" if lost else ""))
-    return 1 if lost else 0
+        with open(a.baseline, encoding="utf-8") as fh:
+            lost, gained, unverified = compare_results(json.load(fh), results)
+        print(f"against the baseline: {len(gained)} more, {len(lost)} lost, {len(unverified)} unverified"
+              + (f"; lost: {', '.join(lost)}" if lost else "")
+              + (f"; unverified: {', '.join(unverified)}" if unverified else ""))
+    return 1 if lost or unverified else 0
 
 
 if __name__ == "__main__":

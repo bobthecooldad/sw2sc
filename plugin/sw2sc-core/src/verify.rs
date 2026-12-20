@@ -160,7 +160,7 @@ pub fn same(a: Option<&Eval>, b: Option<&Eval>) -> bool {
 pub fn same_volume(a: Option<&Eval>, b: Option<&Eval>) -> bool {
     let (Some(a), Some(b)) = (a, b) else { return false };
     let (a, b) = (a.volume.unwrap_or(0.0), b.volume.unwrap_or(0.0));
-    (a - b).abs() <= SHAPE_REL * b.abs().max(1.0)
+    (a != 0.0) == (b != 0.0) && (a - b).abs() <= SHAPE_REL * b.abs().max(1.0)
 }
 
 /// Both directions must be checked and within the same relative volume tolerance.
@@ -173,6 +173,10 @@ pub fn shape_differences_within(extra: Option<f64>, missing: Option<f64>, refere
 /// Metric agreement followed by actual geometric difference in both directions.
 pub fn same_shape<E: Evaluator + ?Sized>(ev: &mut E, reference: &Value, candidate: &Value) -> bool {
     let Some(reference_eval) = ev.evaluate(reference) else { return false };
+    let candidate_eval = ev.evaluate(candidate);
+    if !same_volume(candidate_eval.as_ref(), Some(&reference_eval)) {
+        return false;
+    }
     // An open shell has no volume to difference. Exact faces are still required.
     let Some(volume) = reference_eval.volume.filter(|v| *v != 0.0) else {
         return same_shape_by_faces(ev, reference, candidate);
@@ -230,6 +234,8 @@ fn geometry_close(a: &Value, b: &Value, key: &str, scale: f64) -> bool {
     match (a, b) {
         (Value::Number(a), Value::Number(b)) => {
             let (Some(a), Some(b)) = (a.as_f64(), b.as_f64()) else { return false };
+            // Face inspection is approximate and uses the metric tolerance.
+            // It cannot establish the Boolean volume-difference bound.
             let tolerance = REL * if key == "area" { a.abs().max(b.abs()).max(1.0) } else { scale };
             (a - b).abs() <= tolerance
         }
@@ -250,7 +256,7 @@ pub fn check_shape_by_faces<E: Evaluator + ?Sized>(ev: &mut E, reference: &Value
     let (Some(a), Some(b)) = (ev.evaluate(candidate), ev.evaluate(reference)) else {
         return Err("face check: evaluation failed");
     };
-    if !same(Some(&a), Some(&b)) {
+    if !same(Some(&a), Some(&b)) || !same_volume(Some(&a), Some(&b)) {
         return Err("face check: measurements differ");
     }
     let scale = match (b.lo, b.hi) {
@@ -466,6 +472,7 @@ mod tests {
         let shell = Eval { volume: None, ..Default::default() };
         assert!(same_volume(Some(&shell), Some(&shell)));
         assert!(same_volume(Some(&v(0.0)), Some(&shell)));
+        assert!(!same_volume(Some(&v(0.000001)), Some(&shell)));
     }
 
     /// A rebuild 2e-5 short whose totals, box and centre agree failed on its shape: the note says
@@ -483,6 +490,30 @@ mod tests {
         let note = mismatch_signature(Some(&e(99_998.0)), Some(&e(100_000.0)));
         assert!(note.starts_with("totals, box and centre of mass agree, the shape doesn't"), "{note}");
         assert!(note.contains("volume -0.0020%, area +0.0000%"), "{note}");
+    }
+
+    #[test]
+    fn shape_rejects_inconsistent_volumes_even_when_booleans_report_zero() {
+        struct Inconsistent;
+        impl Evaluator for Inconsistent {
+            fn evaluate(&mut self, d: &Value) -> Option<Eval> {
+                Some(Eval { volume: Some(if d["id"] == "reference" { 1000.0 } else { 999.0 }), ..Default::default() })
+            }
+            fn edges(&mut self, _: &Value) -> Option<Value> { None }
+            fn faces(&mut self, _: &Value) -> Option<Value> { None }
+            fn difference_volume(&mut self, _: &Value, _: &Value) -> Option<f64> { Some(0.0) }
+            fn now(&self) -> f64 { 0.0 }
+        }
+        assert!(!same_shape(&mut Inconsistent, &json!({"id": "reference"}), &json!({"id": "candidate"})));
+    }
+
+    #[test]
+    fn face_comparison_rejects_displaced_faces() {
+        let face = json!({"area": 100.0, "centroid": [5.0, 5.0, 0.0], "plane_normal": [0.0, 0.0, 1.0]});
+        let mut shifted = face.clone();
+        shifted["centroid"] = json!([5.1, 5.0, 0.0]);
+        assert!(geometry_close(&face, &face, "", 10.0));
+        assert!(!geometry_close(&face, &shifted, "", 10.0));
     }
 
     #[test]

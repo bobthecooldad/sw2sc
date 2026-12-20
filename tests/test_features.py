@@ -205,17 +205,25 @@ class PatternDimensionTests(unittest.TestCase):
 
     def test_curve_pattern_path_is_a_unique_referenced_unused_line(self):
         import struct
+        def profile_ref(fid):
+            return struct.pack("<HI", 0x80cb, 2) + bytes(39) + struct.pack("<I", fid)
+
         sk = sketch({1: (0, 0), 2: (10, 0)}, lines=[(1, 2)])
         sk.name = "Path"
         feature = features.Feature("sketch", "Path", 0, features.SKETCH, sketch=sk, fid=42)
-        raw = struct.pack("<I", 42)
+        raw = profile_ref(42)
         self.assertEqual(features._straight_pattern_path(raw, 0, len(raw), [feature]), "Path")
+        decoy = struct.pack("<I", 42)
+        self.assertIsNone(features._straight_pattern_path(decoy, 0, len(decoy), [feature]))
+        self.assertIsNone(features._straight_pattern_path(raw, 1, len(raw), [feature]))
         self.assertIsNone(features._straight_pattern_path(bytes(4), 0, 4, [feature]))
         other_sk = sketch({1: (0, 0), 2: (20, 0)}, lines=[(1, 2)])
         other_sk.name = "Other"
         other = features.Feature("sketch", "Other", 0, features.SKETCH, sketch=other_sk, fid=43)
-        both = raw + struct.pack("<I", 43)
+        both = raw + profile_ref(43)
         self.assertIsNone(features._straight_pattern_path(both, 0, len(both), [feature, other]))
+        decoy = raw + struct.pack("<I", 43)
+        self.assertEqual(features._straight_pattern_path(decoy, 0, len(decoy), [feature, other]), "Path")
 
     def test_straight_curve_pattern_direction_follows_the_path(self):
         sk = sketch({1: (0, 0), 2: (10, 10)}, lines=[(1, 2)])
@@ -597,6 +605,43 @@ class SavedSketchGeometryTests(unittest.TestCase):
         features.sketch_feature(sk, 1)
         self.assertEqual([p["name"] for p in sk.params], ["S_D1"])
 
+    def test_independent_reference_line_pairs_recover_separately(self):
+        sk = sketch({1: (0, 0), 2: (10, 0), 3: (0, 3), 4: (10, 3),
+                     101: (0, 20), 102: (10, 20), 103: (0, 25), 104: (10, 25)})
+        sk.relations = [(9, [[("point", p), ("line", h)] for p, h in
+                             ((0, 10), (1, 10), (2, 20), (3, 20),
+                              (100, 30), (101, 30), (102, 40), (103, 40))])]
+        sk.dims = [("D1", "sgLLDist", 0.003, [("sgLineHandle", 10), ("sgLineHandle", 20)]),
+                   ("D2", "sgLLDist", 0.005, [("sgLineHandle", 30), ("sgLineHandle", 40)])]
+        features._recover_dimension_lines(sk)
+        self.assertEqual(sk.lines, [(1, 2), (3, 4), (101, 102), (103, 104)])
+        self.assertEqual(sk.construction, {0, 1, 2, 3})
+
+    def test_joint_reference_lines_check_other_saved_dimensions(self):
+        sk = sketch({1: (0, 0), 2: (10, 0), 3: (0, 3), 4: (10, 3),
+                     5: (0, 7), 6: (10, 7)}, lines=[(5, 6)])
+        sk.curve_of = {("line", 1): "l1"}
+        sk.relations = [(9, [[("point", p), ("line", h)] for p, h in
+                             ((0, 10), (1, 10), (2, 20), (3, 20))])]
+        sk.dims = [("D1", "sgLLDist", 0.003, [("sgLineHandle", 10), ("sgLineHandle", 20)]),
+                   ("D2", "sgLLDist", 0.099, [("sgLineHandle", 1), ("sgLineHandle", 10)])]
+        features._recover_dimension_lines(sk)
+        self.assertEqual(sk.lines, [(5, 6)])
+        self.assertEqual(sk.curve_of, {("line", 1): "l1"})
+
+    def test_attachment_line_reuses_an_existing_reversed_edge(self):
+        from unittest.mock import patch
+        from sw2sc import sketchread
+
+        sk = sketch({1: (0, 0), 2: (10, 0), 3: (0, 3), 4: (10, 3)}, lines=[(1, 2), (3, 4)])
+        sk.curve_of = {("line", 1): "l1"}
+        sk.dims = [("D1", "sgLLDist", 0.003, [("sgLineHandle", 1), ("sgLineHandle", 9)])]
+        with patch.object(sketchread, "_attachment_lines", return_value=[((0.010, 0.003), (0.0, 0.003))]):
+            sketchread._recover_attachment_lines(b"", sk, 0, 0)
+        self.assertEqual(sk.lines, [(1, 2), (3, 4)])
+        self.assertEqual(sk.curve_of[("line", 9)], "l2")
+        self.assertEqual(sk.construction, set())
+
     def test_reference_line_rejects_multiple_dimension_valid_readings(self):
         sk = sketch({1: (0, 1.5), 2: (10, 1.5), 3: (0, 0), 4: (10, 0), 5: (0, 3), 6: (10, 3)},
                     lines=[(1, 2)])
@@ -805,6 +850,46 @@ def test_mo_boss_c_is_a_boss_not_a_tbd():
     # set the profile it then couldn't find, because this stream holds no sketch record
     assert feats[0].depth_mm == 13.5
     assert feats[0].reason == "the sketch it uses wasn't found"
+
+
+def test_sheet_cut_thickness_record_is_not_a_thin_extrude():
+    from types import SimpleNamespace
+    from sw2sc.archive import Record
+
+    records = [Record(10, 1, "moICE_c", False),
+               Record(20, 2, "moThinOffsetSurfIdRep_c", False)]
+    assert features._has_thin_extrude_record(records, 0, 30, [])
+    assert not features._has_thin_extrude_record(records, 0, 20, [])
+    for kind in ("sheetrule", "sheetbase", "sheetconvert"):
+        assert not features._has_thin_extrude_record(records, 0, 30, [SimpleNamespace(kind=kind)])
+
+
+def test_undimensioned_cut_uses_through_all_instead_of_a_saved_default_depth():
+    import struct
+    import tempfile
+    from pathlib import Path
+    from unittest.mock import patch
+    from sw2sc.swfile import SwFile
+
+    def read(cls, name, element):
+        encoded = name.encode("utf-16le")
+        stream = (struct.pack("<I", 100) + b"\x00\x00\xff\xff" + struct.pack("<H", 1) +
+                  struct.pack("<H", len(cls)) + cls.encode("ascii") + b"\x00\x81\xff\xfe\xff" +
+                  bytes([len(name)]) + encoded + bytes(8) + struct.pack("<H", 37))
+        kw = ("<FeatureSet>" + element + "</FeatureSet>").encode()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "synthetic.SLDPRT"
+            path.write_bytes(_v2015_file({"Contents/Config-0-ResolvedFeatures": stream,
+                                        "swXmlContents/KeyWords": kw}))
+            with patch.object(features, "_depth", return_value=0.010):
+                return features.read(SwFile(str(path)))[0]
+
+    bare = read("moICE_c", "CutA", '<Extrusion id="37" Name="CutA" />')
+    assert bare.through_all and bare.depth_mm is None
+    measured = read("moICE_c", "CutA", '<Extrusion id="37" Name="CutA"><Dimension Name="D1">10</Dimension></Extrusion>')
+    assert not measured.through_all and measured.depth_mm == 10.0
+    boss = read("moBoss_c", "BossA", '<Extrusion id="37" Name="BossA" />')
+    assert not boss.through_all and boss.depth_mm == 10.0
 
 
 # Both-ways extrude detection uses signed depth echoes.

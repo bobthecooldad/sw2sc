@@ -15,8 +15,23 @@ fn line_key(a: [f64; 3], b: [f64; 3]) -> ([u64; 3], [u64; 3]) {
 
 /// Segment flags distinguish construction lines from model geometry. The
 /// segment's point positions and the point handles have separate ids.
-fn line_flags(b: &[u8], start: usize, end: usize) -> HashMap<([u64; 3], [u64; 3]), u8> {
+type LineKey = ([u64; 3], [u64; 3]);
+
+fn flags_for<F>(segments: &[(usize, usize, u16)], resolve: F) -> HashMap<LineKey, u8>
+where F: Fn(usize) -> Option<[f64; 3]> {
+    let mut flags = HashMap::new();
+    for &(a, c, flag) in segments {
+        if a == c { continue }
+        if let (Some(a), Some(c)) = (resolve(a), resolve(c)) {
+            if a != c { *flags.entry(line_key(a, c)).or_insert(0) |= 1 << flag; }
+        }
+    }
+    flags
+}
+
+fn line_flags(b: &[u8], start: usize, end: usize, line_pairs: &HashSet<LineKey>) -> HashMap<LineKey, u8> {
     let (mut points, mut segments) = (Vec::new(), Vec::new());
+    let mut by_id: HashMap<u32, Option<[f64; 3]>> = HashMap::new();
     let mut i = start.min(end);
     while let Some(h) = find_in(b, &[0xff, 0xff], i, end) {
         i = h + 2;
@@ -34,19 +49,27 @@ fn line_flags(b: &[u8], start: usize, end: usize) -> HashMap<([u64; 3], [u64; 3]
                 p.iter().all(|v| v.is_finite() && v.abs() < 10.0).then_some(p)
             } else { None };
             points.push(p);
+            let id = u32_at(b, h - 4);
+            if id <= 0xffff {
+                // Repeated ids with conflicting coordinates cannot identify a point.
+                by_id.entry(id).and_modify(|old| { if *old != p { *old = None; } }).or_insert(p);
+            }
         } else if t + 32 <= end && b[t + 28..t + 32] == [0xff, 0xff, 31, 0] {
             let (a, c, flag) = (u16_at(b, t) as usize, u16_at(b, t + 2) as usize, u16_at(b, t + 4));
             if flag <= 1 { segments.push((a, c, flag)); }
         }
     }
-    let mut flags = HashMap::new();
-    for (a, c, flag) in segments {
-        if a == c { continue }
-        if let (Some(Some(a)), Some(Some(c))) = (points.get(a), points.get(c)) {
-            *flags.entry(line_key(*a, *c)).or_insert(0) |= 1 << flag;
-        }
+    let positions = flags_for(&segments, |i| points.get(i).copied().flatten());
+    let ids = flags_for(&segments, |i| by_id.get(&(i as u32 + 1)).copied().flatten());
+    // Switch numbering only with at least two independently matched normal lines.
+    let score = |flags: &HashMap<LineKey, u8>| line_pairs.iter().filter(|p| flags.get(*p) == Some(&2)).count();
+    let mut positions = positions;
+    if score(&ids) >= 2 && score(&ids) > score(&positions) {
+        // Keep positional evidence where the selected id mapping has none.
+        // Explicit id flags take precedence, including conflicts.
+        positions.extend(ids);
     }
-    flags
+    positions
 }
 
 pub fn read_spatial_lines(b: &[u8], start: usize, end: usize, tags: &Tags) -> Vec<SpatialLine> {
@@ -107,7 +130,10 @@ pub fn read_spatial_lines(b: &[u8], start: usize, end: usize, tags: &Tags) -> Ve
             }
         }
     }
-    let flags = line_flags(b, start, end);
+    let line_pairs: HashSet<LineKey> = groups.iter().filter(|(id, p)| !bad.contains(id) && p.len() == 2
+        && (0..3).map(|i| (p[0][i] - p[1][i]).powi(2)).sum::<f64>().sqrt() >= 1e-9)
+        .map(|(_, p)| line_key(p[0], p[1])).collect();
+    let flags = line_flags(b, start, end, &line_pairs);
     groups.into_iter().filter(|(id, p)| !bad.contains(id) && p.len() == 2
         && (0..3).map(|i| (p[0][i] - p[1][i]).powi(2)).sum::<f64>().sqrt() >= 1e-9
         && flags.get(&line_key(p[0], p[1])) == Some(&2))
@@ -188,6 +214,49 @@ mod tests {
         assert!(read_spatial_lines(&b, 0, b.len(), &tags).is_empty());
         b.extend(segment(4, 0, 1, 1));
         assert!(read_spatial_lines(&b, 0, b.len(), &tags).is_empty());
+    }
+
+    #[test]
+    fn sparse_point_ids_require_two_confirming_lines() {
+        let tags = [(0x8010, "sgLineHandle".to_string())].into_iter().collect();
+        let pts: [[f64; 3]; 6] = std::array::from_fn(|i| {
+            let n = (i + 1) as f64;
+            [n * 0.001, n * 0.002, n * 0.003]
+        });
+        let mut b = Vec::new();
+        for ((id, cid), xyz) in [(1, 4), (4, 4), (8, 5), (11, 5), (15, 6), (18, 6)].into_iter().zip(pts) {
+            let mut record = point(id, xyz, 0x8010);
+            record[96..98].copy_from_slice(&(cid as u16).to_le_bytes());
+            b.extend(record);
+        }
+        b.extend(segment(5, 0, 3, 1));
+        b.extend(segment(6, 7, 10, 1));
+        b.extend(segment(7, 14, 17, 0));
+        assert_eq!(read_spatial_lines(&b, 0, b.len(), &tags), vec![(4, pts[0], pts[1]), (5, pts[2], pts[3])]);
+        let mut duplicate = point(4, [0.07, 0.08, 0.09], 0x8010);
+        duplicate[96..98].copy_from_slice(&99u16.to_le_bytes());
+        b.extend(duplicate);
+        assert!(read_spatial_lines(&b, 0, b.len(), &tags).is_empty());
+    }
+
+    #[test]
+    fn id_mapping_keeps_uncontradicted_positional_evidence() {
+        let tags = [(0x8010, "sgLineHandle".to_string())].into_iter().collect();
+        let pts: [[f64; 3]; 6] = std::array::from_fn(|i| {
+            let n = (i + 1) as f64;
+            [n * 0.001, n * 0.002, n * 0.003]
+        });
+        let mut b = Vec::new();
+        for ((id, cid), xyz) in [(30, 4), (31, 4), (1, 5), (4, 5), (8, 6), (11, 6)].into_iter().zip(pts) {
+            let mut record = point(id, xyz, 0x8010);
+            record[96..98].copy_from_slice(&(cid as u16).to_le_bytes());
+            b.extend(record);
+        }
+        b.extend(segment(5, 0, 1, 1));
+        b.extend(segment(6, 0, 3, 1));
+        b.extend(segment(7, 7, 10, 1));
+        assert_eq!(read_spatial_lines(&b, 0, b.len(), &tags),
+                   vec![(4, pts[0], pts[1]), (5, pts[2], pts[3]), (6, pts[4], pts[5])]);
     }
 
     #[test]

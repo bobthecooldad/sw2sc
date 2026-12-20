@@ -69,9 +69,26 @@ class ShapeDifferenceTests(unittest.TestCase):
             with mock.patch.object(verify, "_difference_volume", side_effect=[2000.0, 0.0]):
                 self.assertFalse(verify.same_shape(cli, reference, same))
 
+    def test_shape_rejects_inconsistent_volumes_when_booleans_report_zero(self):
+        reference = {"total": {"volume_mm3": 1000.0}, "bodies": []}
+        candidate = {"total": {"volume_mm3": 999.0}, "bodies": []}
+        with mock.patch.object(verify, "_raw_eval", side_effect=[reference, candidate]), \
+             mock.patch.object(verify, "_difference_volume", return_value=0.0):
+            self.assertFalse(verify.same_shape("cli", "reference", "candidate"))
+        self.assertTrue(verify.same_volume({"volume": None}, {"volume": None}))
+        self.assertFalse(verify.same_volume(None, {"volume": 1000.0}))
+        self.assertFalse(verify.same_volume({"volume": 0.000001}, {"volume": None}))
+
+    def test_face_comparison_rejects_displaced_faces(self):
+        face = {"area": 100.0, "centroid": [5.0, 5.0, 0.0], "plane_normal": [0.0, 0.0, 1.0]}
+        shifted = {**face, "centroid": [5.1, 5.0, 0.0]}
+        self.assertTrue(verify._geometry_close(face, face, "", 10.0))
+        self.assertFalse(verify._geometry_close(face, shifted, "", 10.0))
+
     def test_a_failed_difference_is_not_a_match(self):
         self.assertFalse(verify.shape_differences_within(None, None, 1.0))
-        self.assertTrue(verify.shape_differences_within(0.5, 0.5, 1000.0))
+        self.assertTrue(verify.shape_differences_within(0.005, 0.005, 1000.0))
+        self.assertFalse(verify.shape_differences_within(0.5, 0.5, 1000.0))
         self.assertFalse(verify.shape_differences_within(2.0, 0.0, 1000.0))
 
 

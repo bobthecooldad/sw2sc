@@ -2,9 +2,9 @@
 
 The feature tree read by sw2sc.features is written as SolidCraft features and evaluated with
 solidcraft-cli; it is used only when its volume, surface area and bounding box match the part's
-own solid (converted as an import) within 0.1 %. Two-way geometric differences must fit the same
-relative volume tolerance; if a boolean is unavailable, exact matching face geometry is required
-instead. A measured mismatch is never overridden. What the file leaves open, an extrude's direction or which of two
+own solid (converted as an import) within 0.1 %. Two-way geometric differences and volume gaps
+must fit the shape tolerance. When a boolean is unavailable, position-sensitive face measurements
+provide approximate evidence. A measured mismatch is never overridden. What the file leaves open, an extrude's direction or which of two
 plane references a sketch uses, is settled by trying the candidates the file gives and keeping
 the one that matches.
 """
@@ -24,6 +24,7 @@ from . import features
 from .design import _both_ways_spans
 
 REL = 1e-3
+SHAPE_REL = 1e-5
 MAX_TRIES = 120
 TIME_BUDGET = int(os.environ.get("SW2SC_TIME_BUDGET", "300"))   # seconds a part's rebuild search may take; past it the part keeps its solid
 _deadline = [float("inf")]
@@ -348,6 +349,14 @@ def same(a: dict | None, b: dict | None) -> bool:
     return True
 
 
+def same_volume(a: dict | None, b: dict | None) -> bool:
+    """Compare volume independently of the coarser metric filter."""
+    if a is None or b is None:
+        return False
+    av, bv = a.get("volume") or 0.0, b.get("volume") or 0.0
+    return bool(av) == bool(bv) and abs(av - bv) <= SHAPE_REL * max(abs(bv), 1.0)
+
+
 class _GeometryKey:
     """Search equivalence using the same bounds and centroid tolerance as Rust."""
     def __init__(self, r):
@@ -428,7 +437,7 @@ def shape_differences_within(extra: float | None, missing: float | None, referen
     """Both directions must be checked and within the same relative volume tolerance."""
     if extra is None or missing is None:
         return False
-    return abs(extra) <= REL * max(abs(reference_volume), 1.0) and abs(missing) <= REL * max(abs(reference_volume), 1.0)
+    return abs(extra) <= SHAPE_REL * max(abs(reference_volume), 1.0) and abs(missing) <= SHAPE_REL * max(abs(reference_volume), 1.0)
 
 
 def _canonical_face(face: dict) -> dict | None:
@@ -464,6 +473,7 @@ def _canonical_face(face: dict) -> dict | None:
 
 def _geometry_close(a, b, key: str, scale: float) -> bool:
     if isinstance(a, (int, float)) and not isinstance(a, bool) and isinstance(b, (int, float)) and not isinstance(b, bool):
+        # Face inspection is approximate and cannot establish the Boolean volume bound.
         tolerance = REL * (max(abs(a), abs(b), 1.0) if key == "area" else scale)
         return abs(a - b) <= tolerance
     if type(a) is not type(b):
@@ -480,7 +490,7 @@ def same_shape_by_faces(cli: str, reference_path: str, candidate_path: str) -> b
     overrides a measured difference beyond tolerance."""
     candidate = evaluate(cli, candidate_path)
     reference = evaluate(cli, reference_path)
-    if not same(candidate, reference):
+    if not same(candidate, reference) or not same_volume(candidate, reference):
         return False
     scale = max(max(h - lo for lo, h in zip(reference["lo"], reference["hi"])), 1.0) if reference.get("lo") else 0.0
     if not scale:
@@ -513,15 +523,20 @@ def same_shape_by_faces(cli: str, reference_path: str, candidate_path: str) -> b
 
 
 def same_shape(cli: str, reference_path: str, candidate_path: str) -> bool:
-    """Metric agreement, then two-way differences or exact face evidence if a boolean is unavailable."""
+    """Check volumes and two-way differences, using approximate faces when a boolean is unavailable."""
     reference = _raw_eval(cli, reference_path)
-    volume = (reference or {}).get("total", {}).get("volume_mm3")
+    candidate = _raw_eval(cli, candidate_path)
+    if reference is None or candidate is None:
+        return False
+    if not same_volume(_eval_from(candidate), _eval_from(reference)):
+        return False
+    volume = (reference.get("total") or {}).get("volume_mm3")
     if not volume:
         # no volume to difference: metric agreement plus face evidence is all that is left
         return same_shape_by_faces(cli, reference_path, candidate_path)
     extra = _difference_volume(cli, candidate_path, reference_path)
     missing = _difference_volume(cli, reference_path, candidate_path)
-    tolerance = REL * max(abs(volume), 1.0)
+    tolerance = SHAPE_REL * max(abs(volume), 1.0)
     if extra is not None and abs(extra) > tolerance or missing is not None and abs(missing) > tolerance:
         return False
     if extra is not None and missing is not None:
@@ -547,7 +562,7 @@ def _judge(cli: str, path: str, ref: dict) -> bool:
     if r:
         if not LAST.get("eval") or _gap(r, LAST["ref"]) < _gap(LAST["eval"], LAST["ref"]):
             LAST["eval"] = r
-    return same(r, ref)
+    return same(r, ref) and same_volume(r, ref)
 
 
 def mismatch_signature(ours: dict | None, ref: dict | None) -> str:
@@ -575,7 +590,13 @@ def mismatch_signature(ours: dict | None, ref: dict | None) -> str:
         if any(abs(x) > 0.1 for x in d):
             return ("volume and area agree, the box doesn't: " +
                     ", ".join(f"{x:+.2f}" for x in d) + " mm (lo, hi)")
-    return f"close but not within 0.1 %: volume {dv:+.2%}, area {da:+.2%}"
+    if ours.get("lo") and ref.get("lo") and ours.get("com") and ref.get("com"):
+        size = max(max(h - lo for lo, h in zip(ref["lo"], ref["hi"])), 1.0)
+        if any(abs(a - b) > REL * size for a, b in zip(ours["com"], ref["com"])):
+            d = ", ".join(f"{a - b:+.2f}" for a, b in zip(ours["com"], ref["com"]))
+            return f"volume, area and box agree, the centre of mass doesn't: {d} mm (a feature at the other end)"
+    return ("totals, box and centre of mass agree, the shape doesn't "
+            f"(it must match within 1e-5 of the volume): volume {dv:+.4%}, area {da:+.4%}")
 
 
 def fully_decoded(feats: list | None) -> bool:
@@ -844,6 +865,83 @@ def _search(name, feats, extr, revs, sk_list, options, rev_opts, path, cli, ref,
 
 
 MAX_FILLET_CHOICES = 10
+
+
+def _split_face_tools(f, feats, choices, planes, constraints, picked, name, cli, tmp):
+    """Resolve a named tool face on the independently rebuilt prefix.
+
+    A side's SolidWorks index does not identify our sketch curve. Only a unique
+    surface, or coplanar fragments of one plane, can be resolved without guessing.
+    """
+    if not f.mirror_face:
+        return []
+    from . import fillets
+    kind, fid, v = f.mirror_face
+    sources = [x for x in feats if x.fid == fid]
+    if len(sources) != 1:
+        return []
+    source = sources[0]
+    end = next((i for i, x in enumerate(feats) if x.name == f.name), len(feats))
+    prefix = feats[:end]
+    if any(x.kind.startswith("sheet") or x.kind == "thicken" for x in prefix):
+        rule = next((x for x in feats if x.kind == "sheetrule"), None)
+        if rule and rule not in prefix:
+            prefix = [*prefix, rule]
+    d = features.design(name, prefix, choices, planes, constraints, picked, f.name)
+    d.pop("pending", None)
+    feature_id = next((g["id"] for g in d["features"] if g["name"] == source.name), None)
+    if feature_id is None:
+        return []
+    faces = []
+    for face in _body_faces(cli, d, tmp):
+        named = face.get("name")
+        pair = fillets._faces(named + "|" + named, d) if named else None
+        if not pair or pair[0][0] != kind or pair[0][1] != feature_id:
+            continue
+        if kind == "end" and source.kind in ("boss", "cut", "revolve", "revcut"):
+            ends = {0: ("start", "bottom"), 1: ("top", "end")}
+            if v not in ends or pair[0][2] not in ends[v]:
+                continue
+        faces.append(face)
+    if not faces:
+        return []
+    if any(not face.get("plane_normal") for face in faces):
+        if len(faces) != 1:
+            return []
+        face = faces[0]
+        point = face.get("point")
+        if not face.get("surface_type") or face["surface_type"] == "plane" or not point or len(point) != 3 or not all(math.isfinite(c) for c in point):
+            return []
+        result = _evaluate_design(cli, d, tmp)
+        bodies = (result or {}).get("bodies") or []
+        if not result or result.get("errors") or len(bodies) != 1:
+            return []
+        return [{"tool": {"body": bodies[0], "point": list(point)}}]
+
+    out = []
+    for face in faces:
+        n = face["plane_normal"]
+        a = (1.0, 0.0, 0.0) if abs(n[0]) < 0.9 else (0.0, 1.0, 0.0)
+        dot = sum(p * q for p, q in zip(a, n))
+        x = [p - dot * q for p, q in zip(a, n)]
+        length = sum(c * c for c in x) ** 0.5
+        if not length:
+            return []
+        x = [c / length for c in x]
+        y = [n[1] * x[2] - n[2] * x[1], n[2] * x[0] - n[0] * x[2], n[0] * x[1] - n[1] * x[0]]
+        pl = {"origin": [round(c, 9) for c in face["centroid"]],
+              "x_dir": [round(c, 12) for c in x], "y_dir": [round(c, 12) for c in y]}
+        def same_plane(q):
+            qn = [q["x_dir"][1]*q["y_dir"][2] - q["x_dir"][2]*q["y_dir"][1],
+                  q["x_dir"][2]*q["y_dir"][0] - q["x_dir"][0]*q["y_dir"][2],
+                  q["x_dir"][0]*q["y_dir"][1] - q["x_dir"][1]*q["y_dir"][0]]
+            return abs(abs(sum(a*b for a, b in zip(n, qn))) - 1) < 1e-8 and abs(
+                sum(a*(b-c) for a, b, c in zip(n, face["centroid"], q["origin"]))) < 1e-5
+        if not any(same_plane(q) for q in out):
+            out.append(pl)
+        if len(out) > 1:
+            return []
+    return [{"plane": pl} for pl in out]
 
 
 def _mirror_planes(f, feats, choices, planes, constraints, picked, name, cli, tmp):
@@ -1702,9 +1800,17 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                 pl = {"origin": [round(c * 1000, 9) for c in t], "x_dir": [round(c, 12) for c in x], "y_dir": [round(c, 12) for c in y]}
                 if {"plane": pl} not in tools:
                     tools.append({"plane": pl})
+            if f.mirror_face:
+                tools += _split_face_tools(
+                    f, feats, choices, planes, constraints, picked, name, cli, tmp)
             if f.profile:
                 sk = next(x.sketch for x in feats if x.name == f.profile)
-                tools += [{"line": f"l{n + 1}"} for n in range(len(sk.lines)) if n not in sk.construction]
+                if f.split_chain:
+                    chain = features.split_curve_chain(sk)
+                    if chain:
+                        tools.append({"line": chain[0], "curves": chain[1:]})
+                else:
+                    tools += [{"line": curve} for curve in features.split_curve_ids(sk)]
             seen = []
             for tool in tools:
                 for keep in (None, 0, 1):

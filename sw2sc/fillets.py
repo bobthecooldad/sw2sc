@@ -231,7 +231,8 @@ def _inherited_edge_sets(fillet, design_id, sc, records, selected):
 
 
 def solve(sw_edges: list, sc_edges: list, design_id: dict, sketch_curves: dict, known: list | None = None,
-          blends: dict | None = None, ends: list | None = None, all_edges: list | None = None) -> list:
+          blends: dict | None = None, ends: list | None = None, all_edges: list | None = None,
+          max_skip: int = 0) -> list:
     """Assignments of SolidWorks faces to SolidCraft's that make every edge in `sw_edges` an
     edge of `sc_edges`; each solution is the list of SolidCraft edges (mid point, name), in the
     order SolidWorks lists them, with every assignment that reaches it (the same edges can be
@@ -343,7 +344,7 @@ def solve(sw_edges: list, sc_edges: list, design_id: dict, sketch_curves: dict, 
         if len(solutions) >= MAX_SOLUTIONS or work[0] > BUDGET:
             return
         if not left:
-            solutions.append(([picked[i] for i in range(len(sw_edges))], amap))
+            solutions.append(([picked[i] for i in sorted(picked)], amap))
             return
         best = None
         for i in left:
@@ -362,12 +363,14 @@ def solve(sw_edges: list, sc_edges: list, design_id: dict, sketch_curves: dict, 
     every_edge = list(range(len(sw_edges)))
     for k in known or [{}]:
         firsts = [(i, matches(i, dict(k), frozenset())) for i in every_edge]
-        if any(not o for _i, o in firsts):
+        dead = sum(not o for _i, o in firsts)
+        if dead > max_skip or dead == len(firsts):
             continue
-        i0, opts = min(firsts, key=lambda x: len(x[1]))
+        live = [i for i, opts in firsts if opts]
+        i0, opts = min((x for x in firsts if x[1]), key=lambda x: len(x[1]))
         for e, binds in opts:
             work[0] = 0
-            walk([j for j in every_edge if j != i0], {**k, **binds}, frozenset({e[1]}), {i0: e})
+            walk([j for j in live if j != i0], {**k, **binds}, frozenset({e[1]}), {i0: e})
             if len(solutions) >= MAX_SOLUTIONS:
                 break
     # the same edges reached by different assignments are one answer, keeping the assignments
@@ -378,7 +381,363 @@ def solve(sw_edges: list, sc_edges: list, design_id: dict, sketch_curves: dict, 
             groups[key] = (s, [])
         if amap not in groups[key][1]:
             groups[key][1].append(amap)
-    return list(groups.values())
+    return sorted(groups.values(), key=lambda s: -len(s[0]))
+
+
+def _partial_solutions(sw_edges, sc_edges, design_id, curves, known, blends, ends, all_edges):
+    """Try selections where a later operation removed a named edge or face.
+
+    A partial selection is only a rebuild candidate. The complete solid still
+    has to pass the normal geometry checks.
+    """
+    if len(sw_edges) < 3:
+        return []
+    out, seen = [], set()
+
+    def add(solutions):
+        for edges, maps in solutions:
+            key = frozenset(n for _mid, n in edges)
+            if key not in seen and len(out) < MAX_SOLUTIONS:
+                seen.add(key)
+                out.append((edges, maps))
+
+    for i in range(len(sw_edges)):
+        keep = [j for j in range(len(sw_edges)) if j != i]
+        local_ends = [ends[j] for j in keep] if len(ends) == len(sw_edges) else ends
+        add(solve([sw_edges[j] for j in keep], sc_edges, design_id, curves, known, blends, local_ends, all_edges))
+    if out or len(sw_edges) < 4:
+        return out
+    add(solve(sw_edges, sc_edges, design_id, curves, known, blends, ends, all_edges, len(sw_edges) // 2))
+    sides = {r for edge in sw_edges for r in edge if r[0] == "side"}
+    for side in sorted(sides):
+        keep = [j for j, edge in enumerate(sw_edges) if side not in edge]
+        if len(keep) < 2 or len(keep) + 1 >= len(sw_edges):
+            continue
+        local_ends = [ends[j] for j in keep] if len(ends) == len(sw_edges) else ends
+        add(solve([sw_edges[j] for j in keep], sc_edges, design_id, curves, known, blends, local_ends, all_edges))
+    return out
+
+
+def _sweep_overlap(a, b, origin, line, normal, side_normal, lo, hi):
+    """Does a straight edge overlap a nonzero length of a bounded planar side?
+
+    A merged face can carry one name across several pads. Its edge's midpoint
+    may fall outside the pad that owns the source face. Clip the segment in
+    the pad's two local coordinates and reject a mere point of contact.
+    """
+    dot = lambda u, v: sum(x*y for x, y in zip(u, v))  # noqa: E731
+    length2 = dot(line, line)
+    if length2 <= 1e-18 or math.dist(a, b) <= 1e-9:
+        return False
+    da, db = ([p[k] - origin[k] for k in range(3)] for p in (a, b))
+    if abs(dot(da, side_normal)) > 1e-5 or abs(dot(db, side_normal)) > 1e-5:
+        return False
+    t0, t1 = 0.0, 1.0
+    for x, y, low, high in ((dot(da, line)/length2, dot(db, line)/length2, 0., 1.),
+                            (dot(da, normal), dot(db, normal), lo, hi)):
+        delta = y - x
+        if abs(delta) <= 1e-12:
+            if x < low - 1e-7 or x > high + 1e-7:
+                return False
+        else:
+            u, v = sorted(((low-x)/delta, (high-x)/delta))
+            t0, t1 = max(t0, u), min(t1, v)
+    return (t1 - t0) * math.dist(a, b) > 1e-5
+
+
+def _straight_edge(record):
+    """Return endpoints only when the host reports a consistent straight edge."""
+    if not record:
+        return None
+    a, b, m = (record.get(k) for k in ("start", "end", "mid"))
+    length = record.get("length")
+    try:
+        if (not all(isinstance(p, (list, tuple)) and len(p) == 3 and all(math.isfinite(v) for v in p)
+                    for p in (a, b, m)) or not isinstance(length, (int, float)) or not math.isfinite(length)):
+            return None
+        if abs(length - math.dist(a, b)) > 1e-5 or math.dist(m, [(x+y)/2 for x, y in zip(a, b)]) > 1e-5:
+            return None
+        return a, b
+    except (TypeError, ValueError):
+        return None
+
+
+def _cap_overlap(a, b, polygon, normal, origin):
+    """Clip a straight edge to a convex cap, requiring positive overlap."""
+    def sub(p, q):
+        return [x-y for x, y in zip(p, q)]
+
+    def dot(p, q):
+        return sum(x*y for x, y in zip(p, q))
+
+    def cross(p, q):
+        return [p[1]*q[2]-p[2]*q[1], p[2]*q[0]-p[0]*q[2], p[0]*q[1]-p[1]*q[0]]
+
+    if abs(dot(sub(a, origin), normal)) > 1e-5 or abs(dot(sub(b, origin), normal)) > 1e-5:
+        return False
+    turn = dot(cross(sub(polygon[1], polygon[0]), sub(polygon[2], polygon[1])), normal)
+    if abs(turn) <= 1e-8:
+        return False
+    sign = 1 if turn > 0 else -1
+    t0, t1 = 0., 1.
+    for i, p in enumerate(polygon):
+        edge = sub(polygon[(i+1) % len(polygon)], p)
+        x, y = (sign * dot(cross(edge, sub(q, p)), normal) for q in (a, b))
+        delta = y - x
+        if abs(delta) <= 1e-12:
+            if x < -1e-7:
+                return False
+        elif delta > 0:
+            t0 = max(t0, -x/delta)
+        else:
+            t1 = min(t1, -x/delta)
+    return (t1 - t0) * math.dist(a, b) > 1e-5
+
+
+def _rank_by_edge_ends(solutions, fillet, design_id, edges, records):
+    """Prefer selections whose two endpoint faces meet the actual edge vertices.
+
+    An intersection can be split by cuts into several edges with the same
+    face pair. The source's endpoint references can distinguish those pieces.
+    This only orders existing candidates, which still require shape verification.
+    """
+    if not solutions or len(fillet.edge_ends) != len(fillet.edges) or not fillet.edge_ends:
+        return solutions
+    tol = 1e-5
+
+    def point(v):
+        return tuple(v) if (isinstance(v, (list, tuple)) and len(v) == 3 and
+                            all(isinstance(x, (int, float)) and math.isfinite(x) for x in v)) else None
+
+    def unique(items):
+        out = {}
+        for name, value in items:
+            out[name] = None if name in out else value
+        return out
+
+    faces = unique((name, fc) for fc, _mid, name in edges)
+    rec = unique((r.get("name"), r) for r in records or [])
+    buckets = {}
+    for name, fc in faces.items():
+        r = rec.get(name)
+        if not fc or not r:
+            continue
+        for p in (point(r.get("start")), point(r.get("end"))):
+            if p:
+                key = tuple(math.floor(x/tol) for x in p)
+                buckets.setdefault(key, []).append((p, fc))
+
+    def incident(p):
+        key = tuple(math.floor(x/tol) for x in p)
+        return {f for off in itertools.product((-1, 0, 1), repeat=3)
+                for q, pair in buckets.get(tuple(k+o for k, o in zip(key, off)), ())
+                if math.dist(p, q) <= tol for f in pair}
+
+    def supports(ref, main, own, at_vertex):
+        kind, fid, _which = ref
+        d = design_id.get(fid)
+        if d is None or kind not in ("side", "end"):
+            return False
+        kinds = ("side", "blend") if kind == "side" else ("end",)
+        return any(f[0] in kinds and f[1] == d and (ref in main or f not in own) for f in at_vertex)
+
+    wanted = {name for picks, _maps in solutions if len(picks) == len(fillet.edges) for _mid, name in picks}
+    scores = {}
+    for name, r in rec.items():
+        own = faces.get(name)
+        if name not in wanted or not r or not own:
+            continue
+        a, b = point(r.get("start")), point(r.get("end"))
+        if not a or not b or math.dist(a, b) <= tol:
+            continue  # a closed or unread edge has no distinct vertices here
+        scores[name] = (own, incident(a), incident(b))
+
+    def score(solution):
+        picks = solution[0]
+        if len(picks) != len(fillet.edges):
+            return 0
+        count = 0
+        for (main, ends, (_mid, name)) in zip(fillet.edges, fillet.edge_ends, picks):
+            if all(r[1] in {f[1] for f in main} for r in ends):
+                continue  # feature identity alone cannot distinguish these faces
+            data = scores.get(name)
+            if not data:
+                continue
+            own, a, b = data
+            if any(supports(ends[0], main, own, x) and supports(ends[1], main, own, y)
+                   for x, y in ((a, b), (b, a))):
+                count += 1
+        return count
+
+    def rank(s):
+        picks = s[0]
+        # Several source edges can map to one rebuilt edge after collinear
+        # faces merge. Prefer the complete distinct selection when available;
+        # a collapsed selection remains a fallback for genuinely merged edges.
+        distinct = len({name for _mid, name in picks}) if len(picks) == len(fillet.edges) else 0
+        return -distinct, -score(s)
+
+    return sorted(solutions, key=rank)
+
+
+def _merged_face_edges(prefix, feats, sc, faces, wanted, records=None):
+    """Offer a later pad's coplanar face where the body kept an earlier name.
+
+    Side aliases require a bounded straight sweep. Cap aliases additionally
+    require a single convex polygon and a positive length of the edge on that cap.
+    """
+    def sub(a, b):
+        return [a[i] - b[i] for i in range(3)]
+
+    def dot(a, b):
+        return sum(a[i] * b[i] for i in range(3))
+
+    def cross(a, b):
+        return [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]]
+
+    def unit(v):
+        length = math.sqrt(dot(v, v))
+        return [x / length for x in v] if length > 1e-9 else None
+
+    by_id = {f["id"]: f for f in prefix.get("features", []) if "id" in f}
+    by_name = {f["name"]: f for f in by_id.values() if "name" in f}
+    params = {p["name"]: p.get("expr") for p in prefix.get("params", []) if "name" in p}
+
+    def number(v):
+        try:
+            return float(params.get(v, v))
+        except (ValueError, TypeError):
+            return None
+
+    sweeps, caps = [], []
+    for f in feats:
+        g = by_name.get(f.name, {})
+        if (f.fid not in wanted or f.kind != "boss" or g.get("type") != "extrude" or
+                g.get("operation") != "join" or g.get("thin") or g.get("profiles", {}).get("type") != "curves"):
+            continue
+        ext = g.get("extent", {})
+        if (ext.get("convention") != "total_distance" or ext.get("through_all") or
+                "to" in ext or "distance2" in ext or ext.get("direction") not in ("positive", "negative", "symmetric")):
+            continue
+        depth = number(ext.get("distance"))
+        start = number(ext.get("start_offset", 0))
+        if depth is None or start is None or depth <= 0:
+            continue
+        direction = ext["direction"]
+        lo, hi = ((start, start + depth) if direction == "positive" else
+                  (start - depth, start) if direction == "negative" else
+                  (start - depth/2, start + depth/2))
+        sk = by_id.get(g.get("sketch"), {})
+        plane = sk.get("plane", {})
+        if sk.get("type") != "sketch" or plane.get("type") != "custom":
+            continue
+        p = plane.get("plane", {})
+        if any(k not in p for k in ("origin", "x_dir", "y_dir")):
+            continue
+        origin, x, y = (p[k] for k in ("origin", "x_dir", "y_dir"))
+        normal = unit(cross(x, y))
+        if normal is None:
+            continue
+        points = sk.get("sketch", {}).get("points", [])
+        selected = {c for loop in g["profiles"].get("loops", []) for c in loop}
+
+        def at(i):
+            u, v = points[i]["pos"]
+            return [origin[k] + u*x[k] + v*y[k] for k in range(3)]
+
+        for c in sk.get("sketch", {}).get("curves", []):
+            if c.get("type") != "line" or c.get("construction") or c.get("id") not in selected:
+                continue
+            try:
+                a, b = at(c["a"]), at(c["b"])
+                line = sub(b, a)
+                side_normal = unit(cross(line, normal))
+                if side_normal:
+                    sweeps.append((g["id"], c["id"], a, line, normal, side_normal, lo, hi))
+            except (KeyError, IndexError, TypeError, ValueError):
+                continue
+
+        # A joined pad can inherit the earlier body's coplanar cap name as well
+        # as a side name. Restrict this to a single, strictly convex line loop.
+        loops = g["profiles"].get("loops", [])
+        curves = {c.get("id"): c for c in sk.get("sketch", {}).get("curves", [])}
+        if (not records or direction not in ("positive", "negative") or start != 0 or len(loops) != 1
+                or not 3 <= len(loops[0]) <= 1024 or len(set(loops[0])) != len(loops[0])):
+            continue
+        try:
+            lines = [curves[c] for c in loops[0]]
+            if any(c.get("type") != "line" or c.get("construction") for c in lines):
+                continue
+            pairs = [(c["a"], c["b"]) for c in lines]
+            polygon = None
+            for first in (pairs[0], pairs[0][::-1]):
+                ids = list(first)
+                for a, b in pairs[1:]:
+                    if a == ids[-1]:
+                        ids.append(b)
+                    elif b == ids[-1]:
+                        ids.append(a)
+                    else:
+                        break
+                if len(ids) == len(pairs) + 1 and ids[-1] == ids[0] and len(set(ids[:-1])) == len(pairs):
+                    polygon = [at(i) for i in ids[:-1]]
+                    break
+            if polygon is None:
+                continue
+            turns = [dot(cross(sub(polygon[(i+1) % len(polygon)], a), sub(b, a)), normal)
+                     for i, a in enumerate(polygon) for j, b in enumerate(polygon)
+                     if j not in (i, (i+1) % len(polygon))]
+            if not turns or not (all(t > 1e-8 for t in turns) or all(t < -1e-8 for t in turns)):
+                continue
+            height = depth if direction == "positive" else -depth
+            for which, h in (("start", 0.), ("top", height)):
+                caps.append((g["id"], which, polygon, normal, [origin[k] + h * normal[k] for k in range(3)]))
+        except (KeyError, IndexError, TypeError, ValueError):
+            continue
+
+    planes = {}
+    for face in faces:
+        name, normal, point = face.get("name"), face.get("plane_normal"), face.get("point")
+        if not name or not normal or not point:
+            continue
+        parsed = _faces(name + "|" + name, prefix)
+        if parsed and parsed[0][0] in ("side", "end"):
+            planes[parsed[0]] = (normal, point)
+
+    edge_records = {}
+    for record in records or []:
+        name = record.get("name")
+        edge_records[name] = None if name in edge_records else record
+
+    out = []
+    for fc, mid, name in sc:
+        choices = []
+        for face in fc:
+            aliases = [face]
+            plane = planes.get(face)
+            if plane:
+                fn, fp = plane
+                for fid, curve, a, line, n, sn, lo, hi in sweeps:
+                    if fid <= face[1] or abs(dot(fn, sn)) < 1 - 1e-8 or abs(dot(sub(fp, a), sn)) > 1e-5:
+                        continue
+                    w = sub(mid, a)
+                    along, height = dot(w, line) / dot(line, line), dot(w, n)
+                    segment = _straight_edge(edge_records.get(name))
+                    overlaps = (_sweep_overlap(*segment, a, line, n, sn, lo, hi) if segment else
+                                -1e-7 <= along <= 1 + 1e-7 and lo - 1e-5 <= height <= hi + 1e-5)
+                    if overlaps:
+                        aliases.append(("side", fid, curve))
+                record = edge_records.get(name)
+                segment = _straight_edge(record)
+                if segment:
+                    for fid, which, poly, n, cp in caps:
+                        if (fid <= face[1] or abs(dot(fn, n)) < 1 - 1e-8 or abs(dot(sub(fp, cp), n)) > 1e-5):
+                            continue
+                        if _cap_overlap(*segment, poly, n, cp):
+                            aliases.append(("end", fid, which))
+            choices.append(aliases)
+        out.extend(((a, b), mid, name) for a, b in itertools.product(*choices) if (a, b) != fc)
+    return out
 
 
 def candidates(prefix: dict, fillet, feats: list, cli: str, tmp: str, known: list | None = None) -> list:
@@ -411,6 +770,17 @@ def candidates(prefix: dict, fillet, feats: list, cli: str, tmp: str, known: lis
             curves[f["id"]] = [c["id"] for c in sk["sketch"]["curves"] if not c.get("construction")]
     blends = {f["id"]: f.get("edge_names", []) for f in prefix["features"] if f.get("type") in ("fillet", "chamfer")}
     out = solve(fillet.edges, sc, design_id, curves, known, blends, fillet.edge_ends, every)
+    # A coplanar face can be absent from the ordinary solutions even when
+    # other, ambiguous assignments exist. Keep both sets for verification.
+    wanted = {r[1] for edge in fillet.edges for r in edge if r[0] in ("side", "end")}
+    if any(f.fid in wanted and f.kind == "boss" and
+           any(g.get("name") == f.name and g.get("operation") == "join" for g in prefix.get("features", []))
+           for f in feats):
+        aliases = _merged_face_edges(prefix, feats, sc, body_faces(prefix, cli, tmp) or [], wanted, records)
+        if aliases:
+            extra = solve(fillet.edges, aliases + sc, design_id, curves, known, blends, fillet.edge_ends, every + aliases)
+            seen = {frozenset(n for _m, n in edges) for edges, _maps in out}
+            out.extend((edges, maps) for edges, maps in extra if frozenset(n for _m, n in edges) not in seen)
     extra = list(itertools.islice((candidate for edges, _maps in out
                                   for candidate in _inherited_edge_sets(fillet, design_id, sc, records, edges)), 8))
     if extra:
@@ -458,7 +828,9 @@ def candidates(prefix: dict, fillet, feats: list, cli: str, tmp: str, known: lis
                                for m, _n in got) for p, d in lines):
             tagged = (got, [])
             out = [tagged] + [o for o in out if sorted(n for _m, n in o[0]) != sorted(n for _m, n in got)]
-    return out
+    if not out:
+        out = _partial_solutions(fillet.edges, sc, design_id, curves, known, blends, fillet.edge_ends, every)
+    return _rank_by_edge_ends(out, fillet, design_id, every, records)
 
 
 def _smooth_pairs(design: dict) -> set:

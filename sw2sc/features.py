@@ -17,6 +17,7 @@ import math
 import re
 import struct
 from dataclasses import dataclass, field
+from itertools import takewhile
 
 from . import archive, sheetread
 
@@ -46,6 +47,14 @@ def _is_flat_pattern_sketch(previous):
     """A flat-pattern record owns the sketches that follow it until the next feature."""
     last = next((f for f in reversed(previous) if f.cls != SKETCH), None)
     return last is not None and last.cls in SHEET_FLAT
+
+
+def _has_thin_extrude_record(recs, index, end, previous):
+    """Sheet cuts can carry the same record for the sheet's wall thickness."""
+    if any(f.kind in ("sheetrule", "sheetbase", "sheetconvert") for f in previous):
+        return False
+    return any(r.cls == "moThinOffsetSurfIdRep_c" for r in
+               takewhile(lambda r: r.offset < end, recs[index + 1:]))
 
 
 def _variable_edge_refs(b, recs, start, end, own, fids, count):
@@ -94,8 +103,8 @@ def _variable_edge_refs(b, recs, start, end, own, fids, count):
 def _variable_radius_points(b, start, end, radii):
     """Read the repeated model-space point accompanying each named radius.
 
-    These points are retained for investigation of the radius-to-edge mapping.
-    Their role as edge endpoints still needs verification against a rebuilt prefix.
+    These points are rolling-ball centers, not the selected edge endpoints.
+    Keep their record coordinates in metres.
     """
     out = []
     end = min(end, len(b))
@@ -119,6 +128,30 @@ def _variable_radius_points(b, start, end, radii):
             return []
         out.append((name, points[0]))
     return out
+
+
+def _variable_edge_controls(ids, radii, points):
+    """Pair the two named controls in record order with each selected face.
+
+    This preserves the controls without assuming which end of a rebuilt edge
+    corresponds to either center. Incomplete or ambiguous records have no mapping.
+    """
+    if not ids or len(set(ids)) != len(ids) or len(radii) != 2 * len(ids) or len(points) != len(radii):
+        return []
+    expected = ["D0" if i == 0 else f"D0{i}" for i in range(len(radii))]
+    if [n for n, _ in radii] != expected or [n for n, _ in points] != expected:
+        return []
+    if any(not math.isfinite(r) or r <= 0 for _, r in radii):
+        return []
+    if any(len(p) != 3 or not all(math.isfinite(v) for v in p) for _, p in points):
+        return []
+    controls = []
+    for i, face in enumerate(ids):
+        a, c = 2 * i, 2 * i + 1
+        if points[a][1] == points[c][1]:
+            return []
+        controls.append((face, [(radii[j][0], radii[j][1], points[j][1]) for j in (a, c)]))
+    return controls
 
 
 def _sheet_rule(dims, b, start, end, unit):
@@ -146,32 +179,50 @@ THREAD = "moSweepThread_c"
 PATTERNS = {"moLPattern_c": "linear", "moCirPattern_c": "circular", "moCurvePattern_c": "curve"}
 
 
+def _straight_pattern_line(sk: Sketch):
+    """The sole nonconstruction line of a straight pattern path."""
+    if sk.dropped or sk.spatial_lines or sk.ellipses or sk.conics:
+        return None
+    curves = split_curve_ids(sk)
+    if len(curves) != 1 or not curves[0].startswith("l"):
+        return None
+    a, c = sk.lines[int(curves[0][1:]) - 1]
+    if a not in sk.points or c not in sk.points:
+        return None
+    p, q = sk.points[a], sk.points[c]
+    length = math.dist(p, q)
+    return (p, q) if math.isfinite(length) and length >= 1e-12 else None
+
+
 def _straight_pattern_path(b: bytes, start: int, end: int, feats: list) -> str | None:
-    """The unique unused one-line sketch whose feature id a curve pattern references."""
+    """The unique unused one-line sketch named by a curve profile reference."""
     found = []
     for f in feats:
-        if f.kind != "sketch" or f.sketch.used or len(f.sketch.lines) != 1 or f.sketch.arcs or f.sketch.circles:
+        if f.kind != "sketch" or not f.sketch or f.sketch.used or not f.fid:
             continue
-        a, c = f.sketch.lines[0]
-        if a not in f.sketch.points or c not in f.sketch.points or not f.fid:
+        if _straight_pattern_line(f.sketch) is None:
             continue
-        p, q = f.sketch.points[a], f.sketch.points[c]
-        if math.dist(p, q) < 1e-12:
-            continue
-        if b.find(struct.pack("<I", f.fid), start, end) >= 0:
-            found.append(f.name)
+        # In the observed curve-profile record, the class tag is followed by
+        # version 2, 39 zero bytes and the sketch ID. An ID elsewhere in the
+        # feature can also name a source or a dimension and is not a path.
+        fid = struct.pack("<I", f.fid)
+        at = b.find(fid, start + 45, end)
+        while at >= 0:
+            tag = struct.unpack_from("<H", b, at - 45)[0]
+            if tag & 0x8000 and tag != 0xffff and b[at - 43:at] == b"\x02\x00\x00\x00" + bytes(39):
+                found.append(f.name)
+                break
+            at = b.find(fid, at + 1, end)
     return found[0] if len(found) == 1 else None
 
 
 def straight_pattern_directions(sk: Sketch, choice=0) -> list:
     """A straight curve pattern's forward and reverse model-space directions."""
-    if len(sk.lines) != 1 or not sk.planes:
-        return []
-    a, c = sk.lines[0]
-    if a not in sk.points or c not in sk.points:
+    line = _straight_pattern_line(sk)
+    if line is None or not sk.planes:
         return []
     x, y, _n = sk.planes[min(choice, len(sk.planes) - 1)][0]
-    p, q = sk.points[a], sk.points[c]
+    p, q = line
     du, dv = q[0] - p[0], q[1] - p[1]
     length = math.hypot(du, dv)
     if length < 1e-12:
@@ -328,6 +379,7 @@ class Feature:
     depth_mm: float | None = None
     profile: str | None = None   # name of the sketch an extrude uses
     selected_loops: list | None = None  # contours this feature uses, confirmed by its saved faces
+    split_chain: bool = False  # an explicitly referenced open sketch chain is the split tool
     reason: str = ""
     frame: tuple | None = None   # a plane feature's placement
     through_all: bool = False    # an extrude with no distance in the file
@@ -343,6 +395,7 @@ class Feature:
     variable_radii_mm: list = field(default_factory=list)  # named radii of a variable fillet
     variable_edge_ids: list = field(default_factory=list)  # its own face number per decoded edge
     variable_radius_points: list = field(default_factory=list)  # named radius points, in metres
+    variable_edge_controls: list = field(default_factory=list)  # face id and ordered radius/center pairs
     chamfer_deg: float | None = None  # a chamfer's angle (None: its second distance is chamfer_mm2)
     chamfer_mm2: float | None = None
     hole: dict = field(default_factory=dict)  # a hole's sizes (mm, degrees) by SolidCraft's names
@@ -386,6 +439,166 @@ class Feature:
 # --- the stream ------------------------------------------------------------------------------
 def _data_start(b: bytes, r: archive.Record) -> int:
     return r.offset + (6 + struct.unpack_from("<H", b, r.offset + 4)[0] if r.new_class else 2)
+
+
+def _split_profile(b: bytes, recs: list, k: int, end: int, features: list) -> tuple[bool, str | None]:
+    """Resolve an explicitly recorded split profile within the feature's own records.
+
+    The checked profile wrapper has a class tag, a marker and a feature id.
+    Unknown layouts and conflicting records stay unresolved.
+    """
+    if k is None:
+        return False, None
+    present = False
+    refs = []
+    for r in recs[k + 1:]:
+        if r.offset >= end:
+            break
+        if r.cls != "moCompProfile_c":
+            continue
+        present = True
+        p = _data_start(b, r)
+        if p + 4 > end:
+            return True, None
+        if not (b[p + 1] & 0x80 and b[p + 2:p + 4] == b"\x02\x00"):
+            return True, None
+        if p + 89 > end:
+            return True, None
+        marker, fid = struct.unpack_from("<II", b, p + 81)
+        if marker != 18000 or not fid:
+            return True, None
+        refs.append(fid)
+    if not present:
+        return False, None
+    if len(set(refs)) != 1:
+        return True, None
+    matches = [f for f in features if f.kind == "sketch" and f.fid == refs[0]
+               and f.sketch and split_curve_ids(f.sketch)]
+    return True, matches[0].name if len(matches) == 1 else None
+
+
+def split_curve_ids(sk: Sketch) -> list[str]:
+    """Sketch curves that SolidCraft can use individually as split tools."""
+    return ([f"l{i + 1}" for i in range(len(sk.lines)) if i not in sk.construction] +
+            [f"a{i + 1}" for i in range(len(sk.arcs)) if i not in sk.construction_arcs and i not in sk.arc_construction] +
+            [f"c{i + 1}" for i in range(len(sk.circles)) if i not in sk.construction_circles])
+
+
+def _single_split_curve(sk: Sketch) -> bool:
+    return (len(split_curve_ids(sk)) == 1 and not sk.spatial_lines and not sk.ellipses and not sk.conics
+            and not sk.dropped and not sk.region and not sk.chain)
+
+
+def split_curve_chain(sk: Sketch) -> list[str]:
+    """Return one open, non-self-intersecting chain of the sketch's straight lines.
+
+    The tool must include every nonconstruction curve. Ambiguous endpoints, branches,
+    closed loops, missing geometry and crossings are left unresolved.
+    """
+    if (sk.dropped or sk.region or sk.chain or sk.spatial_lines or sk.ellipses or sk.conics
+            or any(i not in sk.construction_arcs and i not in sk.arc_construction for i in range(len(sk.arcs)))
+            or any(i not in sk.construction_circles for i in range(len(sk.circles)))):
+        return []
+    lines = [(i, a, b) for i, (a, b) in enumerate(sk.lines) if i not in sk.construction]
+    if not 2 <= len(lines) <= 512:
+        return []
+    eps = 1e-9
+    pts = []
+    for _i, a, b in lines:
+        if a not in sk.points or b not in sk.points:
+            return []
+        p, q = sk.points[a], sk.points[b]
+        if not all(math.isfinite(v) for v in (*p, *q)) or math.dist(p, q) <= eps:
+            return []
+        pts.extend((p, q))
+    near = [[j for j, q in enumerate(pts) if math.dist(p, q) <= eps] for p in pts]
+    if any(len(n) not in (1, 2) or any(near[j] != n for j in n) for n in near):
+        return []
+    ends = [i for i, n in enumerate(near) if len(n) == 1]
+    if len(ends) != 2:
+        return []
+    used, order, at = set(), [], ends[0]
+    while True:
+        line = at // 2
+        if line in used:
+            return []
+        used.add(line)
+        order.append(line)
+        other = at ^ 1
+        if len(near[other]) == 1:
+            break
+        at = next(j for j in near[other] if j != other)
+    if len(used) != len(lines):
+        return []
+
+    def on_segment(p, a, b):
+        dx, dy = b[0] - a[0], b[1] - a[1]
+        length = math.hypot(dx, dy)
+        cross = dx * (p[1] - a[1]) - dy * (p[0] - a[0])
+        along = ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / length
+        return abs(cross) <= eps * length and -eps <= along <= length + eps
+
+    def side(p, a, b):
+        dx, dy = b[0] - a[0], b[1] - a[1]
+        v = (dx * (p[1] - a[1]) - dy * (p[0] - a[0])) / math.hypot(dx, dy)
+        return 1 if v > eps else -1 if v < -eps else 0
+
+    for i in range(len(lines)):
+        a, b = pts[2*i:2*i+2]
+        for j in range(i + 1, len(lines)):
+            c, d = pts[2*j:2*j+2]
+            shared = any(k in near[l] for l in (2*i, 2*i+1) for k in (2*j, 2*j+1))
+            if shared:
+                # Adjacent segments may meet at their endpoint without overlapping.
+                if any(on_segment(p, c, d) and math.dist(p, c) > eps and math.dist(p, d) > eps for p in (a, b)):
+                    return []
+                if any(on_segment(p, a, b) and math.dist(p, a) > eps and math.dist(p, b) > eps for p in (c, d)):
+                    return []
+            elif (side(a, c, d) * side(b, c, d) < 0 and side(c, a, b) * side(d, a, b) < 0
+                  or any(on_segment(p, c, d) for p in (a, b))
+                  or any(on_segment(p, a, b) for p in (c, d))):
+                return []
+    return [f"l{lines[i][0] + 1}" for i in order]
+
+
+def _split_whole_profile(recs, k, end):
+    """A general-curve wrapper directly containing a single profile reference."""
+    if k is None:
+        return False
+    records = [r for r in takewhile(lambda r: r.offset < end, recs[k + 1:]) if not r.cls.startswith("pre")]
+    profiles = [i for i, r in enumerate(records) if r.cls == "moCompProfile_c"]
+    if (len(profiles) != 1 or profiles[0] == 0 or records[profiles[0] - 1].cls != "moGeneralCurveRef_w"
+            or sum(r.cls == "moGeneralCurveRef_w" for r in records) != 1):
+        return False
+    return not any(r.cls.endswith(("Ref_w", "Ref_c")) and r.cls != "moGeneralCurveRef_w" for r in records)
+
+
+def _split_face_ref(b: bytes, recs: list, k: int | None, end: int, features: list) -> tuple[bool, tuple | None]:
+    """Read the selected face at the start of each split face wrapper."""
+    if k is None:
+        return False, None
+    present, refs = False, []
+    for r in recs[k + 1:]:
+        if r.offset >= end:
+            break
+        if r.cls != "moSingleFaceRef_w":
+            continue
+        present = True
+        p = _data_start(b, r)
+        found = None
+        for m in _FACE_REF.finditer(b, p, min(end, p + 256)):
+            fid, v, nxt = (struct.unpack("<I", m.group(i))[0] for i in (3, 4, 5))
+            if not fid or v >= 65536:
+                continue
+            matches = [f for f in features if f.fid == fid and f.kind not in ("sketch", "tbd", "absorbed")]
+            if len(matches) != 1:
+                return True, None
+            found = ("end" if v in (0, 1) and (nxt < 16 or nxt == 100000) else "side", fid, v)
+            break
+        if found is None:
+            return True, None
+        refs.append(found)
+    return (True, refs[0]) if present and len(set(refs)) == 1 else (present, None)
 
 
 def _name(b: bytes, r: archive.Record) -> str | None:
@@ -604,7 +817,9 @@ def read(sw) -> list[Feature] | None:
             # found by name (KeyWords), not by its record: the records nearby stand in for it
             import bisect
             k = max(0, bisect.bisect_right(rec_offsets, r.offset) - 1)
-        if r.cls == SKETCH and not hole_3d:
+        if not r.cls:
+            f = Feature("tbd", nm, r.offset, r.cls, reason="extrusion kind not read")
+        elif r.cls == SKETCH and not hole_3d:
             sk = Sketch(nm, r.offset, end)
             sk.diameter_names = {name for name, text in kw_shown.get(nm, []) if "MOD-DIAM" in text.upper()}
             _read_sketch(b, tags, sk, r.offset, end, learned, old=old_file)
@@ -686,6 +901,12 @@ def read(sw) -> list[Feature] | None:
                 d1 = re.search(r'<Dimension Name="D1">([^<]*)</Dimension>', m.group(1)) if m else None
                 mm = _kw_length(d1.group(1), b, r.offset, end, unit) if d1 else None
                 dep = mm / 1000 if mm else None
+            elif f.kind == "cut" and f.alt_kind is None:
+                # An undimensioned cut can retain a default length record. The
+                # self-closing KeyWords extrusion identifies a through cut.
+                bare = re.search(r'<Extrusion [^>]*Name="%s"[^>]*/>' % re.escape(html.escape(nm)), kw)
+                if bare:
+                    dep = None
             if dep is None:
                 # no distance in the file: an end condition such as through all or up to a face.
                 # Through all is tried; the rebuild check rejects it when it's something else.
@@ -709,9 +930,7 @@ def read(sw) -> list[Feature] | None:
             # a thin extrude kept under the plain class (older files): KeyWords gives its wall as D5
             m = re.search(r'<Extrusion ([^>]*Name="%s"[^>/]*)>(.*?)</Extrusion>' % re.escape(html.escape(nm)), kw, re.S)
             d5 = re.search(r'<Dimension Name="D5">([^<]*)</Dimension>', m.group(2)) if m else None
-            from itertools import takewhile
-            thin_record = any(x.cls == "moThinOffsetSurfIdRep_c" for x in
-                              takewhile(lambda x: x.offset < end, recs[k + 1:]))
+            thin_record = _has_thin_extrude_record(recs, k, end, out)
             if d5 and ("Thin" in nm or "Thin" in m.group(1) or thin_record):
                 f.thin_mm = _kw_length(d5.group(1), b, r.offset, end, unit)
             if thin_record and not f.thin_mm:
@@ -731,8 +950,9 @@ def read(sw) -> list[Feature] | None:
             # The converter currently writes one radius per fillet. Keep the named
             # radii until the edge and radius associations can be decoded.
             f = Feature("tbd", nm, r.offset, r.cls, reason="variable fillet edge and radius associations unresolved")
-            m = re.search(r'<Feature [^>]*Name="%s"[^>]*>(.*?)</Feature>' % re.escape(html.escape(nm)), kw, re.S)
-            dims = re.findall(r'<Dimension Name="(D\d+)">([^<]*)</Dimension>', m.group(1)) if m else []
+            # A self-closing feature has no dimensions. Do not read through its
+            # closing slash into the next feature's dimensions.
+            dims = [(n, v) for n, v in sheetread.own_dims(kw, nm) if re.fullmatch(r"D\d+", n)]
             radius_unit = unit.copy()
             for dn, value in sorted(dims, key=lambda d: int(d[0][1:])):
                 radius = _kw_length(value, b, r.offset, end, radius_unit)
@@ -748,6 +968,8 @@ def read(sw) -> list[Feature] | None:
                     groups = _variable_edge_refs(b, recs, r.offset, end, _fid(b, r), fids, count // 2)
                     f.variable_edge_ids = [n for n, _a, _c in groups]
                     f.edges = [(a, c) for _n, a, c in groups]
+                    f.variable_edge_controls = _variable_edge_controls(
+                        f.variable_edge_ids, f.variable_radii_mm, f.variable_radius_points)
         elif r.cls == CHAMFER or _is_fillet_class(r.cls, kw_feature_types.get(nm)):
             f = Feature("chamfer" if r.cls == CHAMFER else "fillet", nm, r.offset, r.cls)
             rad = None
@@ -935,8 +1157,7 @@ def read(sw) -> list[Feature] | None:
             # a length a spacing, an angle (circular) the angle; in the order D1 count, D3
             # spacing / angle, D2 the second count, D4 the second spacing
             f = Feature("pattern", nm, r.offset, r.cls)
-            m = re.search(r'<Feature [^>]*Name="%s"[^>]*>(.*?)</Feature>' % re.escape(html.escape(nm)), kw, re.S)
-            dims = dict(re.findall(r'<Dimension Name="(D\d+|FIX_\d+)">([^<]*)</Dimension>', m.group(1))) if m else {}
+            dims = {n: v for n, v in sheetread.own_dims(kw, nm) if re.fullmatch(r"D\d+|FIX_\d+", n)}
             kind = PATTERNS[r.cls]
             if kind == "linear":
                 dims = {**_fixed_pattern_dims(dims), **dims}
@@ -1000,10 +1221,24 @@ def read(sw) -> list[Feature] | None:
                 pl, _how = _plane_from_ref(b, recs, ref, by_id, by_off)
                 for one in (pl if isinstance(pl, list) else [pl] if pl else []):
                     f.mirror_planes.append(one)
-            if not f.mirror_planes and last_sketch and not last_sketch.sketch.used and last_sketch.sketch.lines:
-                f.profile = last_sketch.name
-            elif not f.mirror_planes:
-                f.kind, f.reason = "tbd", "split's tool (plane or sketch) not read"
+            if not f.mirror_planes:
+                explicit, profile = _split_profile(b, recs, k, end, out)
+                face_present, face = _split_face_ref(b, recs, k, end, out)
+                if explicit:
+                    source = next((x.sketch for x in out if x.name == profile and x.kind == "sketch"), None)
+                    same = bool(last_sketch and profile == last_sketch.name and not last_sketch.sketch.used)
+                    single = bool(source and _single_split_curve(source))
+                    whole = _split_whole_profile(recs, k, end)
+                    chain = bool(source and whole and split_curve_chain(source))
+                    f.split_chain = chain
+                    # A whole-profile reference cannot be reduced to one of several curves.
+                    f.profile = profile if single or chain or (same and not whole) else None
+                elif face_present:
+                    f.mirror_face = face
+                elif last_sketch and not last_sketch.sketch.used and split_curve_ids(last_sketch.sketch):
+                    f.profile = last_sketch.name
+                if not f.profile and not f.mirror_face:
+                    f.kind, f.reason = "tbd", "split's tool (plane, sketch or face) not read"
         elif r.cls == "moSurfCut_c":
             # a cut with a surface: the cutting surface is only in the part's saved solid (the
             # faces tagged with this feature's id), not decoded from the record. Copying those

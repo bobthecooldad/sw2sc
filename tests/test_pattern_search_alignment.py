@@ -39,5 +39,27 @@ class PatternSearchAlignmentTests(unittest.TestCase):
         self.assertNotIn("skip", variants[1])
 
 
+def test_straight_pattern_uses_only_the_nonconstruction_line():
+    import struct
+    sk = features.Sketch("Path", 0)
+    sk.points = {1: (0, 0), 2: (1, 0), 3: (0, 0), 4: (0, 1), 5: (1, 1)}
+    sk.lines = [(1, 2), (3, 4)]
+    sk.construction.add(0)
+    sk.arcs = [(2, 4, 5)]
+    sk.construction_arcs.add(0)
+    sk.planes = [((((1, 0, 0), (0, 1, 0), (0, 0, 1))), (0, 0, 0), "synthetic")]
+    path = features.Feature("sketch", "Path", 0, features.SKETCH, sketch=sk, fid=42)
+    ref = struct.pack("<HI", 0x80cb, 2) + bytes(39) + struct.pack("<I", 42)
+    assert features._straight_pattern_path(ref, 0, len(ref), [path]) == "Path"
+    assert features.straight_pattern_directions(sk) == [[0., 1., 0.], [0., -1., 0.]]
+    sk.construction.add(1)
+    assert features._straight_pattern_path(ref, 0, len(ref), [path]) is None
+    assert features.straight_pattern_directions(sk) == []
+    sk.construction.remove(1)
+    sk.construction_arcs.clear()
+    assert features._straight_pattern_path(ref, 0, len(ref), [path]) is None
+    assert features.straight_pattern_directions(sk) == []
+
+
 if __name__ == "__main__":
     unittest.main()
