@@ -676,8 +676,9 @@ def _split_face_ref(b: bytes, recs: list, k: int | None, end: int, features: lis
     return (True, refs[0]) if present and len(set(refs)) == 1 else (present, None)
 
 
-def _name(b: bytes, r: archive.Record) -> str | None:
-    """The name of a feature record: its node tag, then `FF FE FF`, u8 length, UTF-16."""
+def _name(b: bytes, r: archive.Record, listed=()) -> str | None:
+    """The name of a feature record: its node tag, then `FF FE FF`, u8 length, UTF-16.
+    `listed`: the feature names KeyWords gives, which may hold a slash (`1/4 (0.25) Hole1`)."""
     s = _data_start(b, r)
     # (the node tag's high byte is 0x81 and up where class numbers run past 255)
     if s + 5 >= len(b) or not b[s + 1] & 0x80 or b[s + 2:s + 5] != b"\xff\xfe\xff":
@@ -686,8 +687,9 @@ def _name(b: bytes, r: archive.Record) -> str | None:
     if not n:
         return None
     name = b[s + 6:s + 6 + 2 * n].decode("utf-16le", "replace")
-    # External references store a path in the name field. It cannot name a feature.
-    return None if "/" in name or "\\" in name else name
+    # External references store a path in the name field. It cannot name a feature, unless
+    # KeyWords lists a feature by exactly that name (a fractional-inch hole).
+    return None if ("/" in name or "\\" in name) and name not in listed else name
 
 
 def _triads(b: bytes, start: int, end: int):
@@ -849,11 +851,12 @@ def read(sw) -> list[Feature] | None:
     named = []
     origin_seen = False
     for k, r in enumerate(recs):
+    kw_listed = {name for _element, name, _kind in _kw_features(kw)}   # extrudes and holes too
         if r.cls == "moOriginProfileFeature_c":
             origin_seen = True   # the three standard planes come before it; planes after it are features
         if not is_feature_class(r.cls) or (r.cls == "moRefPlane_c" and not origin_seen):
             continue
-        nm = _name(b, r)
+        nm = _name(b, r, kw_listed)
         if nm:
             # A dimension's object can carry a feature class after the count drifts.
             # Keep dimension-shaped names only when KeyWords actually lists a feature of that name.

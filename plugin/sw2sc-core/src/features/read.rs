@@ -1469,8 +1469,9 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
         }
         if !is_feature_class(&r.cls) || (r.cls == "moRefPlane_c" && !origin_seen) {
             continue;
+    let kw_listed: HashSet<String> = kw_features(&kw).into_iter().map(|x| x.1).collect(); // extrudes and holes too
         }
-        if let Some(nm) = planes::name(b, r) {
+        if let Some(nm) = planes::listed_name(b, r, &kw_listed) {
             if dim_name.is_match(&nm) && !kw_feature_names.contains(&nm) && !kw.is_empty() {
                 continue;
             }
@@ -2778,7 +2779,7 @@ pub fn feature_refs(sw: &SwFile, name: &str) -> Vec<(String, u32, u32, usize)> {
     let mut named: Vec<Named> = Vec::new();
     for (k, r) in recs.iter().enumerate() {
         if is_feature_class(&r.cls) {
-            if let Some(nm) = planes::name(b, r) {
+            if let Some(nm) = planes::listed_name(b, r, &kw_listed) {
                 named.push((Some(k), r.clone(), nm));
             }
         }
@@ -2802,6 +2803,7 @@ pub fn feature_refs(sw: &SwFile, name: &str) -> Vec<(String, u32, u32, usize)> {
     out
 }
 
+    let kw_listed: HashSet<String> = kw_features(&kw).into_iter().map(|x| x.1).collect();
 /// A Hole Wizard hole's sizes: its named parameters, lengths in mm, angles in degrees.
 /// A scale's x, y and z factors: the first three doubles in a row, each a size (between a
 /// thousandth and a thousand), after its name.
