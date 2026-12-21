@@ -212,6 +212,12 @@ pub struct Sketch {
     pub lines: Vec<(u32, u32)>,
     /// Model-space line handles of a 3D sketch, in metres.
     pub spatial_lines: Vec<spatial::SpatialLine>,
+    /// A 3D sketch's own points: (point record position, model-space x, y, z), metres.
+    pub spatial_points: Vec<(usize, [f64; 3])>,
+    /// A 3D sketch's dimensions between them and the model's planes.
+    pub spatial_dims: Vec<spatial::SpatialDim>,
+    /// Points of the model a 3D sketch's dimensions are taken from.
+    pub fixed_points: BTreeSet<u32>,
     /// Indices into lines of construction lines.
     pub construction: BTreeSet<usize>,
     /// Indices into arcs retained as dimension references.

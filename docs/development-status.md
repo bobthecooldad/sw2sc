@@ -52,6 +52,31 @@ record structure and behavior. Avoid file-specific tests, identifiers and expect
   saved solid as a whole, so its base frame needs work before its holes can be judged.
   In two holes the extra walls lie on an axis another feature has already cut.
 - These are measurements of the holes alone, not of finished parts.
+## 2026-12-21 — 3D sketches read from their entity records
+
+- Both readers decode a 3D sketch's points, lines, arcs, reference planes,
+  relations and dimensions. All seven 3D sketches in the 11 public parts are
+  read. One had been taken for an empty planar sketch and one for three
+  reference points.
+- Hole Wizard holes placed by a 3D sketch use the recorded plane and keep their
+  placement dimensions. Seven placed holes in a public part have the axes,
+  diameters and counterbores of the saved faces. Six remove no material when
+  drilled into the saved solid. The seventh meets another wall when drilled
+  into its own opening, so that opening was plugged first: drilling it again
+  gave back the saved volume and face count. Moving the other six by 1 mm
+  removes material. Changing each of the six placement dimensions moves the holes.
+- Free 3D points and lines open and solve in SolidCraft as an editable 3D
+  sketch, with distances between points and to the model's planes.
+- Hole Wizard names containing `/` were rejected, dropping the feature and
+  shifting pattern sources. Six public parts each regain a hole. Two rebuilds
+  now get as far as a fillet where they stopped at a hole or a cut before.
+- No public part gained an editable delivery. The part with the hole placements
+  has one unread feature left, a rib.
+- Python and Rust feature output agrees on nine of the 11 parts. The other two
+  already differed, mostly in the placement sketches of holes on planar faces.
+- Open: drawn 3D arcs and splines, geometric relations of free 3D sketches, and
+  Move/Copy Body features, whose names also contain `/` and which are still
+  dropped without a report.
 
 ## 2026-12-21 — Random delivery audit
 

@@ -378,7 +378,7 @@ def sketch_feature(sk: Sketch, fid: int, constraints: bool = True) -> dict:
                 index[pid] = 0          # SolidWorks' point 1 is the sketch origin: SolidCraft's fixed origin
                 return 0
             index[pid] = len(pts)
-            pts.append({"fixed": False, "id": f"p{pid}", "pos": [u * 1000, v * 1000]})
+            pts.append({"fixed": pid in sk.fixed_points, "id": f"p{pid}", "pos": [u * 1000, v * 1000]})
         return index[pid]
 
     curves = []
@@ -431,6 +431,29 @@ def sketch_feature(sk: Sketch, fid: int, constraints: bool = True) -> dict:
              "pts": [[v * 1000 for v in p] for p in (a, b)],
              "fit": [[v * 1000 for v in p] for p in (a, b)]}
             for cid, a, b in sk.spatial_lines]
+        result["sketch"]["counters"]["w"] = max(cid for cid, _a, _b in sk.spatial_lines) + 1
+    if sk.spatial_points:
+        result["sketch"].setdefault("wires", []).extend(
+            {"id": f"q{pid + 1}", "space": "component", "pts": [[v * 1000 for v in p]], "fit": [[v * 1000 for v in p]]}
+            for pid, p in sk.spatial_points)
+        result["sketch"]["counters"]["q"] = max(pid for pid, _p in sk.spatial_points) + 1
+    if sk.spatial_points or sk.spatial_dims:
+        result["sketch"]["view"] = {"three_d": True}
+    if sk.spatial_dims:
+        # held on the points themselves; a run to a model plane keeps the side it is on
+        wire = {"point": ("q", 0), "start": ("w", 0), "end": ("w", 1)}
+        ref = lambda op: {"wire": f"{wire[op[0]][0]}{op[1] + 1}", "index": wire[op[0]][1]}  # noqa: E731
+        held = []
+        for nm, value, (a, b) in sk.spatial_dims:
+            con = ({"type": "plane_distance", "p": ref(a), "plane": ("yz", "xz", "xy")[b[1]],
+                    **({"reversed": True} if b[0] == "behind" else {})} if b[0] in ("plane", "behind") else
+                   {"type": "distance", "a": ref(a), "b": ref(b)})
+            mm = round(value * 1000, 9)
+            pname = param_name(sk.name, nm)
+            held.append({**con, "id": f"k{len(cons) + len(held) + 1}", "param": pname, "value": mm})
+            sk.params.append({"name": pname, "expr": repr(mm), "model": True, "unit": "mm"})
+        result["sketch"]["wire_constraints"] = held
+        result["sketch"]["counters"]["k"] += len(held)
     return result
 
 

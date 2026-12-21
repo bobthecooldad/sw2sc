@@ -176,7 +176,7 @@ fn sketches_without_solid(name: &str, file_name: &str, mut feats: Vec<Feature>) 
         let Some(sk) = f.sketch.as_mut().filter(|_| f.kind == "sketch") else { continue };
         let has_curves = !sk.lines.is_empty() || !sk.arcs.is_empty() || !sk.circles.is_empty()
             || !sk.ellipses.is_empty() || !sk.conics.is_empty() || !sk.splines.is_empty()
-            || !sk.spatial_lines.is_empty();
+            || !sk.spatial_lines.is_empty() || !sk.spatial_points.is_empty();
         if sk.plane().is_none() || !has_curves { continue; }
         written.push(crate::design::sketch_feature(sk, written.len() as i64 + 1, true));
     }

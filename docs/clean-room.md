@@ -842,6 +842,41 @@ round trip preserved all seventeen wire IDs and fit coordinates in the
 affected sketch. General spatial arcs still lack independently confirmed
 centre and sweep evidence.
 
+### 3D sketch entities, relations and dimensions
+
+Read from public parts, by comparing records with each other. A 3D sketch keeps
+its geometry in model space, in metres. Each entity starts with a 32-bit id,
+`FF FF`, `1F 00` or `07 00`, and a -1.0 float at byte 13. Id `FFFFFFFF` marks a
+scratch entity. A referenced model entity has non-zero bytes at 35. The body
+follows a 1.0 double (and eight zero bytes in the checked layout):
+
+- point: `0E 00`, x, y, z as doubles, a 16-bit kind (1 a sketch point, 0 a
+  curve's end, others referenced geometry), a 16-bit count and that many handles
+- line or arc: the positions of its two ends among the point records, a flag
+  (0 is construction), then -1.0. An arc also names its centre's position
+- plane: origin, x axis and y axis as nine doubles
+
+A handle's number is the entity's position among the records of its own kind.
+Points, lines, arcs and planes are counted apart. The class tags of the handles
+can drift, so the kind each tag stands for is taken from the assignment that
+satisfies the most recorded relations, dimensions and curve ends. A tied
+assignment stays unread.
+
+Relation kinds seen: 64, 65 and 50 hold a line along model X, Y and Z. 9 is
+coincident, 10 concentric and 13 a point on two curves. A dimension can have
+several parameter records; the last holds its current value and the last with
+handles names what it measures. Relations and dimensions are kept only when the
+recorded coordinates satisfy them.
+
+Hole Wizard points are written as a planar sketch on the recorded plane that
+contains all of them, since SolidCraft drills from planar sketch points. Other
+3D sketches stay in model space as wires, with distances between points and to
+the model's planes. Relations of free sketches, drawn arcs and splines are not
+written.
+
+A feature name can contain `/`. It is accepted when KeyWords lists that exact
+name for a Hole Wizard feature.
+
 ### Untyped extrusion records
 
 An unnumbered extrusion can lack both a direction in its name and a class

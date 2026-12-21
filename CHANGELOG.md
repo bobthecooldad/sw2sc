@@ -23,6 +23,11 @@ Each release has a survey log in `logs/survey-<version>.md`.
 - Read a hole's placement sketch in the plugin when KeyWords lists it as a plain sketch
   with no dimensions, as the Python reader already did.
 - Keep the drill point angle of blind counterbored and countersunk holes.
+- Read 3D sketch points, lines, planes, relations and dimensions from their entity
+  records. Holes placed by a 3D sketch keep their placement dimensions, and free
+  3D points and lines are written as an editable 3D sketch.
+- Keep Hole Wizard features whose names contain `/`. They were dropped, which also
+  shifted the source features of patterns.
 - Retain record-backed helical sweep candidates in both writers and rank crossing
   circular profiles using corroborating reference rims. Complete shape checks
   remain required for delivery.

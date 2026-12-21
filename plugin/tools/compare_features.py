@@ -47,7 +47,9 @@ def py_feature(f):
     sk = None if s is None else {
         "name": s.name, "offset": s.offset, "end": s.end,
         "points": [[k, v[0], v[1]] for k, v in s.points.items()],
-        "lines": [list(x) for x in s.lines], "spatial_lines": s.spatial_lines, "construction": sorted(s.construction),
+        "lines": [list(x) for x in s.lines], "spatial_lines": s.spatial_lines,
+        "spatial_points": s.spatial_points, "spatial_dims": s.spatial_dims, "fixed_points": sorted(s.fixed_points),
+        "construction": sorted(s.construction),
         "arc_construction": sorted(s.arc_construction),
         "alt_centres": [[k, v[0], v[1]] for k, v in s.alt_centres.items()],
         "dropped": list(s.dropped), "point_flags": [[k, v] for k, v in s.point_flags.items()],

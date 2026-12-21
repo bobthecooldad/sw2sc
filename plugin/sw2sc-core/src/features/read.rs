@@ -1536,6 +1536,8 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
     let mut learned: Tags = super::sketch::handle_tags_file(b, &tags, &recs);
     // the unit KeyWords shows lengths in (as mm), once a value has shown it
     let mut unit: Option<f64> = None;
+    // what the 3D sketches' handle tags name, learned sketch by sketch
+    let mut roles_3d = super::spatial::Learned::default();
     let mut local: Option<std::collections::HashMap<String, Vec<u8>>> = None;
     let mut out: Vec<Feature> = Vec::new();
     let mut last_sketch: Option<usize> = None; // index into out
@@ -1555,14 +1557,21 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
             k = Some(rec_offsets.partition_point(|&o| o <= r.offset).saturating_sub(1));
         }
         let cls = r.cls.as_str();
-        // a Hole Wizard's 3D placement sketch found by name (KeyWords lists it as a sketch)
-        let hole_3d = cls == SKETCH && k0.is_none() && nm.starts_with("3D") && out.last().is_some_and(|x| x.cls == HOLE);
+        // a 3D sketch whose class tag isn't recognised, found by name (KeyWords lists it as any
+        // other sketch): its own point records say which it is
+        let is_3d = cls == "mo3DProfileFeature_c" || (cls == SKETCH && k0.is_none() && super::spatial::is_spatial(b, r.offset, end));
+        let mut sk3 = if is_3d { super::spatial::read_spatial_sketch(b, r.offset, end, &tags, &mut roles_3d) } else { Default::default() };
+        if kw_sketches.contains(nm) {
+            let keep = kw_sk_dims.get(nm);
+            sk3.dims.retain(|d| keep.is_some_and(|k| k.contains(&d.0)));
+            sk3.unread.retain(|d| keep.is_some_and(|k| k.contains(d)));
+        }
         let last_name = last_sketch.map(|i| out[i].name.clone());
         let mut f: Feature;
         if cls.is_empty() {
             f = Feature::new("tbd", nm, r.offset, cls);
             f.reason = "extrusion kind not read".into();
-        } else if cls == SKETCH && !hole_3d {
+        } else if cls == SKETCH && !is_3d {
             let k = k.unwrap();
             let mut sk = Sketch::new(nm, r.offset);
             sk.end = end;
@@ -2539,7 +2548,7 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
             // reconstructing the answer. Left TBD until genuinely decoded (see Python)
             f = Feature::new("tbd", nm, r.offset, cls);
             f.reason = "surface cut: its surface is only in the saved solid, not decoded from the record yet".into();
-        } else if cls == "mo3DProfileFeature_c" && out.last().is_some_and(|x| x.cls == HOLE) {
+        } else if is_3d && out.last().is_some_and(|x| x.cls == HOLE) {
             // a Hole Wizard hole's 3D placement sketch: its points become a sketch of points on a
             // plane through them
             // the points its point records flag as the hole's (2) first, then those flagged 1 or
@@ -2557,14 +2566,14 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
                     }
                 }
             }
-            let placed = sets.iter().find_map(|s| {
+            let placed = super::spatial::hole_placement(nm, r.offset, &sk3).or_else(|| sets.iter().find_map(|s| {
                 let pts: Vec<[f64; 3]> = s.iter().map(|x| x.0).collect();
                 let mut sk = placement_from_3d(nm, r.offset, &pts)?;
                 for (k, (_, fl)) in s.iter().enumerate() {
                     sk.point_flags.insert(k as u32 + 1, *fl);
                 }
                 Some(sk)
-            });
+            }));
             match placed {
                 None => {
                     f = Feature::new("tbd", nm, r.offset, cls);
@@ -2578,22 +2587,13 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
                     f.sketch = Some(sk);
                 }
             }
-        } else if cls == "mo3DProfileFeature_c" {
+        } else if is_3d {
             // a 3D sketch: a profile on a 3D surface (not a plane), used for sweep paths,
             // 3D patterns, etc. Its points are read from the record; the sketch is written
             // as a regular sketch with points (the surface is chosen in the rebuild)
             let pts = points_3d_found(b, r.offset, end);
-            let mut spatial = None;
-            if !(out.last().is_some_and(|f| f.cls == HOLE)) {
-                let lines = super::spatial::read_spatial_lines(b, r.offset, end, &tags);
-                if !lines.is_empty() {
-                    let mut sk = Sketch::new(nm, r.offset);
-                    sk.spatial_lines = lines;
-                    sk.add_plane(&(STANDARD_PLANES[0], [0.0, 0.0, 0.0]), "3D sketch in model coordinates", false);
-                    sk.problems.push("3D sketch: straight handles read; remaining entities and path selection unresolved".into());
-                    spatial = Some(sk);
-                }
-            }
+            let lines = super::spatial::read_spatial_lines(b, r.offset, end, &tags);
+            let spatial = super::spatial::drawn_sketch(nm, r.offset, &sk3, lines);
             match spatial.or_else(|| if pts.is_empty() { None } else { placement_from_3d(nm, r.offset, &pts) }) {
 
                 None => {
@@ -4289,8 +4289,7 @@ fn place_holes(mut out: Vec<Feature>) -> Vec<Feature> {
     // one whose sketch has no curves read (an older layout) has nothing to build from
     let empty: HashSet<String> = out
         .iter()
-        .filter(|f| f.kind == "sketch" && f.sketch.as_ref().is_some_and(|s| s.lines.is_empty() && s.arcs.is_empty() && s.circles.is_empty() && s.ellipses.is_empty() && s.conics.is_empty() && s.spatial_lines.is_empty()))
-
+        .filter(|f| f.kind == "sketch" && f.sketch.as_ref().is_some_and(|s| s.lines.is_empty() && s.arcs.is_empty() && s.circles.is_empty() && s.ellipses.is_empty() && s.conics.is_empty() && s.spatial_lines.is_empty() && s.spatial_points.is_empty()))
         .map(|f| f.name.clone())
         .collect();
     for k in 0..out.len() {

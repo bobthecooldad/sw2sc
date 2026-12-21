@@ -364,12 +364,15 @@ class Sketch:
     point_order: list = field(default_factory=list)   # original record order, kept when contours remove points
     lines: list = field(default_factory=list)         # (point id, point id)
     spatial_lines: list = field(default_factory=list)  # (curve id, model-space start, end), metres
+    spatial_points: list = field(default_factory=list)  # (point record position, model-space x, y, z), metres
+    spatial_dims: list = field(default_factory=list)    # (name, value m, operands): see spatial.drawn_sketch
     construction: set = field(default_factory=set)    # indices into lines of construction lines
     arc_construction: set = field(default_factory=set)  # indices of arcs flagged by segment records
     construction_arcs: set = field(default_factory=set)    # indices into arcs retained as references
     construction_circles: set = field(default_factory=set) # indices into circles retained as references
     alt_centres: dict = field(default_factory=dict)   # arc index -> the other centre it may have (x, y)
     dropped: list = field(default_factory=list)       # curves left out (a line with one end read)
+    fixed_points: set = field(default_factory=set)    # points of the model a 3D sketch's dimensions are taken from
     point_flags: dict = field(default_factory=dict)   # point id -> the byte after its header's `80 BF`
     placed_points: list = field(default_factory=list)  # ids of the free points the user placed (what a hole is drilled at)
     centre_of: dict = field(default_factory=dict)     # point id -> recorded count of curves centred there
@@ -883,6 +886,7 @@ def read(sw) -> list[Feature] | None:
             by_id.pop(_fid(b, record), None)
     # handle tags the numbering doesn't give, learned sketch by sketch (seeded from the whole file)
     learned: dict = _handle_tags_file(b, tags, recs)
+    roles_3d: dict = {}  # what the 3D sketches' handle tags name, learned the same way
     local = None         # the local bodies (an import's own), read when an import needs them
     out: list[Feature] = []
     last_sketch = None
@@ -901,15 +905,16 @@ def read(sw) -> list[Feature] | None:
             end = next((x[1].offset for x in named[n + 1:] if x[1].cls != "moSketchBitmap_c"), len(b))
         else:
             end = named[n + 1][1].offset if n + 1 < len(named) else len(b)
-        # a Hole Wizard's 3D placement sketch found by name (KeyWords lists it as a sketch)
-        hole_3d = r.cls == SKETCH and k is None and bool(re.match(r"3D", nm)) and bool(out) and out[-1].cls == HOLE
+        # a 3D sketch whose class tag isn't recognised, found by name (KeyWords lists it as any
+        # other sketch): its own point records say which it is
+        found_3d = r.cls == SKETCH and k is None and is_spatial(b, r.offset, end)
         if k is None and r.cls not in (FILLET, CHAMFER):
             # found by name (KeyWords), not by its record: the records nearby stand in for it
             import bisect
             k = max(0, bisect.bisect_right(rec_offsets, r.offset) - 1)
         if not r.cls:
             f = Feature("tbd", nm, r.offset, r.cls, reason="extrusion kind not read")
-        elif r.cls == SKETCH and not hole_3d:
+        elif r.cls == SKETCH and not found_3d:
             sk = Sketch(nm, r.offset, end)
             sk.diameter_names = {name for name, text in kw_shown.get(nm, []) if "MOD-DIAM" in text.upper()}
             _read_sketch(b, tags, sk, r.offset, end, learned, old=old_file)
@@ -1377,20 +1382,22 @@ def read(sw) -> list[Feature] | None:
             f.frame = by_off.get(r.offset)
             if f.frame is None:
                 f.kind, f.reason = "tbd", "plane's placement not read"
-        elif r.cls == "mo3DProfileFeature_c":
+        elif r.cls == "mo3DProfileFeature_c" or found_3d:
             # a 3D sketch: a profile on a 3D surface (not a plane), used for sweep paths,
             # 3D patterns, etc. Its points are read from the record; the sketch is written
             # as a regular sketch with points (the surface is chosen in the rebuild)
-            from .spatial import read_spatial_lines
+            placing = bool(out) and out[-1].cls == HOLE
+            sk3 = read_spatial_sketch(b, r.offset, end, tags, roles_3d)
+            if nm in kw_sketches:
+                keep = kw_dims.get(nm, set())
+                sk3.dims = [d for d in sk3.dims if d[0] in keep]
+                sk3.unread = [d for d in sk3.unread if d in keep]
             pts = _points_3d(b, r.offset, end)
-            sk = _placement_from_3d(nm, r.offset, pts) if pts else None
-            if not (out and out[-1].cls == HOLE):
-                lines = read_spatial_lines(b, r.offset, end, tags)
-                if lines:
-                    sk = Sketch(nm, r.offset)
-                    sk.spatial_lines = lines
-                    sk.add_plane((STANDARD_PLANES[0], (0.0, 0.0, 0.0)), "3D sketch in model coordinates")
-                    sk.problems.append("3D sketch: straight handles read; remaining entities and path selection unresolved")
+            sk = hole_placement(nm, r.offset, sk3) if placing else None
+            if sk is None and pts:
+                sk = _placement_from_3d(nm, r.offset, pts)
+            if not placing:
+                sk = drawn_sketch(nm, r.offset, sk3, read_spatial_lines(b, r.offset, end, tags)) or sk
             if sk is None:
                 f = Feature("tbd", nm, r.offset, r.cls, reason="3D sketch: its points not read, or not on one plane")
                 f.points3d = pts or []
@@ -1806,7 +1813,7 @@ def _place_holes(feats: list) -> list:
     # one whose sketch has no curves read has nothing to build from (SolidWorks can't extrude an
     # empty sketch, so its curves were missed): the feature is TBD, the sketch stays in the tree as
     # read, under its own name
-    empty = {f.name for f in out if f.kind == "sketch" and not (_sketch_curves(f.sketch) or f.sketch.spatial_lines)}
+    empty = {f.name for f in out if f.kind == "sketch" and not (_sketch_curves(f.sketch) or f.sketch.spatial_lines or f.sketch.spatial_points)}
     for k, f in enumerate(out):
         if f.kind in ("boss", "cut") and f.profile in empty:
             if not any(x.kind in ("boss", "cut", "revolve", "revcut", "sweep", "import") for x in out[:k]):
@@ -1866,6 +1873,7 @@ def _after_what_it_rounds(out: list) -> list:
 
 # the plane readers live in planes.py; imported here, after this module is defined, so
 # planes.py can import the stream helpers above without a cycle
+from .spatial import drawn_sketch, hole_placement, is_spatial, read_spatial_lines, read_spatial_sketch  # noqa: E402
 from .planes import (_plane_record, _plane_frames, _standard_planes_by_name, _face_frame_at, _face_candidates, _face_plane, _plane_before, _plane_from_ref, _Ref, _plane_refs, _origin_normal_plane, _plane_inside, _sketch_plane)  # noqa: E402
 
 
