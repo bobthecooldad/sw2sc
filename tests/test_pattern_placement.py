@@ -67,3 +67,27 @@ def test_recorded_way_gives_one_grid_and_both_turns():
     assert verify._recorded_patterns({k: v for k, v in linear.items() if k != "dir2"}) == []
     turns = verify._recorded_patterns({"kind": "circular", "count1": 3.0, "angle": 45.0, "origin": [1, 2, 3], "axis": [0, 1, 0]})
     assert [(p["angle"], p["axis"][1]) for p in turns] == [("90 deg", 1), ("90 deg", -1), ("45 deg", 1), ("45 deg", -1)]
+
+
+def test_copies_are_told_apart_by_the_parts_own_edges():
+    """A hole's rim starts anywhere on its circle; one elsewhere or of another size is not it."""
+    from sw2sc.verify import edges_in_common
+
+    def rim(x, r, turn):
+        c, s = r * math.cos(turn), r * math.sin(turn)
+        return [x + c, s, 0.0], [x + c, s, 0.0], [x - c, -s, 0.0], 2 * math.pi * r
+
+    line = ([0.0, 0.0, 0.0], [8.0, 0.0, 0.0], [4.0, 0.0, 0.0], 8.0)
+    own = [rim(10, 2, 0), rim(20, 2, 0), line]
+    assert edges_in_common([rim(10, 2, 1), rim(20, 2, 2), line], own) == 3
+    assert edges_in_common([rim(10, 2, 1), rim(-20, 2, 2)], own) == 1
+    assert edges_in_common([rim(10, 3, 1)], own) == 0
+
+
+def test_a_small_hole_copied_elsewhere_is_another_solid():
+    def at(x, **how):
+        return verify.geometry_key({"volume": 4000.0, "area": 900.0, "lo": [0, 0, 0], "hi": [200, 100, 3], "com": [x, 50, 1.5]}, **how)
+
+    assert at(100) == at(100.006)
+    assert at(100, copies=True) != at(100.006, copies=True)
+    assert at(100, copies=True) == at(100 + 1e-9, copies=True)

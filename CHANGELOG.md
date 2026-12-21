@@ -11,6 +11,9 @@ Each release has a survey log in `logs/survey-<version>.md`.
 - Read what mirrors and patterns copy using every feature tag as an anchor, and read a pattern's
   exact spacings, directions and axis from its own dimensions. The rebuild tries that first.
 - Let later mirrors and patterns add material when judging a partly built solid.
+- Tell copies apart by where they lie. A small hole copied to the wrong place on a large part
+  counted as the same solid, so the right place was never tried. Which way round a circular
+  pattern goes is now taken from the edges of the part's own solid.
 - Retain record-backed helical sweep candidates in both writers and rank crossing
   circular profiles using corroborating reference rims. Complete shape checks
   remain required for delivery.
