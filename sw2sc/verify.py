@@ -358,14 +358,17 @@ def same_volume(a: dict | None, b: dict | None) -> bool:
 
 
 class _GeometryKey:
-    """Search equivalence using the same bounds and centroid tolerance as Rust."""
-    def __init__(self, r):
+    """Search equivalence using the same bounds and centroid tolerance as Rust.
+
+    `copies` for the ways to place copies: a small hole put elsewhere on a large part hardly
+    moves the centre of mass, so there only what the kernel's rounding explains is the same."""
+    def __init__(self, r, copies=False):
         self.volume = round(r.get("volume") or 0.0, 6)
         self.area = round(r.get("area") or 0.0, 6)
         self.bounds = tuple(round(x, 6) for x in (r.get("lo") or []) + (r.get("hi") or []))
         self.com = r.get("com")
         size = max((h - lo for lo, h in zip(r.get("lo") or [], r.get("hi") or [])), default=1.0)
-        self.tol = REL * max(size, 1.0)
+        self.tol = (SAME if copies else REL) * max(size, 1.0)
 
     def same_but_mass(self, other):
         return (self.volume, self.area, self.bounds) == (other.volume, other.area, other.bounds)
@@ -378,8 +381,8 @@ class _GeometryKey:
         return all(abs(a - b) <= max(self.tol, other.tol) for a, b in zip(self.com, other.com))
 
 
-def geometry_key(r: dict) -> _GeometryKey:
-    return _GeometryKey(r)
+def geometry_key(r: dict, copies: bool = False) -> _GeometryKey:
+    return _GeometryKey(r, copies)
 
 
 def _raw_eval(cli: str, path: str, script: str | None = None) -> dict | None:
@@ -805,19 +808,49 @@ def _along_edges(sk, plane, edges):
     return total
 
 
-def _reference_edges(cli, ref_path):
-    """Read reference edge positions and lengths once for ranking sketch alternatives."""
+def _design_edges(cli, design, tmp):
+    """Every edge of the design's bodies as (start, end, mid, length), mm."""
     from . import fillets
+    records = []
+    fillets.body_edges(design, cli, tmp, records=records)
+    return [(r["start"], r["end"], r["mid"], r.get("length")) for r in records
+            if all(isinstance(r.get(k), list) and len(r[k]) == 3 for k in ("start", "end", "mid"))]
+
+
+def _reference_edges(cli, ref_path):
+    """Read reference edge positions and lengths once for ranking alternatives."""
     try:
         with open(ref_path, encoding="utf-8") as fh:
             reference = json.load(fh)
         with tempfile.TemporaryDirectory(prefix="sw2sc-edges-") as tmp:
-            records = []
-            fillets.body_edges(reference, cli, tmp, records=records)
-        return [(r["start"], r["end"], r["mid"], r.get("length")) for r in records
-                if all(isinstance(r.get(k), list) and len(r[k]) == 3 for k in ("start", "end", "mid"))]
+            return _design_edges(cli, reference, tmp)
     except (OSError, ValueError, KeyError, TypeError):
         return []
+
+
+def _edge_places(edges):
+    """Where each edge (start, end, mid, length) lies, however its curve was split: a closed one
+    by its centre (it may start anywhere on the curve), another by its middle; with its length."""
+    out = []
+    for start, end, mid, length in edges:
+        closed = math.dist(start, end) < 1e-6
+        at = [(a + b) / 2 for a, b in zip(start, mid)] if closed else mid
+        out.append((closed, at, length or 0.0))
+    return out
+
+
+def edges_in_common(edges, ref_edges, tol=0.01):
+    """How many of the edges are edges of the reference too (`tol` in mm)."""
+    known = {}
+    for closed, at, length in _edge_places(ref_edges):
+        known.setdefault((closed, *(math.floor(c / tol) for c in at)), []).append((at, length))
+    n = 0
+    for closed, at, length in _edge_places(edges):
+        cell = [math.floor(c / tol) for c in at]
+        near = (q for d in itertools.product((-1, 0, 1), repeat=3)
+                for q in known.get((closed, *(c + e for c, e in zip(cell, d))), ()))
+        n += any(math.dist(at, p) <= tol and abs(length - size) <= tol for p, size in near)
+    return n
 
 
 def _reference_planes(cli, ref_path):
@@ -938,6 +971,8 @@ def _search(name, feats, extr, revs, sk_list, options, rev_opts, path, cli, ref,
     from .profile_candidates import overlapping_circle_drops
     needs_edges = any((len(f.sketch.planes) > 1 and f.sketch.lines)
                       or overlapping_circle_drops(f.sketch) for f in sk_list)
+    # (a circular pattern's way round isn't read: the reference's edges tell it)
+    needs_edges = needs_edges or any(f.kind == "pattern" and len(_recorded_patterns(f.pattern)) > 1 for f in feats)
     edges = _reference_edges(cli, ref_path) if needs_edges else []
     next_sketches = {f.profile for f in feats if f.kind in ('boss', 'cut') and f.end_type == 2}
     needs_planes = any(f.name in next_sketches and len(f.sketch.planes) > 1 for f in sk_list)
@@ -1664,6 +1699,16 @@ def _record_sources(f, built):
     return tuple(sources) if sources and all(s in names for s in sources) else None
 
 
+def _with_originals(sources, built):
+    """The features and, for each mirror or pattern among them, what it copies, all the way down,
+    in the tree's order: repeating a pattern repeats its original with its copies."""
+    names = set(sources)
+    for g in reversed(built):
+        if g.name in names and g.kind in ("mirror", "pattern"):
+            names.update(getattr(g, "sources", None) or [])
+    return tuple(g.name for g in built if g.name in names)
+
+
 def _source_pattern_axes(f, feats, built, planes):
     """Sketch-frame axes shared by every explicitly recorded pattern source.
 
@@ -1714,9 +1759,7 @@ def _pattern_targets(f, built):
         targets.insert(0, targets[0] + (built[-1].name,))
     sources = _record_sources(f, built)
     if sources:
-        mirrors = [g for g in built if g.kind == "mirror" and g.name in sources]
-        expanded = tuple(g.name for g in built if g.name in sources or any(
-            g.name in (getattr(m, "sources", None) or []) for m in mirrors))
+        expanded = _with_originals(sources, built)
         targets = [s for s in targets if s != sources and s != expanded]
         targets = ([expanded] if expanded != sources else []) + [sources] + targets
     return targets
@@ -1730,7 +1773,10 @@ def _mirror_targets(f, built):
     targets = [tuple(s) for i, s in enumerate(sets) if s and s not in sets[:i]] + ["body"]
     sources = _record_sources(f, built)
     if sources:
-        targets = [sources] + [s for s in targets if s != sources]
+        # (with what a mirror or pattern among them copies second: no example shows which it is)
+        expanded = _with_originals(sources, built)
+        first = [sources] + ([expanded] if expanded != sources else [])
+        targets = first + [s for s in targets if s not in first]
     if getattr(f, "cls", None) == "moMirrorSolid_c":
         # The record explicitly identifies a whole-body mirror.
         targets = ["body"] + [s for s in targets if s != "body"]
@@ -2438,16 +2484,22 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
             # as its record places it, before the ways that are only tried
             recorded = _recorded_patterns(pt)
             for what in whats if recorded else []:
+                placed = []
                 for p in recorded:
                     p2 = dict(picked, **{"pattern:" + f.name: (p, what)})
                     _d, r = _prefix(name, feats, choices, planes, constraints, p2, f.name, cli, tmp)
                     if not ok(r, i, planes) or not reachable(r, i):
                         continue
-                    key = geometry_key(r)
+                    key = geometry_key(r, copies=True)
                     if key in seen:
                         continue
                     seen.append(key)
-                    yield from advance(choices, p2, r["volume"])
+                    placed.append((_d, p2, r["volume"]))
+                # the way whose copies have the most edges the part itself has, first
+                if len(placed) > 1 and ref_edges:
+                    placed.sort(key=lambda w: -edges_in_common(_design_edges(cli, w[0], tmp), ref_edges))
+                for _d, p2, v in placed:
+                    yield from advance(choices, p2, v)
             # every way first, then the ways that change the solid most: a direction that puts
             # copies off the part changes it less (FTC 09's LPattern1: 2 of its 4 holes)
             ways = []
@@ -2457,7 +2509,7 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                     _d, r = _prefix(name, feats, choices, planes, constraints, p2, f.name, cli, tmp)
                     if not ok(r, i, planes) or not reachable(r, i):
                         continue
-                    key = geometry_key(r)
+                    key = geometry_key(r, copies=True)
                     if key in seen:
                         continue
                     seen.append(key)
@@ -2506,7 +2558,7 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                 _d, r = _prefix(name, feats, choices, planes, constraints, p2, f.name, cli, tmp)
                 if not ok(r, i, planes) or not reachable(r, i):
                     continue
-                key = geometry_key(r)
+                key = geometry_key(r, copies=True)
                 if key in seen:
                     continue
                 seen.append(key)

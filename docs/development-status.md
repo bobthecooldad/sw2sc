@@ -77,6 +77,25 @@ record structure and behavior. Avoid file-specific tests, identifiers and expect
 - Open: drawn 3D arcs and splines, geometric relations of free 3D sketches, and
   Move/Copy Body features, whose names also contain `/` and which are still
   dropped without a report.
+## 2026-12-21 — What mirrors and patterns copy, and where
+
+- All 22 patterns of the eleven public parts now have their source features, exact spacing and
+  direction or axis read. Before, 17 had no source, because a hole with a slash in its name was
+  missing from the tree, and five named the wrong features. The five mirrors kept their planes
+  and sources.
+- The search dropped a way to place copies as a repeat of another when the two centres of mass
+  lay within 0.1 % of the part's size. A small hole on a large plate moves it far less, so a
+  circular pattern kept the wrong way round. Copies are now compared exactly. **The same
+  tolerance still applies to the other features' alternatives.**
+- A pattern of a pattern repeats the original with its copies. One hole was missing before.
+- With rounds, drafts and undecoded features left out, and with the Hole Wizard placement work
+  added, the two parts with most patterns build 29 of 30 and 21 of 21 steps. No cylinder of the
+  rebuilt solids lies where the original has none. This is a measurement, not a verified rebuild:
+  no part with a pattern matches in full yet. One then stops in the search for fillet edges,
+  which can run past the search's own time limit.
+- Not confirmed by public parts: which way round a circular pattern goes from its record (one
+  example, taken from the part's edges instead), a mirror of a pattern, curve-driven patterns,
+  left-out copies, and files saved by other versions.
 
 ## 2026-12-21 — Random delivery audit
 

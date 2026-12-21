@@ -77,6 +77,14 @@ class PatternSearchAlignmentTests(unittest.TestCase):
         self.assertEqual(targets[:2], [("cut", "mirrored"), ("mirrored",)])
         self.assertEqual(verify._mirror_targets(pattern, built)[0], ("mirrored",))
 
+    def test_a_pattern_of_a_pattern_repeats_the_original_too(self):
+        built = [feature("boss", "base"), feature("hole", "hole"), feature("pattern", "row", ["hole"]),
+                 feature("cut", "other"), feature("pattern", "grid", ["row"])]
+        targets = verify._pattern_targets(feature("pattern", "last", ["grid"]), built)
+        self.assertEqual(targets[:2], [("hole", "row", "grid"), ("grid",)])
+        targets = verify._mirror_targets(feature("mirror", "last", ["row"]), built)
+        self.assertEqual(targets[:2], [("row",), ("hole", "row")])
+
     def test_copy_addresses_use_pattern_format_and_respect_counts(self):
         pats = [{"type": "rectangular"}]
         spec = {"kind": "linear", "count1": 4, "count2": 2,

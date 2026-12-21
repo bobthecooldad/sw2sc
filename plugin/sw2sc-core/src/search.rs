@@ -283,6 +283,12 @@ impl GeoKey {
     fn same_but_mass(&self, o: &Self) -> bool {
         self.volume == o.volume && self.area == o.area && self.bounds == o.bounds
     }
+
+    /// For the ways to place copies: a small hole put elsewhere on a large part hardly moves
+    /// the centre of mass, so there only what the kernel's rounding explains is the same.
+    fn of_copies(self) -> Self {
+        GeoKey { tol: self.tol * (SAME / REL), ..self }
+    }
 }
 
 fn geometry_key(r: &Eval) -> GeoKey {
@@ -955,6 +961,33 @@ fn reference_edge_data(records: &[Value]) -> (Vec<([f64; 3], [f64; 3], [f64; 3])
         lengths.push(e["length"].as_f64().filter(|v| v.is_finite()));
     }
     (edges, lengths)
+}
+
+/// Where each edge lies, however its curve was split: a closed one by its centre (it may start
+/// anywhere on the curve), another by its middle; with its length.
+fn edge_places(edges: &[([f64; 3], [f64; 3], [f64; 3])], lengths: &[Option<f64>]) -> Vec<(bool, [f64; 3], f64)> {
+    edges.iter().zip(lengths).map(|((start, end, mid), length)| {
+        let closed = dist(start, end) < 1e-6;
+        let at = if closed { [0, 1, 2].map(|k| (start[k] + mid[k]) / 2.0) } else { *mid };
+        (closed, at, length.unwrap_or(0.0))
+    }).collect()
+}
+
+/// How many of the edges are edges of the reference too (within 0.01 mm).
+fn edges_in_common(edges: &[(bool, [f64; 3], f64)], reference: &[(bool, [f64; 3], f64)]) -> usize {
+    const TOL: f64 = 0.01;
+    let cell = |at: &[f64; 3]| at.map(|c| (c / TOL).floor() as i64);
+    let mut known: HashMap<(bool, [i64; 3]), Vec<&(bool, [f64; 3], f64)>> = HashMap::new();
+    for e in reference {
+        known.entry((e.0, cell(&e.1))).or_default().push(e);
+    }
+    edges.iter().filter(|(closed, at, length)| {
+        let c = cell(at);
+        (0..27).any(|n| {
+            let near = [c[0] + n % 3 - 1, c[1] + n / 3 % 3 - 1, c[2] + n / 9 - 1];
+            known.get(&(*closed, near)).into_iter().flatten().any(|q| dist(at, &q.1) <= TOL && (length - q.2).abs() <= TOL)
+        })
+    }).count()
 }
 
 /// The part's own solid's edges (start, end and middle, mm), read once.
@@ -3159,6 +3192,18 @@ fn sources(f: &Feature, built: &[Feature]) -> Option<Vec<String>> {
     (!f.sources.is_empty() && f.sources.iter().all(|s| built.iter().any(|x| x.name == *s))).then(|| f.sources.clone())
 }
 
+/// The features and, for each mirror or pattern among them, what it copies, all the way down, in
+/// the tree's order: repeating a pattern repeats its original with its copies.
+fn with_originals(sources: &[String], built: &[Feature]) -> Vec<String> {
+    let mut names: HashSet<&String> = sources.iter().collect();
+    for g in built.iter().rev() {
+        if (g.kind == "mirror" || g.kind == "pattern") && names.contains(&g.name) {
+            names.extend(g.sources.iter());
+        }
+    }
+    built.iter().filter(|g| names.contains(&g.name)).map(|g| g.name.clone()).collect()
+}
+
 /// Whether the mirror or pattern at `k` can add material: unless its record names only features
 /// that take it away, or nothing before it but the first solid adds any.
 fn copies_material(order: &[Feature], k: usize) -> bool {
@@ -3291,7 +3336,12 @@ fn mirror_targets(f: &Feature, built: &[Feature]) -> Vec<Value> {
     }
     whats.push(json!("body"));
     if let Some(s) = sources(f, built) {
-        whats.retain(|w| *w != json!(s));
+        // (with what a mirror or pattern among them copies second: no example shows which it is)
+        let all = with_originals(&s, built);
+        whats.retain(|w| *w != json!(s) && *w != json!(all));
+        if all != s {
+            whats.insert(0, json!(all));
+        }
         whats.insert(0, json!(s));
     }
     if f.cls == "moMirrorSolid_c" {
@@ -3389,7 +3439,10 @@ fn go_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, p2: Picks, r: 
     if reach && !sh.reachable(ctx.rf.as_ref(), &r, i) {
         return false;
     }
-    let key = geometry_key(&r);
+    let mut key = geometry_key(&r);
+    if matches!(sh.order[i].kind.as_str(), "pattern" | "mirror") {
+        key = key.of_copies();
+    }
     if seen.contains(&key) {
         return false;
     }
@@ -4723,14 +4776,8 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
             }
             // what its record says it repeats comes before all of them
             if let Some(s) = sources(&f, &sh.order[..i]) {
-                // (a mirror among them repeats what it mirrors with it)
-                let mut all: Vec<String> = Vec::new();
-                for x in sh.order[..i].iter() {
-                    let with = |m: &Feature| m.kind == "mirror" && s.contains(&m.name) && m.sources.contains(&x.name);
-                    if s.contains(&x.name) || sh.order[..i].iter().any(with) {
-                        all.push(x.name.clone());
-                    }
-                }
+                // (a mirror or pattern among them repeats what it copies with it)
+                let all = with_originals(&s, &sh.order[..i]);
                 whats.retain(|w| *w != s && *w != all);
                 whats.insert(0, s.clone());
                 if all != s {
@@ -4909,6 +4956,18 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
                 }
                 // (copies past the part's box after all that stay within it)
                 built.sort_by_cached_key(|b| (reach_past(rf.as_ref(), b.2.as_ref()) > 50, std::cmp::Reverse((b.0.min(1e12) * 1e3) as i64)));
+                // of the ways a record leaves open (which way round), the one whose copies have
+                // the most edges the part itself has, first
+                if std::ptr::eq(pats, &recorded) && built.len() > 1 {
+                    load_ref_edges(ctx);
+                    let own = edge_places(ctx.ref_edges.as_deref().unwrap_or(&[]), &ctx.ref_edge_lengths);
+                    built.sort_by_cached_key(|b| {
+                        let d = ctx.design(choices, &b.1, Some(&f.name));
+                        let all = ctx.ev.edges(&d).and_then(|v| v.as_array().cloned()).unwrap_or_default();
+                        let (edges, lengths) = reference_edge_data(&all);
+                        std::cmp::Reverse(edges_in_common(&edge_places(&edges, &lengths), &own))
+                    });
+                }
                 for (_, p2, r) in built {
                     if !rounds {
                         if go_on(ctx, sh, i, choices, p2, r, &mut seen, true, sink) {
@@ -6084,6 +6143,45 @@ mod both_ways_spans_tests {
     fn short_arcs_are_tried_before_unresolved_long_sweeps() {
         assert_eq!(arc_orders(&[]), vec![None]);
         assert_eq!(arc_orders(&[1, 3]), vec![None, Some(vec![1, 3]), Some(vec![1]), Some(vec![3])]);
+    }
+
+    #[test]
+    fn a_pattern_of_a_pattern_repeats_the_original_too() {
+        let f = |kind: &str, name: &str, sources: &[&str]| {
+            let mut f = Feature::new(kind, name, 1, "");
+            f.sources = sources.iter().map(|s| s.to_string()).collect();
+            f
+        };
+        let built = [f("boss", "base", &[]), f("hole", "hole", &[]), f("pattern", "row", &["hole"]), f("cut", "other", &[]), f("pattern", "grid", &["row"])];
+        assert_eq!(with_originals(&["grid".to_string()], &built), ["hole", "row", "grid"]);
+        assert_eq!(mirror_targets(&f("mirror", "last", &["row"]), &built)[..2], [json!(["row"]), json!(["hole", "row"])]);
+    }
+
+    #[test]
+    fn a_small_hole_copied_elsewhere_is_another_solid() {
+        let at = |x: f64| geometry_key(&Eval {
+            volume: Some(4000.0), area: Some(900.0), lo: Some([0.0; 3]), hi: Some([200.0, 100.0, 3.0]), com: Some([x, 50.0, 1.5]),
+            ..Default::default()
+        });
+        assert!(at(100.0) == at(100.006));
+        assert!(at(100.0).of_copies() != at(100.006).of_copies());
+        assert!(at(100.0).of_copies() == at(100.0 + 1e-9).of_copies());
+    }
+
+    #[test]
+    fn copies_are_told_apart_by_the_parts_own_edges() {
+        // a hole's rim starts anywhere on its circle; a rim elsewhere or of another size is not it
+        let rim = |x: f64, r: f64, turn: f64| {
+            let (s, c) = turn.sin_cos();
+            ([x + r * c, r * s, 0.0], [x + r * c, r * s, 0.0], [x - r * c, -r * s, 0.0])
+        };
+        let len = |r: f64| Some(2.0 * std::f64::consts::PI * r);
+        let line = ([0.0; 3], [8.0, 0.0, 0.0], [4.0, 0.0, 0.0]);
+        let own = edge_places(&[rim(10.0, 2.0, 0.0), rim(20.0, 2.0, 0.0), line], &[len(2.0), len(2.0), Some(8.0)]);
+        let count = |e: &[_], l: &[_]| edges_in_common(&edge_places(e, l), &own);
+        assert_eq!(count(&[rim(10.0, 2.0, 1.0), rim(20.0, 2.0, 2.0), line], &[len(2.0), len(2.0), Some(8.0)]), 3);
+        assert_eq!(count(&[rim(10.0, 2.0, 1.0), rim(-20.0, 2.0, 2.0)], &[len(2.0), len(2.0)]), 1);
+        assert_eq!(count(&[rim(10.0, 3.0, 1.0)], &[len(3.0)]), 0);
     }
 
     #[test]

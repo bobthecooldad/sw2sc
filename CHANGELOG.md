@@ -30,6 +30,11 @@ Each release has a survey log in `logs/survey-<version>.md`.
   shifted the source features of patterns.
 - Read a neutral-plane draft's plane, direction and faces directly from its record,
   including several faces and curved faces, and write it with an editable angle.
+- Tell copies apart by where they lie. A small hole copied to the wrong place on a large part
+  counted as the same solid, so the right place was never tried. Which way round a circular
+  pattern goes is now taken from the edges of the part's own solid.
+- Repeat the original with its copies when a pattern repeats another pattern, as it already did
+  for a repeated mirror.
 - Retain record-backed helical sweep candidates in both writers and rank crossing
   circular profiles using corroborating reference rims. Complete shape checks
   remain required for delivery.
