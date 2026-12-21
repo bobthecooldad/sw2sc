@@ -18,6 +18,8 @@ record structure and behavior. Avoid file-specific tests, identifiers and expect
   isn't tied to the origin: the profile slides against a later cut whose wall was flush
   with it. Pinning the sketch in a scratch copy cured 15 of 19 such failures. The missing
   relation belongs to the sketch reader.
+- Both searches give up a partial rebuild that holds less material than the part once only
+  cuts are left. This is not applied where a later feature might add material.
 
 ## 2026-12-21 — Random delivery audit
 

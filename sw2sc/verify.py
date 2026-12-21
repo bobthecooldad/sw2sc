@@ -1559,6 +1559,13 @@ _EVALS: dict = {}
 _FACES: dict = {}
 
 
+def _only_takes_away(rest) -> bool:
+    """Whether these features can only take material away. A fillet or chamfer fills an inside
+    corner, and a pattern or mirror may copy a boss: they may add."""
+    return all(f.kind in ("sketch", "absorbed", "plane", "hole", "revcut", "sweepcut", "shell", "surfcut")
+               or (f.kind == "cut" and getattr(f, "alt_kind", None) != "boss") for f in rest)
+
+
 def _dkey(d: dict) -> str:
     return json.dumps(d, sort_keys=True)
 
@@ -1840,6 +1847,8 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
     add_after = [any(x.kind in ("boss", "revolve", "sweep", "mirror", "pattern", "thread", "dome", "rib", "scale", "import", *sheet_ops)
                      or getattr(x, "alt_kind", None) == "boss" for x in feats[feats.index(f) + 1:]) for f in order]
 
+    takes_only = [_only_takes_away(feats[feats.index(f) + 1:]) for f in order]
+
     def ok(r, i, active_planes):
         """A partial build that can still become the part: it built, and it lies inside the
         part's box (later bosses only add, fillets and chamfers don't reach past it) unless a
@@ -1858,6 +1867,11 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                     _box["blocked"] = True
                 prune(nm, "the body built so far lies outside the part's box")
                 return False
+        # with only cuts left, a build with less material than the part can't become the part (a
+        # wrong choice before its last fillet)
+        if ref and ref.get("volume") and i < len(order) and takes_only[i] and r["volume"] < ref["volume"] * (1 - REL):
+            prune(nm, "the body built so far has less material than the part and only cuts are left")
+            return False
         # with nothing left that adds material, a build that falls short of the part's box can't
         # become the part (a boss read as a cut: the part goes on past it)
         if ref and ref.get("lo") and r.get("lo") and first_scale == len(order) and not add_after[i] and not split_after[i]:
