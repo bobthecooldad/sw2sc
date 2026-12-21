@@ -164,6 +164,11 @@ fn read_sketch_once(
         if i + 18 <= b.len() {
             sk.point_flags.insert(pid, b[i + 17]);
         }
+        // a point the user placed: kind 1 after its coordinates and state 4 in its header (curve
+        // ends have kind 0; no hole was found at a free point only of another kind or state)
+        if b[j + 18..j + 20] == [1, 0] && b[i + 37] == 4 && !sk.placed_points.contains(&pid) {
+            sk.placed_points.push(pid);
+        }
         let mut k = j + 18 + 4;
         let mut n_on = 0;
         pts_order.push(pid);
@@ -4833,5 +4838,34 @@ mod centre_tests {
         sk.points.insert(5, (0.0, 0.0));
         symmetric_points(&mut sk);
         assert_eq!(sk.points[&5], (0.0, 0.0));
+    }
+}
+
+#[cfg(test)]
+mod placed_point_tests {
+    use super::*;
+
+    #[test]
+    fn only_free_points_of_the_sketch_itself_are_placed() {
+        let mut b = Vec::new();
+        for (pid, x, kind, state) in [(1u32, 0.01f64, 1u16, 4u8), (2, 0.03, 1, 5), (3, 0.05, 8, 4), (4, 0.07, 1, 4)] {
+            let mut head = vec![0xff, 0xff, 0x1f, 0, 1];
+            head.extend([0xff; 8]);
+            head.extend([0; 41]);
+            head[37] = state;
+            b.extend(pid.to_le_bytes());
+            b.extend(head);
+            b.extend([0xf0, 0x3f]);
+            b.extend([0; 8]);
+            b.extend([0x1e, 0]);
+            b.extend(x.to_le_bytes());
+            b.extend(0.02f64.to_le_bytes());
+            b.extend(kind.to_le_bytes());
+            b.extend([0; 50]);
+        }
+        let mut sk = Sketch::new("placement", 0);
+        read_sketch_once(&b, &Tags::new(), &mut sk, 0, b.len(), None, &Tags::new(), false);
+        assert_eq!(sk.points.len(), 4);
+        assert_eq!(sk.placed_points, vec![1, 4]);
     }
 }

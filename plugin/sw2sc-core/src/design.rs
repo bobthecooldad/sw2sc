@@ -3828,8 +3828,12 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                         } else if h.contains_key("cb_diameter") {
                             g["hole"] = json!({"type": "counterbore", "cb_diameter": param_name(&f.name, "cb_diameter"),
                                                "cb_depth": param_name(&f.name, "cb_depth")});
-                        } else if h.contains_key("tip_angle") && g.get("depth").is_some() {
-                            g["hole"] = json!({"type": "drilled", "tip_angle": format!("{} deg", deg(h.get("tip_angle"), ""))});
+                        }
+                        if h.contains_key("tip_angle") && g.get("depth").is_some() {
+                            if g.get("hole").is_none() {
+                                g["hole"] = json!({"type": "drilled"});
+                            }
+                            g["hole"]["tip_angle"] = json!(format!("{} deg", deg(h.get("tip_angle"), "")));
                         }
                         out.push(g);
                         nid += 1;
@@ -3851,27 +3855,35 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                 if !own.is_empty() {
                     pids = own;
                 }
+                let mut at_origin = None;
                 if let Some(chosen) = pick(&format!("holepts:{}", f.name)).and_then(Value::as_array) {
                     let ch: Vec<u32> = chosen.iter().filter_map(|x| x.as_u64().map(|v| v as u32)).collect();
                     let sel: Vec<u32> = pids.iter().copied().filter(|q| ch.contains(q)).collect();
                     if !sel.is_empty() {
                         pids = sel;
                     }
+                    if !ch.is_empty() && ch.iter().all(|q| sk.placed_points.contains(q)) {
+                        // the record marks these as the user's points, so all are drilled, wherever they lie
+                        let origin = sk.origin_point();
+                        at_origin = Some(origin.is_some_and(|q| ch.contains(&q)));
+                        pids = ch.into_iter().filter(|q| Some(*q) != origin).collect();
+                        pids.sort();
+                    }
                 }
-                // its only point the sketch's origin (a hole on a part's axis): SolidCraft's fixed origin point
-                let origin_only = pids.is_empty() && sk.points.contains_key(&1);
+                // a point at the sketch's origin (a hole on a part's axis): SolidCraft's fixed origin point
+                let at_origin = at_origin.unwrap_or(pids.is_empty() && sk.points.contains_key(&1));
                 // (its sketch moved in its plane, mm: see the sketch's)
                 let mv = pick(&format!("shift:{prof}")).and_then(Value::as_array).map_or((0.0, 0.0), |s| (s[0].as_f64().unwrap_or(0.0), s[1].as_f64().unwrap_or(0.0)));
                 let position: Value = if let Some(q) = pids.first() {
                     let (u, v) = sk.points[q];
                     json!((0..3).map(|k| t[k] * 1000.0 + (u * 1000.0 + mv.0) * px[k] + (v * 1000.0 + mv.1) * py[k]).collect::<Vec<f64>>())
-                } else if origin_only {
+                } else if at_origin {
                     json!((0..3).map(|k| t[k] * 1000.0).collect::<Vec<f64>>())
                 } else {
                     json!([0, 0, 0])
                 };
                 let mut hole_ids: Vec<String> = pids.iter().map(|q| format!("p{q}")).collect();
-                if origin_only {
+                if at_origin {
                     hole_ids.push("origin".into());
                 }
                 let mut points = json!({"sketch": ids[&prof], "ids": hole_ids});
@@ -3896,8 +3908,12 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                 } else if h.contains_key("cb_diameter") {
                     g["hole"] = json!({"type": "counterbore", "cb_diameter": param_name(&f.name, "cb_diameter"),
                                        "cb_depth": param_name(&f.name, "cb_depth")});
-                } else if h.contains_key("tip_angle") && g.get("depth").is_some() {
-                    g["hole"] = json!({"type": "drilled", "tip_angle": format!("{} deg", deg(h.get("tip_angle"), ""))});
+                }
+                if h.contains_key("tip_angle") && g.get("depth").is_some() {
+                    if g.get("hole").is_none() {
+                        g["hole"] = json!({"type": "drilled"});
+                    }
+                    g["hole"]["tip_angle"] = json!(format!("{} deg", deg(h.get("tip_angle"), "")));
                 }
                 out.push(g);
             }
@@ -4833,6 +4849,34 @@ mod tests {
         assert_eq!(written["counters"]["c"], 0);
         assert_eq!(written["curves"].as_array().unwrap().len(), 4);
         assert_eq!(d["features"][1]["profiles"]["loops"], json!([["l1", "l2", "l3", "l4"]]));
+    }
+
+    #[test]
+    fn holes_keep_their_drill_point_and_a_point_at_the_origin() {
+        let write = |sizes: &[(&str, f64)], through: bool| {
+            let mut sk = Sketch::new("placement", 0);
+            sk.points.extend([(1, (0., 0.)), (2, (0.01, 0.)), (3, (0.02, 0.))]);
+            sk.placed_points = vec![1, 2];
+            sk.add_plane(&(crate::features::FRONT, [0.0; 3]), "synthetic", false);
+            let mut placement = Feature::new("sketch", "placement", 0, "sketch");
+            placement.sketch = Some(sk);
+            let mut hole = Feature::new("hole", "drill", 1, "hole");
+            hole.profile = Some("placement".into());
+            hole.hole = sizes.iter().map(|(k, v)| (k.to_string(), json!(v))).collect();
+            let picks = Picks::new().with("hole:drill", json!([through, false])).with("holepts:drill", json!([1, 2]));
+            let d = design("Test", &mut [placement, hole], &Choices::new(), &HashMap::new(), true, &picks, None);
+            d["features"].as_array().unwrap().iter().find(|g| g["type"] == "hole").unwrap().clone()
+        };
+        let base = [("diameter", 5.), ("depth", 20.), ("tip_angle", 118.)];
+        let bore = [&base[..], &[("cb_diameter", 9.), ("cb_depth", 4.)]].concat();
+        let sink = [&base[..], &[("cs_diameter", 9.), ("cs_angle", 90.)]].concat();
+        for (sizes, kind) in [(&base[..], "drilled"), (&bore[..], "counterbore"), (&sink[..], "countersink")] {
+            let g = write(sizes, false);
+            assert_eq!(g["hole"]["type"], kind);
+            assert_eq!(g["hole"]["tip_angle"], "118.0 deg");
+            assert_eq!(g["points"]["ids"], json!(["p2", "origin"]));
+        }
+        assert!(write(&bore, true)["hole"].get("tip_angle").is_none());
     }
 
     #[test]

@@ -54,22 +54,25 @@ fn extrude_unchanged(before: f64, after: f64, kind: &str, operation: Option<&str
 
 /// Candidate placements from distinct sketch points and their recorded flags.
 fn hole_point_sets(sk: &Sketch) -> Vec<BTreeSet<u32>> {
-    let mut ids: Vec<u32> = sk.points.keys().copied().collect();
-    ids.sort();
-    let mut uniq: Vec<((i64, i64), u32)> = Vec::new();
-    for pid in ids {
-        let (u, v) = sk.points[&pid];
-        let key = ((round(u, 9) * 1e9).round() as i64, (round(v, 9) * 1e9).round() as i64);
-        if !uniq.iter().any(|x| x.0 == key) { uniq.push((key, pid)); }
-    }
-    let keep: BTreeSet<u32> = uniq.iter().map(|x| x.1).collect();
+    let distinct = |mut ids: Vec<u32>| -> BTreeSet<u32> {
+        ids.sort();
+        let mut uniq: Vec<((i64, i64), u32)> = Vec::new();
+        for pid in ids {
+            let (u, v) = sk.points[&pid];
+            let key = ((round(u, 9) * 1e9).round() as i64, (round(v, 9) * 1e9).round() as i64);
+            if !uniq.iter().any(|x| x.0 == key) { uniq.push((key, pid)); }
+        }
+        uniq.iter().map(|x| x.1).collect()
+    };
+    let keep = distinct(sk.points.keys().copied().collect());
     let flag = |p: &u32| sk.point_flags.get(p).copied();
     let recorded: BTreeSet<u32> = keep.iter().filter(|p| flag(p).unwrap_or(0) != 0).copied().collect();
     let away: BTreeSet<u32> = recorded.iter().filter(|p| {
         let (u, v) = sk.points[*p];
         round(u, 9) != 0.0 || round(v, 9) != 0.0
     }).copied().collect();
-    let mut candidates = Vec::new();
+    // The points the record itself marks as placed by the user come before every guess.
+    let mut candidates = vec![distinct(sk.placed_points.iter().copied().filter(|p| sk.points.contains_key(p)).collect())];
     // Higher flags sometimes accompany an unflagged or flagged origin. Try the
     // multiple recorded non-origin placements first and retain the other candidates.
     if away.len() >= 2 && keep.iter().any(|p| flag(p).unwrap_or(0) > 2) {
@@ -5747,6 +5750,17 @@ mod rebuild_tests {
         assert!(sets.contains(&[3].into_iter().collect()));
         assert!(sets.contains(&[1, 2, 3, 4, 5].into_iter().collect()));
         assert!(sets.contains(&[1, 2, 3, 4].into_iter().collect()));
+    }
+
+    #[test]
+    fn points_the_record_marks_as_placed_come_first() {
+        let mut sk = Sketch::new("placement", 0);
+        sk.points.extend([(1, (0., 0.)), (2, (1., 0.)), (3, (1., 0.)), (4, (2., 0.))]);
+        sk.point_flags.extend([(1, 0), (2, 0), (3, 0), (4, 2)]);
+        sk.placed_points = vec![1, 3];
+        let sets = hole_point_sets(&sk);
+        assert_eq!(sets[0], [1, 3].into_iter().collect());
+        assert!(sets.contains(&[4].into_iter().collect()));
     }
 
     struct SplitFaceEvidence {

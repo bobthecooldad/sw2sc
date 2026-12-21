@@ -640,7 +640,10 @@ pub fn plane_refs(b: &[u8], recs: &[Record], lo: usize, hi: usize) -> Vec<RefAt>
 
 /// A sketch's plane written inside its own records: a Hole Wizard hole's placement sketch lists
 /// its points first, then the plane reference (`moCompRefPlane_c`) and the face it is on.
-pub fn plane_inside(b: &[u8], recs: &[Record], s: usize, e: usize, by_id: &ById, by_off: &ByOff) -> (Option<Got>, String) {
+///
+/// `last`: take the last reference that reads. Outside points and lines the sketch is
+/// dimensioned to bring plane references of their own, written before the sketch's.
+pub fn plane_inside(b: &[u8], recs: &[Record], s: usize, e: usize, by_id: &ById, by_off: &ByOff, last: bool) -> (Option<Got>, String) {
     let named: Vec<RefAt> = recs
         .iter()
         .filter(|r| s <= r.offset && r.offset < e && r.cls == "moCompRefPlane_c")
@@ -648,7 +651,10 @@ pub fn plane_inside(b: &[u8], recs: &[Record], s: usize, e: usize, by_id: &ById,
         .collect();
     // where the numbering drifts, by their shape (as plane_refs); a named one may not read
     let shaped: Vec<RefAt> = finditer(ref_shape(), b, s, e).into_iter().map(|o| (o, false)).collect();
-    let all = named.iter().copied().chain(shaped.into_iter().filter(|x| !named.iter().any(|n| n.0 == x.0)));
+    let mut all: Vec<RefAt> = named.iter().copied().chain(shaped.into_iter().filter(|x| !named.iter().any(|n| n.0 == x.0))).collect();
+    if last {
+        all.sort_by(|x, y| y.cmp(x));
+    }
     for (off, new_class) in all {
         let Some((pid, after)) = plane_record(b, off, new_class) else { continue };
         if let Some(t) = triads(b, after, after + 200).next() {
@@ -773,6 +779,26 @@ mod tests {
     }
 
     #[test]
+    fn a_placement_sketchs_own_reference_is_the_last() {
+        use super::{ById, ByOff, Got};
+        let mut b = Vec::new();
+        for fid in [73u32, 74] {
+            b.extend([1, 0x80, 2, 0x80, 2, 0]);
+            b.extend([0; 41]);
+            b.extend(fid.to_le_bytes());
+            b.extend([0; 300]);
+        }
+        let axes = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
+        let ids = ById::from([(73, (axes, [0.; 3])), (74, (axes, [0., 0., 0.1]))]);
+        let origin = |last| match super::plane_inside(&b, &[], 0, b.len(), &ids, &ByOff::new(), last).0 {
+            Some(Got::One((_, t))) => t,
+            _ => panic!("expected one frame"),
+        };
+        assert_eq!(origin(false), [0.; 3]);
+        assert_eq!(origin(true), [0., 0., 0.1]);
+    }
+
+    #[test]
     fn named_plane_confirms_inverse_reference_translation() {
         use super::{ById, ByOff, Got};
         use crate::archive::Record;
@@ -797,7 +823,7 @@ mod tests {
             _ => panic!("expected corroborated and recorded frames"),
         };
         check(super::plane_from_ref(&b, &[reference.clone()], 0, false, &ids, &offsets).0);
-        check(super::plane_inside(&b, &[reference], 0, b.len(), &ids, &offsets).0);
+        check(super::plane_inside(&b, &[reference], 0, b.len(), &ids, &offsets, false).0);
         let one = |got| match got {
             Got::One(frame) => assert_eq!(frame, raw),
             _ => panic!("expected the recorded frame"),

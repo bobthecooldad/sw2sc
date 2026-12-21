@@ -1632,10 +1632,12 @@ def _nested_circle_drops(sk):
 
 def _hole_point_sets(sk):
     """Candidate placement sets from distinct sketch points and their record flags."""
-    uniq = {}
-    for pid in sorted(sk.points):
-        uniq.setdefault(tuple(round(c, 9) for c in sk.points[pid]), pid)
-    keep = set(uniq.values())
+    def distinct(pids):
+        uniq = {}
+        for pid in sorted(pids):
+            uniq.setdefault(tuple(round(c, 9) for c in sk.points[pid]), pid)
+        return set(uniq.values())
+    keep = distinct(sk.points)
     flags = sk.point_flags
     recorded = frozenset(p for p in keep if flags.get(p, 0) != 0)
     away_from_origin = frozenset(p for p in recorded if any(round(c, 9) != 0 for c in sk.points[p]))
@@ -1643,7 +1645,9 @@ def _hole_point_sets(sk):
     # recorded non-origin points first when there are multiple placements, then keep all
     # existing candidates, including the origin. The final rebuild still checks the choice.
     preferred = [away_from_origin] if len(away_from_origin) >= 2 and any(flags.get(p, 0) > 2 for p in keep) else []
-    candidates = preferred + [frozenset(p for p in keep if flags.get(p) == 2),
+    # The points the record itself marks as placed by the user come before every guess.
+    placed = [frozenset(distinct(p for p in sk.placed_points if p in sk.points))]
+    candidates = placed + preferred + [frozenset(p for p in keep if flags.get(p) == 2),
                   frozenset(p for p in keep if flags.get(p) in (1, 2)),
                   frozenset(p for p in keep if flags.get(p) == 1),
                   frozenset(keep),

@@ -563,6 +563,22 @@ multiple placements and higher point flags are present. The origin and earlier
 candidate sets remain available to the search. The reference geometry gate decides
 whether a candidate is accepted.
 
+Two more facts were read from the 57 Hole Wizard records of the 11 public NIST
+SolidWorks 2018 parts, checked against the hole walls tagged in each saved solid:
+
+- **A placement sketch's own plane reference is its last.** Outside points and lines
+  the sketch is dimensioned to can bring plane references of their own, written
+  earlier among its records. In the eight placement sketches holding more than one,
+  only the last put the points on the hole axes. Only the sketch right after a hole
+  is read this way; other sketches keep the first reference.
+- **Point kind and state.** The u16 after a point record's y coordinate is its kind,
+  and the byte 37 after the record's `FF FF 1F 00` marker is its state. Points of kind
+  1 and state 4 are the ones holes are drilled at. Over 48 placement sketches in eight
+  parts, 205 of 206 such points lie on a wall of their own hole; the other lies on the
+  axis of a larger bore. Kind 0 is a curve's end; the meanings of the other kinds, and
+  of state 5, are not known. The rebuild search tries these points first and keeps the
+  earlier candidates.
+
 ### Inherited edges and sketch-frame searches
 
 A cut can name an edge through its own end and side even when the rebuilt edge

@@ -486,14 +486,16 @@ def _origin_normal_plane(b: bytes, recs: list, after: int):
     return None
 
 
-def _plane_inside(b, recs, s, e, by_id, by_off):
+def _plane_inside(b, recs, s, e, by_id, by_off, last=False):
     """A sketch's plane written inside its own records: a Hole Wizard hole's placement sketch
     lists its points first, then the plane reference (`moCompRefPlane_c`) and the face it is
-    on."""
+    on. `last`: take the last reference that reads. Outside points and lines the sketch is
+    dimensioned to bring plane references of their own, written before the sketch's."""
     named = [(r.offset, r.new_class) for r in recs if s <= r.offset < e and r.cls == "moCompRefPlane_c"]
     # where the numbering drifts, by their shape (as _plane_refs)
     shaped = [(m.start(), False) for m in _REF_SHAPE.finditer(b, s, e)]
-    for off, new_class in named + [x for x in shaped if x[0] not in {o for o, _n in named}]:   # (a named one may not read)
+    refs = named + [x for x in shaped if x[0] not in {o for o, _n in named}]   # (a named one may not read)
+    for off, new_class in sorted(refs, reverse=True) if last else refs:
         got = _plane_record(b, off, new_class)
         if not got:
             continue

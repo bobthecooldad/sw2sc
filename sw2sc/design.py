@@ -2614,8 +2614,8 @@ def design(name: str, feats: list[Feature], choices: dict, planes: dict | None =
                     elif "cb_diameter" in h:
                         g["hole"] = {"type": "counterbore", "cb_diameter": param_name(f.name, "cb_diameter"),
                                      "cb_depth": param_name(f.name, "cb_depth")}
-                    elif "tip_angle" in h and "depth" in g:
-                        g["hole"] = {"type": "drilled", "tip_angle": f"{h['tip_angle']} deg"}
+                    if "tip_angle" in h and "depth" in g:
+                        g.setdefault("hole", {"type": "drilled"})["tip_angle"] = f"{h['tip_angle']} deg"
                     out.append(g)
                     nid += 1
                 nid -= 1   # the shared increment below counts the last one
@@ -2630,15 +2630,18 @@ def design(name: str, feats: list[Feature], choices: dict, planes: dict | None =
                 chosen = (fillets or {}).get("holepts:" + f.name)
                 if chosen:
                     pids = [p for p in pids if p in chosen] or pids
-                # its only point the sketch's origin (a hole on a part's axis): SolidCraft's fixed origin point
-                origin_only = not pids and 1 in sk.points
+                    if chosen <= set(sk.placed_points):
+                        # the record marks these as the user's points, so all are drilled, wherever they lie
+                        pids = [p for p in sorted(chosen) if p != _origin_point(sk)]
+                # a point at the sketch's origin (a hole on a part's axis): SolidCraft's fixed origin point
+                at_origin = _origin_point(sk) in chosen if chosen and chosen <= set(sk.placed_points) else not pids and 1 in sk.points
                 g = {"id": nid, "name": f.name, "type": "hole", "suppressed": False,
                      "diameter": param_name(f.name, "diameter"),
                      "direction": [-c for c in nrm],
                      "position": [t[k] * 1000 + sk.points[pids[0]][0] * 1000 * sk.plane[0][0][k] +
                                   sk.points[pids[0]][1] * 1000 * sk.plane[0][1][k] for k in range(3)] if pids else
-                     ([t[k] * 1000 for k in range(3)] if origin_only else [0, 0, 0]),
-                     "points": {"sketch": ids[f.profile], "ids": [f"p{p}" for p in pids] or (["origin"] if origin_only else []),
+                     ([t[k] * 1000 for k in range(3)] if at_origin else [0, 0, 0]),
+                     "points": {"sketch": ids[f.profile], "ids": [f"p{p}" for p in pids] + (["origin"] if at_origin else []),
                                 **({"flip": True} if flip else {})}}
                 if "depth" in h and not through:
                     g["depth"] = param_name(f.name, "depth")
@@ -2648,8 +2651,8 @@ def design(name: str, feats: list[Feature], choices: dict, planes: dict | None =
                 elif "cb_diameter" in h:
                     g["hole"] = {"type": "counterbore", "cb_diameter": param_name(f.name, "cb_diameter"),
                                  "cb_depth": param_name(f.name, "cb_depth")}
-                elif "tip_angle" in h and "depth" in g:
-                    g["hole"] = {"type": "drilled", "tip_angle": f"{h['tip_angle']} deg"}
+                if "tip_angle" in h and "depth" in g:
+                    g.setdefault("hole", {"type": "drilled"})["tip_angle"] = f"{h['tip_angle']} deg"
                 out.append(g)
         elif f.kind == "import":
             # the body as it was imported, the features after it built on it

@@ -23,6 +23,7 @@ fn feature(f: &Feature) -> Value {
 
             "alt_centres": s.alt_centres.iter().map(|(k, v)| json!([k, v.0, v.1])).collect::<Vec<_>>(),
             "dropped": s.dropped, "point_flags": s.point_flags.iter().map(|(k, v)| json!([k, v])).collect::<Vec<_>>(),
+            "placed_points": s.placed_points,
             "region": s.region, "chain": s.chain, "arcs": s.arcs, "circles": s.circles,
             "planes": s.planes.iter().map(|(f, h)| json!([frame(f), h])).collect::<Vec<_>>(),
             "problems": s.problems,
