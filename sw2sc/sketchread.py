@@ -3116,6 +3116,24 @@ def _end_face_tags(refs, tags):
     return named
 
 
+def resolve_end_faces(selections, blends):
+    """The end-face class tags of each selection whose stream doesn't name the class, from every
+    such selection of the file together.
+
+    A class tag stands for one kind of face throughout a file. An end face is numbered 0 or 1, so
+    a tag with a higher number in any fillet or chamfer names sketch entities in all of them, and
+    one that names a face of a fillet or chamfer (`blends`, their ids) is no extrude's end either.
+    `selections`: per selection its references (tag, feature id, number, trailing word)."""
+    sides = {t for refs in selections for t, fd, v, _n in refs if v > 1 or fd in blends}
+    # (an entity's trailing word is a number of its own, an end face's next to nothing)
+    wordy = {t for refs in selections for t, _fd, _v, nxt in refs if nxt >= 16}
+    out = []
+    for refs in selections:
+        small = {t for t, *_r in refs} - sides
+        out.append(small if len(small) == 1 else small - wordy)
+    return out
+
+
 def _trailing_edges(refs):
     """Recover complete trailing groups when a preceding own-face list was included."""
     small = {r[0] for r in refs} - {r[0] for r in refs if r[2] > 1}
@@ -3157,7 +3175,7 @@ def _five_ref_edges(recs, k, end, raw, tags):
 
 
 def _edge_refs(b: bytes, recs: list, k: int | None, end: int, fids: set, own: int, s0: int | None = None,
-               grouped: bool = True, explicit: bool = False) -> list:
+               grouped: bool = True, explicit: bool = False, tagged: list | None = None) -> list:
     """The edges a fillet rounds. Each edge is named by four face references: the two faces
     that meet there, then the two at its ends. A face reference: class tag, 2 zero bytes, a
     feature reference (tag, 2 bytes, u32 feature id, u32 save stamp), then for a face made from
@@ -3166,7 +3184,9 @@ def _edge_refs(b: bytes, recs: list, k: int | None, end: int, fids: set, own: in
     How many: the fillet first lists its own faces, numbered 1…N, one per edge it rounds, so
     the selection is the first 4N references to other features. (Where that list isn't found,
     the selection is the run of face-reference records after the feature.) `s0`: where the
-    feature starts, for a feature found by name rather than by its record (`k` None)."""
+    feature starts, for a feature found by name rather than by its record (`k` None). `tagged`
+    gets the references as read, for `resolve_end_faces` to tell the end faces apart by what the
+    whole file says of each class tag."""
     s0 = recs[k].offset if s0 is None else s0
     raw, own_faces, i = [], [], s0
     while True:
@@ -3239,6 +3259,8 @@ def _edge_refs(b: bytes, recs: list, k: int | None, end: int, fids: set, own: in
     if not named:
         small = {t for t, *_r in refs} - {t for t, _fd, v, _n, _o in refs if v > 1}
         named = small if len(small) == 1 else {t for t, _fd, v, nxt, _o in refs if v in (0, 1) and nxt < 16}
+        if tagged is not None:
+            tagged.extend(r[:4] for r in refs)
     faces = [("end" if t in named else "side", fd, v) for t, fd, v, _n, _o in refs]
     return [(faces[n], faces[n + 1], faces[n + 2], faces[n + 3]) for n in range(0, len(faces), 4)]
 

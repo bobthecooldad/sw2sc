@@ -579,6 +579,54 @@ fn end_face_tags(refs: &[RawRef], tags: &Tags) -> HashSet<u16> {
     named
 }
 
+/// The end-face class tags of each selection whose stream doesn't name the class, from every such
+/// selection of the file together.
+///
+/// A class tag stands for one kind of face throughout a file. An end face is numbered 0 or 1, so a
+/// tag with a higher number in any fillet or chamfer names sketch entities in all of them, and one
+/// that names a face of a fillet or chamfer (`blends`, their ids) is no extrude's end either.
+fn resolve_end_faces(selections: &[&[RawRef]], blends: &HashSet<u32>) -> Vec<HashSet<u16>> {
+    let every = || selections.iter().flat_map(|refs| refs.iter());
+    let sides: HashSet<u16> = every().filter(|r| r.2 > 1 || blends.contains(&r.1)).map(|r| r.0).collect();
+    // (an entity's trailing word is a number of its own, an end face's next to nothing)
+    let wordy: HashSet<u16> = every().filter(|r| r.3 >= 16).map(|r| r.0).collect();
+    selections
+        .iter()
+        .map(|refs| {
+            let small: HashSet<u16> = refs.iter().map(|r| r.0).filter(|t| !sides.contains(t)).collect();
+            if small.len() == 1 { small } else { small.difference(&wordy).copied().collect() }
+        })
+        .collect()
+}
+
+/// A fillet or chamfer (by its record's offset) with its face references as read: its selection's
+/// and its grouped alternative's, each empty where the stream names the end-face class.
+type EdgeTags = (usize, Vec<RawRef>, Vec<RawRef>);
+
+/// Tell end faces from sides in every fillet and chamfer by the whole file's class tags.
+fn apply_end_faces(out: &mut [Feature], edge_tags: &[EdgeTags]) {
+    let blends: HashSet<u32> = out.iter().filter(|f| f.kind == "fillet" || f.kind == "chamfer" || f.cls == "VarFillet_c").map(|f| f.fid).collect();
+    let parts: Vec<&[RawRef]> = edge_tags.iter().flat_map(|(_, a, b)| [a.as_slice(), b.as_slice()]).collect();
+    let named = resolve_end_faces(&parts, &blends);
+    let groups = |refs: &[RawRef], ends: &HashSet<u16>| -> (Vec<Edge>, Vec<Edge>) {
+        let face = |r: &RawRef| FaceRef { side: !ends.contains(&r.0), fid: r.1, v: r.2 };
+        refs.chunks_exact(4).map(|c| ((face(&c[0]), face(&c[1])), (face(&c[2]), face(&c[3])))).unzip()
+    };
+    for (n, (offset, tagged, alt)) in edge_tags.iter().enumerate() {
+        let Some(f) = out.iter_mut().find(|f| f.offset == *offset) else { continue };
+        if !tagged.is_empty() {
+            (f.edges, f.edge_ends) = groups(tagged, &named[2 * n]);
+        }
+        if !alt.is_empty() && !f.edge_alternatives.is_empty() {
+            let (edges, ends) = groups(alt, &named[2 * n + 1]);
+            f.edge_alternatives.clear();
+            if edges != f.edges || ends != f.edge_ends {
+                f.edge_alternatives.push((edges, ends));
+            }
+        }
+    }
+}
+
 fn face_ref_at(b: &[u8], end: usize, from: usize) -> Option<RawRef> {
     let end = end.min(b.len());
     if from >= end {
@@ -821,7 +869,13 @@ fn variable_radius_points(b: &[u8], start: usize, end: usize, radii: &[(String, 
 /// `grouped`, else from the groups each edge is written in (`edge_groups`).
 #[allow(clippy::too_many_arguments)]
 fn edge_refs(b: &[u8], recs: &[Record], k: Option<usize>, end: usize, fids: &HashSet<u32>, own: u32, s0: usize, grouped: bool, explicit: bool) -> Vec<[FaceRef; 4]> {
+    edge_refs_tagged(b, recs, k, end, fids, own, s0, grouped, explicit).0
+}
 
+/// `edge_refs`, with the references as read where the stream doesn't name the end-face class, for
+/// `resolve_end_faces` to tell the end faces apart by what the whole file says of each class tag.
+#[allow(clippy::too_many_arguments)]
+fn edge_refs_tagged(b: &[u8], recs: &[Record], k: Option<usize>, end: usize, fids: &HashSet<u32>, own: u32, s0: usize, grouped: bool, explicit: bool) -> (Vec<[FaceRef; 4]>, Vec<RawRef>) {
     let mut raw: Vec<RawRef> = Vec::new();
     let mut i = s0;
     while let Some(m) = face_ref_at(b, end, i) {
@@ -901,21 +955,22 @@ fn edge_refs(b: &[u8], recs: &[Record], k: Option<usize>, end: usize, fids: &Has
         if !groups.is_empty() { refs = groups; }
     }
     if refs.is_empty() || refs.len() % 4 != 0 {
-        return vec![];
+        return (vec![], vec![]);
     }
     // which class tag is the end face: by name where this stream defines the class, else the tag
     // whose references are all 0 or 1
     let tags = class_tags(recs);
     let mut named = end_face_tags(&refs, &tags);
-
-    if named.is_empty() {
+    let unnamed = named.is_empty();
+    if unnamed {
         let all: HashSet<u16> = refs.iter().map(|r| r.0).collect();
         let big: HashSet<u16> = refs.iter().filter(|r| r.2 > 1).map(|r| r.0).collect();
         let small: HashSet<u16> = all.difference(&big).copied().collect();
         named = if small.len() == 1 { small } else { refs.iter().filter(|r| r.2 <= 1 && r.3 < 16).map(|r| r.0).collect() };
     }
     let faces: Vec<FaceRef> = refs.iter().map(|r| FaceRef { side: !named.contains(&r.0), fid: r.1, v: r.2 }).collect();
-    faces.chunks_exact(4).map(|c| [c[0], c[1], c[2], c[3]]).collect()
+    let groups = faces.chunks_exact(4).map(|c| [c[0], c[1], c[2], c[3]]).collect();
+    (groups, if unnamed { refs } else { vec![] })
 }
 
 const GROUP_HEAD: [u8; 8] = [4, 0, 0, 0, 0, 2, 0, 0];
@@ -1494,6 +1549,7 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
     let mut unit: Option<f64> = None;
     let mut local: Option<std::collections::HashMap<String, Vec<u8>>> = None;
     let mut out: Vec<Feature> = Vec::new();
+    let mut edge_tags: Vec<EdgeTags> = Vec::new();
     let mut last_sketch: Option<usize> = None; // index into out
     let fids: HashSet<u32> = named.iter().map(|x| fid(b, &x.1)).collect();
     let rec_offsets: Vec<usize> = recs.iter().map(|x| x.offset).collect();
@@ -2059,18 +2115,19 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
                 let d = kw_feature_own(&kw, nm).and_then(|i| kw_dims(&i).into_iter().find(|d| d.0 == "D1")).map(|d| unescape(&d.1));
                 rad = d.and_then(|t| kw_length(Some(t.trim().trim_start_matches('R')), b, r.offset, end, &mut unit)).map(|mm| mm / 1000.0);
             }
-            let groups = edge_refs(b, &recs, k, end, &fids, fid(b, r), r.offset, true, false);
+            let (groups, mut tagged) = edge_refs_tagged(b, &recs, k, end, &fids, fid(b, r), r.offset, true, false);
             f.edges = groups.iter().map(|g| (g[0], g[1])).collect();
             f.edge_ends = groups.iter().map(|g| (g[2], g[3])).collect();
-            let explicit = if find_in(b, &GROUP_HEAD, r.offset, end).is_some() {
-                edge_refs(b, &recs, k, end, &fids, fid(b, r), r.offset, true, true)
-            } else { Vec::new() };
+            let (explicit, alt_tagged) = if find_in(b, &GROUP_HEAD, r.offset, end).is_some() {
+                edge_refs_tagged(b, &recs, k, end, &fids, fid(b, r), r.offset, true, true)
+            } else { Default::default() };
             if !explicit.is_empty() && explicit != groups {
                 let edges = explicit.iter().map(|g| (g[0], g[1])).collect();
                 let ends = explicit.iter().map(|g| (g[2], g[3])).collect();
-                if groups.is_empty() { f.edges = edges; f.edge_ends = ends; }
+                if groups.is_empty() { f.edges = edges; f.edge_ends = ends; tagged = alt_tagged.clone(); }
                 else { f.edge_alternatives.push((edges, ends)); }
             }
+            edge_tags.push((r.offset, tagged, alt_tagged));
             if f.kind == "chamfer" {
                 rad = find_in(b, &d1, r.offset, end).and_then(|j| param_value(b, j));
                 let j2 = find_in(b, &d2n, r.offset, end);
@@ -2721,6 +2778,7 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
         }
     }
     super::sources::read_sources(b, &recs, &mut out);
+    apply_end_faces(&mut out, &edge_tags);
     let mut out = place_holes(out);
     // NOTE: the saved solid is used ONLY by the rebuild check, never to source feature geometry
     // here. The former solid-evidence passes reconstructed fillet/draft/hole/rib/surface geometry
@@ -4845,6 +4903,22 @@ mod tests {
         assert_eq!(sk.planes[0].0, (frame, translation));
         assert!(sk.planes.iter().any(|(p, _)| *p == (frame, origin)));
         assert!(sk.planes.iter().any(|(p, _)| *p == (transpose(&frame), origin)));
+    }
+
+    #[test]
+    fn a_class_tag_is_one_kind_of_face_throughout_the_file() {
+        use super::*;
+        let refs = |v: &[(u16, u32, u32, u32)]| -> Vec<RawRef> { v.iter().map(|r| (r.0, r.1, r.2, r.3, 0)).collect() };
+        // tag 10 an end face (0 or 1), tag 20 sketch entities, tag 30 the faces of fillet 7
+        let first = refs(&[(10, 1, 1, 0), (20, 1, 5, 40), (20, 1, 1, 0), (20, 1, 6, 40)]);
+        let second = refs(&[(10, 1, 0, 0), (30, 7, 1, 0), (20, 1, 1, 0), (20, 1, 1, 0)]);
+        let end: HashSet<u16> = [10].into_iter().collect();
+        assert_eq!(resolve_end_faces(&[&first, &second], &HashSet::from([7])), vec![end.clone(), end]);
+        // two end-face tags are both kept, an entity without a higher number is not
+        let two = refs(&[(10, 1, 0, 0), (11, 2, 1, 1), (20, 1, 1, 77), (20, 1, 1, 90)]);
+        assert_eq!(resolve_end_faces(&[&two], &HashSet::new()), vec![[10, 11].into_iter().collect()]);
+        let none = refs(&[(20, 1, 3, 77); 4]);
+        assert_eq!(resolve_end_faces(&[&none, &[]], &HashSet::new()), vec![HashSet::new(), HashSet::new()]);
     }
 
     #[test]

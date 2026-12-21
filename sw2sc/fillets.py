@@ -21,11 +21,12 @@ import subprocess
 MAX_SOLUTIONS = 40    # assignments kept per fillet
 BUDGET = 200_000      # matches tried per start before giving it up (no start: the part keeps its solid)
 # a face split in pieces carries `#[its neighbours]`; SolidWorks names every piece by its entity too
-_FACE = re.compile(r"F(\d+):(?:side:([A-Za-z]+\d+)(?:#\[[^\]]*\])?|(start|top|bottom|end)(?:#\[[^\]]*\])?|blend\((.*)\))$")
+_FACE = re.compile(r"F(\d+):(?:side:([A-Za-z]+\d+)|(start|top|bottom|end)|blend\((.*)\))(?:#\[.*\])?$")
 _NUMBERED_FACE = re.compile(r"F(\d+):face:(\d+)(?:#\[[^\]]*\])?(?:#\d+)?$")
 _PAST_FACE = re.compile(r"F(\d+):(past\d+)(?::[^#|]*)?(?:#\[[^\]]*\])?(?:#\d+)?$")
 _SHEET_FACE = re.compile(r"F(\d+):(top|bottom|end0|end1|far|near|bend\.[a-z0-9]+)(?::([A-Za-z]+\d+|F\d+:[^#|]+))?(?:#\[[^\]]*\])?(?:#\d+)?$")
 _CUT_FACE = re.compile(r"#\[F(\d+):side:([A-Za-z]+\d+)\]")
+_PIECE_NUMBER = re.compile(r"~\d+$")
 _TAB_FACE = re.compile(r"#\[F(\d+):past\d+:[^\],]*\]$")
 
 
@@ -46,7 +47,8 @@ def _faces(name: str, design: dict | None = None):
     """(kind, feature id, which) for each face: a side from a sketch curve, an end face (start
     or top), or a fillet's blend, named by the edge it rounds."""
     features = {f["id"]: f for f in (design or {}).get("features", []) if "id" in f}
-    parts = _split(name or "")
+    # edges with the same two faces are told apart by a number after the name (`F9:side:l5|F9:top~2`)
+    parts = _split(_PIECE_NUMBER.sub("", name or ""))
     out = []
     for part in parts:
         m = _NUMBERED_FACE.fullmatch(part)
@@ -104,7 +106,7 @@ def _faces(name: str, design: dict | None = None):
         for i, part in enumerate(parts):
             for fid, names in chamfers:
                 for edge in names:
-                    ab = _split(edge)
+                    ab = _split(_PIECE_NUMBER.sub("", edge))
                     if len(ab) == 2 and part in (f"{ab[0]}#[{ab[1]}]", f"{ab[1]}#[{ab[0]}]"):
                         out[i] = ("blend", fid, edge)
     return tuple(out)

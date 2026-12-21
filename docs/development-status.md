@@ -5,6 +5,20 @@ lists open work and [clean-room notes](clean-room.md) describe the format eviden
 Keep detailed local diagnostics in the ignored working log. Describe inputs by their
 record structure and behavior. Avoid file-specific tests, identifiers and expectations.
 
+## 2026-12-21 — Fillet and chamfer selections
+
+- Selections were followed from the saved references to the rebuilt body on the 11
+  public NIST parts. Three causes stopped them, all fixed in both converters: end faces
+  told from sides one selection at a time (four parts), an edge split in two and named
+  `A|B~1`, `A|B~2` by SolidCraft, and a round cut into pieces (`blend(A|B)#[…]`).
+- One part went from two of its seven fillets and chamfers building to all seven, each with
+  every selected edge. It does not match yet: an earlier hole choice removes too much.
+  The part that matched before still matches.
+- A 1% change to a sketch dimension can still fail a later fillet when the first sketch
+  isn't tied to the origin: the profile slides against a later cut whose wall was flush
+  with it. Pinning the sketch in a scratch copy cured 15 of 19 such failures. The missing
+  relation belongs to the sketch reader.
+
 ## 2026-12-21 — Random delivery audit
 
 - A seeded selection of 22 parts and four assemblies was checked in the actual

@@ -96,7 +96,16 @@ fn inherited_edge_sets(
 
 fn face_re() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
-    R.get_or_init(|| Regex::new(r"^F(\d+):(?:side:([A-Za-z]+\d+)(?:#\[[^\]]*\])?|(start|top|bottom|end)(?:#\[[^\]]*\])?|blend\((.*)\))$").unwrap())
+    R.get_or_init(|| Regex::new(r"^F(\d+):(?:side:([A-Za-z]+\d+)|(start|top|bottom|end)|blend\((.*)\))(?:#\[.*\])?$").unwrap())
+}
+
+/// An edge's name without the number that tells edges with the same two faces apart
+/// (`F9:side:l5|F9:top~2`).
+fn unnumbered(name: &str) -> &str {
+    match name.rsplit_once('~') {
+        Some((pair, n)) if !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()) => pair,
+        _ => name,
+    }
 }
 
 /// A sheet metal flange's face: `F3:top:l1`, `F3:end0:l1#[F8:side:a1]`, `F3:bend.outer:l3`.
@@ -130,7 +139,7 @@ pub fn faces(name: &str) -> Option<ScPair> {
 /// `faces`, with the design's type of each feature (`None` where unknown).
 fn faces_typed(name: &str, type_of: &dyn Fn(i64) -> Option<String>) -> Option<ScPair> {
     let mut out = Vec::new();
-    for part in split(name) {
+    for part in split(unnumbered(name)) {
         static NUMBERED: OnceLock<Regex> = OnceLock::new();
         let numbered = NUMBERED.get_or_init(|| Regex::new(r"^F(\d+):face:(\d+)(?:#\[[^\]]*\])?(?:#\d+)?$").unwrap());
         if let Some(m) = numbered.captures(&part) {
@@ -230,7 +239,7 @@ pub fn faces_in(name: &str, design: &Value) -> Option<ScPair> {
         design["features"].as_array().into_iter().flatten().find(|g| g["id"].as_i64() == Some(id)).and_then(|g| g["type"].as_str()).map(String::from)
     };
     let (a, b) = faces_typed(name, &type_of)?;
-    let parts = split(name);
+    let parts = split(unnumbered(name));
     if parts.len() != 2 || !parts.iter().any(|p| p.ends_with(']')) {
         return Some((a, b));
     }
@@ -244,7 +253,7 @@ pub fn faces_in(name: &str, design: &Value) -> Option<ScPair> {
     let of = |p: &str, f: ScFace| -> ScFace {
         for (id, names) in &chamfers {
             for e in names {
-                let ab = split(e);
+                let ab = split(unnumbered(e));
                 if ab.len() == 2 && (p == format!("{}#[{}]", ab[0], ab[1]) || p == format!("{}#[{}]", ab[1], ab[0])) {
                     return ("blend", *id, e.clone());
                 }
@@ -1160,6 +1169,21 @@ fn smooth_pairs(design: &Value) -> HashSet<(i64, (String, String))> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn split_edges_and_cut_up_rounds_keep_their_faces() {
+        use super::faces_in;
+        let design = json!({"features": [{"id": 2, "type": "extrude"}, {"id": 9, "type": "extrude"}]});
+        let faces = |name: &str| faces_in(name, &design);
+        let pair = Some((("side", 9, "l5".to_string()), ("end", 9, "top".to_string())));
+        assert_eq!(faces("F9:side:l5|F9:top~1"), pair);
+        assert_eq!(faces("F9:side:l5|F9:top~12"), pair);
+        assert_eq!(faces("F9:side:l5#[F15:side:l2,F51:blend(F2:top#[F2:side:l1]|F9:side:l5)]|F9:top"), pair);
+        assert_eq!(faces("F54:blend(F17:side:l7|F17:side:l8)#[F17:side:l7,F17:side:l8,F9:top]|F9:top"),
+            Some((("blend", 54, "F17:side:l7|F17:side:l8".to_string()), ("end", 9, "top".to_string()))));
+        assert_eq!(faces("F53:blend(F11:side:l2|F9:top~2)#[F53:blend(F11:side:l1|F11:side:l2),F2:top]|F9:side:l1"),
+            Some((("blend", 53, "F11:side:l2|F9:top~2".to_string()), ("side", 9, "l1".to_string()))));
+    }
+
     #[test]
     fn mapped_endpoint_faces_distinguish_sides_of_the_same_feature() {
         use super::{rank_by_edge_ends, Amap, ScEdge, Solution};

@@ -160,6 +160,13 @@ Record each new finding here.
   the flat reference run. The readers retain both interpretations when they differ. The rebuild
   tries the original selection first and bounds the extra grouped candidates. The final shape
   comparison still determines whether a candidate is accepted.
+- **End faces in fillet and chamfer selections where the end-face class isn't named:** the class tag
+  of a face reference stands for one kind of face throughout a file, but one selection rarely shows
+  which. Taken over every fillet and chamfer of the file, a tag with an entity number above 1 is a
+  sketch entity's, and so is a tag that names a face of another fillet or chamfer (those faces are
+  numbered 1…N, one per edge). Only the remaining tags, numbered 0 or 1, are end faces. Read one
+  selection at a time, four of the 11 public NIST parts had references with numbers above 1 taken
+  for end faces. Checked against their raw records.
 - **Extrude end type, mid-plane only (F-035):** `moEndSpec_c` stores its type as a u32 sixteen bytes
   into the object (after the class declaration for its first object, or after its class token later).
   The record starts `00 00 01 00` in the checked mid-plane cases, followed by 12 zero bytes and
