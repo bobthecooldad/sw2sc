@@ -473,7 +473,7 @@ def _sketches_without_solid(design: dict, path: str, name: str, rep: Report) -> 
         if sk is None or sk.plane is None:
             continue
         if not any(getattr(sk, key, []) for key in
-                   ("lines", "arcs", "circles", "ellipses", "conics", "splines", "spatial_lines")):
+                   ("lines", "arcs", "circles", "ellipses", "conics", "splines", "spatial_lines", "spatial_points")):
             continue
         written.append(writer.sketch_feature(sk, len(written) + 1, True))
     if not written:
