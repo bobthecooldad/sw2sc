@@ -6,6 +6,12 @@ Each release has a survey log in `logs/survey-<version>.md`.
 ## [Unreleased]
 
 ### Changed
+- Read each extrusion's saved direction and missing end condition from its end record and
+  try that side of the sketch first. Starts inferred from the body come after the sketch's
+  own plane. Applies to both writers.
+- Order sketch planes by the drawn outline only, leaving out arc centres and relation points,
+  and a cut's planes by the part's edges along its outline. Turn arcs whose way round the file
+  leaves open, and choose the face of an up-to-next cut, by the part's own edges.
 - Retain record-backed helical sweep candidates in both writers and rank crossing
   circular profiles using corroborating reference rims. Complete shape checks
   remain required for delivery.

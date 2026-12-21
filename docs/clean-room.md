@@ -418,6 +418,25 @@ pass the usual geometric comparison with the saved solid. The public issue
 samples verify the point, plane and offset cases in both implementations.
 The current span representation cannot describe an angled end plane.
 
+### Extrude direction and end condition
+
+Found by comparing the records of the 11 public NIST SolidWorks 2018 parts with their own saved
+solids; no outside code or documentation was used. An extrusion's `moEndSpec_c` data holds, from
+its start: u16 0, u16 1, six zero bytes, a u32 direction flag at +10, two zero bytes, the u32 end
+type at +16 and a u32 0 at +20. An end with a dimension has that dimension's class tag at +24,
+eight zero bytes, and `ff ff 00 00 01 ff ff ff ff` (or `03` for the `01`) at +42. An end without
+one has four zero bytes at +24 and `01 00` or `01 01` at +28. Every later object in a file carries
+the same class tag, so both readers find it by this layout where the record list has drifted.
+
+Flag 0 is the default side: along the sketch normal for a boss and against it for a cut. Flag 1 is
+the other side. 50 of the 60 extrusions of the parts have exactly one record of this layout. The
+layout with u16 0 at +2 and records with a nonzero word at +20 are not read. The recorded side is
+an order for the search, not a decision: a candidate frame can have its normal the other way.
+
+The same record supplies the end type where the record list gave none: 1 through all, 2 up to next,
+4 up to a surface and 5 offset from a surface were found this way. Type 3 is left unread because
+its point is not resolved here.
+
 ### Up-to-next and thin cuts
 
 The public issue #7 sample carries end-spec type 2 and no blind depth. A

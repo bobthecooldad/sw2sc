@@ -805,6 +805,12 @@ def _along_edges(sk, plane, edges):
     return total
 
 
+def _line_length(sk):
+    """How long a sketch's lines are in all (mm), construction lines left out."""
+    return sum(math.dist(sk.points[p], sk.points[q]) * 1000 for n, (p, q) in enumerate(sk.lines)
+               if n not in sk.construction and p in sk.points and q in sk.points)
+
+
 def _reference_edges(cli, ref_path):
     """Read reference edge positions and lengths once for ranking sketch alternatives."""
     from . import fillets
@@ -842,6 +848,19 @@ def _reference_planes(cli, ref_path):
         return []
 
 
+def _drawn_points(sk):
+    """Where a sketch's drawn curves run through: the ends of its lines and arcs, its splines'
+    points, the centres of its circles and ellipses. An arc's own centre and the points kept for
+    relations can lie far off the part on the right plane. A sketch without such curves (a
+    hole's) gives all its points."""
+    ids = {p for n, line in enumerate(sk.lines) if n not in sk.construction for p in line}
+    ids |= {p for n, arc in enumerate(sk.arcs) if n not in sk.construction_arcs and n not in sk.arc_construction for p in arc[:2]}
+    ids |= {c for n, (c, _r) in enumerate(sk.circles) if n not in sk.construction_circles}
+    ids |= {p for spline in sk.splines for p in spline}
+    ids |= {e[0] for e in sk.ellipses} | {p for c in sk.conics for p in c[:2]}
+    return [at for p, at in sk.points.items() if p in ids] or list(sk.points.values())
+
+
 def _plane_has_reference_support(frame, planes):
     """Whether a candidate sketch plane coincides with a reference face plane."""
     (_x, _y, normal), origin = frame
@@ -868,14 +887,68 @@ def _plane_choices(orders, guided):
     return _plane_sets(orders) if guided else itertools.product(*orders)
 
 
-def _sweep_options(sk_list):
-    """Try the recorded preference, then bounded alternatives for unresolved arcs."""
+def _turned_arcs(sk, plane, unsettled, edges):
+    """Of the arcs whose way round the file doesn't settle, those the part's own edges show the
+    other way round: an edge level with the sketch runs on the arc's circle at some height, and
+    only beside the arc as drawn. An arc with edges both ways or none keeps its way."""
+    from .sketchread import _arc_ends
+    (x, y, normal), t = plane[:2]
+    full = 2 * math.pi
+    out = []
+    for n in unsettled:
+        a, c, ctr = sk.arcs[n]
+        a, c = _arc_ends(sk, a, c, ctr, n)
+        if not all(p in sk.points for p in (a, c, ctr)):
+            continue
+        (cx, cy), (ax, ay), (bx, by) = sk.points[ctr], sk.points[a], sk.points[c]
+        radius, start = math.hypot(ax - cx, ay - cy) * 1000, math.atan2(ay - cy, ax - cx)
+        sweep = (math.atan2(by - cy, bx - cx) - start) % full
+        if radius < 1e-3:
+            continue
+        slack = 0.02 / radius
+        centre = [(t[i] + cx * x[i] + cy * y[i]) * 1000 for i in range(3)]
+        on = beside = 0
+        for edge in edges:
+            at = [[sum((w[i] - centre[i]) * axis[i] for i in range(3)) for axis in (x, y, normal)] for w in edge[:3]]
+            if any(abs(math.hypot(u, v) - radius) > 0.02 or abs(h - at[0][2]) > 0.02 for u, v, h in at):
+                continue
+            for u, v, _h in at:
+                turn = (math.atan2(v, u) - start) % full
+                on += slack < turn < sweep - slack
+                beside += sweep + slack < turn < full - slack
+        if not on and beside:
+            out.append(n)
+    return out
+
+
+def _outline_on_edges(sk, plane, height, edges):
+    """How much of a sketch's outline, moved `height` mm along its normal, lies on the part's own
+    edges (mm; an arc or circle by the chords of the edges on it)."""
+    (x, y, normal), t = plane[:2]
+    t = [t[i] + height / 1000 * normal[i] for i in range(3)]
+    total = _along_edges(sk, ((x, y, normal), t, ""), edges)
+    P = sk.points
+    round_ = [(P[c], math.dist(P[a], P[c])) for n, (a, _b, c) in enumerate(sk.arcs)
+              if n not in sk.construction_arcs and n not in sk.arc_construction and a in P and c in P]
+    round_ += [(P[c], r) for n, (c, r) in enumerate(sk.circles) if n not in sk.construction_circles and c in P]
+    for (u, v), r in round_:
+        centre = [(t[i] + u * x[i] + v * y[i]) * 1000 for i in range(3)]
+        for p, q, m in (edge[:3] for edge in edges):
+            at = [[sum((w[i] - centre[i]) * axis[i] for i in range(3)) for axis in (x, y, normal)] for w in (p, q, m)]
+            if all(abs(h) < 0.02 and abs(math.hypot(a, b) - r * 1000) < 0.02 for a, b, h in at):
+                total += math.dist(p, m) + math.dist(m, q)
+    return total
+
+
+def _sweep_options(sk_list, shown=None):
+    """Try the ways round the part's own edges show (`shown`), then the recorded preference, then
+    bounded alternatives for unresolved arcs."""
     from .sketchread import unsettled_arcs
     arcs = [(f.name, unsettled_arcs(f.sketch)) for f in sk_list]
     arcs = [(name, indices) for name, indices in arcs if indices]
-    out = [{}]
     if not arcs:
-        return out
+        return [{}]
+    out = [shown, {}] if shown else [{}]
     out.append({"sweeps:" + name: frozenset(indices) for name, indices in arcs})
     for name, indices in arcs:
         out.append({"sweeps:" + name: frozenset(indices)})
@@ -914,7 +987,6 @@ def _search(name, feats, extr, revs, sk_list, options, rev_opts, path, cli, ref,
                 arc_opts.append({"arcs:" + f.name: frozenset([n])})
     if len(alts) > 1:
         arc_opts.append({"arcs:" + f.name: frozenset(f.sketch.alt_centres) for f in alts})
-    sweep_opts = _sweep_options(sk_list)
     # every part is built in sequence: each extrude tried every way it changes the solid, as a
     # boss or a cut where its kind is open, from a face of the body so far, without a stray loop.
     # (Plain extrude-and-cut parts used to try direction sets only, and missed all of those.)
@@ -931,15 +1003,17 @@ def _search(name, feats, extr, revs, sk_list, options, rev_opts, path, cli, ref,
         (x, y, _n), t = f.sketch.planes[k][0], f.sketch.planes[k][1]
         tol = REL * max(max(h - lo for lo, h in zip(ref["lo"], ref["hi"])), 1.0) + 1e-6
         n_out = 0
-        for u, v in f.sketch.points.values():
+        for u, v in _drawn_points(f.sketch):
             w = [(t[i] + u * x[i] + v * y[i]) * 1000 for i in range(3)]
             n_out += any(w[i] < ref["lo"][i] - tol or w[i] > ref["hi"][i] + tol for i in range(3))
         return n_out
     from .profile_candidates import overlapping_circle_drops
-    needs_edges = any((len(f.sketch.planes) > 1 and f.sketch.lines)
-                      or overlapping_circle_drops(f.sketch) for f in sk_list)
-    edges = _reference_edges(cli, ref_path) if needs_edges else []
+    from .sketchread import unsettled_arcs
     next_sketches = {f.profile for f in feats if f.kind in ('boss', 'cut') and f.end_type == 2}
+    needs_edges = any((len(f.sketch.planes) > 1 and f.sketch.lines)
+                      or overlapping_circle_drops(f.sketch) or unsettled_arcs(f.sketch)
+                      or f.name in next_sketches for f in sk_list)
+    edges = _reference_edges(cli, ref_path) if needs_edges else []
     needs_planes = any(f.name in next_sketches and len(f.sketch.planes) > 1 for f in sk_list)
     reference_planes = _reference_planes(cli, ref_path) if needs_planes else []
     def frame_rank(f, k):
@@ -947,12 +1021,20 @@ def _search(name, feats, extr, revs, sk_list, options, rev_opts, path, cli, ref,
         tab = any(g.kind == "sheettab" and g.profile == f.name for g in feats)
         aligned = -int(10 * _along_edges(f.sketch, f.sketch.planes[k], edges) + 0.5) if edges and not hole and not tab else 0
         frame = (f.sketch.planes[k][0], f.sketch.planes[k][1])
+        # a cut's outline may well reach past the part, so where enough of its lines lie along the
+        # part's own edges, those say more than its points beside it
+        users = [g for g in feats if g.kind != "sketch" and g.profile == f.name]
+        cut_only = bool(users) and all(g.kind == "cut" and not g.alt_kind for g in users)
+        on_edges = aligned if cut_only and -aligned >= _line_length(f.sketch) else 0
         center_rank = not _first_extrude_plane_matches(feats, f.name, frame)
         unsupported = (not _plane_has_reference_support(frame, reference_planes)
                        if f.name in next_sketches and reference_planes else False)
-        return (unsupported, center_rank, _end_face_plane_rank(feats, f.name, f.sketch.planes[k][2]), outside(f, k), aligned,
+        return (unsupported, center_rank, _end_face_plane_rank(feats, f.name, f.sketch.planes[k][2]), on_edges, outside(f, k), aligned,
                 _plane_source_rank(f.sketch.planes[k][2]) if guided else 0)
     plane_orders = [sorted(range(len(f.sketch.planes)), key=lambda k, f=f: frame_rank(f, k)) for f in sk_list]
+    shown = {"sweeps:" + f.name: frozenset(turned) for f, order in zip(sk_list, plane_orders) if order and edges
+             for turned in [_turned_arcs(f.sketch, f.sketch.planes[order[0]], unsettled_arcs(f.sketch), edges)] if turned}
+    sweep_opts = _sweep_options(sk_list, shown)
     for pc, rc, ac, dc in ((pc, rc, ac, dc)
                            for pc in _plane_choices(plane_orders, guided)
                            for centres in arc_opts
@@ -1968,6 +2050,13 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                 d0 = features.design(name, feats, choices, planes, constraints, picked)
                 d0.pop("pending", None)
                 end_spans = next_spans(f, feats, planes or {}, _body_faces(cli, d0, tmp))
+                # the next face the outline meets isn't always the nearest level one (a groove
+                # beside it): those where the part has edges along the outline first
+                sk_f = next((x.sketch for x in feats if x.name == f.profile), None)
+                if sk_f and sk_f.planes and ref_edges:
+                    pl = sk_f.planes[min((planes or {}).get(f.profile, 0), len(sk_f.planes) - 1)]
+                    end_spans = sorted(end_spans, key=lambda s: -int(0.5 + _outline_on_edges(
+                        sk_f, pl, s[1] if s[0] == "positive" else -s[1], ref_edges)))
             # a boss through all reaches as far as the body does (SolidCraft's through all, made
             # for cuts, runs past it): the distance from its sketch plane to the body's box
             spans = {}
@@ -2046,6 +2135,7 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                 pl = sk_f.sketch.planes[min((planes or {}).get(sk_f.name, 0), len(sk_f.sketch.planes) - 1)]
                 directions = _first_extrude_directions(feats, sk_f.name, (pl[0], pl[1]))
             directions = _extrude_order(f, directions)
+            from .extrudeends import order_ways
             unchanged = None
             mirrored = []
             center_later = []
@@ -2070,9 +2160,10 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                 prefer_pair = _prefer_paired_prefix(a, b)
             attempts = ((o, p, t, off, sd, s_, s2, d2, fs, outer) for fs in flips for sd in sides for t in tos
                                                   for off in ([None, f.depth_mm, -f.depth_mm] if t is not None and f.end_type == 5 and f.depth_mm else [None]) for p in ops
-                                                  for o in (("symmetric",) if f.mid_plane else directions)
-                                                  for s_ in _extrude_spans(f, o, end_spans, spans)
-                                                  for s2 in [None] + starts for d2 in drops for outer in outlines)
+                                                  for o, s_, s2 in order_ways(f, p, [
+                                                      (o, s_, s2) for o in (("symmetric",) if f.mid_plane else directions)
+                                                      for s_ in _extrude_spans(f, o, end_spans, spans) for s2 in [None] + starts])
+                                                  for d2 in drops for outer in outlines)
             for opt, op, to, off, side, sp, st, dr, fl, outer in _extrude_attempts(
                     f, named_spans, named_pairs, ops, sides, drops, outlines, attempts, prefer_pair):
                 c2 = dict(choices, **{f.name: (opt, op)})

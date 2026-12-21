@@ -9,6 +9,7 @@
 //! part's model space.
 
 pub mod endrefs;
+pub mod extrudeends;
 pub mod planes;
 pub mod read;
 pub mod sketch;
@@ -20,7 +21,12 @@ pub mod spatial;
 use indexmap::IndexMap;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-pub use read::read;
+/// The part's features in order, each extrusion with the direction its file records.
+pub fn read(sw: &crate::swfile::SwFile) -> Option<Vec<Feature>> {
+    let mut feats = read::read(sw)?;
+    extrudeends::annotate(sw, &mut feats);
+    Some(feats)
+}
 
 pub const STREAM: &str = "Contents/Config-0-ResolvedFeatures";
 
@@ -403,6 +409,8 @@ pub struct Feature {
     pub mid_plane: bool,
     /// moEndSpec_c type, when read.
     pub end_type: Option<i32>,
+    /// The end spec's direction flag: false the default side of the sketch, true the other one.
+    pub reverse_direction: Option<bool>,
     /// Named plane, sketch point or body face used by an extrude end reference.
     pub end_plane: Option<Frame>,
     pub end_point: Option<(u32, u32)>,

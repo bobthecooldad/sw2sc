@@ -13,6 +13,7 @@ use crate::design::{self, design, Choices, Picks};
 use crate::features::planes::{cross, dot};
 use crate::features::{Feature, Sketch};
 
+use crate::features::extrudeends;
 use crate::fillets::{self, Amap};
 use crate::pyfmt::{g, repr, round};
 use crate::verify::{fully_decoded, gap, same, same_volume, Eval, Evaluator, MAX_FILLET_CHOICES, REL, SAME, TIME_BUDGET};
@@ -371,6 +372,14 @@ impl Ctx<'_> {
         if std::env::var_os("SW2SC_TRACE").is_some() {
             // for following the search on one part: each partial build, its volume and box or
             // why it didn't build (`SW2SC_TRACE=1`, on stderr)
+            // (with the way it was made: its direction and operation, start, span and end)
+            let mut way = choices.get(upto).map(|c| c.to_string()).unwrap_or_default();
+            for k in ["start", "span", "to", "drop", "flipside"] {
+                if let Some(v) = picks.get(&format!("{k}:{upto}")) {
+                    way.push_str(&format!(" {k} {v}"));
+                }
+            }
+            let upto = format!("{upto} {way}");
             match &r {
                 Some(e) if e.errors.is_empty() => eprintln!("trace: {upto}: volume {:?} box {:?}..{:?} com {:?}", e.volume, e.lo, e.hi, e.com),
                 Some(e) => eprintln!("trace: {upto}: {}", e.errors.join("; ")),
@@ -481,6 +490,22 @@ fn plane_source_rank(source: &str) -> usize {
 
 /// A candidate frame lies in a planar reference face. This only orders frames
 /// already read from the file; every other frame remains a search candidate.
+/// Where a sketch's drawn curves run through: the ends of its lines and arcs, its splines' points,
+/// the centres of its circles and ellipses. An arc's own centre and the points kept for relations
+/// can lie far off the part on the right plane. A sketch without such curves (a hole's) gives all
+/// its points but those kept for relations only.
+fn drawn_points(sk: &Sketch) -> Vec<(f64, f64)> {
+    let mut ids: HashSet<u32> = HashSet::new();
+    ids.extend(sk.lines.iter().enumerate().filter(|(n, _)| !sk.construction.contains(n)).flat_map(|(_, l)| [l.0, l.1]));
+    ids.extend(sk.arcs.iter().enumerate().filter(|(n, _)| !sk.construction_arcs.contains(n) && !sk.arc_construction.contains(n)).flat_map(|(_, a)| [a.0, a.1]));
+    ids.extend(sk.circles.iter().enumerate().filter(|(n, _)| !sk.construction_circles.contains(n)).map(|(_, c)| c.0));
+    ids.extend(sk.splines.iter().flatten());
+    ids.extend(sk.ellipses.iter().map(|e| e.0).chain(sk.conics.iter().flat_map(|c| [c.0, c.1])));
+    let at = |keep: &dyn Fn(&u32) -> bool| sk.points.iter().filter(|(p, _)| keep(p)).map(|(_, at)| *at).collect::<Vec<_>>();
+    let drawn = at(&|p| ids.contains(p));
+    if drawn.is_empty() { at(&|p| !sk.raw_only.contains(p)) } else { drawn }
+}
+
 fn plane_has_reference_support(frame: &crate::features::Frame, planes: &[([f64; 3], f64)]) -> bool {
     let ([_, _, n], origin) = frame;
     let length = dot(n, n).sqrt();
@@ -1147,7 +1172,7 @@ fn search(ctx: &mut Ctx, guided: bool) -> Option<Value> {
             let sk = ctx.by_fname(name).and_then(|f| f.sketch.as_ref()).unwrap();
             // (the points the file keeps for relations only, no curve through them, aren't counted:
             // one may lie far off the part)
-            let pts: Vec<(f64, f64)> = sk.points.iter().filter(|(p, _)| !sk.raw_only.contains(p)).map(|(_, &at)| at).collect();
+            let pts = drawn_points(sk);
             // (how many points lie outside, then how far in all, to the next mm: a cut's outline
             // that reaches past the part on every plane is nearest it on its own)
             let outside = |k: usize| -> (usize, i64) {
@@ -1263,10 +1288,18 @@ fn search(ctx: &mut Ctx, guided: bool) -> Option<Value> {
                 (Some((p, _)), Some(e)) if !tab && !hole_sketch => edge_alignment_rank(sk, p, e),
                 _ => 0,
             };
+            // (a cut's outline may well reach past the part, so where enough of its lines lie
+            // along the part's own edges, those say more than its points beside it)
+            let users: Vec<&Feature> = ctx.feats.iter().filter(|f| f.kind != "sketch" && f.profile.as_deref() == Some(name.as_str())).collect();
+            let cut_only = !users.is_empty() && users.iter().all(|f| f.kind == "cut" && f.alt_kind.is_none());
+            let on_edges = |k: usize| -> i64 {
+                let rank = aligned(k);
+                if cut_only && -rank as f64 >= along_whole(sk) { rank } else { 0 }
+            };
             let center_rank = |k: usize| !sk.planes.get(k).is_some_and(|(frame, _)| first_extrude_plane_matches(ctx.feats, name, frame));
             let unsupported = |k: usize| next_sketches.contains(name) && ctx.ref_planes.as_ref().is_some_and(|planes|
                 !planes.is_empty() && !plane_has_reference_support(&sk.planes[k].0, planes));
-            ks.sort_by_cached_key(|k| (unsupported(*k), turned(*k), on_fold(*k), center_rank(*k), end_face_plane_rank(ctx.feats, name, &sk.planes[*k].1), outside(*k), off_edges(*k), off_face(*k), aligned(*k),
+            ks.sort_by_cached_key(|k| (unsupported(*k), turned(*k), on_fold(*k), center_rank(*k), end_face_plane_rank(ctx.feats, name, &sk.planes[*k].1), on_edges(*k), outside(*k), off_edges(*k), off_face(*k), aligned(*k),
                 if guided { plane_source_rank(&sk.planes[*k].1) } else { 0 })); // stable
             ks
         })
@@ -1498,6 +1531,67 @@ fn supported_circle_drop(
         if matched { supported.push(drop); }
     }
     if supported.len() == 1 { supported.pop() } else { None }
+}
+
+/// Of the arcs whose way round the file doesn't settle, those the part's own edges show the other
+/// way round: an edge level with the sketch runs on the arc's circle at some height, and only
+/// beside the arc as drawn. An arc with edges both ways or none keeps its way.
+fn turned_arcs(sk: &Sketch, plane: &crate::features::Frame, short: &[usize], edges: &[([f64; 3], [f64; 3], [f64; 3])]) -> Vec<usize> {
+    let ([x, y, normal], t) = plane;
+    let full = 2.0 * std::f64::consts::PI;
+    short.iter().copied().filter(|&n| {
+        let (from, to) = design::arc_ends_at(sk, n);
+        let (Some(c), Some(a), Some(b)) = (sk.points.get(&sk.arcs[n].2), sk.points.get(&from), sk.points.get(&to)) else { return false };
+        let (radius, start) = ((a.0 - c.0).hypot(a.1 - c.1) * 1000.0, (a.1 - c.1).atan2(a.0 - c.0));
+        let sweep = ((b.1 - c.1).atan2(b.0 - c.0) - start).rem_euclid(full);
+        if radius < 1e-3 {
+            return false;
+        }
+        let slack = 0.02 / radius;
+        let centre = [0, 1, 2].map(|i| (t[i] + c.0 * x[i] + c.1 * y[i]) * 1000.0);
+        let (mut on, mut beside) = (0, 0);
+        for (p, q, m) in edges {
+            let at = [p, q, m].map(|w| {
+                let d = [0, 1, 2].map(|i| w[i] - centre[i]);
+                (dot(&d, x), dot(&d, y), dot(&d, normal))
+            });
+            if at.iter().any(|w| (w.0.hypot(w.1) - radius).abs() > 0.02 || (w.2 - at[0].2).abs() > 0.02) {
+                continue;
+            }
+            for (u, v, _) in at {
+                let turn = (v.atan2(u) - start).rem_euclid(full);
+                on += usize::from(turn > slack && turn < sweep - slack);
+                beside += usize::from(turn > sweep + slack && turn < full - slack);
+            }
+        }
+        on == 0 && beside > 0
+    }).collect()
+}
+
+/// How much of a sketch's outline, moved `height` mm along its normal, lies on the part's own
+/// edges (mm; an arc or circle by the chords of the edges on it).
+fn outline_on_edges(sk: &Sketch, plane: &crate::features::Frame, height: f64, edges: &[([f64; 3], [f64; 3], [f64; 3])]) -> f64 {
+    let ([x, y, normal], t) = *plane;
+    let at = ([x, y, normal], [0, 1, 2].map(|i| t[i] + height / 1000.0 * normal[i]));
+    let mut total = along_edges(sk, &at, edges);
+    let arcs = sk.arcs.iter().enumerate().filter(|(n, _)| !sk.construction_arcs.contains(n) && !sk.arc_construction.contains(n)).filter_map(|(_, &(a, _, c))| {
+        let (p, q) = (sk.points.get(&a)?, sk.points.get(&c)?);
+        Some((*q, (p.0 - q.0).hypot(p.1 - q.1)))
+    });
+    let circles = sk.circles.iter().enumerate().filter(|(n, _)| !sk.construction_circles.contains(n)).filter_map(|(_, &(c, r))| Some((*sk.points.get(&c)?, r)));
+    for (c, r) in arcs.chain(circles) {
+        let centre = [0, 1, 2].map(|i| (at.1[i] + c.0 * x[i] + c.1 * y[i]) * 1000.0);
+        for (p, q, m) in edges {
+            let on = [p, q, m].iter().all(|w| {
+                let d = [0, 1, 2].map(|i| w[i] - centre[i]);
+                dot(&d, &normal).abs() < 0.02 && (dot(&d, &x).hypot(dot(&d, &y)) - r * 1000.0).abs() < 0.02
+            });
+            if on {
+                total += dist(p, m) + dist(m, q);
+            }
+        }
+    }
+    total
 }
 
 /// How far (mm) the loops of a sketch reach past the part's box at most (0 inside it).
@@ -3445,6 +3539,20 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
                 let prefix = ctx.design(choices, picks, None);
                 let faces = ctx.body_faces(&prefix);
                 end_spans = crate::features::endrefs::next_spans(&f, ctx.feats, &ctx.planes, &faces);
+                // the next face the outline meets isn't always the nearest level one (a groove
+                // beside it): those where the part has edges along the outline first
+                load_ref_edges(ctx);
+                if let Some((sk, plane)) = ctx.by_fname(f.profile.as_deref().unwrap_or("")).and_then(|g| {
+                    let sk = g.sketch.as_ref()?;
+                    let k = ctx.planes.get(&g.name).copied().unwrap_or(0).min(sk.planes.len().checked_sub(1)?);
+                    Some((sk, &sk.planes[k].0))
+                }) {
+                    let edges = ctx.ref_edges.as_deref().unwrap_or(&[]);
+                    end_spans.sort_by_cached_key(|(side, span)| {
+                        let height = if *side == "positive" { *span } else { -*span };
+                        -(outline_on_edges(sk, plane, height, edges).round() as i64)
+                    });
+                }
             }
             // no depth in the file: through all, or up to a flat face of the body so far
             let mut named_spans = Vec::new();
@@ -3633,6 +3741,17 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
                 let plain = past(&None);
                 let (later, first): (Vec<_>, Vec<_>) = longs.drain(..).partition(|l| l.is_some() && past(l) > plain + tol);
                 longs = first.into_iter().chain(later).collect();
+                // the way round the part's own edges show for each arc before all of these
+                load_ref_edges(ctx);
+                let shown = sk_f.as_ref().and_then(|f| {
+                    let sk = f.sketch.as_ref()?;
+                    let plane = &sk.planes.get(ctx.planes.get(&f.name).copied().unwrap_or(0).min(sk.planes.len().checked_sub(1)?))?.0;
+                    Some(turned_arcs(sk, plane, &short, ctx.ref_edges.as_deref()?))
+                });
+                if let Some(turned) = shown.filter(|t| !t.is_empty()).map(Some) {
+                    longs.retain(|l| *l != turned);
+                    longs.insert(0, turned);
+                }
             }
             let mut unchanged: Option<(Choices, Picks, Option<f64>)> = None;
             let mut solid_later: Vec<(Choices, Picks)> = Vec::new();
@@ -3674,23 +3793,24 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
             for (side, open, long) in &ways {
                 for to in &tos {
                     for op in &ops {
+                        let mut turns: Vec<extrudeends::Way> = Vec::new();
                         for opt in order {
                             // (a mid-plane extrude is symmetric whatever is chosen)
                             if f.mid_plane && opt != "symmetric" {
                                 continue;
                             }
                             // (first the depths its end reference gives, see `endrefs`)
-                            let sps = extrude_spans(&f, opt, &end_spans, &spans);
-                            for sp in sps {
-                                for st in std::iter::once(None).chain(starts.iter().map(|s| Some(*s))) {
-                                    for dr in &drops {
-                                        if to.is_some() && (dr.is_some() || sp.is_some() || opt == "symmetric") || st.is_some() && (to.is_some() || sp.is_some()) {
-
-                                            continue;
-                                        }
-                                        attempts.push((*side, *open, long.clone(), to.clone(), *op, opt, sp, st, dr.clone()));
-                                    }
+                            for sp in extrude_spans(&f, opt, &end_spans, &spans) {
+                                turns.extend(std::iter::once(None).chain(starts.iter().map(|s| Some(*s))).map(|st| (opt, sp, st)));
+                            }
+                        }
+                        extrudeends::order_ways(&f, *op, &mut turns);
+                        for (opt, sp, st) in turns {
+                            for dr in &drops {
+                                if to.is_some() && (dr.is_some() || sp.is_some() || opt == "symmetric") || st.is_some() && (to.is_some() || sp.is_some()) {
+                                    continue;
                                 }
+                                attempts.push((*side, *open, long.clone(), to.clone(), *op, opt, sp, st, dr.clone()));
                             }
                         }
                     }
@@ -5946,6 +6066,58 @@ mod both_ways_spans_tests {
     fn short_arcs_are_tried_before_unresolved_long_sweeps() {
         assert_eq!(arc_orders(&[]), vec![None]);
         assert_eq!(arc_orders(&[1, 3]), vec![None, Some(vec![1, 3]), Some(vec![1]), Some(vec![3])]);
+    }
+
+    /// A 20 x 20 mm window with a half-round of 5 mm radius in the middle of its right side.
+    fn half_round() -> Sketch {
+        let mut sk = Sketch::default();
+        for (p, at) in [(1, (0.0, -0.005)), (7, (0.02, -0.005)), (2, (0.02, 0.0)), (3, (0.02, 0.01)), (8, (0.02, 0.015)), (4, (0.0, 0.015)), (5, (0.02, 0.005)), (6, (0.5, 0.5))] {
+            sk.points.insert(p, at);
+        }
+        sk.lines = vec![(1, 7), (7, 2), (3, 8), (8, 4), (4, 1)];
+        sk.arcs = vec![(2, 3, 5)];
+        sk
+    }
+
+    const FRONT: crate::features::Frame = ([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], [0.0; 3]);
+
+    fn rim(side: f64, height: f64) -> ([f64; 3], [f64; 3], [f64; 3]) {
+        ([20.0, 0.0, height], [20.0, 10.0, height], [20.0 + side * 5.0, 5.0, height])
+    }
+
+    #[test]
+    fn drawn_points_leave_out_arc_centres_and_relation_points() {
+        let mut sk = half_round();
+        assert_eq!(drawn_points(&sk).len(), 6);
+        sk.arcs.clear();
+        sk.circles.push((5, 0.001));
+        assert!(drawn_points(&sk).contains(&(0.02, 0.005)) && !drawn_points(&sk).contains(&(0.5, 0.5)));
+        sk.circles.clear();
+        sk.lines.clear();
+        assert_eq!(drawn_points(&sk).len(), 8);
+    }
+
+    #[test]
+    fn a_half_round_goes_the_way_the_parts_edge_does() {
+        let mut sk = half_round();
+        assert_eq!(design::short_arcs(&sk), [0]);
+        let drawn = if design::arc_ends_at(&sk, 0).0 == 2 { 1.0 } else { -1.0 };
+        assert!(turned_arcs(&sk, &FRONT, &[0], &[rim(drawn, -3.0)]).is_empty());
+        assert_eq!(turned_arcs(&sk, &FRONT, &[0], &[rim(-drawn, -3.0)]), [0]);
+        assert!(turned_arcs(&sk, &FRONT, &[0], &[]).is_empty());
+        assert!(turned_arcs(&sk, &FRONT, &[0], &[rim(1.0, 0.0), rim(-1.0, 0.0)]).is_empty());
+        assert!(turned_arcs(&sk, &FRONT, &[0], &[([20.0, 0.0, 0.0], [20.0, 10.0, 0.0], [20.0 - drawn * 5.0, 5.0, 1.0])]).is_empty());
+        sk.long_arcs.insert(0);
+        assert_eq!(turned_arcs(&sk, &FRONT, &[0], &[rim(drawn, -3.0)]), [0]);
+    }
+
+    #[test]
+    fn outline_is_found_at_the_height_the_part_has_it() {
+        let sk = half_round();
+        let edges = [([0.0, -5.0, -3.4], [20.0, -5.0, -3.4], [10.0, -5.0, -3.4]), rim(1.0, -3.4)];
+        assert!((outline_on_edges(&sk, &FRONT, -3.4, &edges) - 20.0 - 2.0 * 50f64.sqrt()).abs() < 1e-9);
+        assert_eq!(outline_on_edges(&sk, &FRONT, -1.2, &edges), 0.0);
+        assert_eq!(outline_on_edges(&sk, &FRONT, 3.4, &edges), 0.0);
     }
 
     #[test]
