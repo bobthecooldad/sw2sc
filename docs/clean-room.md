@@ -694,6 +694,31 @@ one point list. Anything else falls back to the earlier selection reading. Point
 lie on a later mirror's copy of the face's plane, so a missed single pick is retried
 on the source feature's faces in that plane.
 
+### Rib records
+
+Found by comparing records with each other and with the saved solids of the 11 public NIST
+SolidWorks 2018 parts, one of which has a rib. It was then checked against the saved solids of 13
+other parts with 30 ribs; no outside code or documentation was used.
+
+- A rib uses the sketch just before it, as an extrude does. That was right for every rib that could
+  be checked. In the public part the record also holds that sketch's id as a u32 163 bytes after the
+  end of its name; in other files it is at no steady place.
+- Its thickness is the dimension parameter D1.
+- After a length parameter's value come six doubles: the dimension's two ends in model space
+  (metres). They start 31 bytes from the start of the value, or 29 in files saved by 2016 or earlier,
+  which lack an empty text before the value. The reader takes the place where the ends are exactly
+  the value apart. For 55 of the 60 extrusions of the NIST parts with a D1, the distance between them
+  equals the depth. The other five are in one part, whose ends lean slightly off the normal.
+- On a rib the two ends are on the wall's two faces, so they say how it lies: midway on the sketch
+  plane, all on one side of it, or in the plane midway on or beside a line of the contour. In most
+  the point midway lies on the contour, which also tells apart frames that differ by a half turn. In
+  one file the ends were on the other side of the sketch from the solid's wall, so other planes and
+  sides stay as options for the rebuild.
+
+Not found in the record: which way the wall fills and whether its ends run on to the body. The
+rebuild tries both of each. A rib with any dimension besides D1 is left unread. The saved solids were
+used only to check this reading.
+
 ### Older dimension references
 
 Some older dimension records have two contiguous eight-byte references followed

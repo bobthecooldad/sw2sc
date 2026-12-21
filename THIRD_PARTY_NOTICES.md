@@ -5,7 +5,6 @@ sw2sc includes code ported from the projects below.
 ## cadkit-kernel
 
 - Source: https://github.com/civilkit/cadkit-kernel (MIT OR Apache-2.0; used here under MIT)
-- Ported: `crates/ck-swedit/src/rib.rs` (`rebuild`), as `sw2sc/features.py` `_ribs` / `_rib_from_faces` and `plugin/sw2sc-core/src/features/read.rs` `ribs` / `rib_from_faces`; the rib emitters in `features.design` and `design.rs` follow it.
 - Ported: `crates/ck-swedit/src/hole.rs` (`hole_with`: the placement sketch's normal the hole's axis, a standard axis where principal, at its entry), as the plane candidates of `sw2sc/features.py` `_hole_planes` and `plugin/sw2sc-core/src/features/read.rs` `hole_planes`.
 - Ported: `crates/ck-sldprt/src/sketch.rs` (`entities`, and the curve records of `build_sketch`), as `sw2sc/features.py` `_entities` / `_curves_from_records` and `plugin/sw2sc-core/src/features/sketch.rs` `entities` / `curves_from_records`.
 

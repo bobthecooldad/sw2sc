@@ -2544,10 +2544,10 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
                 }
             }
         } else if cls == "moRib_c" {
-            // a rib's wall is only in the part's saved solid, not decoded from its record; copying
-            // it would be reconstructing the answer. Left TBD until genuinely decoded (see Python)
-            f = Feature::new("tbd", nm, r.offset, cls);
-            f.reason = "rib: its wall is only in the saved solid, not decoded from the record yet".into();
+            // its thickness, the side of its sketch the wall lies on and the sketch (ribs.rs)
+            f = Feature::new("rib", nm, r.offset, cls);
+            let dims: Vec<String> = kw_feature_own(&kw, nm).map(|i| kw_dims_any(&i)).unwrap_or_default().into_iter().map(|d| d.0).collect();
+            super::ribs::read_rib(&mut f, b, r.offset, end, &dims, &mut out, last_sketch);
         } else if cls == "moMoveFace_c" {
             // a move face (offset): KeyWords' D1 its distance. Which faces are found from the
             // part's own solid (search). (A draft is read above, from its records.)
@@ -2969,8 +2969,9 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
     super::sources::read_sources(b, &recs, &mut out);
     apply_end_faces(&mut out, &edge_tags);
     let mut out = place_holes(out);
+    super::ribs::finish(&mut out);
     // NOTE: the saved solid is used ONLY by the rebuild check, never to source feature geometry
-    // here. The former solid-evidence passes reconstructed fillet/draft/hole/rib/surface geometry
+    // here. The former solid-evidence passes reconstructed fillet/draft/hole/surface geometry
     // from the answer; they are no longer called, and the features that needed them are TBD until
     // decoded from the records. The code is kept for that genuine decode. See the Python.
     // A standalone import can be stored in the unnamed partition. A modified
@@ -4652,141 +4653,6 @@ fn face_points(part: &crate::parasolid::Partition, face: i64) -> Vec<[f64; 3]> {
         lp = l.p("next");
     }
     out
-}
-
-/// Each rib's wall from its own faces in the part's solid (as `_ribs`). Ported from cadkit-kernel
-/// crates/ck-swedit/src/rib.rs (`rebuild`), MIT OR Apache-2.0.
-#[allow(dead_code)] // kept for the genuine record-based decode; unused while no solid-sourcing
-fn ribs(sw: &SwFile, feats: &mut [Feature]) {
-    if !feats.iter().any(|f| f.kind == "rib") {
-        return;
-    }
-    let part = crate::step::parasolid_sources(sw).first().and_then(|(_n, d)| crate::parasolid::read(d).ok());
-    let tagged = part.as_ref().map(tagged_faces).unwrap_or_default();
-    for f in feats.iter_mut().filter(|f| f.kind == "rib") {
-        let mut faces: Vec<(String, [f64; 3], [f64; 3], Vec<[f64; 3]>)> = Vec::new();
-        if let Some(part) = part.as_ref() {
-            for ((_k, fid, _l), v) in &tagged {
-                if *fid != f.fid as i64 {
-                    continue;
-                }
-                for (s, face) in v {
-                    if let Some(n) = part.get(*s) {
-                        let (p, nn) = if n.name == "PLANE" { (n.v("pvec"), n.v("normal")) } else { ([0.0; 3], [0.0; 3]) };
-                        faces.push((n.name.clone(), p, nn, face_points(part, *face)));
-                    }
-                }
-            }
-        }
-        if let Err(why) = rib_from_faces(f, &faces) {
-            f.kind = "tbd".into();
-            f.reason = format!("rib: {why}");
-        }
-    }
-}
-
-/// Fills `f.rib` and `f.thin_mm` from the rib's faces (surface type, point, normal, vertices; m),
-/// as `_rib_from_faces`. Ported from cadkit-kernel crates/ck-swedit/src/rib.rs, MIT OR Apache-2.0.
-#[allow(dead_code)] // kept for the genuine record-based decode; unused while no solid-sourcing
-fn rib_from_faces(f: &mut Feature, faces: &[(String, [f64; 3], [f64; 3], Vec<[f64; 3]>)]) -> Result<(), &'static str> {
-    type V = [f64; 3];
-    let dot = |a: V, c: V| a[0] * c[0] + a[1] * c[1] + a[2] * c[2];
-    let sub = |a: V, c: V| [a[0] - c[0], a[1] - c[1], a[2] - c[2]];
-    let mm = |a: V| [a[0] * 1000.0, a[1] * 1000.0, a[2] * 1000.0];
-    if faces.is_empty() {
-        return Err("its faces aren't in the part's solid");
-    }
-    if faces.iter().any(|x| x.0 != "PLANE") {
-        return Err("a curved face");
-    }
-    let planes: Vec<(V, V, Vec<V>)> = faces.iter().map(|(_n, p, n, q)| (mm(*p), *n, q.iter().map(|x| mm(*x)).collect())).collect();
-    let mut best: Option<(f64, usize, usize)> = None;
-    for i in 0..planes.len() {
-        for j in i + 1..planes.len() {
-            let ((pi, ni, qi), (pj, nj, qj)) = (&planes[i], &planes[j]);
-            if (dot(*ni, *nj).abs() - 1.0).abs() > 1e-7 || dot(*ni, sub(*pj, *pi)).abs() < 1e-3 {
-                continue;
-            }
-            let pts: Vec<V> = qi.iter().chain(qj.iter()).cloned().collect();
-            if pts.is_empty() {
-                continue;
-            }
-            let lo: V = [0, 1, 2].map(|k| pts.iter().map(|p| p[k]).fold(f64::INFINITY, f64::min));
-            let hi: V = [0, 1, 2].map(|k| pts.iter().map(|p| p[k]).fold(f64::NEG_INFINITY, f64::max));
-            let d = sub(hi, lo);
-            let ext = dot(d, d).sqrt();
-            if best.map_or(true, |b| ext > b.0) {
-                best = Some((ext, i, j));
-            }
-        }
-    }
-    let Some((_e, i, j)) = best else { return Err("no two parallel side faces") };
-    let (nc, pi, pj) = (planes[i].1, planes[i].0, planes[j].0);
-    let t = dot(nc, sub(pj, pi)).abs();
-    let o: V = [0, 1, 2].map(|k| (pi[k] + pj[k]) / 2.0);
-    let axes: [V; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
-    // the world axis least along the normal (the first of equals, as Python's min)
-    let mut ax = axes[0];
-    for a in &axes[1..] {
-        if dot(*a, nc).abs() < dot(ax, nc).abs() {
-            ax = *a;
-        }
-    }
-    let x0 = sub(ax, [dot(ax, nc) * nc[0], dot(ax, nc) * nc[1], dot(ax, nc) * nc[2]]);
-    let lx = dot(x0, x0).sqrt();
-    let x = [x0[0] / lx, x0[1] / lx, x0[2] / lx];
-    let y = [nc[1] * x[2] - nc[2] * x[1], nc[2] * x[0] - nc[0] * x[2], nc[0] * x[1] - nc[1] * x[0]];
-    let xy = |p: V| (dot(sub(p, o), x), dot(sub(p, o), y));
-    let mut segs: Vec<([f64; 2], [f64; 2])> = Vec::new();
-    for k in 0..planes.len() {
-        if k == i || k == j {
-            continue;
-        }
-        let (_p, nk, pts) = &planes[k];
-        if dot(*nk, nc).abs() > 1e-7 {
-            return Err("a face neither a side nor on the free edge");
-        }
-        if pts.is_empty() {
-            return Err("a free-edge face without vertices");
-        }
-        let n2 = (dot(*nk, x), dot(*nk, y));
-        let ln = n2.0.hypot(n2.1);
-        let d = (-n2.1 / ln, n2.0 / ln);
-        let q: Vec<(f64, f64)> = pts.iter().map(|p| xy(*p)).collect();
-        let q0 = q[0];
-        let tt: Vec<f64> = q.iter().map(|(a, c)| (a - q0.0) * d.0 + (c - q0.1) * d.1).collect();
-        let lo = tt.iter().cloned().fold(f64::INFINITY, f64::min);
-        let hi = tt.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-        segs.push(([q0.0 + lo * d.0, q0.1 + lo * d.1], [q0.0 + hi * d.0, q0.1 + hi * d.1]));
-    }
-    if segs.is_empty() {
-        return Err("no free-edge face");
-    }
-    let dist = |a: [f64; 2], c: [f64; 2]| (a[0] - c[0]).hypot(a[1] - c[1]);
-    let scale = segs.iter().map(|s| dist(s.0, s.1)).fold(0.0, f64::max);
-    let near = |a: [f64; 2], c: [f64; 2]| dist(a, c) < 1e-4 * (1.0 + scale);
-    let mut chain = vec![segs.remove(0)];
-    while !segs.is_empty() {
-        let (head, tail) = (chain[0].0, chain[chain.len() - 1].1);
-        let Some(k) = (0..segs.len()).find(|&k| near(segs[k].0, tail) || near(segs[k].1, tail) || near(segs[k].0, head) || near(segs[k].1, head)) else {
-            return Err("its free-edge faces don't form one chain");
-        };
-        let s = segs.remove(k);
-        if near(s.0, tail) {
-            chain.push(s);
-        } else if near(s.1, tail) {
-            chain.push((s.1, s.0));
-        } else if near(s.1, head) {
-            chain.insert(0, s);
-        } else {
-            chain.insert(0, (s.1, s.0));
-        }
-    }
-    f.thin_mm = Some(t);
-    let mut pts = vec![chain[0].0];
-    pts.extend(chain.iter().map(|s| s.1));
-    f.rib = Some((o, x, y, pts));
-    Ok(())
 }
 
 /// Read a body move's rotation and translation in metres. A frame can precede
