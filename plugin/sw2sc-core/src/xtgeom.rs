@@ -804,13 +804,18 @@ impl<'a> Converter<'a> {
         let (gu, gv, diag) = (*gu, *gv, *diag);
         let d2 = |q: &V| (q[0] - p[0]).powi(2) + (q[1] - p[1]).powi(2) + (q[2] - p[2]).powi(2);
         let (hu, hv) = ((u1 - u0) * 1e-6, (v1 - v0) * 1e-6);
+        // (a periodic surface has no border at its seam: it goes on round the period there)
+        let round = match &*f {
+            SurfFn::B(s) => s.periodic,
+            _ => [false; 2],
+        };
+        let within = |u: f64, v: f64| (if round[0] { u } else { u.max(u0).min(u1) }, if round[1] { v } else { v.max(v0).min(v1) });
         let tangents = |u: f64, v: f64| -> Result<(V, V), GeomError> {
-            let (ua, ub) = ((u - hu).max(u0), (u + hu).min(u1));
-            let (va, vb) = ((v - hv).max(v0), (v + hv).min(v1));
+            let ((ua, va), (ub, vb)) = (within(u - hu, v - hv), within(u + hu, v + hv));
             Ok((mul(sub(f.at(ub, v), f.at(ua, v)), div(1.0, ub - ua)?), mul(sub(f.at(u, vb), f.at(u, va)), div(1.0, vb - va)?)))
         };
         let ext = |u: f64, v: f64| -> Result<(V, Option<(V, V)>), GeomError> {
-            let (uc, vc) = (u.max(u0).min(u1), v.max(v0).min(v1));
+            let (uc, vc) = within(u, v);
             let q = f.at(uc, vc);
             if uc == u && vc == v {
                 return Ok((q, None));
@@ -2026,7 +2031,7 @@ impl<'a> Converter<'a> {
         let mut lo = params.iter().copied().fold(f64::INFINITY, f64::min);
         let mut hi = params.iter().copied().fold(f64::NEG_INFINITY, f64::max);
         let (face_lo, face_hi) = (lo, hi);
-        let whole = if closed && hi - lo > 0.9 * n_seg {
+        let whole = if closed && (hi - lo > 0.9 * n_seg || runs_round(&spine, loops)) {
             lo = 0.0;
             hi = n_seg;
             true
@@ -2744,6 +2749,30 @@ fn project_param(pts: &[V], q: V) -> (f64, f64) {
         }
     }
     best
+}
+
+/// Whether a loop of a face goes all the way round a closed spine. The samples alone cannot
+/// tell: spread evenly over a ring, nine leave an eighth of it unseen beside the seam.
+fn runs_round(spine: &[V], loops: &[Loop]) -> bool {
+    let n = (spine.len() - 1) as f64;
+    loops.iter().any(|lp| {
+        let (mut turned, mut last) = (0.0, None);
+        for (e, fwd) in &lp.edges {
+            let mut pts = edge_samples(e, 9);
+            if !fwd {
+                pts.reverse();
+            }
+            for q in pts {
+                let s = project_param(spine, q).0;
+                if let Some(l) = last {
+                    let step = (s - l as f64).rem_euclid(n);
+                    turned += if step > n / 2.0 { step - n } else { step };
+                }
+                last = Some(s);
+            }
+        }
+        turned.abs() > 0.5 * n
+    })
 }
 
 fn at(pts: &[V], s: f64) -> V {

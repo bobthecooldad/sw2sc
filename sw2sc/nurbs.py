@@ -179,6 +179,7 @@ class Surface:
     def __init__(self, pu: int, pv: int, U: list[float], V: list[float], grid: list[list[tuple]],
                  weights: list[list[float]] | None = None):
         self.pu, self.pv, self.U, self.V, self.G, self.W = pu, pv, U, V, grid, weights
+        self.periodic = (False, False)  # in u, in v: a parameter outside goes on round the period
         if len(U) != len(grid) + pu + 1 or len(V) != len(grid[0]) + pv + 1:
             raise ValueError("bad B-spline surface dimensions")
 
@@ -186,7 +187,32 @@ class Surface:
     def domain(self):
         return (self.U[self.pu], self.U[len(self.G)]), (self.V[self.pv], self.V[len(self.G[0])])
 
+    def clamped(self) -> "Surface":
+        """The same surface over the same domain with clamped knot vectors, as a periodic one's
+        are not: knots are inserted at the domain's ends and the poles outside it dropped."""
+        U, V, G, W = self.U, self.V, self.G, self.W
+
+        def is_clamped(k, p):
+            return len(set(k[:p + 1])) == 1 and len(set(k[-p - 1:])) == 1
+        if not is_clamped(U, self.pu):   # each column (fixed v) as a curve along u
+            cols = [Curve(self.pu, U, [r[j] for r in G], [r[j] for r in W] if W else None).sub(*self.domain[0])
+                    for j in range(len(G[0]))]
+            U, G = cols[0].U, [list(r) for r in zip(*(c.P for c in cols))]
+            W = [list(r) for r in zip(*(c.W for c in cols))] if W else None
+        if not is_clamped(V, self.pv):   # each row (fixed u) as a curve along v
+            rows = [Curve(self.pv, V, r, W[i] if W else None).sub(*self.domain[1]) for i, r in enumerate(G)]
+            V, G, W = rows[0].U, [c.P for c in rows], [c.W for c in rows] if W else None
+        s = Surface(self.pu, self.pv, U, V, G, W)
+        s.periodic = self.periodic
+        return s
+
     def __call__(self, u: float, v: float) -> tuple:
+        if self.periodic[0] or self.periodic[1]:
+            (u0, u1), (v0, v1) = self.domain
+            if self.periodic[0] and not u0 <= u <= u1:
+                u = u0 + (u - u0) % (u1 - u0)
+            if self.periodic[1] and not v0 <= v <= v1:
+                v = v0 + (v - v0) % (v1 - v0)
         nu, nv = len(self.G) - 1, len(self.G[0]) - 1
         su = find_span(nu, self.pu, u, self.U)
         sv = find_span(nv, self.pv, v, self.V)
