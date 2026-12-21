@@ -1,0 +1,69 @@
+import json
+from pathlib import Path
+import sys
+
+import pytest
+
+TOOLS = Path(__file__).resolve().parents[1] / "plugin/tools"
+sys.path.insert(0, str(TOOLS))
+import check_dimensions  # noqa: E402
+import tester_cases  # noqa: E402
+from sw2sc import verify  # noqa: E402
+
+CASES = tester_cases.cases()
+CLI = verify.find_cli()
+
+
+def test_there_are_right_models_and_every_kind_of_wrong_one():
+    assert {c["fault"] for c in CASES.values()} == {None, "shape", "dimension", "structure"}
+
+
+def test_a_model_that_was_not_checked_is_not_a_rejection():
+    said = {"code": 1, "status": "unverified"}
+    assert tester_cases.judge("shape", said) == ("not judged", False)
+    assert tester_cases.judge(None, said) == ("refused", False)
+    assert tester_cases.judge("shape", {"code": 1, "status": "geometry_mismatch"}) == ("rejected", True)
+    assert tester_cases.judge("shape", {"code": 0, "status": "editable_verified"}) == ("accepted", False)
+    assert tester_cases.judge(None, {"code": 0, "status": "editable_verified"}) == ("accepted", True)
+    # a tester that crashes before a verdict passes neither kind
+    assert not tester_cases.judge("shape", {"code": 1, "status": None})[1]
+    assert not tester_cases.judge(None, {"code": 0, "status": None})[1]
+
+
+def test_a_right_model_is_delivered_as_the_original():
+    for name in ("good_plate", "good_two_bodies", "good_large_plate", "good_fillet", "good_pitch_circle", "good_small_hole"):
+        assert CASES[name]["original"] == CASES[name]["delivered"]
+
+
+def test_every_source_dimension_is_expected_in_the_delivery():
+    names = [d[0] for d in check_dimensions.source_dimensions(CASES["good_plate"]["source"])]
+    params = [p["name"] for p in CASES["good_plate"]["delivered"]["params"]]
+    assert sorted(names) == sorted(params)
+
+
+def test_a_dimension_tied_to_no_profile_is_told_apart():
+    sketch = {"points": [[1, 0, 0], [2, 1, 0], [3, 0, 1], [4, 1, 1]], "lines": [[1, 2], [3, 4]], "construction": [1],
+              "arcs": [], "circles": [], "handle_shift": 0, "problems": [], "relations": [],
+              "curve_of": [["line", 1, "l1"], ["line", 2, "l2"]]}
+    profile = ["D1", "sgPntPntDist", 1.0, [["sgPointHandle", 0], ["sgPointHandle", 1]]]
+    spare = ["D2", "sgPntPntDist", 1.0, [["sgPointHandle", 2], ["sgPointHandle", 3]]]
+    assert not check_dimensions.reference_only(sketch, profile)
+    assert check_dimensions.reference_only(sketch, spare)
+    # a relation to the profile, or one that cannot be followed, leaves the dimension suspect
+    assert not check_dimensions.reference_only(dict(sketch, relations=[[27, [[["line", 1], ["line", 2]]]]]), spare)
+    assert not check_dimensions.reference_only(dict(sketch, relations=[[27, [[["line", 9]]]]]), spare)
+
+
+def test_a_parameter_counts_as_used_through_another():
+    design = {"params": [{"name": "D", "expr": "4"}, {"name": "R", "expr": "D / 2"}, {"name": "E", "expr": "4"}],
+              "features": [{"type": "sketch", "sketch": {"constraints": [{"param": "R"}]}}]}
+    assert check_dimensions.users(design) == {"D", "R"}
+
+
+@pytest.mark.skipif(not CLI, reason="needs solidcraft-cli")
+@pytest.mark.parametrize("name", [n for n, c in CASES.items() if c["fault"] != "shape"])
+def test_dimension_check_judges_the_case(name, tmp_path):
+    tester_cases.prepare(CASES[name], tmp_path, CLI)
+    design = json.loads((tmp_path / "delivered.solidcraft").read_text(encoding="utf-8"))
+    result = check_dimensions.check(CLI, tmp_path, CASES[name]["source"], design)
+    assert result["status"] == ("verified" if CASES[name]["fault"] is None else "failed"), result

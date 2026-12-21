@@ -1,0 +1,246 @@
+"""Change every dimension of a delivered model and check that the model follows it.
+
+    python plugin/tools/check_dimensions.py PARTS... [--delivery FILE] [--jsonl FILE] [--jobs N]
+
+The dimensions come from a fresh read of the source file, never from the delivery's own summary.
+Each must exist as a parameter with the source value, and a small change to it must rebuild
+without errors and move the solid. Outcomes per dimension:
+
+    responds         the solid changed and rebuilt cleanly
+    missing          decoded from the source, but not a parameter of the delivery
+    unlinked         a parameter that no sketch or feature uses
+    wrong_value      the parameter does not hold the source value
+    breaks           every change tried makes a feature or sketch fail
+    no_effect        the change rebuilds but the solid stays as it was
+    reference_only   no effect, and the source's own records tie it to no profile geometry either
+
+A part is verified when every dimension responds or is reference_only and the delivery holds no
+import the source lacks. Agreement here says nothing about the shape: use check_shape.py for that.
+"""
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+import math
+import sys
+
+import delivery_common as common
+from sw2sc.design import param_name
+
+ACCEPTED = {"responds", "reference_only"}
+HOLE_SIZES = ("diameter", "depth", "cs_diameter", "cb_diameter", "cb_depth")
+
+
+def source_dimensions(source):
+    """[(parameter, value, unit, sketch name or None, dim)] in mm or degrees. A value of None
+    means the source leaves the parameter's value open (an extrude that ends on geometry)."""
+    out = []
+    for f in source:
+        kind, name = f.get("kind"), f.get("name")
+        if kind == "sketch":
+            for dim in (f.get("sketch") or {}).get("dims", []):
+                if len(dim) < 3 or not dim[0] or not isinstance(dim[2], (int, float)):
+                    continue
+                angle = dim[1] == "sgAnglDim"
+                value = math.degrees(dim[2]) if angle else dim[2] * 1000
+                out.append((param_name(name, dim[0]), value, "deg" if angle else "mm", name, dim))
+        elif kind in ("boss", "cut") and f.get("depth_mm") and not f.get("through_all"):
+            blind = not any(f.get(k) for k in ("both_ways", "end_plane", "end_point", "end_face", "depth_sides_mm"))
+            out.append((param_name(name, "D1"), f["depth_mm"] if blind else None, "mm", None, None))
+        elif kind in ("fillet", "chamfer") and f.get("radius_mm") is not None:
+            out.append((param_name(name, "D1"), f["radius_mm"], "mm", None, None))
+            if kind == "chamfer" and f.get("chamfer_mm2") is not None:
+                out.append((param_name(name, "D2"), f["chamfer_mm2"], "mm", None, None))
+        elif kind == "moveface" and f.get("move_mm") is not None:
+            out.append((param_name(name, "D1"), f["move_mm"], "mm", None, None))
+        elif kind == "hole":
+            out += [(param_name(name, k), v, "mm", None, None) for k, v in (f.get("hole") or {}).items()
+                    if k in HOLE_SIZES and isinstance(v, (int, float))]
+    return out
+
+
+def users(design):
+    """Names of the parameters something in the design refers to."""
+    names = {p.get("name") for p in design.get("params", [])}
+    used = set()
+
+    def walk(value):
+        if isinstance(value, dict):
+            for v in value.values():
+                walk(v)
+        elif isinstance(value, list):
+            for v in value:
+                walk(v)
+        elif isinstance(value, str):
+            if value in names:
+                used.add(value)
+            elif value.lstrip("-") in names:
+                used.add(value.lstrip("-"))
+    walk([f for f in design.get("features", []) if not f.get("suppressed") and f.get("type") != "import"])
+    # a parameter also counts when a used one is worked out from it (a radius from a diameter)
+    while True:
+        more = {n for p in design.get("params", []) if p.get("name") in used
+                for n in names - used if _mentions(p.get("expr"), n)}
+        if not more:
+            return used
+        used |= more
+
+
+def _mentions(expr, name):
+    import re
+    return isinstance(expr, str) and re.search(rf"(?<!\w){re.escape(name)}(?!\w)", expr) is not None
+
+
+def fingerprint(report):
+    return [(b.get("volume_mm3") or 0.0, b.get("area_mm2") or 0.0,
+             tuple(b.get("center_of_mass") or ()),
+             tuple((b.get("bbox") or {}).get("min", ())) + tuple((b.get("bbox") or {}).get("max", ())))
+            for b in report.get("bodies", [])]
+
+
+def moved(before, after):
+    """Whether two fingerprints differ by more than arithmetic noise."""
+    if len(before) != len(after):
+        return True
+    for (v0, a0, c0, b0), (v1, a1, c1, b1) in zip(before, after):
+        if abs(v1 - v0) > 1e-9 * max(abs(v0), 1.0) or abs(a1 - a0) > 1e-9 * max(abs(a0), 1.0):
+            return True
+        if len(c0) != len(c1) or len(b0) != len(b1):
+            return True
+        if any(abs(x - y) > 1e-6 for x, y in zip(c0 + b0, c1 + b1)):
+            return True
+    return False
+
+
+def try_change(cli, path, name, value, unit, before, depth=False):
+    """(outcome, note) of moving one parameter a little up, then down. A depth may run past the
+    material without showing, so it is also tried much smaller before it counts as no effect."""
+    step = 1.0 if unit == "deg" else max(abs(value) * 0.01, 0.05)
+    suffix = " deg" if unit == "deg" else ""
+    errors, still = [], False
+    for new in [value + step, value - step] + ([value * 0.5, value * 0.1] if depth else []):
+        if value and new * value <= 0:
+            continue
+        try:
+            report = common.evaluate(cli, path, {name: f"{new!r}{suffix}"})
+        except common.CheckError as exc:  # the CLI refuses a value its sketch cannot solve for
+            errors.append(f"{new:g}{suffix}: {str(exc)[:160]}")
+            continue
+        wrong = common.problems(report)
+        if wrong:
+            errors.append(f"{new:g}{suffix}: {wrong[0][:160]}")
+        elif moved(before, fingerprint(report)):
+            return "responds", ("the other way fails at " + errors[0] if errors else "")
+        else:
+            still = True
+    if still:
+        return "no_effect", f"{value:g}{suffix} was changed, the solid was not"
+    return "breaks", "; ".join(errors)
+
+
+def reference_only(sketch, dim):
+    """Whether the source's own records tie this dimension to nothing that shapes a solid. Follows
+    points, curves and relations out from the dimension; any name that does not resolve means no."""
+    if not sketch or sketch.get("problems") or not isinstance(sketch.get("points"), list):
+        return False
+    points = {p[0] for p in sketch["points"]}
+    shift = 1 + (sketch.get("handle_shift") or 0)
+    curves = {}
+    for i, ends in enumerate(sketch.get("lines", [])):
+        curves[f"l{i + 1}"] = (ends, i in sketch.get("construction", []))
+    for i, ends in enumerate(sketch.get("arcs", [])):
+        curves[f"a{i + 1}"] = (ends, i in sketch.get("arc_construction", []))
+    for i, circle in enumerate(sketch.get("circles", [])):
+        curves[f"c{i + 1}"] = ([circle[0]], i in sketch.get("construction_circles", []))
+    if any(sketch.get(k) for k in ("ellipses", "conics", "splines", "spatial_lines")):
+        return False
+    if sketch.get("circles") and "construction_circles" not in sketch:
+        return False  # the dump does not say which circles are references
+    curve_of = {(kind, h): cid for kind, h, cid in sketch.get("curve_of", [])}
+
+    def node(kind, h):
+        if kind in ("sgPointHandle", "point"):
+            return h + shift if h + shift in points else None
+        kind = {"sgLineHandle": "line", "sgArcHandle": "arc"}.get(kind, kind)
+        cid = curve_of.get((kind, h))
+        return cid if cid in curves else None
+
+    links = [[cid, *ends] for cid, (ends, _c) in curves.items()]
+    for _type, groups in sketch.get("relations", []):
+        links.append([node(kind, h) for g in groups for kind, h in g])
+    reached = {node(kind, h) for kind, h in dim[3]} if len(dim) > 3 and dim[3] else {None}
+    if None in reached or any(None in link for link in links):
+        return False
+    grown = True
+    while grown:
+        grown = False
+        for link in links:
+            if reached & set(link) and not reached >= set(link):
+                reached |= set(link)
+                grown = True
+    # with no profile curves the sketch only places points, and any of them may be a hole
+    return any(not c for _e, c in curves.values()) and not any(
+        n in curves and not curves[n][1] for n in reached)
+
+
+def extra_imports(source, design):
+    """Imported solids the source does not have. The delivery's own summary is not consulted."""
+    if any(f.get("kind") == "import" for f in source):
+        return []
+    return [f"{f.get('name')}: imported solid, but the source has no import" for f in design.get("features", [])
+            if f.get("type") == "import" and not f.get("suppressed")]
+
+
+def check(cli, folder, source, design, jobs=3):
+    expected = source_dimensions(source)
+    path = common.write_design(folder / "dimensions.solidcraft", design)
+    base = common.evaluate(cli, path)
+    details = common.problems(base) + extra_imports(source, design)
+    if not base.get("bodies"):
+        details.append("the delivery has no body")
+    values = {p["name"]: p.get("value") for p in base.get("params", [])}
+    if values and any(v is None for v in values.values()):
+        details.append("a parameter has no value")
+    linked, before = users(design), fingerprint(base)
+    sketches = {f.get("name"): f.get("sketch") for f in source if f.get("kind") == "sketch"}
+    repeated = {n for n, k in Counter(e[0] for e in expected).items() if k > 1}
+
+    def judge(item):
+        name, value, unit, sketch, dim = item
+        if name in repeated:
+            return name, "missing", "two source dimensions share this name"
+        if name not in values:
+            return name, "missing", ""
+        if name not in linked:
+            return name, "unlinked", ""
+        now = values[name]
+        if now is None:
+            return name, "breaks", "no value"
+        if value is not None and abs(abs(now) - abs(value)) > 1e-6 * max(abs(value), 1.0):
+            return name, "wrong_value", f"source {value:g}, delivered {now:g} {unit}"
+        outcome, note = try_change(cli, path, name, now, unit, before, depth=sketch is None)
+        if outcome == "no_effect" and dim and reference_only(sketches.get(sketch), dim):
+            outcome = "reference_only"
+        return name, outcome, note
+
+    with ThreadPoolExecutor(max(1, jobs)) as pool:
+        results = list(pool.map(judge, expected))
+    counts = Counter(outcome for _n, outcome, _t in results)
+    bad = [f"{name}: {outcome}" + (f" ({note})" if note else "")
+           for name, outcome, note in results if outcome not in ACCEPTED]
+    return {"status": "failed" if details or bad else "verified", "details": details + bad,
+            "expected": len(expected), "counts": dict(counts),
+            "dimensions": {name: outcome for name, outcome, _t in results}}
+
+
+def check_part(part, cli, folder, args):
+    source = common.source_features(part)
+    design = common.read_design(args.delivery) if args.delivery else common.convert(part, folder)
+    return check(cli, folder, source, design, args.jobs)
+
+
+def main():
+    parser = common.arguments(__doc__)
+    return common.run(parser, parser.parse_args(), check_part)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
