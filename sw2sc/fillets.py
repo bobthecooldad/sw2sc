@@ -21,11 +21,12 @@ import subprocess
 MAX_SOLUTIONS = 40    # assignments kept per fillet
 BUDGET = 200_000      # matches tried per start before giving it up (no start: the part keeps its solid)
 # a face split in pieces carries `#[its neighbours]`; SolidWorks names every piece by its entity too
-_FACE = re.compile(r"F(\d+):(?:side:([A-Za-z]+\d+)(?:#\[[^\]]*\])?|(start|top|bottom|end)(?:#\[[^\]]*\])?|blend\((.*)\))$")
+_FACE = re.compile(r"F(\d+):(?:side:([A-Za-z]+\d+)|(start|top|bottom|end)|blend\((.*)\))(?:#\[.*\])?$")
 _NUMBERED_FACE = re.compile(r"F(\d+):face:(\d+)(?:#\[[^\]]*\])?(?:#\d+)?$")
 _PAST_FACE = re.compile(r"F(\d+):(past\d+)(?::[^#|]*)?(?:#\[[^\]]*\])?(?:#\d+)?$")
 _SHEET_FACE = re.compile(r"F(\d+):(top|bottom|end0|end1|far|near|bend\.[a-z0-9]+)(?::([A-Za-z]+\d+|F\d+:[^#|]+))?(?:#\[[^\]]*\])?(?:#\d+)?$")
 _CUT_FACE = re.compile(r"#\[F(\d+):side:([A-Za-z]+\d+)\]")
+_PIECE_NUMBER = re.compile(r"~\d+$")
 _TAB_FACE = re.compile(r"#\[F(\d+):past\d+:[^\],]*\]$")
 
 
@@ -46,7 +47,8 @@ def _faces(name: str, design: dict | None = None):
     """(kind, feature id, which) for each face: a side from a sketch curve, an end face (start
     or top), or a fillet's blend, named by the edge it rounds."""
     features = {f["id"]: f for f in (design or {}).get("features", []) if "id" in f}
-    parts = _split(name or "")
+    # edges with the same two faces are told apart by a number after the name (`F9:side:l5|F9:top~2`)
+    parts = _split(_PIECE_NUMBER.sub("", name or ""))
     out = []
     for part in parts:
         m = _NUMBERED_FACE.fullmatch(part)
@@ -104,7 +106,7 @@ def _faces(name: str, design: dict | None = None):
         for i, part in enumerate(parts):
             for fid, names in chamfers:
                 for edge in names:
-                    ab = _split(edge)
+                    ab = _split(_PIECE_NUMBER.sub("", edge))
                     if len(ab) == 2 and part in (f"{ab[0]}#[{ab[1]}]", f"{ab[1]}#[{ab[0]}]"):
                         out[i] = ("blend", fid, edge)
     return tuple(out)
@@ -896,6 +898,27 @@ def candidates(prefix: dict, fillet, feats: list, cli: str, tmp: str, known: lis
             if not any(choice[0] == old[0] for old in result):
                 result.append(choice)
     return result
+
+
+def rounded_first(solutions: list, part_edges: list) -> list:
+    """Edge sets the part no longer has, first. An edge the fillet or chamfer took away isn't an
+    edge of the finished part, so a set with edges that are still there (same middle, mm) is
+    likely another place the names fit too. This only orders the sets. `part_edges`: (start,
+    end, middle, ...) of each edge of the part's own solid."""
+    if len(solutions) < 2 or not part_edges:
+        return solutions
+    tol = 1e-3
+    cells: dict = {}
+    for e in part_edges:
+        cells.setdefault(tuple(math.floor(x / tol) for x in e[2]), []).append(e[2])
+
+    def there(mid):
+        key = [math.floor(x / tol) for x in mid]
+        return any(math.dist(mid, m) <= tol for off in itertools.product((-1, 0, 1), repeat=3)
+                   for m in cells.get(tuple(k + o for k, o in zip(key, off)), ()))
+
+    most = max(len(edges) for edges, _maps in solutions)
+    return sorted(solutions, key=lambda s: most - len(s[0]) + sum(there(mid) for mid, _name in s[0]))
 
 
 def choice_limit(fillet) -> int:

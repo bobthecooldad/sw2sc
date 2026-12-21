@@ -2772,7 +2772,11 @@ fn sequential(ctx: &mut Ctx, choices: &Choices, sink: &mut Sink) -> bool {
     // still to change by what the bend takes up
     let fold_after: Vec<bool> = (0..order.len()).map(|i| order[i + 1..].iter().any(|f| f.kind == "sheetfold")).collect();
     let flat: Vec<bool> = flat.iter().zip(&fold_after).map(|(a, b)| *a || *b).collect();
-    let shared = Shared { flat, order, adds, takes, first_scale, cut_after, add_after, fold_after };
+    let takes_only: Vec<bool> = order.iter().map(|f| {
+        let at = ctx.feats.iter().position(|x| x.name == f.name).unwrap_or(0);
+        only_takes_away(&ctx.feats[at + 1..])
+    }).collect();
+    let shared = Shared { flat, order, adds, takes, first_scale, cut_after, add_after, fold_after, takes_only };
     step(ctx, &shared, 0, choices, &Picks::new(), None, sink)
 }
 
@@ -2780,6 +2784,8 @@ struct Shared {
     /// Whether the sheet is unfolded at each step (between an unfold and the fold after it).
     flat: Vec<bool>,
     first_scale: usize,
+    /// Whether every feature after each step can only take material away.
+    takes_only: Vec<bool>,
     cut_after: Vec<bool>,
     add_after: Vec<bool>,
     fold_after: Vec<bool>,
@@ -2826,6 +2832,22 @@ impl Shared {
     }
 }
 
+/// Whether these features can only take material away. A fillet or chamfer fills an inside corner,
+/// and a pattern or mirror may copy a boss: they may add.
+fn only_takes_away(rest: &[Feature]) -> bool {
+    rest.iter().all(|f| match f.kind.as_str() {
+        "sketch" | "absorbed" | "plane" => true,
+        "cut" => f.alt_kind.as_deref() != Some("boss"),
+        "hole" | "revcut" | "sweepcut" | "shell" | "surfcut" => true,
+        _ => false,
+    })
+}
+
+/// Whether a build holds less material than the part with nothing left that could add any.
+fn cannot_grow_back(takes_only: bool, want: f64, have: f64) -> bool {
+    takes_only && have < want * (1.0 - REL)
+}
+
 /// `ok` at step i, noting when the box check alone stopped a build a later cut could trim.
 fn ok_at(ctx: &mut Ctx, sh: &Shared, r: &Option<Eval>, i: usize) -> bool {
     let rf = ctx.rf.clone();
@@ -2837,6 +2859,13 @@ fn ok_at(ctx: &mut Ctx, sh: &Shared, r: &Option<Eval>, i: usize) -> bool {
             && temporary_box_matches_record(ctx.feats, &ctx.planes, &sh.order[i], r, sh.cut_after[i])
     });
     if box_ok || temporary {
+        // with only cuts left, a build with less material than the part can't become the part (a
+        // wrong choice before its last fillet)
+        if let (Some(want), Some(have)) = (rf.as_ref().and_then(|e| e.volume).filter(|v| *v > 0.0), r.as_ref().and_then(|e| e.volume)) {
+            if !sh.flat[i] && cannot_grow_back(sh.takes_only[i], want, have) {
+                return false;
+            }
+        }
         // with nothing left that adds material, a build that falls short of the part's box can't
         // become the part (a boss read as a cut: the part goes on past it)
         if let (Some(rf), Some(r)) = (rf.as_ref(), r.as_ref()) {
@@ -5336,6 +5365,11 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
                     }
                 }
             }
+            if cands.len() > 1 && (f.kind == "fillet" || f.kind == "chamfer") {
+                load_ref_edges(ctx);
+                let middles: Vec<[f64; 3]> = ctx.ref_edges.iter().flatten().map(|e| e.2).collect();
+                fillets::rounded_first(&mut cands, &middles);
+            }
             // an edge flange: where its bend starts on the edge, and which way it bends
             let mut opts: Vec<Option<Value>> = vec![None];
             if f.kind == "sheetedge" {
@@ -6232,6 +6266,24 @@ mod both_ways_spans_tests {
         assert_eq!(extrude_ops(&f, false), vec![Some("cut"), None]);
         f.alt_kind = None;
         assert_eq!(extrude_ops(&f, false), vec![None]);
+    }
+
+    /// Only features that can't add material let a build that is already too small be given up.
+    #[test]
+    fn a_build_with_too_little_material_is_given_up_before_cuts_only() {
+        let f = |kind: &str| Feature { kind: kind.into(), ..Default::default() };
+        assert!(only_takes_away(&[]));
+        assert!(only_takes_away(&[f("sketch"), f("cut"), f("hole"), f("revcut"), f("shell")]));
+        for kind in ["boss", "fillet", "chamfer", "pattern", "mirror", "scale", "draft"] {
+            assert!(!only_takes_away(&[f("cut"), f(kind)]), "{kind} may add material");
+        }
+        let mut unsure = f("cut");
+        unsure.alt_kind = Some("boss".into());
+        assert!(!only_takes_away(&[unsure]));
+        assert!(cannot_grow_back(true, 100.0, 90.0));
+        assert!(!cannot_grow_back(true, 100.0, 100.0));
+        assert!(!cannot_grow_back(true, 100.0, 110.0));
+        assert!(!cannot_grow_back(false, 100.0, 90.0));
     }
 
     /// The summed span is for both-ways bosses with equal decoded sides only: cuts keep the flag

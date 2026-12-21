@@ -42,6 +42,15 @@ Each release has a survey log in `logs/survey-<version>.md`.
   two surfaces only graze each other no longer gets a hook at its end.
 - Aligned the Python writer's edges and fillets with the Rust ones: edges are moved onto both
   their surfaces, and a fillet gets a cross-section per radius of its length.
+- Try first the fillet and chamfer edges that the finished part no longer has, in
+  both converters.
+- Read a fillet's selected edges past the list of its own faces, whose borders were
+  taken for edges, in both converters.
+- Give up a partial rebuild that already holds less material than the part when only
+  cuts are left, so a wrong earlier choice is corrected sooner, in both converters.
+- Tell end faces from sketch sides and earlier rounds in fillet and chamfer
+  selections by the class tags of the whole file. Match edges split into numbered
+  pieces and rounds cut into pieces by later features, in both converters.
 - Retain record-backed helical sweep candidates in both writers and rank crossing
   circular profiles using corroborating reference rims. Complete shape checks
   remain required for delivery.

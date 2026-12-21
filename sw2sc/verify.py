@@ -973,6 +973,7 @@ def _search(name, feats, extr, revs, sk_list, options, rev_opts, path, cli, ref,
                       or overlapping_circle_drops(f.sketch) for f in sk_list)
     # (a circular pattern's way round isn't read: the reference's edges tell it)
     needs_edges = needs_edges or any(f.kind == "pattern" and len(_recorded_patterns(f.pattern)) > 1 for f in feats)
+    needs_edges = needs_edges or any(f.kind in ("fillet", "chamfer") for f in feats)
     edges = _reference_edges(cli, ref_path) if needs_edges else []
     next_sketches = {f.profile for f in feats if f.kind in ('boss', 'cut') and f.end_type == 2}
     needs_planes = any(f.name in next_sketches and len(f.sketch.planes) > 1 for f in sk_list)
@@ -1594,6 +1595,13 @@ _EVALS: dict = {}
 _FACES: dict = {}
 
 
+def _only_takes_away(rest) -> bool:
+    """Whether these features can only take material away. A fillet or chamfer fills an inside
+    corner, and a pattern or mirror may copy a boss: they may add."""
+    return all(f.kind in ("sketch", "absorbed", "plane", "hole", "revcut", "sweepcut", "shell", "surfcut")
+               or (f.kind == "cut" and getattr(f, "alt_kind", None) != "boss") for f in rest)
+
+
 def _dkey(d: dict) -> str:
     return json.dumps(d, sort_keys=True)
 
@@ -1926,6 +1934,8 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
     add_after = [any(x.kind in ("boss", "revolve", "sweep", "mirror", "pattern", "thread", "dome", "rib", "scale", "import", *sheet_ops)
                      or getattr(x, "alt_kind", None) == "boss" for x in feats[feats.index(f) + 1:]) for f in order]
 
+    takes_only = [_only_takes_away(feats[feats.index(f) + 1:]) for f in order]
+
     def ok(r, i, active_planes):
         """A partial build that can still become the part: it built, and it lies inside the
         part's box (later bosses only add, fillets and chamfers don't reach past it) unless a
@@ -1944,6 +1954,11 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                     _box["blocked"] = True
                 prune(nm, "the body built so far lies outside the part's box")
                 return False
+        # with only cuts left, a build with less material than the part can't become the part (a
+        # wrong choice before its last fillet)
+        if ref and ref.get("volume") and i < len(order) and takes_only[i] and r["volume"] < ref["volume"] * (1 - REL):
+            prune(nm, "the body built so far has less material than the part and only cuts are left")
+            return False
         # with nothing left that adds material, a build that falls short of the part's box can't
         # become the part (a boss read as a cut: the part goes on past it)
         if ref and ref.get("lo") and r.get("lo") and first_scale == len(order) and not add_after[i] and not split_after[i]:
@@ -2652,7 +2667,8 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
         if d.pop("pending", None) != f.name:
             return
         flips = [False, True] if f.kind == "chamfer" and (f.chamfer_mm2 is not None or abs(f.chamfer_deg - 45) > 1e-6) else [False]
-        for edges, amaps in fillets.candidates(d, f, feats, cli, tmp, picked.get(""))[:fillets.choice_limit(f)]:
+        found = fillets.rounded_first(fillets.candidates(d, f, feats, cli, tmp, picked.get("")), ref_edges)
+        for edges, amaps in found[:fillets.choice_limit(f)]:
             for flip in flips:
                 p2 = dict(picked, **{f.name: edges, "": amaps, "flip:" + f.name: flip})
                 _d, r = _prefix(name, feats, choices, planes, constraints, p2, f.name, cli, tmp)

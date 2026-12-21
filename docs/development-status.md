@@ -96,6 +96,29 @@ record structure and behavior. Avoid file-specific tests, identifiers and expect
 - Not confirmed by public parts: which way round a circular pattern goes from its record (one
   example, taken from the part's edges instead), a mirror of a pattern, curve-driven patterns,
   left-out copies, and files saved by other versions.
+## 2026-12-21 — Fillet and chamfer selections
+
+- Selections were followed from the saved references to the rebuilt body on the 11
+  public NIST parts. Three causes stopped them, all fixed in both converters: end faces
+  told from sides one selection at a time (four parts), an edge split in two and named
+  `A|B~1`, `A|B~2` by SolidCraft, and a round cut into pieces (`blend(A|B)#[…]`).
+- One part went from two of its seven fillets and chamfers building to all seven, each with
+  every selected edge. It does not match yet: an earlier hole choice removes too much.
+  The part that matched before still matches.
+- A 1% change to a sketch dimension can still fail a later fillet when the first sketch
+  isn't tied to the origin: the profile slides against a later cut whose wall was flush
+  with it. Pinning the sketch in a scratch copy cured 15 of 19 such failures. The missing
+  relation belongs to the sketch reader.
+- A fillet can list its own faces before its edges, each with the four faces around it. Those
+  borders were read as edges, which gave edges lying across the selected ones or far too many.
+  Lists are now told apart by their header (four references for an edge, more for a face).
+  Nine fillets in five of the 11 parts changed. In one part all nine fillets then built on the
+  first try with every selected edge, in a combination with the hole and 3D sketch work.
+- Where the names fit several places, the edges the finished part no longer has are tried
+  first. In the part above this moved one fillet from the wrong corners to the right ones,
+  confirmed by the material missing on each side against the saved solid.
+- Both searches give up a partial rebuild that holds less material than the part once only
+  cuts are left. This is not applied where a later feature might add material.
 
 ## 2026-12-21 — Random delivery audit
 
