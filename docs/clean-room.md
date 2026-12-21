@@ -160,6 +160,12 @@ Record each new finding here.
   the flat reference run. The readers retain both interpretations when they differ. The rebuild
   tries the original selection first and bounds the extra grouped candidates. The final shape
   comparison still determines whether a candidate is accepted.
+- **Lists of faces in a fillet:** each list has the header `<n> 00 00 00 00 <02 or 03> 00 00`, a
+  u32, 16 bytes and 2 zero bytes, then its face references. n is 4 for an edge (two faces, two
+  ends) and more for one of the fillet's own faces: the face, then the faces around it in turn (a
+  side, an end, the other side, the other end). Some fillets list the faces before the edges; the
+  selection is then the edge lists up to the first one repeated. Checked on the public NIST
+  parts: in the fillets read right before, the edge lists give the same edges.
 - **End faces in fillet and chamfer selections where the end-face class isn't named:** the class tag
   of a face reference stands for one kind of face throughout a file, but one selection rarely shows
   which. Taken over every fillet and chamfer of the file, a tag with an entity number above 1 is a

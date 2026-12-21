@@ -3188,7 +3188,7 @@ def _edge_refs(b: bytes, recs: list, k: int | None, end: int, fids: set, own: in
     gets the references as read, for `resolve_end_faces` to tell the end faces apart by what the
     whole file says of each class tag."""
     s0 = recs[k].offset if s0 is None else s0
-    raw, own_faces, i = [], [], s0
+    raw, every, own_faces, i = [], [], [], s0
     while True:
         m = _FACE_REF.search(b, i, end)
         if not m:
@@ -3198,11 +3198,13 @@ def _edge_refs(b: bytes, recs: list, k: int | None, end: int, fids: set, own: in
             i = m.start() + 1
             continue
         v, nxt = struct.unpack("<I", m.group(4))[0], struct.unpack("<I", m.group(5))[0]
+        ref = (struct.unpack("<H", m.group(1))[0], fd, v, nxt, m.start())
+        every.append(ref)
         if fd == own:
             if not raw:
                 own_faces.append(v)
         else:
-            raw.append((struct.unpack("<H", m.group(1))[0], fd, v, nxt, m.start()))
+            raw.append(ref)
         i = m.start() + 20
     # its own faces: `<tag> <2 bytes> <tag> <2 bytes> <u32 own id> <u32 stamp> <u32 1, 2, 3 …>`
     # (read at every occurrence of its id, not by matching the whole reference: the list's header
@@ -3247,10 +3249,13 @@ def _edge_refs(b: bytes, recs: list, k: int | None, end: int, fids: set, own: in
     if grouped and (not refs or len(refs) % 4):
         # else the groups each edge is written in
         refs = _edge_groups(b, raw, s0, end)
+    borders = refs
     if grouped and explicit:
         groups = _edge_groups(b, raw, s0, end)
         if groups:
             refs = groups
+    if grouped:
+        refs = _selected_edges(b, every, borders) or refs
     if not refs or len(refs) % 4:
         return []
     # which class tag is the end face: by name where this stream defines the class, else the tag
@@ -3266,6 +3271,45 @@ def _edge_refs(b: bytes, recs: list, k: int | None, end: int, fids: set, own: in
 
 
 _GROUP_HEAD = bytes([4, 0, 0, 0, 0, 2, 0, 0])
+
+
+# a list of faces: how many words of it follow (4 for an edge, more for a face with its borders),
+# then, at a fixed distance, its first reference
+_LIST_HEAD = re.compile(rb"([\x04-\xff])\x00\x00\x00\x00[\x02\x03]\x00\x00", re.S)
+_LIST_HEAD_AT = 30
+
+
+def _selected_edges(b: bytes, every: list, refs: list) -> list:
+    """The selected edges, where the references read as the selection (`refs`) are in truth the
+    borders of the fillet's own faces. A fillet can first list its faces, each with the faces
+    around it: one side, an end, the other side, the other end, in turn. Read as an edge, that
+    names the end and one side, an edge lying across the one selected. The edges follow, each
+    a list of exactly four: up to the first one repeated, or the next list of a face. Empty where
+    `refs` are no such borders or the edges aren't read whole. `every`: all references, the
+    fillet's own among them."""
+    lists = []                              # (is an edge, its references)
+    for r in every:
+        if not lists or r[4] - lists[-1][1][-1][4] > 40:
+            at = r[4] - _LIST_HEAD_AT
+            m = _LIST_HEAD.match(b, at) if at >= 0 else None
+            lists.append((None if m is None else m.group(1) == b"\x04", []))
+        lists[-1][1].append(r)
+    around = {r[4] for edge, g in lists if edge is False for r in g}
+    if not any(r[4] in around for r in refs):
+        return []
+    out, seen = [], set()
+    for edge, g in lists:
+        if edge is None or (edge is False and not out):
+            continue
+        key = tuple(r[:3] for r in g)
+        if edge is False or key in seen:
+            break
+        # (a number no sketch entity has: a face named another way, not read)
+        if len(g) != 4 or any(r[2] >= 0x8000 for r in g):
+            return []
+        seen.add(key)
+        out.extend(g)
+    return out
 
 
 def _edge_groups(b: bytes, raw: list, s0: int, end: int) -> list:

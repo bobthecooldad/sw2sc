@@ -6,6 +6,8 @@ Each release has a survey log in `logs/survey-<version>.md`.
 ## [Unreleased]
 
 ### Changed
+- Read a fillet's selected edges past the list of its own faces, whose borders were
+  taken for edges, in both converters.
 - Give up a partial rebuild that already holds less material than the part when only
   cuts are left, so a wrong earlier choice is corrected sooner, in both converters.
 - Tell end faces from sketch sides and earlier rounds in fillet and chamfer

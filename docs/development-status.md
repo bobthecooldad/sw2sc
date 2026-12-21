@@ -18,6 +18,11 @@ record structure and behavior. Avoid file-specific tests, identifiers and expect
   isn't tied to the origin: the profile slides against a later cut whose wall was flush
   with it. Pinning the sketch in a scratch copy cured 15 of 19 such failures. The missing
   relation belongs to the sketch reader.
+- A fillet can list its own faces before its edges, each with the four faces around it. Those
+  borders were read as edges, which gave edges lying across the selected ones or far too many.
+  Lists are now told apart by their header (four references for an edge, more for a face).
+  Nine fillets in five of the 11 parts changed. In one part all nine fillets then built on the
+  first try with every selected edge, in a combination with the hole and 3D sketch work.
 - Both searches give up a partial rebuild that holds less material than the part once only
   cuts are left. This is not applied where a later feature might add material.
 

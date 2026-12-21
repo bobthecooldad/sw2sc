@@ -876,7 +876,7 @@ fn edge_refs(b: &[u8], recs: &[Record], k: Option<usize>, end: usize, fids: &Has
 /// `resolve_end_faces` to tell the end faces apart by what the whole file says of each class tag.
 #[allow(clippy::too_many_arguments)]
 fn edge_refs_tagged(b: &[u8], recs: &[Record], k: Option<usize>, end: usize, fids: &HashSet<u32>, own: u32, s0: usize, grouped: bool, explicit: bool) -> (Vec<[FaceRef; 4]>, Vec<RawRef>) {
-    let mut raw: Vec<RawRef> = Vec::new();
+    let (mut raw, mut every): (Vec<RawRef>, Vec<RawRef>) = Default::default();
     let mut i = s0;
     while let Some(m) = face_ref_at(b, end, i) {
         let (tag, fd, v, nxt, at) = m;
@@ -884,6 +884,7 @@ fn edge_refs_tagged(b: &[u8], recs: &[Record], k: Option<usize>, end: usize, fid
             i = at + 1;
             continue;
         }
+        every.push(m);
         if fd != own {
             raw.push((tag, fd, v, nxt, at));
         }
@@ -950,9 +951,13 @@ fn edge_refs_tagged(b: &[u8], recs: &[Record], k: Option<usize>, end: usize, fid
         // else the groups each edge is written in
         refs = edge_groups(b, &raw, s0, end);
     }
+    let selected = if grouped { selected_edges(b, &every, &refs) } else { vec![] };
     if grouped && explicit {
         let groups = edge_groups(b, &raw, s0, end);
         if !groups.is_empty() { refs = groups; }
+    }
+    if !selected.is_empty() {
+        refs = selected;
     }
     if refs.is_empty() || refs.len() % 4 != 0 {
         return (vec![], vec![]);
@@ -974,6 +979,49 @@ fn edge_refs_tagged(b: &[u8], recs: &[Record], k: Option<usize>, end: usize, fid
 }
 
 const GROUP_HEAD: [u8; 8] = [4, 0, 0, 0, 0, 2, 0, 0];
+
+/// How far before its first reference a list of faces starts: `<n> 00 00 00 00 <02 or 03> 00 00`,
+/// n 4 for an edge, more for a face with its borders.
+const LIST_HEAD_AT: usize = 30;
+
+/// The selected edges, where the references read as the selection (`refs`) are in truth the
+/// borders of the fillet's own faces, which it can list first; the edges follow, each a list of
+/// exactly four, up to the first one repeated or the next list of a face (see the Python).
+fn selected_edges(b: &[u8], every: &[RawRef], refs: &[RawRef]) -> Vec<RawRef> {
+    let mut lists: Vec<(Option<bool>, Vec<RawRef>)> = Vec::new(); // (is an edge, its references)
+    for r in every {
+        if lists.last().is_none_or(|(_, g)| r.4 - g[g.len() - 1].4 > 40) {
+            let head = r.4.checked_sub(LIST_HEAD_AT).map(|at| &b[at..at + 8]);
+            let edge = head.filter(|h| h[0] >= 4 && h[1..5] == [0; 4] && matches!(h[5], 2 | 3) && h[6..] == [0; 2]).map(|h| h[0] == 4);
+            lists.push((edge, vec![]));
+        }
+        if let Some((_, g)) = lists.last_mut() {
+            g.push(*r);
+        }
+    }
+    let around: HashSet<usize> = lists.iter().filter(|(edge, _)| *edge == Some(false)).flat_map(|(_, g)| g.iter().map(|r| r.4)).collect();
+    if !refs.iter().any(|r| around.contains(&r.4)) {
+        return vec![];
+    }
+    let (mut out, mut seen): (Vec<RawRef>, HashSet<Vec<(u16, u32, u32)>>) = Default::default();
+    for (edge, g) in &lists {
+        let Some(edge) = *edge else { continue };
+        if !edge && out.is_empty() {
+            continue;
+        }
+        let key: Vec<_> = g.iter().map(|r| (r.0, r.1, r.2)).collect();
+        if !edge || seen.contains(&key) {
+            break;
+        }
+        // (a number no sketch entity has: a face named another way, not read)
+        if g.len() != 4 || g.iter().any(|r| r.2 >= 0x8000) {
+            return vec![];
+        }
+        seen.insert(key);
+        out.extend(g.iter().copied());
+    }
+    out
+}
 
 /// A fillet's or chamfer's edges where its own faces aren't numbered 1…N in order: each edge a
 /// group headed `04 00 00 00 00 02 00 00`, a u32 and 16 bytes, then its four face references.
@@ -4903,6 +4951,47 @@ mod tests {
         assert_eq!(sk.planes[0].0, (frame, translation));
         assert!(sk.planes.iter().any(|(p, _)| *p == (frame, origin)));
         assert!(sk.planes.iter().any(|(p, _)| *p == (transpose(&frame), origin)));
+    }
+
+    /// A fillet can list its own faces, each with the faces around it, before the selected edges.
+    #[test]
+    fn the_borders_of_a_fillets_faces_are_not_its_selected_edges() {
+        use super::*;
+        const FILLET: u32 = 90;
+        const POCKET: u32 = 20;
+        fn reference(tag: u16, fid: u32, v: u32, nxt: u32) -> Vec<u8> {
+            let mut b = Vec::new();
+            for x in [tag, 0, 0x8011, 1] { b.extend(x.to_le_bytes()); }
+            for x in [fid, 7, v, nxt, 0] { b.extend(x.to_le_bytes()); }
+            b
+        }
+        fn listed(refs: &[Vec<u8>], kind: u8, stamp: u32) -> Vec<u8> {
+            let mut b = vec![if refs.len() == 5 { 6 } else { 4 }, 0, 0, 0, 0, kind, 0, 0];
+            b.extend(stamp.to_le_bytes());
+            b.extend([0x7d; 16]);
+            b.extend([0; 2]);
+            b.extend(refs.concat());
+            b.extend([0; 24]); // (lists stand further apart than references in one)
+            b
+        }
+        let side = |v| reference(0x80af, POCKET, v, 99);
+        let end = |fid| reference(0x80d5, fid, 1, 0);
+        let face = |n, a, b, kind| listed(&[reference(0x8098, FILLET, n, 0), end(10), side(a), end(30), side(b)], kind, 0);
+        let edge = |a, b, stamp| listed(&[side(a), side(b), end(10), end(30)], 2, stamp);
+        let ids: HashSet<u32> = HashSet::from([10, POCKET, 30, FILLET]);
+        let read = |b: &[u8], explicit| edge_refs(b, &[], None, b.len(), &ids, FILLET, 0, true, explicit);
+        let corners = [(3u32, 4u32), (4, 5), (5, 3)];
+        let f = |side, fid, v| FaceRef { side, fid, v };
+        let want: Vec<[FaceRef; 4]> = corners.iter()
+            .map(|&(a, b)| [f(true, POCKET, a), f(true, POCKET, b), f(false, 10, 1), f(false, 30, 1)]).collect();
+        let faces: Vec<u8> = corners.iter().zip(1u32..).flat_map(|(&(a, b), n)| face(n, a, b, 2)).collect();
+        let edges: Vec<u8> = corners.iter().flat_map(|&(a, b)| edge(a, b, 100 + a)).collect();
+        let again: Vec<u8> = corners.iter().zip(1u32..).flat_map(|(&(a, b), n)| [face(n, a, b, 3), edge(a, b, 0)].concat()).collect();
+        let data = [&faces[..], &edges, &again, &edge(8, 9, 0)].concat();
+        assert_eq!(read(&data, false), want);
+        assert_eq!(read(&data, true), want); // so no other selection is offered
+        assert_eq!(read(&[&faces[..], &edges, &edge(3, 4, 7), &edge(8, 9, 8)].concat(), false), want);
+        assert_eq!(read(&edges, false), want); // listed without faces: as before
     }
 
     #[test]
