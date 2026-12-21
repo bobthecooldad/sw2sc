@@ -1,6 +1,6 @@
-//! An extrusion's direction flag and end condition, from its `moEndSpec_c` record (port of
-//! `sw2sc/extrudeends.py`).
+//! Where an extrusion starts, which way it goes and how it ends (port of `sw2sc/extrudeends.py`).
 //!
+//! The end condition and a direction flag come from its `moEndSpec_c` record.
 //! The checked layout, from the start of the object's data:
 //!
 //! ```text
@@ -22,10 +22,21 @@
 //!
 //! Flag 0 is the default side: along the sketch normal for a boss, against it for a cut. Flag 1
 //! is the other side. The rebuild search uses this as an order, and still compares the solid.
+//!
+//! A depth parameter (named D1, or D2 for a second side) says more. After its name marker it has:
+//!
+//! ```text
+//! +30  double, the depth in metres
+//! +61  six doubles, the two points the dimension measures between, in the model's own space
+//! ```
+//!
+//! The first point lies on the sketch's plane and the second on the end face, so together they
+//! give the plane and the signed direction. The second can sit a little to one side: only its
+//! distance along the plane's normal equals the depth.
 
 use std::collections::BTreeMap;
 
-use super::{feature_stream, Feature};
+use super::{feature_stream, Feature, Frame, Sketch, V3};
 use crate::swfile::SwFile;
 
 const DECLARED: &[u8] = b"\x0b\x00moEndSpec_c";
@@ -100,6 +111,133 @@ fn annotate_from(b: &[u8], feats: &mut [Feature]) {
             f.reverse_direction = Some(reverse);
         }
     }
+    annotate_depths(b, feats, &offsets);
+}
+
+fn f64_at(b: &[u8], p: usize) -> f64 {
+    f64::from_le_bytes(b[p..p + 8].try_into().unwrap_or_default())
+}
+
+fn dot(a: V3, b: V3) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn less(a: V3, b: V3) -> V3 {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn length(a: V3) -> f64 {
+    dot(a, a).sqrt()
+}
+
+/// Where a parameter's name marker is next, with its whole record inside the feature.
+fn marker(b: &[u8], start: usize, end: usize, digit: u8) -> Option<usize> {
+    let mark = [0xff, 0xfe, 0xff, 2, b'D', 0, digit, 0];
+    let end = end.min(b.len());
+    (start..end.saturating_sub(108)).find(|&at| b[at..at + 8] == mark)
+}
+
+/// The base point and the depth vector (metres) of an extrusion's own parameter D1 or D2, the
+/// first one there with that depth.
+fn depth_ends(b: &[u8], start: usize, end: usize, digit: u8, depth_mm: f64) -> Option<(V3, V3)> {
+    let mut from = start;
+    while let Some(at) = marker(b, from, end, digit) {
+        if (f64_at(b, at + 30) * 1000.0 - depth_mm).abs() <= 1e-6 * depth_mm.max(1.0) {
+            let q: [f64; 6] = std::array::from_fn(|k| f64_at(b, at + 61 + 8 * k));
+            let base = [q[0], q[1], q[2]];
+            let v = less([q[3], q[4], q[5]], base);
+            return (q.iter().all(|c| c.is_finite() && c.abs() < 1e4) && length(v) >= depth_mm / 1000.0 * (1.0 - 1e-6)).then_some((base, v));
+        }
+        from = at + 1;
+    }
+    None
+}
+
+/// Is the depth measured along this normal, either way?
+fn along(f: &Feature, normal: V3) -> bool {
+    let (Some((_, v)), Some(mm)) = (f.depth_end, f.depth_mm) else { return false };
+    let depth = mm / 1000.0;
+    (dot(v, normal).abs() - depth).abs() <= 1e-6 * depth.max(1e-3)
+}
+
+fn fits(f: &Feature, frame: &Frame) -> bool {
+    let ([_, _, n], o) = frame;
+    f.depth_end.is_some_and(|(base, _)| along(f, *n) && dot(less(base, *o), *n).abs() <= 1e-6)
+}
+
+/// Does this frame of a sketch agree with every depth its extrusions record?
+pub fn fits_depth(feats: &[Feature], sketch: &str, frame: &Frame) -> bool {
+    feats.iter().filter(|f| f.profile.as_deref() == Some(sketch) && f.depth_end.is_some()).all(|f| fits(f, frame))
+}
+
+/// Where no plane read for the sketch agrees with the depth's base point, add those that do: the
+/// ones read with the same normal moved onto the point, or else the four ways round of the model
+/// axis the depth runs along, seen from either side.
+fn add_recorded_planes(f: &Feature, sketch: &mut Sketch) {
+    let Some((base, _)) = f.depth_end else { return };
+    let mut frames: Vec<Frame> = Vec::new();
+    for ((axes, o), _) in sketch.planes.iter().filter(|((axes, _), _)| along(f, axes[2])) {
+        let up = dot(less(base, *o), axes[2]);
+        frames.push((*axes, std::array::from_fn(|k| o[k] + axes[2][k] * up)));
+    }
+    if frames.is_empty() {
+        let unit = |k: usize| -> V3 { std::array::from_fn(|i| f64::from(u8::from(i == k % 3))) };
+        let minus = |a: V3| a.map(|c| -c + 0.0);
+        let [axis] = (0..3).filter(|&k| along(f, unit(k))).collect::<Vec<_>>()[..] else { return };
+        let (n, u, v) = (unit(axis), unit(axis + 1), unit(axis + 2));
+        let o = n.map(|c| c * dot(base, n));
+        for (x, y) in [(u, v), (v, minus(u)), (minus(u), minus(v)), (minus(v), u)] {
+            frames.extend([([x, y, n], o), ([y, x, minus(n)], o)]);
+        }
+    }
+    let mut kept: Vec<(Frame, String)> = Vec::new();
+    for frame in frames {
+        if !kept.iter().any(|(k, _)| *k == frame) {
+            kept.push((frame, "the base point of its extrusion's depth".into()));
+        }
+    }
+    kept.append(&mut sketch.planes);
+    sketch.planes = kept;
+}
+
+/// The depth of a second side: parameter D2, measured from the same point the opposite way.
+fn second_side(b: &[u8], f: &Feature, end: usize) -> Option<f64> {
+    let (first, u) = f.depth_end?;
+    let at = marker(b, f.offset, end, b'2')?;
+    let depth = f64_at(b, at + 30) * 1000.0;
+    if !(depth.is_finite() && depth > 1e-6 && depth < 1e7) {
+        return None;
+    }
+    let (base, v) = depth_ends(b, at, end, b'2', depth)?;
+    (length(less(base, first)) <= 1e-6 && dot(u, v) <= -(1.0 - 1e-9) * (length(u) * length(v))).then_some(depth)
+}
+
+fn annotate_depths(b: &[u8], feats: &mut [Feature], offsets: &std::collections::BTreeSet<usize>) {
+    for i in 0..feats.len() {
+        let f = &mut feats[i];
+        if !matches!(f.kind.as_str(), "boss" | "cut") || !matches!(f.end_type, None | Some(0 | 6)) {
+            continue;
+        }
+        let Some(depth) = f.depth_mm.filter(|d| *d != 0.0) else { continue };
+        let end = offsets.range(f.offset + 1..).next().copied().unwrap_or(b.len());
+        let Some((mut base, v)) = depth_ends(b, f.offset, end, b'1', depth) else { continue };
+        if f.mid_plane {
+            // measured from one end to the other, with the plane half way
+            base = std::array::from_fn(|k| base[k] + v[k] / 2.0);
+        }
+        f.depth_end = Some((base, v));
+        if f.kind == "boss" && !f.mid_plane && !f.both_ways {
+            if let Some(second) = second_side(b, f, end) {
+                f.both_ways = true;
+                f.depth_sides_mm = vec![("D1".into(), 1, depth), ("D2".into(), -1, second)];
+            }
+        }
+        let f = Feature { depth_mm: f.depth_mm, depth_end: f.depth_end, profile: f.profile.clone(), ..Feature::default() };
+        let sketch = feats.iter_mut().rev().filter(|s| s.kind == "sketch" && Some(&s.name) == f.profile.as_ref()).find_map(|s| s.sketch.as_mut());
+        if let Some(sketch) = sketch.filter(|s| !s.planes.is_empty() && !s.planes.iter().any(|(frame, _)| fits(&f, frame))) {
+            add_recorded_planes(&f, sketch);
+        }
+    }
 }
 
 /// What the reader does with an end type it finds in the record list.
@@ -124,8 +262,15 @@ fn set_end(f: &mut Feature, kind: i32) {
     }
 }
 
-/// The side of its sketch the file records for an extrusion made as `operation`, or None.
-pub fn recorded_direction(f: &Feature, operation: Option<&str>) -> Option<&'static str> {
+/// The side of its sketch the file records for an extrusion made as `operation`, or None. The
+/// ends of its depth settle it for the normal its sketch is placed with; the flag alone says it
+/// for the file's own normal.
+pub fn recorded_direction(f: &Feature, operation: Option<&str>, normal: Option<V3>) -> Option<&'static str> {
+    if let (Some(n), Some((_, v)), false) = (normal, f.depth_end, f.mid_plane) {
+        if along(f, n) {
+            return Some(if dot(v, n) > 0.0 { "positive" } else { "negative" });
+        }
+    }
     let reverse = f.reverse_direction.filter(|_| !f.mid_plane)?;
     let cut = operation.map_or(f.kind == "cut", |o| o == "cut");
     Some(if reverse == cut { "positive" } else { "negative" })
@@ -138,8 +283,8 @@ pub type Way = (&'static str, Option<f64>, Option<f64>);
 /// except that a symmetric choice already put first (two recorded sides, for one) stays first. A
 /// start inferred from the solid built so far stands in for a sketch plane the file didn't give,
 /// so it comes after those on the sketch's own plane.
-pub fn order_ways(f: &Feature, operation: Option<&str>, ways: &mut [Way]) {
-    let side = recorded_direction(f, operation);
+pub fn order_ways(f: &Feature, operation: Option<&str>, ways: &mut [Way], normal: Option<V3>) {
+    let side = recorded_direction(f, operation, normal);
     let symmetric = ways.first().is_some_and(|w| w.0 == "symmetric");
     ways.sort_by_key(|w| (side.is_some_and(|s| w.0 != s && !(symmetric && w.0 == "symmetric")), w.2.is_some()));
 }
@@ -197,14 +342,14 @@ mod tests {
     #[test]
     fn a_cut_goes_against_the_normal_by_default() {
         let mut f = extrude("cut", 0);
-        assert_eq!(recorded_direction(&f, None), None);
+        assert_eq!(recorded_direction(&f, None, None), None);
         f.reverse_direction = Some(false);
-        assert_eq!(recorded_direction(&f, None), Some("negative"));
-        assert_eq!(recorded_direction(&f, Some("join")), Some("positive"));
+        assert_eq!(recorded_direction(&f, None, None), Some("negative"));
+        assert_eq!(recorded_direction(&f, Some("join"), None), Some("positive"));
         f.reverse_direction = Some(true);
-        assert_eq!(recorded_direction(&f, None), Some("positive"));
+        assert_eq!(recorded_direction(&f, None, None), Some("positive"));
         f.mid_plane = true;
-        assert_eq!(recorded_direction(&f, None), None);
+        assert_eq!(recorded_direction(&f, None, None), None);
     }
 
     #[test]
@@ -212,13 +357,83 @@ mod tests {
         let ways = || vec![("positive", None, None), ("positive", None, Some(5.0)), ("negative", None, None), ("negative", None, Some(5.0)), ("symmetric", None, None)];
         let mut f = extrude("cut", 0);
         let mut w = ways();
-        order_ways(&f, None, &mut w);
+        order_ways(&f, None, &mut w, None);
         assert_eq!(w, vec![("positive", None, None), ("negative", None, None), ("symmetric", None, None), ("positive", None, Some(5.0)), ("negative", None, Some(5.0))]);
         f.reverse_direction = Some(false);
-        order_ways(&f, None, &mut w);
+        order_ways(&f, None, &mut w, None);
         assert_eq!(w, vec![("negative", None, None), ("negative", None, Some(5.0)), ("positive", None, None), ("symmetric", None, None), ("positive", None, Some(5.0))]);
         let mut both = vec![("symmetric", Some(20.0), None), ("positive", None, None), ("negative", None, None)];
-        order_ways(&f, None, &mut both);
+        order_ways(&f, None, &mut both, None);
         assert_eq!(both, vec![("symmetric", Some(20.0), None), ("negative", None, None), ("positive", None, None)]);
+    }
+
+    fn depth(digit: u8, metres: f64, base: V3, tip: V3) -> Vec<u8> {
+        let mut d = vec![0xff, 0xfe, 0xff, 2, b'D', 0, digit, 0];
+        d.resize(30, 0);
+        d.extend(metres.to_le_bytes());
+        d.resize(61, 0);
+        d.extend(base.iter().chain(&tip).flat_map(|c| c.to_le_bytes()));
+        d.resize(120, 0);
+        d
+    }
+
+    fn sketch(name: &str, planes: &[Frame]) -> Feature {
+        let planes = planes.iter().map(|p| (*p, "read".to_string())).collect();
+        Feature { kind: "sketch".into(), name: name.into(), offset: 9000, sketch: Some(Sketch { planes, ..Sketch::default() }), ..Feature::default() }
+    }
+
+    const X: V3 = [1.0, 0.0, 0.0];
+    const Y: V3 = [0.0, 1.0, 0.0];
+    const Z: V3 = [0.0, 0.0, 1.0];
+
+    fn blind(b: &[u8], planes: &[Frame], mid_plane: bool) -> Vec<Feature> {
+        let mut feats = vec![sketch("S", planes), Feature { profile: Some("S".into()), depth_mm: Some(20.0), mid_plane, ..extrude("boss", 0) }];
+        annotate_from(b, &mut feats);
+        feats
+    }
+
+    #[test]
+    fn the_depth_says_the_plane_and_the_side() {
+        // the second point sits to one side, as it can: only the distance along the normal counts
+        let b = depth(b'1', 0.02, [0.3, 0.05, 0.1], [0.301, 0.05, 0.08]);
+        let (far, near) = (([X, Y, Z], [0.0; 3]), ([X, Y, Z], [0.0, 0.0, 0.1]));
+        let feats = blind(&b, &[far, near], false);
+        assert!(!fits_depth(&feats, "S", &far) && fits_depth(&feats, "S", &near));
+        assert_eq!(feats[0].sketch.as_ref().unwrap().planes.len(), 2);
+        assert_eq!(recorded_direction(&feats[1], None, Some(Z)), Some("negative"));
+        assert_eq!(recorded_direction(&feats[1], None, Some([0.0, 0.0, -1.0])), Some("positive"));
+        assert_eq!(recorded_direction(&feats[1], None, Some(X)), None);
+        assert!(blind(&depth(b'1', 0.03, [0.0; 3], [0.0, 0.0, 0.03]), &[near], false)[1].depth_end.is_none());
+    }
+
+    #[test]
+    fn a_plane_the_reader_missed_is_added() {
+        let b = depth(b'1', 0.02, [0.3, 0.05, 0.1], [0.3, 0.05, 0.12]);
+        // read with the right normal at the wrong height: moved onto the base point
+        let feats = blind(&b, &[([X, Y, Z], [0.0; 3])], false);
+        let planes = &feats[0].sketch.as_ref().unwrap().planes;
+        assert_eq!((planes.len(), planes[0].0), (2, ([X, Y, Z], [0.0, 0.0, 0.1])));
+        // no plane read across the depth: the model axis it runs along, every way round
+        let feats = blind(&b, &[([Y, Z, X], [0.0; 3])], false);
+        let planes = &feats[0].sketch.as_ref().unwrap().planes;
+        assert_eq!(planes.len(), 9);
+        assert!(planes[..8].iter().all(|(p, _)| fits_depth(&feats, "S", p) && p.1 == [0.0, 0.0, 0.1]));
+        assert_eq!(planes[8].0, ([Y, Z, X], [0.0; 3]));
+        // a mid-plane depth runs from one end to the other
+        let feats = blind(&b, &[([X, Y, Z], [0.0, 0.0, 0.11])], true);
+        assert_eq!(feats[0].sketch.as_ref().unwrap().planes.len(), 1);
+        assert_eq!(recorded_direction(&feats[1], None, Some(Z)), None);
+    }
+
+    #[test]
+    fn a_second_depth_the_other_way_makes_two_sides() {
+        let one = depth(b'1', 0.02, [0.0; 3], [0.0, 0.0, 0.02]);
+        let sides = |two: Vec<u8>| {
+            let f = blind(&[one.clone(), two].concat(), &[([X, Y, Z], [0.0; 3])], false).remove(1);
+            (f.both_ways, f.depth_sides_mm.iter().map(|s| (s.1, s.2)).collect::<Vec<_>>())
+        };
+        assert_eq!(sides(depth(b'2', 0.005, [0.0; 3], [0.0, 0.0, -0.005])), (true, vec![(1, 20.0), (-1, 5.0)]));
+        assert_eq!(sides(depth(b'2', 0.005, [0.0; 3], [0.0, 0.0, 0.005])), (false, vec![]));
+        assert_eq!(sides(depth(b'2', 0.005, [0.1, 0.0, 0.0], [0.1, 0.0, -0.005])), (false, vec![]));
     }
 }

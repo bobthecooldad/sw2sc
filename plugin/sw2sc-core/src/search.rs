@@ -1299,7 +1299,9 @@ fn search(ctx: &mut Ctx, guided: bool) -> Option<Value> {
             let center_rank = |k: usize| !sk.planes.get(k).is_some_and(|(frame, _)| first_extrude_plane_matches(ctx.feats, name, frame));
             let unsupported = |k: usize| next_sketches.contains(name) && ctx.ref_planes.as_ref().is_some_and(|planes|
                 !planes.is_empty() && !plane_has_reference_support(&sk.planes[k].0, planes));
-            ks.sort_by_cached_key(|k| (unsupported(*k), turned(*k), on_fold(*k), center_rank(*k), end_face_plane_rank(ctx.feats, name, &sk.planes[*k].1), on_edges(*k), outside(*k), off_edges(*k), off_face(*k), aligned(*k),
+            // the ends of an extrusion's own depth say which plane it starts from
+            let unrecorded = |k: usize| !extrudeends::fits_depth(ctx.feats, name, &sk.planes[k].0);
+            ks.sort_by_cached_key(|k| ((unrecorded(*k), unsupported(*k)), turned(*k), on_fold(*k), center_rank(*k), end_face_plane_rank(ctx.feats, name, &sk.planes[*k].1), on_edges(*k), outside(*k), off_edges(*k), off_face(*k), aligned(*k),
                 if guided { plane_source_rank(&sk.planes[*k].1) } else { 0 })); // stable
             ks
         })
@@ -3778,6 +3780,10 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
                     }
                 }
             }
+            let normal = f.profile.as_ref().and_then(|name| {
+                let k = ctx.planes.get(name).copied().unwrap_or(0);
+                ctx.by_fname(name)?.sketch.as_ref()?.planes.get(k).map(|p| p.0 .0[2])
+            });
             let order = if first {
                 let frame = f.profile.as_ref().and_then(|name| {
                     let k = ctx.planes.get(name).copied().unwrap_or(0);
@@ -3804,7 +3810,7 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
                                 turns.extend(std::iter::once(None).chain(starts.iter().map(|s| Some(*s))).map(|st| (opt, sp, st)));
                             }
                         }
-                        extrudeends::order_ways(&f, *op, &mut turns);
+                        extrudeends::order_ways(&f, *op, &mut turns, normal);
                         for (opt, sp, st) in turns {
                             for dr in &drops {
                                 if to.is_some() && (dr.is_some() || sp.is_some() || opt == "symmetric") || st.is_some() && (to.is_some() || sp.is_some()) {

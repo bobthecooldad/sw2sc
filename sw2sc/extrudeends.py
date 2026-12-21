@@ -1,4 +1,6 @@
-"""Read an extrusion's direction flag and end condition from its `moEndSpec_c` record.
+"""Read where an extrusion starts, which way it goes and how it ends.
+
+The end condition and a direction flag come from its `moEndSpec_c` record.
 
 The checked layout, from the start of the object's data:
 
@@ -19,9 +21,19 @@ layout and not by the record list, whose class numbers can drift.
 
 Flag 0 is the default side: along the sketch normal for a boss, against it for a cut. Flag 1 is
 the other side. The rebuild search uses this as an order, and still compares the solid.
+
+A depth parameter (named D1, or D2 for a second side) says more. After its name marker it has:
+
+    +30  double, the depth in metres
+    +61  six doubles, the two points the dimension measures between, in the model's own space
+
+The first point lies on the sketch's plane and the second on the end face, so together they give
+the plane and the signed direction. The second can sit a little to one side: only its distance
+along the plane's normal equals the depth.
 """
 from __future__ import annotations
 
+import math
 import struct
 from collections import Counter
 
@@ -49,10 +61,108 @@ def end_specs(b: bytes, start: int, end: int) -> list[tuple[int | None, bool, in
     return out
 
 
+def depth_ends(b: bytes, start: int, end: int, name: str, depth_mm: float) -> tuple[tuple, tuple] | None:
+    """The base point and the depth vector (metres) of an extrusion's own parameter `name`, the
+    first one there with that depth."""
+    mark = b"\xff\xfe\xff" + bytes([len(name)]) + name.encode("utf-16le")
+    end = min(end, len(b))
+    at = b.find(mark, start, end)
+    while at >= 0 and at + 109 <= end:
+        if abs(struct.unpack_from("<d", b, at + 30)[0] * 1000 - depth_mm) <= 1e-6 * max(1.0, depth_mm):
+            q = struct.unpack_from("<6d", b, at + 61)
+            v = tuple(q[k + 3] - q[k] for k in range(3))
+            if all(math.isfinite(c) and abs(c) < 1e4 for c in q) and math.hypot(*v) >= depth_mm / 1000 * (1 - 1e-6):
+                return q[:3], v
+            return None
+        at = b.find(mark, at + 1, end)
+    return None
+
+
+def _dot(a, b) -> float:
+    return sum(p * q for p, q in zip(a, b))
+
+
+def _along(f, normal) -> bool:
+    """Is the depth measured along this normal, either way?"""
+    depth = f.depth_mm / 1000
+    return abs(abs(_dot(f.depth_end[1], normal)) - depth) <= 1e-6 * max(depth, 1e-3)
+
+
+def fits_depth(feats: list, sketch: str, frame) -> bool:
+    """Does this (axes, origin) frame of a sketch agree with every depth its extrusions record?"""
+    (_x, _y, n), o = frame
+    return all(_along(f, n) and abs(_dot([p - q for p, q in zip(f.depth_end[0], o)], n)) <= 1e-6
+               for f in feats if f.profile == sketch and getattr(f, "depth_end", None))
+
+
+def _add_recorded_planes(f, sketch) -> None:
+    """Where no plane read for the sketch agrees with the depth's base point, add those that do:
+    the ones read with the same normal moved onto the point, or else the four ways round of the
+    model axis the depth runs along, seen from either side."""
+    base = f.depth_end[0]
+    frames = [(frame, tuple(o[k] + frame[2][k] * _dot([p - q for p, q in zip(base, o)], frame[2]) for k in range(3)))
+              for frame, o in (q[:2] for q in sketch.planes) if _along(f, frame[2])]
+    if not frames:
+        units = [tuple(float(i == k) for i in range(3)) for k in range(3)]
+        axes = [k for k in range(3) if _along(f, units[k])]
+        if len(axes) != 1:
+            return
+        n, u, v = (units[(axes[0] + i) % 3] for i in range(3))
+        minus = lambda a: tuple(-c + 0.0 for c in a)
+        o = tuple(c * _dot(base, n) for c in n)
+        for x, y in ((u, v), (v, minus(u)), (minus(u), minus(v)), (minus(v), u)):
+            frames += [((x, y, n), o), ((y, x, minus(n)), o)]
+    kept = []
+    for frame in frames:
+        if frame not in kept:
+            kept.append(frame)
+    sketch.planes = [(frame, o, "the base point of its extrusion's depth") for frame, o in kept] + list(sketch.planes)
+
+
+def _annotate_depths(b: bytes, feats: list, offsets: list) -> None:
+    sketches = {f.name: f for f in feats if f.kind == "sketch" and f.sketch}
+    for f in feats:
+        if f.kind not in ("boss", "cut") or not f.depth_mm or f.end_type not in (None, 0, 6):
+            continue
+        end = next((o for o in offsets if o > f.offset), len(b))
+        first = depth_ends(b, f.offset, end, "D1", f.depth_mm)
+        if not first:
+            continue
+        base, v = first
+        if f.mid_plane:      # measured from one end to the other, with the plane half way
+            base = tuple(p + c / 2 for p, c in zip(base, v))
+        f.depth_end = (base, v)
+        if f.kind == "boss" and not f.mid_plane and not f.both_ways:
+            # a second depth from the same point, the opposite way
+            second = _second_side(b, f, end)
+            if second:
+                f.both_ways = True
+                f.depth_sides_mm = [("D1", 1, f.depth_mm), ("D2", -1, second)]
+        sk = sketches.get(f.profile)
+        if sk and sk.sketch.planes and not any(fits_depth([f], f.profile, q[:2]) for q in sk.sketch.planes):
+            _add_recorded_planes(f, sk.sketch)
+
+
+def _second_side(b: bytes, f, end: int) -> float | None:
+    mark = b"\xff\xfe\xff\x02D\x002\x00"
+    at = b.find(mark, f.offset, end)
+    if at < 0 or at + 109 > end:
+        return None
+    depth = struct.unpack_from("<d", b, at + 30)[0] * 1000
+    if not (math.isfinite(depth) and 1e-6 < depth < 1e7):
+        return None
+    found = depth_ends(b, at, end, "D2", depth)
+    if not found:
+        return None
+    (base, v), (first, u) = found, f.depth_end
+    size = math.hypot(*u) * math.hypot(*v)
+    return depth if math.dist(base, first) <= 1e-6 and _dot(u, v) <= -(1 - 1e-9) * size else None
+
+
 def annotate(sw, feats: list | None) -> list | None:
-    """Give each extrusion the direction flag its file records, and its end type where the record
-    list didn't give one. A feature with no spec of the checked layout, with two of them, or with
-    a class tag other than the file's usual one is left as it was read."""
+    """Give each extrusion the direction flag its file records, its end type where the record
+    list didn't give one, and the ends of its depth. A feature with no spec of the checked layout,
+    with two of them, or with a class tag other than the file's usual one keeps its end as read."""
     from .features import feature_stream
     stream = feature_stream(sw) if feats else None
     b = sw.streams.get(stream) if stream else None
@@ -75,6 +185,7 @@ def annotate(sw, feats: list | None) -> list | None:
             _set_end(f, kind)
         if f.end_type == kind:
             f.reverse_direction = reverse
+    _annotate_depths(b, feats, offsets)
     return feats
 
 
@@ -91,8 +202,12 @@ def _set_end(f, kind: int) -> None:
         f.through_all, f.mid_plane, f.depth_mm = True, True, None
 
 
-def recorded_direction(f, operation: str | None = None) -> str | None:
-    """The side of its sketch the file records for an extrusion made as `operation`, or None."""
+def recorded_direction(f, operation: str | None = None, normal=None) -> str | None:
+    """The side of its sketch the file records for an extrusion made as `operation`, or None. The
+    ends of its depth settle it for the normal its sketch is placed with; the flag alone says it
+    for the file's own normal."""
+    if normal is not None and getattr(f, "depth_end", None) and not f.mid_plane and _along(f, normal):
+        return "positive" if _dot(f.depth_end[1], normal) > 0 else "negative"
     reverse = getattr(f, "reverse_direction", None)
     if reverse is None or f.mid_plane:
         return None
@@ -100,11 +215,11 @@ def recorded_direction(f, operation: str | None = None) -> str | None:
     return "positive" if reverse == cut else "negative"
 
 
-def order_ways(f, operation: str | None, ways: list) -> list:
+def order_ways(f, operation: str | None, ways: list, normal=None) -> list:
     """An extrusion's (direction, span, start) choices in the order to try them. The recorded
     direction comes before the others, except that a symmetric choice already put first (two
     recorded sides, for one) stays first. A start inferred from the solid built so far stands in
     for a sketch plane the file didn't give, so it comes after those on the sketch's own plane."""
-    side = recorded_direction(f, operation)
+    side = recorded_direction(f, operation, normal)
     first = {side, "symmetric"} if ways and ways[0][0] == "symmetric" else {side}
     return sorted(ways, key=lambda w: (side is not None and w[0] not in first, w[2] is not None))

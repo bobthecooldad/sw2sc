@@ -430,7 +430,10 @@ the same class tag, so both readers find it by this layout where the record list
 
 Flag 0 is the default side: along the sketch normal for a boss and against it for a cut. Flag 1 is
 the other side. 50 of the 60 extrusions of the parts have exactly one record of this layout. The
-layout with u16 0 at +2 and records with a nonzero word at +20 are not read. The recorded side is
+layout with u16 0 at +2 and records with a nonzero word at +20 are not read. Where the edges of
+the saved solid show the side by themselves, it agrees in all 22 extrusions and differs in none.
+Those are both flag values for bosses but only flag 0 for cuts; flag 1 for a cut rests on the
+rebuilt volume of one part. The recorded side is
 an order for the search, not a decision: a candidate frame can have its normal the other way.
 
 The same record supplies the end type where the record list gave none: 1 through all, 2 up to next,

@@ -411,6 +411,8 @@ pub struct Feature {
     pub end_type: Option<i32>,
     /// The end spec's direction flag: false the default side of the sketch, true the other one.
     pub reverse_direction: Option<bool>,
+    /// An extrusion's recorded base point on its sketch's plane, and its depth vector (metres).
+    pub depth_end: Option<(V3, V3)>,
     /// Named plane, sketch point or body face used by an extrude end reference.
     pub end_plane: Option<Frame>,
     pub end_point: Option<(u32, u32)>,

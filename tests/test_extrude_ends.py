@@ -1,3 +1,4 @@
+import struct
 from types import SimpleNamespace
 
 import pytest
@@ -68,3 +69,64 @@ def test_recorded_side_and_the_sketch_plane_come_first():
     assert extrudeends.order_ways(f, None, plain) == [ways[2], ways[3], ways[0], ways[4], ways[1]]
     both = [("symmetric", 20.0, None), ("positive", None, None), ("negative", None, None)]
     assert extrudeends.order_ways(f, None, both) == [both[0], both[2], both[1]]
+
+
+# --- the two ends of a depth
+
+X, Y, Z = (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)
+ORIGIN = (0.0, 0.0, 0.0)
+
+
+def _depth(name, metres, base, tip):
+    d = b"\xff\xfe\xff\x02" + name.encode("utf-16le")
+    d = d.ljust(30, b"\0") + struct.pack("<d", metres)
+    return (d.ljust(61, b"\0") + struct.pack("<6d", *base, *tip)).ljust(120, b"\0")
+
+
+def _blind(b, planes, mid_plane=False):
+    sketch = SimpleNamespace(kind="sketch", name="S", offset=9000, profile=None,
+                             sketch=SimpleNamespace(planes=[(*p, "read") for p in planes]))
+    f = SimpleNamespace(kind="boss", name="F", offset=0, profile="S", sketch=None, depth_mm=20.0, end_type=None,
+                        mid_plane=mid_plane, through_all=False, both_ways=False, depth_sides_mm=[])
+    extrudeends._annotate_depths(b, [sketch, f], [0, 9000])
+    return sketch, f
+
+
+def test_the_depth_says_the_plane_and_the_side():
+    # the second point sits to one side, as it can: only the distance along the normal counts
+    b = _depth("D1", 0.02, (0.3, 0.05, 0.1), (0.301, 0.05, 0.08))
+    far, near = ((X, Y, Z), ORIGIN), ((X, Y, Z), (0.0, 0.0, 0.1))
+    sketch, f = _blind(b, [far, near])
+    assert not extrudeends.fits_depth([sketch, f], "S", far) and extrudeends.fits_depth([sketch, f], "S", near)
+    assert len(sketch.sketch.planes) == 2
+    assert extrudeends.recorded_direction(f, None, Z) == "negative"
+    assert extrudeends.recorded_direction(f, None, (0.0, 0.0, -1.0)) == "positive"
+    assert extrudeends.recorded_direction(f, None, X) is None
+    assert not hasattr(_blind(_depth("D1", 0.03, ORIGIN, (0.0, 0.0, 0.03)), [near])[1], "depth_end")
+
+
+def test_a_plane_the_reader_missed_is_added():
+    b = _depth("D1", 0.02, (0.3, 0.05, 0.1), (0.3, 0.05, 0.12))
+    # read with the right normal at the wrong height: moved onto the base point
+    planes = _blind(b, [((X, Y, Z), ORIGIN)])[0].sketch.planes
+    assert len(planes) == 2 and planes[0][:2] == ((X, Y, Z), (0.0, 0.0, 0.1))
+    # no plane read across the depth: the model axis it runs along, every way round
+    sketch, f = _blind(b, [((Y, Z, X), ORIGIN)])
+    planes = sketch.sketch.planes
+    assert len(planes) == 9 and planes[8][:2] == ((Y, Z, X), ORIGIN)
+    assert all(extrudeends.fits_depth([f], "S", p[:2]) and p[1] == (0.0, 0.0, 0.1) for p in planes[:8])
+    # a mid-plane depth runs from one end to the other
+    sketch, f = _blind(b, [((X, Y, Z), (0.0, 0.0, 0.11))], mid_plane=True)
+    assert len(sketch.sketch.planes) == 1 and extrudeends.recorded_direction(f, None, Z) is None
+
+
+def test_a_second_depth_the_other_way_makes_two_sides():
+    one = _depth("D1", 0.02, ORIGIN, (0.0, 0.0, 0.02))
+
+    def sides(base, tip):
+        f = _blind(one + _depth("D2", 0.005, base, tip), [((X, Y, Z), ORIGIN)])[1]
+        return f.both_ways, [s[1:] for s in f.depth_sides_mm]
+
+    assert sides(ORIGIN, (0.0, 0.0, -0.005)) == (True, [(1, 20.0), (-1, 5.0)])
+    assert sides(ORIGIN, (0.0, 0.0, 0.005)) == (False, [])
+    assert sides((0.1, 0.0, 0.0), (0.1, 0.0, -0.005)) == (False, [])

@@ -1007,6 +1007,7 @@ def _search(name, feats, extr, revs, sk_list, options, rev_opts, path, cli, ref,
             w = [(t[i] + u * x[i] + v * y[i]) * 1000 for i in range(3)]
             n_out += any(w[i] < ref["lo"][i] - tol or w[i] > ref["hi"][i] + tol for i in range(3))
         return n_out
+    from .extrudeends import fits_depth
     from .profile_candidates import overlapping_circle_drops
     from .sketchread import unsettled_arcs
     next_sketches = {f.profile for f in feats if f.kind in ('boss', 'cut') and f.end_type == 2}
@@ -1029,7 +1030,9 @@ def _search(name, feats, extr, revs, sk_list, options, rev_opts, path, cli, ref,
         center_rank = not _first_extrude_plane_matches(feats, f.name, frame)
         unsupported = (not _plane_has_reference_support(frame, reference_planes)
                        if f.name in next_sketches and reference_planes else False)
-        return (unsupported, center_rank, _end_face_plane_rank(feats, f.name, f.sketch.planes[k][2]), on_edges, outside(f, k), aligned,
+        # the ends of an extrusion's own depth say which plane it starts from
+        unrecorded = not fits_depth(feats, f.name, frame)
+        return (unrecorded, unsupported, center_rank, _end_face_plane_rank(feats, f.name, f.sketch.planes[k][2]), on_edges, outside(f, k), aligned,
                 _plane_source_rank(f.sketch.planes[k][2]) if guided else 0)
     plane_orders = [sorted(range(len(f.sketch.planes)), key=lambda k, f=f: frame_rank(f, k)) for f in sk_list]
     shown = {"sweeps:" + f.name: frozenset(turned) for f, order in zip(sk_list, plane_orders) if order and edges
@@ -2136,6 +2139,9 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                 directions = _first_extrude_directions(feats, sk_f.name, (pl[0], pl[1]))
             directions = _extrude_order(f, directions)
             from .extrudeends import order_ways
+            normal = None
+            if sk_f and sk_f.sketch and sk_f.sketch.planes:
+                normal = sk_f.sketch.planes[min((planes or {}).get(sk_f.name, 0), len(sk_f.sketch.planes) - 1)][0][2]
             unchanged = None
             mirrored = []
             center_later = []
@@ -2162,7 +2168,7 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                                                   for off in ([None, f.depth_mm, -f.depth_mm] if t is not None and f.end_type == 5 and f.depth_mm else [None]) for p in ops
                                                   for o, s_, s2 in order_ways(f, p, [
                                                       (o, s_, s2) for o in (("symmetric",) if f.mid_plane else directions)
-                                                      for s_ in _extrude_spans(f, o, end_spans, spans) for s2 in [None] + starts])
+                                                      for s_ in _extrude_spans(f, o, end_spans, spans) for s2 in [None] + starts], normal)
                                                   for d2 in drops for outer in outlines)
             for opt, op, to, off, side, sp, st, dr, fl, outer in _extrude_attempts(
                     f, named_spans, named_pairs, ops, sides, drops, outlines, attempts, prefer_pair):
