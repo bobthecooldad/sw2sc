@@ -10,6 +10,9 @@ Each release has a survey log in `logs/survey-<version>.md`.
   saved solid by surface distance and by picture, and generated right and wrong
   models that test the delivery audit itself.
 
+- Read ribs from their own records and write them as SolidCraft ribs on their own sketch, with
+  the thickness as a parameter. Drafted ribs and ribs on several contours are still left out.
+
 ### Changed
 - Keep a feature whose name has a slash (a fractional-inch hole) when it is the first of its
   class. It was dropped from the tree without a trace, in both readers.

@@ -2724,7 +2724,7 @@ fn sequential(ctx: &mut Ctx, choices: &Choices, sink: &mut Sink) -> bool {
         // (a solid still to be made sheet metal, bodies still to be removed or a closed surface
         // still to be added or taken: its volume says nothing of the part's)
         let convert = rest.iter().any(|f| f.kind == "sheetconvert" || f.kind == "deletebody" || f.kind == "thicken");
-        adds.push(if convert || a.iter().any(Option::is_none) || (i..order.len()).any(|k| copies_material(&order, k)) { None } else { Some(a.iter().map(|x| x.unwrap()).sum()) });
+        adds.push(if convert || a.iter().any(Option::is_none) || (i..order.len()).any(|k| order[k].kind == "rib" || copies_material(&order, k)) { None } else { Some(a.iter().map(|x| x.unwrap()).sum()) });
         takes.push(if convert || t.iter().any(Option::is_none) || rest.iter().any(|f| ["hole", "split", "surfcut"].contains(&f.kind.as_str())) { None } else { Some(t.iter().map(|x| x.unwrap()).sum()) });
     }
     // a scale changes the solid's size and place: before it, neither the volume bounds nor the
@@ -4714,12 +4714,21 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
             false
         }
         "rib" => {
-            // which side of its free edge the wall fills, and whether the ends run on to the body
+            // which way the wall fills, and whether the ends run on to the body; which side of its
+            // sketch it lies on only where its record doesn't say
             let mut seen = Vec::new();
-            for (flip, extend) in [(false, true), (true, true), (false, false), (true, false)] {
-                let p2 = picks.with(&format!("rib:{}", f.name), json!([flip, extend]));
-                if try_pick(ctx, sh, i, choices, p2, &mut seen, true, sink) {
-                    return true;
+            let sides: &[i32] = if f.rib.is_some() { &[0] } else { &[0, 1, -1] };
+            for &side in sides {
+                for (flip, extend) in [(false, true), (true, true), (false, false), (true, false)] {
+                    let p2 = picks.with(&format!("rib:{}", f.name), json!([flip, extend, side]));
+                    let (_d, r) = ctx.prefix(choices, &p2, &f.name);
+                    // (a rib that adds nothing isn't one)
+                    if r.as_ref().and_then(|e| e.volume).zip(vol).is_some_and(|(now, before)| now <= before * (1.0 + 1e-9)) {
+                        continue;
+                    }
+                    if go_on(ctx, sh, i, choices, p2, r, &mut seen, true, sink) {
+                        return true;
+                    }
                 }
             }
             false

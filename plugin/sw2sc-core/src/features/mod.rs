@@ -12,6 +12,7 @@ pub mod endrefs;
 mod patterns;
 pub mod planes;
 pub mod read;
+pub mod ribs;
 pub mod sketch;
 pub mod splines;
 mod sources;
@@ -471,8 +472,8 @@ pub struct Feature {
     pub alt_thin_mm: Option<f64>,
     /// A dome's height.
     pub dome_mm: Option<f64>,
-    /// A rib's mid plane (origin, x, y; mm) and free-edge chain (2D points, mm).
-    pub rib: Option<([f64; 3], [f64; 3], [f64; 3], Vec<[f64; 2]>)>,
+    /// The two ends of a rib's thickness in the model (mm).
+    pub rib: Option<[[f64; 3]; 2]>,
     /// A sweep's path sketch (its profile sketch is `profile`).
     pub path: Option<String>,
     /// A helical sweep's recorded pitch in mm and number of turns.

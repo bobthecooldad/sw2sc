@@ -1,0 +1,165 @@
+"""Ribs: a wall grown from an open sketch contour to the body, read from the rib's own record.
+
+The record keeps the wall's thickness as its dimension D1 and, 31 bytes past that value, the
+dimension's two ends in the model (6 doubles, m): one on each face of the wall. Where they lie
+against the sketch says on which side of it the thickness goes. The same two ends follow an
+extrude's depth. See docs/clean-room.md, "Rib records"."""
+from __future__ import annotations
+
+import math
+import struct
+
+_D1 = b"\xff\xfe\xff\x02D\x001\x00"
+_ENDS = 31           # from the thickness to the dimension's two ends
+_PROFILE = 163       # from the end of the feature's name to its sketch's id
+TOL = 1e-4           # mm
+
+
+def read_wall(b: bytes, start: int, end: int):
+    """A rib's (thickness mm, the two ends of its dimension mm or None); None when unread."""
+    from .sketchread import _param_value
+    at = b.find(_D1, start, end)
+    t = _param_value(b, at) if at >= 0 else None
+    if t is None or not math.isfinite(t) or not 1e-7 < abs(t) < 10:
+        return None
+    t = abs(t)
+    for sign in (1, -1):
+        v = b.find(struct.pack("<d", sign * t), at, min(at + 80, end))
+        if v < 0 or v + _ENDS + 48 > min(end, len(b)):
+            continue
+        p = struct.unpack_from("<6d", b, v + _ENDS)
+        if all(math.isfinite(c) and abs(c) < 1e4 for c in p) and abs(math.dist(p[:3], p[3:]) - t) * 1000 < TOL:
+            return t * 1000, [[c * 1000 for c in p[:3]], [c * 1000 for c in p[3:]]]
+    return t * 1000, None
+
+
+def profile_id(b: bytes, start: int, end: int) -> int | None:
+    """The id of the sketch a rib's record names."""
+    i = b.find(b"\xff\xfe\xff", start, min(start + 40, end))
+    if i < 0 or i + 4 > len(b):
+        return None
+    at = i + 4 + 2 * b[i + 3] + _PROFILE
+    return struct.unpack_from("<I", b, at)[0] if at + 4 <= min(end, len(b)) else None
+
+
+def open_chain(sk) -> list[str] | None:
+    """The ids of the sketch's drawn curves, end to end, when they make one open chain."""
+    from .design import _construction_arc
+    if sk.spatial_lines or any(n not in sk.construction_circles for n in range(len(sk.circles))) or \
+            getattr(sk, "ellipses", None) or getattr(sk, "conics", None):
+        return None
+    curves = [(f"l{n + 1}", a, c) for n, (a, c) in enumerate(sk.lines) if n not in sk.construction]
+    curves += [(f"a{n + 1}", a[0], a[1]) for n, a in enumerate(sk.arcs) if not _construction_arc(sk, n)]
+    curves += [(f"s{n + 1}", s[0], s[-1]) for n, s in enumerate(sk.splines) if s]
+    if not curves or any(p not in sk.points for _id, a, c in curves for p in (a, c)):
+        return None
+    at = {p: tuple(round(v * 1e7) for v in sk.points[p]) for _id, a, c in curves for p in (a, c)}
+    ends: dict = {}
+    for n, (_id, a, c) in enumerate(curves):
+        for p in (at[a], at[c]):
+            ends.setdefault(p, []).append(n)
+    free = [p for p, ns in ends.items() if len(ns) == 1]
+    if len(free) != 2 or any(len(ns) > 2 for ns in ends.values()):
+        return None
+    here, left, out = next(p for p in ends if p in free), set(range(len(curves))), []
+    while left:
+        n = next((n for n in ends[here] if n in left), None)
+        if n is None:
+            return None
+        left.remove(n)
+        cid, a, c = curves[n]
+        out.append(cid)
+        here = at[c] if at[a] == here else at[a]
+    return out
+
+
+def _on_curve(sk, u: float, v: float) -> bool:
+    """Whether a point of the sketch plane (m) lies on one of its lines, arcs or splines' points."""
+    for a, c in sk.lines:
+        if a in sk.points and c in sk.points:
+            p, q = sk.points[a], sk.points[c]
+            d = (q[0] - p[0], q[1] - p[1])
+            ll = d[0] * d[0] + d[1] * d[1]
+            k = max(0.0, min(1.0, ((u - p[0]) * d[0] + (v - p[1]) * d[1]) / ll)) if ll else 0.0
+            if math.dist((u, v), (p[0] + k * d[0], p[1] + k * d[1])) * 1000 < TOL:
+                return True
+    for a, _c, m in sk.arcs:
+        if a in sk.points and m in sk.points and \
+                abs(math.dist((u, v), sk.points[m]) - math.dist(sk.points[a], sk.points[m])) * 1000 < TOL:
+            return True
+    return False
+
+
+def wall_side(sides, thickness: float, plane) -> tuple[str, int] | None:
+    """How the wall lies against a sketch plane, from its dimension's two ends: ("across", 0) a
+    wall across the plane and midway, ("across", 1 or -1) on one side of it, along or against its
+    normal (x cross y), ("along", 0) one grown along the normal, its thickness in the plane; None
+    where the ends don't fit the plane."""
+    if not sides or plane is None:
+        return None
+    (x, y, _n), o = plane[0], plane[1]
+    n = (x[1] * y[2] - x[2] * y[1], x[2] * y[0] - x[0] * y[2], x[0] * y[1] - x[1] * y[0])
+    a, c = (sum((p[k] - o[k] * 1000) * n[k] for k in range(3)) for p in sides)
+    if abs(abs(a - c) - thickness) < TOL:
+        for side in (0, 1, -1):
+            if abs((a + c) / 2 - side * thickness / 2) < TOL:
+                return "across", side
+    elif abs(a) < TOL and abs(c) < TOL:
+        return "along", 0
+    return None
+
+
+def settle(f, sk) -> str | None:
+    """Puts the sketch planes the rib's dimension fits first; the reason where none does, or
+    where the wall isn't one the design can hold."""
+    if not f.rib:
+        return None
+    mid = [(a + c) / 2000 for a, c in zip(*f.rib["sides"])]
+
+    def score(plane):
+        how = wall_side(f.rib["sides"], f.thin_mm, plane)
+        if how is None:
+            return 0
+        (x, y, _n), o = plane[0], plane[1]
+        d = [mid[k] - o[k] for k in range(3)]
+        on = _on_curve(sk, sum(p * q for p, q in zip(d, x)), sum(p * q for p, q in zip(d, y)))
+        if how[0] == "along" and not on:
+            return 0         # in the plane but to one side of the contour: no wall to write
+        return 2 if on else 1
+
+    scores = [score(p) for p in sk.planes]
+    if not any(scores):
+        return "rib: its thickness doesn't fit its sketch's plane"
+    sk.planes = [p for _s, p in sorted(zip(scores, sk.planes), key=lambda sp: -sp[0])]
+    return None
+
+
+def read_rib(f, b: bytes, start: int, end: int, dims: list, feats: list, last) -> None:
+    """Fills a rib's thickness, sides and profile, or makes it a TBD that says what is missing."""
+    fid = profile_id(b, start, end)
+    named = [g for g in feats if g.kind == "sketch" and g.sketch and fid and g.fid == fid]
+    prof = named[0] if len(named) == 1 else last
+    wall = read_wall(b, start, end)
+    why = None
+    if any(k != "D1" for k, _v in dims):
+        why = "rib: a dimension besides its thickness (a draft) isn't decoded"
+    elif wall is None:
+        why = "rib: its thickness isn't read"
+    elif prof is None or open_chain(prof.sketch) is None:
+        why = "rib: its sketch isn't one open chain of curves"
+    if why:
+        f.kind, f.reason = "tbd", why
+        return
+    prof.sketch.used = True
+    f.profile, f.thin_mm = prof.name, wall[0]
+    f.rib = {"sides": wall[1]} if wall[1] else {}
+
+
+def finish(feats: list) -> None:
+    """Once every sketch has its planes: sets each rib against its sketch's."""
+    for f in feats:
+        if f.kind == "rib":
+            sk = next(g.sketch for g in feats if g.kind == "sketch" and g.name == f.profile)
+            why = settle(f, sk)
+            if why:
+                f.kind, f.reason = "tbd", why

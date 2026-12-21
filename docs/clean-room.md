@@ -634,6 +634,28 @@ one point list. Anything else falls back to the earlier selection reading. Point
 lie on a later mirror's copy of the face's plane, so a missed single pick is retried
 on the source feature's faces in that plane.
 
+### Rib records
+
+Found by comparing records with each other and with the saved solids of the 11 public NIST
+SolidWorks 2018 parts; no outside code or documentation was used. One of those parts has a rib, so
+the rib layout below rests on one record.
+
+- A `moRib_c` record holds the id of its sketch as a u32 163 bytes after the end of its name. Where
+  no earlier sketch has that id, the reader uses the sketch before the rib, as for an extrude.
+- Its thickness is the dimension parameter D1.
+- 31 bytes from the start of a length parameter's value are six doubles: the dimension's two ends in
+  model space (metres). For 55 of the 60 extrusions of the parts with a D1, the distance between them
+  equals the depth. The other five are in one part, whose ends lean slightly off the normal.
+- On a rib the two ends are on the wall's two faces, so they say which side of the sketch plane the
+  thickness goes: midway, or all on one side. They also tell apart sketch frames that differ by a
+  half turn, since the point midway lies on the sketch's contour. On the rib read, it is the middle
+  of the first line.
+
+Not found in the record: which way the wall fills and whether its ends run on to the body. The
+rebuild tries both of each. No sample shows a one-sided rib, a rib grown along the sketch normal or
+a drafted rib. The first two are written from the geometry of the two ends alone. A rib with any
+dimension besides D1 is left unread. The saved solid was used only to check this reading.
+
 ### Older dimension references
 
 Some older dimension records have two contiguous eight-byte references followed

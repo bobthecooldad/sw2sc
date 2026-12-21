@@ -1896,7 +1896,7 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
         rest = order[i:]
         a = [most(f) for f in rest if f.kind in ("boss", "revolve", *sheet_ops) or getattr(f, "alt_kind", None) == "boss"]
         t = [most(f) for f in rest if f.kind in ("cut", "revcut", "hole", *sheet_ops) or getattr(f, "alt_kind", None) == "cut"]
-        adds.append(None if any(x is None for x in a) or any(copies_material(f) for f in rest) else sum(a))
+        adds.append(None if any(x is None for x in a) or any(f.kind == "rib" or copies_material(f) for f in rest) else sum(a))
         takes.append(None if any(x is None for x in t) or any(f.kind in ("hole", "split", "surfcut", "deletebody") for f in rest) else sum(t))
 
     def reachable(r, i):
@@ -2392,13 +2392,18 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                 yield from advance(choices, p2, res["volume"])
             return
         if f.kind == "rib":
-            # which side of its free edge the wall fills, and whether the ends run on to the body
+            # which way the wall fills, and whether the ends run on to the body; which side of its
+            # sketch it lies on only where its record doesn't say
             seen = []
-            for flip, extend in ((False, True), (True, True), (False, False), (True, False)):
-                p2 = dict(picked, **{"rib:" + f.name: (flip, extend)})
-                _d, res = _prefix(name, feats, choices, planes, constraints, p2, f.name, cli, tmp)
-                if not ok(res, i, planes) or not reachable(res, i):
+            tries = [(flip, extend, side) for side in ((0,) if f.rib else (0, 1, -1))
+                     for extend in (True, False) for flip in (False, True)]
+            for how in tries:
+                p2 = dict(picked, **{"rib:" + f.name: how})
+                d, res = _prefix(name, feats, choices, planes, constraints, p2, f.name, cli, tmp)
+                if not any(g["name"] == f.name for g in d["features"]) or not ok(res, i, planes) or not reachable(res, i):
                     continue
+                if vol is not None and res["volume"] <= vol * (1 + 1e-9):
+                    continue         # a rib that adds nothing isn't one
                 key = geometry_key(res)
                 if key in seen:
                     continue

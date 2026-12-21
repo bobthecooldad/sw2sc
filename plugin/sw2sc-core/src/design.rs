@@ -12,7 +12,7 @@ use indexmap::IndexMap;
 use serde_json::{json, Map, Value};
 
 use crate::features::sketch::{select_sketch_loops, with_centres};
-use crate::features::{Feature, Handle, Sketch};
+use crate::features::{ribs, Feature, Handle, Sketch};
 use crate::pyfmt::{g, repr, round};
 
 pub type Choices = HashMap<String, Value>;
@@ -3694,23 +3694,44 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                     "axis": {"type": "sketch_line", "curve": "l2"}, "angle": "360", "convention": "sketch_normal"}));
             }
             "rib" => {
-                // its free-edge chain on its mid plane, then SolidCraft's rib (ported from
-                // cadkit-kernel crates/ck-swedit/src/rib.rs, MIT OR Apache-2.0); side and ends
-                // chosen in the rebuild
+                // a wall from its sketch's open chain to the body. Its side of the sketch is
+                // recorded (tried in the rebuild where it isn't); which way it fills, and whether
+                // its ends run on, is chosen in the rebuild
                 let got = pick(&format!("rib:{}", f.name)).and_then(Value::as_array).cloned();
                 let flip = got.as_ref().and_then(|g| g.first()).and_then(Value::as_bool).unwrap_or(false);
                 let extend = got.as_ref().and_then(|g| g.get(1)).and_then(Value::as_bool).unwrap_or(true);
-                let (o, x, y, ch) = f.rib.clone().unwrap_or_default();
-                let pts: Vec<Value> = ch.iter().enumerate().map(|(k, p)| json!({"fixed": false, "id": format!("p{k}"), "pos": [round(p[0], 9), round(p[1], 9)]})).collect();
-                let curves: Vec<Value> = (0..ch.len().saturating_sub(1)).map(|k| json!({"a": k, "b": k + 1, "construction": false, "id": format!("l{}", k + 1), "type": "line"})).collect();
-                let ids: Vec<String> = (0..curves.len()).map(|k| format!("l{}", k + 1)).collect();
-                out.push(json!({"id": nid, "name": format!("{} profile", f.name), "type": "sketch", "suppressed": false,
-                    "plane": {"type": "custom", "plane": {"origin": o, "x_dir": x, "y_dir": y}},
-                    "sketch": {"constraints": [], "curves": curves, "points": pts,
-                      "counters": {"a": 0, "c": 0, "k": 0, "l": ids.len()}}}));
-                nid += 1;
-                let mut g = json!({"id": nid, "name": f.name, "type": "rib", "sketch": nid - 1, "suppressed": false,
-                    "curves": ids, "thickness": repr(round(f.thin_mm.unwrap_or(0.0), 9))});
+                let tried = got.as_ref().and_then(|g| g.get(2)).and_then(Value::as_i64).unwrap_or(0) as i32;
+                let prof = f.profile.clone().unwrap_or_default();
+                let sk = &sk_of[&prof];
+                let how = match (&f.rib, sk.plane()) {
+                    (Some(sides), Some(plane)) => ribs::wall_side(sides, f.thin_mm.unwrap_or(0.0), &plane),
+                    _ => Some(ribs::Wall::Across(tried)),
+                };
+                let Some(how) = how else {
+                    return pending(name, feats, planes, choices, constraints, &selected, &face_of, loose_curves(out, &ids, &sk_of), nid, &feats[fi].name.clone());
+                };
+                let chain = ribs::open_chain(sk).unwrap_or_default();
+                let (pname, mut sid) = (param_name(&f.name, "D1"), ids[&prof]);
+                if let ribs::Wall::Across(side @ (1 | -1)) = how {
+                    // SolidCraft's wall is always midway: its sketch stands half the thickness off
+                    // (a copy of it where another feature uses the sketch too)
+                    let mut n = out.iter().position(|g| g["id"] == json!(sid)).unwrap();
+                    if feats.iter().enumerate().any(|(k, g)| k != fi && (g.profile.as_ref() == Some(&prof) || g.path.as_ref() == Some(&prof))) {
+                        let mut copy = out[n].clone();
+                        copy["id"] = json!(nid);
+                        copy["name"] = json!(format!("{} profile", f.name));
+                        out.push(copy);
+                        (n, sid) = (out.len() - 1, nid);
+                        nid += 1;
+                    }
+                    let base = out[n]["plane"].clone();
+                    out[n]["plane"] = json!({"type": "offset", "base": base, "distance": format!("{}{pname} / 2", if side < 0 { "-" } else { "" })});
+                }
+                let mut g = json!({"id": nid, "name": f.name, "type": "rib", "sketch": sid, "suppressed": false,
+                    "curves": chain, "thickness": pname, "whole_curves": true});
+                if how == ribs::Wall::Along {
+                    g["normal"] = json!(true);
+                }
                 if flip {
                     g["flip"] = json!(true);
                 }
@@ -4471,6 +4492,9 @@ pub fn design_tail(name: &str, feats: &[Feature], mut out: Vec<Value>, nid: i64)
     }
     for f in feats.iter().filter(|f| f.kind == "moveface" && written.contains(&f.name)) {
         params.push(json!({"name": param_name(&f.name, "D1"), "expr": repr(round(f.move_mm.unwrap_or(0.0), 9)), "model": true, "unit": "mm"}));
+    }
+    for f in feats.iter().filter(|f| f.kind == "rib" && written.contains(&f.name)) {
+        params.push(json!({"name": param_name(&f.name, "D1"), "expr": repr(round(f.thin_mm.unwrap_or(0.0), 9)), "model": true, "unit": "mm"}));
     }
     for f in feats.iter().filter(|f| f.kind == "chamfer" && written.contains(&f.name)) {
         if let Some(d2) = f.chamfer_mm2 {
