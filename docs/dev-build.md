@@ -1,4 +1,19 @@
-# Development verification, 2026-12-19
+# Development build verification, 2026-12-21
+
+The dev build includes the Priority 1 sketch and geometry recovery work,
+Python/Rust alignment, assembly placement checks and stricter delivered-tree
+verification. The reported up-to-next regression passed the actual SolidCraft
+host delivery check with all 21 decoded sketch dimensions linked. Eight supplied
+public parts passed the strict host audit. Further rebuild and feature-reading
+work remains open. See the [roadmap](../ROADMAP.md) and
+[working log](development-status.md) for scope and limitations.
+
+Install `sw2sc-dev.zip` from the rolling dev build in SolidCraft under
+Preferences, Plugins, Install plugin. This is a development build and may be
+unstable. When reporting results, include the import report, elapsed time and
+whether the feature tree was rebuilt or the imported solid was used.
+
+## Earlier verification, 2026-12-19
 
 The current Priority 1 work preserves open, straight split-tool chains in both
 converters. Three transformed SolidCraft 0.68.0 checks produced the expected
