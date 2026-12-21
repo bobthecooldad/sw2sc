@@ -499,10 +499,10 @@ def _feature_tree(design: dict, path: str, name: str, rep: Report) -> dict:
     """A part's own feature tree (F-006): recorded in the metadata, and used in place of the
     imported solid when every feature is decoded and its rebuild in SolidCraft matches the solid
     SolidWorks saved. Otherwise the part keeps its imported solid."""
-    from . import extrudeends, features as tree, verify
+    from . import features as tree, verify
     try:
         sw = SwFile(path)
-        feats = extrudeends.annotate(sw, tree.read(sw))
+        feats = tree.read(sw)
     except Exception as e:  # noqa: BLE001 - an unreadable tree must not lose the part
         rep.warn(f"{name}: feature tree not read ({type(e).__name__}: {e})")
         return design

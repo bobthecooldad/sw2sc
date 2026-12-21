@@ -1545,7 +1545,8 @@ def read(sw) -> list[Feature] | None:
             f.kind = "tbd"
         elif f.kind == "hole" and getattr(f, "points3d", None):
             f.kind, f.reason = "tbd", "3D-placed hole: its axis is only in the saved solid, not decoded from the record yet"
-    return out
+    from .extrudeends import annotate
+    return annotate(sw, out)
 
 
 def _final_planes(sw, feats) -> None:
