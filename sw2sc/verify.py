@@ -1695,6 +1695,16 @@ def _record_sources(f, built):
     return tuple(sources) if sources and all(s in names for s in sources) else None
 
 
+def _with_originals(sources, built):
+    """The features and, for each mirror or pattern among them, what it copies, all the way down,
+    in the tree's order: repeating a pattern repeats its original with its copies."""
+    names = set(sources)
+    for g in reversed(built):
+        if g.name in names and g.kind in ("mirror", "pattern"):
+            names.update(getattr(g, "sources", None) or [])
+    return tuple(g.name for g in built if g.name in names)
+
+
 def _source_pattern_axes(f, feats, built, planes):
     """Sketch-frame axes shared by every explicitly recorded pattern source.
 
@@ -1745,9 +1755,7 @@ def _pattern_targets(f, built):
         targets.insert(0, targets[0] + (built[-1].name,))
     sources = _record_sources(f, built)
     if sources:
-        mirrors = [g for g in built if g.kind == "mirror" and g.name in sources]
-        expanded = tuple(g.name for g in built if g.name in sources or any(
-            g.name in (getattr(m, "sources", None) or []) for m in mirrors))
+        expanded = _with_originals(sources, built)
         targets = [s for s in targets if s != sources and s != expanded]
         targets = ([expanded] if expanded != sources else []) + [sources] + targets
     return targets
@@ -1761,7 +1769,10 @@ def _mirror_targets(f, built):
     targets = [tuple(s) for i, s in enumerate(sets) if s and s not in sets[:i]] + ["body"]
     sources = _record_sources(f, built)
     if sources:
-        targets = [sources] + [s for s in targets if s != sources]
+        # (with what a mirror or pattern among them copies second: no example shows which it is)
+        expanded = _with_originals(sources, built)
+        first = [sources] + ([expanded] if expanded != sources else [])
+        targets = first + [s for s in targets if s not in first]
     if getattr(f, "cls", None) == "moMirrorSolid_c":
         # The record explicitly identifies a whole-body mirror.
         targets = ["body"] + [s for s in targets if s != "body"]

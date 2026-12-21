@@ -3167,6 +3167,18 @@ fn sources(f: &Feature, built: &[Feature]) -> Option<Vec<String>> {
     (!f.sources.is_empty() && f.sources.iter().all(|s| built.iter().any(|x| x.name == *s))).then(|| f.sources.clone())
 }
 
+/// The features and, for each mirror or pattern among them, what it copies, all the way down, in
+/// the tree's order: repeating a pattern repeats its original with its copies.
+fn with_originals(sources: &[String], built: &[Feature]) -> Vec<String> {
+    let mut names: HashSet<&String> = sources.iter().collect();
+    for g in built.iter().rev() {
+        if (g.kind == "mirror" || g.kind == "pattern") && names.contains(&g.name) {
+            names.extend(g.sources.iter());
+        }
+    }
+    built.iter().filter(|g| names.contains(&g.name)).map(|g| g.name.clone()).collect()
+}
+
 /// Whether the mirror or pattern at `k` can add material: unless its record names only features
 /// that take it away, or nothing before it but the first solid adds any.
 fn copies_material(order: &[Feature], k: usize) -> bool {
@@ -3299,7 +3311,12 @@ fn mirror_targets(f: &Feature, built: &[Feature]) -> Vec<Value> {
     }
     whats.push(json!("body"));
     if let Some(s) = sources(f, built) {
-        whats.retain(|w| *w != json!(s));
+        // (with what a mirror or pattern among them copies second: no example shows which it is)
+        let all = with_originals(&s, built);
+        whats.retain(|w| *w != json!(s) && *w != json!(all));
+        if all != s {
+            whats.insert(0, json!(all));
+        }
         whats.insert(0, json!(s));
     }
     if f.cls == "moMirrorSolid_c" {
@@ -4714,14 +4731,8 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
             }
             // what its record says it repeats comes before all of them
             if let Some(s) = sources(&f, &sh.order[..i]) {
-                // (a mirror among them repeats what it mirrors with it)
-                let mut all: Vec<String> = Vec::new();
-                for x in sh.order[..i].iter() {
-                    let with = |m: &Feature| m.kind == "mirror" && s.contains(&m.name) && m.sources.contains(&x.name);
-                    if s.contains(&x.name) || sh.order[..i].iter().any(with) {
-                        all.push(x.name.clone());
-                    }
-                }
+                // (a mirror or pattern among them repeats what it copies with it)
+                let all = with_originals(&s, &sh.order[..i]);
                 whats.retain(|w| *w != s && *w != all);
                 whats.insert(0, s.clone());
                 if all != s {
@@ -6057,6 +6068,18 @@ mod both_ways_spans_tests {
     fn short_arcs_are_tried_before_unresolved_long_sweeps() {
         assert_eq!(arc_orders(&[]), vec![None]);
         assert_eq!(arc_orders(&[1, 3]), vec![None, Some(vec![1, 3]), Some(vec![1]), Some(vec![3])]);
+    }
+
+    #[test]
+    fn a_pattern_of_a_pattern_repeats_the_original_too() {
+        let f = |kind: &str, name: &str, sources: &[&str]| {
+            let mut f = Feature::new(kind, name, 1, "");
+            f.sources = sources.iter().map(|s| s.to_string()).collect();
+            f
+        };
+        let built = [f("boss", "base", &[]), f("hole", "hole", &[]), f("pattern", "row", &["hole"]), f("cut", "other", &[]), f("pattern", "grid", &["row"])];
+        assert_eq!(with_originals(&["grid".to_string()], &built), ["hole", "row", "grid"]);
+        assert_eq!(mirror_targets(&f("mirror", "last", &["row"]), &built)[..2], [json!(["row"]), json!(["hole", "row"])]);
     }
 
     #[test]
