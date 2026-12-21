@@ -4,7 +4,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(os.path.dirname(HERE)))
 from sw2sc.swfile import SwFile  # noqa: E402
 
-EXE = os.path.join(os.path.dirname(HERE), "target", "debug", "examples", "dump_streams.exe")
+EXE = os.path.join(os.path.dirname(HERE), "target", os.environ.get("PROFILE", "debug"), "examples", "dump_streams.exe" if os.name == "nt" else "dump_streams")
 roots = sys.argv[1:]
 files = sorted({p for r in roots for ext in ("SLDPRT", "sldprt", "SLDASM", "sldasm")
                 for p in glob.glob(os.path.join(r, "**", "*." + ext), recursive=True)})

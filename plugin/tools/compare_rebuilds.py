@@ -10,7 +10,7 @@ from compare_features import diff  # noqa: E402
 
 EXE = os.environ.get("SW2SC_REBUILD_ONE") or os.path.join(
     os.environ.get("CARGO_TARGET_DIR", os.path.join(os.path.dirname(HERE), "target")),
-    "release", "examples", "rebuild_one.exe")
+    "release", "examples", "rebuild_one.exe" if os.name == "nt" else "rebuild_one")
 tmp = tempfile.mkdtemp()
 files = sorted(p for a in sys.argv[1:] for p in (glob.glob(os.path.join(a, "*.SLDPRT")) if os.path.isdir(a) else [a]))
 failed = 0

@@ -5,7 +5,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(HERE)))
 from sw2sc import geometry  # noqa: E402
 from sw2sc.swfile import SwFile  # noqa: E402
 
-EXE = os.path.join(os.path.dirname(HERE), "target", os.environ.get("PROFILE", "release"), "examples", "dump_step.exe")
+EXE = os.path.join(os.path.dirname(HERE), "target", os.environ.get("PROFILE", "release"), "examples", "dump_step.exe" if os.name == "nt" else "dump_step")
 files = sorted({p for r in sys.argv[1:] for ext in ("SLDPRT", "sldprt") for p in glob.glob(os.path.join(r, "**", "*." + ext), recursive=True)})
 tmp = tempfile.mkdtemp()
 rust = {}
