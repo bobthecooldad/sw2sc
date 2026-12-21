@@ -119,6 +119,13 @@ record structure and behavior. Avoid file-specific tests, identifiers and expect
   confirmed by the material missing on each side against the saved solid.
 - Both searches give up a partial rebuild that holds less material than the part once only
   cuts are left. This is not applied where a later feature might add material.
+- Later the same day: a placement plane recorded as a rotation and a translation is read
+  in its own axes first, and a hole numbered as a cosmetic thread is a hole where KeyWords
+  lists it so. The walls still agree for 49 of 54. Four public NIST parts from the 2017
+  MTC assembly were added to the check: all six round holes with a placement sketch
+  match. Its two Hole Wizard slots are still written as round holes, and four of its
+  holes and slots have no placement sketch read. One of those parts crashed the plugin,
+  which is fixed.
 
 ## 2026-12-21 — Random delivery audit
 

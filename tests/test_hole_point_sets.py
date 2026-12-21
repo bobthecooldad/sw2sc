@@ -69,6 +69,44 @@ class PlacementPlane(unittest.TestCase):
         self.assertEqual(_plane_inside(b, recs, 0, len(b), ids, {})[0], ids[73])
         self.assertEqual(_plane_inside(b, recs, 0, len(b), ids, {}, last=True)[0], ids[74])
 
+    def test_a_recorded_transform_is_read_into_the_sketchs_own_axes(self):
+        # turned about two axes, so rows and columns differ in every reading
+        axes, t = ((0., 1., 0.), (0., 0., 1.), (1., 0., 0.)), (.01, .02, .03)
+        sk, how = Sketch("placement", 0), "rotation in its plane reference"
+        sk.add_plane((axes, t), how)
+        features._rotation_planes(sk)
+        n = len(sk.planes)
+        confirmed = Sketch("placement", 0)
+        confirmed.planes = [sk.planes[0], (*sk.planes[1][:2], how), *sk.planes[2:]]
+        features._placement_rotation_first(sk)
+        self.assertEqual((sk.planes[0][:2], len(sk.planes)), ((tuple(zip(*axes)), (-.02, -.03, -.01)), n))
+        # each point's own coordinates come back through the recorded transform
+        ((x, y, _n), o), (u, v) = sk.planes[0][:2], (.004, .005)
+        w = [o[i] + u * x[i] + v * y[i] for i in range(3)]
+        for col, move, want in zip(zip(*axes), t, (u, v, 0.)):
+            self.assertAlmostEqual(sum(a * b for a, b in zip(col, w)) + move, want)
+        # a frame a named plane settled, and one without a translation, stay first
+        features._placement_rotation_first(confirmed)
+        self.assertEqual(confirmed.planes[0][:2], (axes, t))
+        plain = Sketch("placement", 0)
+        plain.add_plane((axes, (0., 0., 0.)), how)
+        features._rotation_planes(plain)
+        features._placement_rotation_first(plain)
+        self.assertEqual(plain.planes[0][:2], (axes, (0., 0., 0.)))
+
+    def test_a_hole_numbered_as_a_cosmetic_thread_is_a_hole(self):
+        from sw2sc.archive import Record
+
+        def cls(new_class, following, kw):
+            named = [(0, Record(0, 1, "moCosmeticThread_c", new_class), "Drill"), (1, Record(4, 2, following, False), "Place")]
+            return features._holes_numbered_as_threads(named, kw)[0][1].cls
+        kw = '<HoleWizard id="7" Name="Drill">'
+        self.assertEqual(cls(False, features.SKETCH, kw), features.HOLE)
+        self.assertEqual(cls(False, "mo3DProfileFeature_c", kw), features.HOLE)
+        self.assertEqual(cls(True, features.SKETCH, kw), "moCosmeticThread_c")
+        self.assertEqual(cls(False, "Fillet_c", kw), "moCosmeticThread_c")
+        self.assertEqual(cls(False, features.SKETCH, ""), "moCosmeticThread_c")
+
 
 class HoleWriting(unittest.TestCase):
     def hole(self, sizes, points, placed, through=False):

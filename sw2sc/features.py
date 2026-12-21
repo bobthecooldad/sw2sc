@@ -16,7 +16,7 @@ import html
 import math
 import re
 import struct
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from itertools import takewhile
 
 from . import archive, sheetread
@@ -838,6 +838,42 @@ def _rotation_planes(sketch) -> None:
         sketch.add_plane((tr, inv), how + " (transposed, inverse translation)")
 
 
+def _placement_rotation_first(sketch) -> None:
+    """Try first the plane a hole's placement sketch records as a transform into its own axes.
+
+    A plane reference can hold the plane as a rotation and a translation expressed in the
+    plane's axes: the axes are then the rotation's columns, the origin the translation taken
+    back through it. Without a translation, or where a named plane settled the frame, the
+    order stays."""
+    from .planes import inverse_rotation_origin
+    if not sketch.planes:
+        return
+    frame, t, how = sketch.planes[0]
+    if "rotation in" not in how or not how.endswith("plane reference") or not any(abs(v) > 1e-12 for v in t) \
+            or any(h == how for _f, _t, h in sketch.planes[1:]):
+        return
+    want = (*zip(*frame), inverse_rotation_origin(frame, t))
+    for i, (axes, origin, _how) in enumerate(sketch.planes):
+        if all(math.dist(a, b) < 1e-9 for a, b in zip((*axes, origin), want)):
+            sketch.planes.insert(0, sketch.planes.pop(i))
+            return
+
+
+def _holes_numbered_as_threads(named: list, kw: str) -> list:
+    """A record that is a cosmetic thread by its class number alone, corrected to a Hole Wizard
+    hole where KeyWords lists that name as one and a sketch follows it. The numbering can drift.
+    A hole's named sizes prove nothing here: the thread of a tapped hole carries them too."""
+    listed = {name for element, name, _type in _kw_features(kw) if element == "HoleWizard"}
+    sketches = (SKETCH, "mo3DProfileFeature_c")
+    out = []
+    for n, (k, r, nm) in enumerate(named):
+        if r.cls == "moCosmeticThread_c" and not r.new_class and n + 1 < len(named) and named[n + 1][1].cls in sketches:
+            if nm in listed:
+                r = replace(r, cls=HOLE)
+        out.append((k, r, nm))
+    return out
+
+
 def read(sw) -> list[Feature] | None:
     """The part's features in order, or None when the stream can't be numbered yet (files saved
     before 2015 carry on the numbering from another section; not settled).
@@ -893,7 +929,7 @@ def read(sw) -> list[Feature] | None:
             if kw and re.fullmatch(r"D\d+", nm) and nm not in kw_feature_names:
                 continue
             named.append((k, r, nm))
-    named = _recover(b, named, kw)
+    named = _holes_numbered_as_threads(_recover(b, named, kw), kw)
     # A sketch's feature id must not be mistaken for a named reference plane.
     for _k, record, _nm in named:
         if record.cls == SKETCH:
@@ -1817,10 +1853,13 @@ def _place_holes(feats: list) -> list:
             after[1].kind, after[1].reason = "absorbed", ""
     # a frame read as a rotation from a plane reference: its transpose too, as a later candidate
     # A symmetric sketch can be ambiguous between the stored rotation and its transpose.
+    placements = {f.profile for f in out if f.kind == "hole"}
     for f in out:
         if f.kind != "sketch":
             continue
         _rotation_planes(f.sketch)
+        if f.name in placements:
+            _placement_rotation_first(f.sketch)
     # a sketch a second feature uses: SolidWorks records an empty copy, `Sketch3<3>`, for it; the
     # feature uses the sketch itself
     names = {f.name: f for f in out if f.kind == "sketch"}

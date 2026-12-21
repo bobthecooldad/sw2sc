@@ -1690,7 +1690,7 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
             named.push((Some(k), r.clone(), nm));
         }
     }
-    let named = recover(b, named, &kw);
+    let named = holes_numbered_as_threads(recover(b, named, &kw), &kw);
     // the sketches the configuration's own stream (Config-0) holds: SolidWorks keeps some
     // sketches' curves there and an empty sketch in the feature stream
     let c0 = sw.streams.get(&stream.replace("-ResolvedFeatures", "")).map(|c| {
@@ -3280,7 +3280,7 @@ fn placement_from_3d(name: &str, offset: usize, pts: &[[f64; 3]]) -> Option<Sket
         let l = dot(a, a).sqrt();
         [a[0] / l, a[1] / l, a[2] / l]
     };
-    let o = pts[0];
+    let o = *pts.first()?; // (no point read: nothing to place)
     // the first point farthest from o (as Python's max keeps the first of equals)
     let mut far = pts[0];
     for p in pts {
@@ -3551,6 +3551,43 @@ fn rotation_planes(sk: &mut Sketch) {
         sk.add_plane(&(fr.0, origin), &format!("{how} (inverse translation)"), false);
         sk.add_plane(&(transpose(&fr.0), origin), &format!("{how} (transposed, inverse translation)"), false);
     }
+}
+
+/// Try first the plane a hole's placement sketch records as a transform into its own axes.
+///
+/// A plane reference can hold the plane as a rotation and a translation expressed in the plane's
+/// axes: the axes are then the rotation's columns, the origin the translation taken back through
+/// it. Without a translation, or where a named plane settled the frame, the order stays.
+fn placement_rotation_first(sk: &mut Sketch) {
+    let Some(((axes, t), how)) = sk.planes.first() else { return };
+    if !how.contains("rotation in") || !how.ends_with("plane reference") || !t.iter().any(|v| v.abs() > 1e-12) || sk.planes[1..].iter().any(|p| p.1 == *how) {
+        return;
+    }
+    let (cols, origin) = (transpose(axes), inverse_rotation_origin(axes, *t));
+    let close = |a: &V3, b: &V3| (0..3).map(|i| (a[i] - b[i]).powi(2)).sum::<f64>().sqrt() < 1e-9;
+    let same = |p: &Frame| p.0.iter().zip(&cols).all(|(a, b)| close(a, b)) && close(&p.1, &origin);
+    if let Some(i) = sk.planes.iter().position(|(p, _)| same(p)) {
+        let first = sk.planes.remove(i);
+        sk.planes.insert(0, first);
+    }
+}
+
+/// A record that is a cosmetic thread by its class number alone, corrected to a Hole Wizard hole
+/// where KeyWords lists that name as one and a sketch follows it. The numbering can drift. A
+/// hole's named sizes prove nothing here: the thread of a tapped hole carries them too.
+fn holes_numbered_as_threads(mut named: Vec<Named>, kw: &str) -> Vec<Named> {
+    let is_sketch = |x: &Named| x.1.cls == SKETCH || x.1.cls == "mo3DProfileFeature_c";
+    let listed: HashSet<String> = kw_features(kw).into_iter().filter(|x| x.0 == "HoleWizard").map(|x| x.1).collect();
+    let holes: Vec<usize> = (0..named.len())
+        .filter(|&n| {
+            let (_, r, nm) = &named[n];
+            r.cls == "moCosmeticThread_c" && !r.new_class && listed.contains(nm) && named.get(n + 1).is_some_and(is_sketch)
+        })
+        .collect();
+    for n in holes {
+        named[n].1.cls = HOLE.into();
+    }
+    named
 }
 
 /// A hole's placement sketch goes before it; transposed rotations as later candidates; unused
@@ -4387,11 +4424,16 @@ fn place_holes(mut out: Vec<Feature>) -> Vec<Feature> {
         }
     }
     slot_holes(&mut out);
+    let placements: HashSet<String> = out.iter().filter(|f| f.kind == "hole").filter_map(|f| f.profile.clone()).collect();
     for f in out.iter_mut() {
         if f.kind != "sketch" {
             continue;
         }
-        rotation_planes(f.sketch.as_mut().unwrap());
+        let sk = f.sketch.as_mut().unwrap();
+        rotation_planes(sk);
+        if placements.contains(&f.name) {
+            placement_rotation_first(sk);
+        }
     }
     // in a part with sketched bends, its sketches' planes are also tried as far off along their
     // own normal as their origin is off the origin, either way (seen: the plate's plane 17 mm off
@@ -5166,6 +5208,54 @@ mod tests {
         assert_eq!(resolve_end_faces(&[&two], &HashSet::new()), vec![[10, 11].into_iter().collect()]);
         let none = refs(&[(20, 1, 3, 77); 4]);
         assert_eq!(resolve_end_faces(&[&none, &[]], &HashSet::new()), vec![HashSet::new(), HashSet::new()]);
+    }
+
+    #[test]
+    fn a_placement_sketchs_recorded_transform_is_read_into_its_own_axes() {
+        use super::*;
+        // turned about two axes, so rows and columns differ in every reading
+        let (axes, t) = ([[0., 1., 0.], [0., 0., 1.], [1., 0., 0.]], [0.01, 0.02, 0.03]);
+        let mut sk = Sketch::new("placement", 0);
+        sk.add_plane(&(axes, t), "rotation in its plane reference", false);
+        rotation_planes(&mut sk);
+        let (n, mut confirmed) = (sk.planes.len(), sk.clone());
+        placement_rotation_first(&mut sk);
+        assert_eq!((sk.planes[0].0, sk.planes.len()), ((transpose(&axes), [-0.02, -0.03, -0.01]), n));
+        // each point's own coordinates come back through the recorded transform
+        let (([x, y, _], o), (u, v)) = (sk.planes[0].0, (0.004, 0.005));
+        let w: V3 = std::array::from_fn(|i| o[i] + u * x[i] + v * y[i]);
+        let back: V3 = std::array::from_fn(|i| (0..3).map(|j| w[j] * axes[j][i]).sum::<f64>() + t[i]);
+        assert!(back.iter().zip([u, v, 0.]).all(|(a, b)| (a - b).abs() < 1e-12));
+        // a frame a named plane settled, and one without a translation, stay first
+        confirmed.planes[1].1 = confirmed.planes[0].1.clone();
+        placement_rotation_first(&mut confirmed);
+        assert_eq!(confirmed.planes[0].0, (axes, t));
+        let mut plain = Sketch::new("placement", 0);
+        plain.add_plane(&(axes, [0.; 3]), "rotation in its plane reference", false);
+        rotation_planes(&mut plain);
+        placement_rotation_first(&mut plain);
+        assert_eq!(plain.planes[0].0, (axes, [0.; 3]));
+    }
+
+    #[test]
+    fn a_3d_placement_sketch_with_no_points_read_places_nothing() {
+        assert!(super::placement_from_3d("placement", 0, &[]).is_none());
+    }
+
+    #[test]
+    fn a_hole_numbered_as_a_cosmetic_thread_is_a_hole() {
+        use super::*;
+        let rec = |offset, cls: &str, new_class| Record { offset, number: 1, cls: cls.into(), new_class };
+        let named = |new_class, next: &str| {
+            vec![(Some(0), rec(0, "moCosmeticThread_c", new_class), "Drill".to_string()), (Some(1), rec(4, next, false), "Place".to_string())]
+        };
+        let kw = r#"<HoleWizard id="7" Name="Drill">"#;
+        let cls = |n, kw: &str| holes_numbered_as_threads(n, kw)[0].1.cls.clone();
+        assert_eq!(cls(named(false, SKETCH), kw), HOLE);
+        assert_eq!(cls(named(false, "mo3DProfileFeature_c"), kw), HOLE);
+        assert_eq!(cls(named(true, SKETCH), kw), "moCosmeticThread_c");
+        assert_eq!(cls(named(false, "Fillet_c"), kw), "moCosmeticThread_c");
+        assert_eq!(cls(named(false, SKETCH), ""), "moCosmeticThread_c");
     }
 
     #[test]

@@ -51,6 +51,11 @@ Each release has a survey log in `logs/survey-<version>.md`.
 - Tell end faces from sketch sides and earlier rounds in fillet and chamfer
   selections by the class tags of the whole file. Match edges split into numbered
   pieces and rounds cut into pieces by later features, in both converters.
+- Read a hole's sketch plane in its own axes when the plane reference records it as a
+  rotation and a translation, trying that before the other readings.
+- Read a record as a Hole Wizard hole when KeyWords lists it as one and only its class
+  number says cosmetic thread.
+- Stop the plugin crashing on a hole whose 3D placement sketch has no points read.
 - Retain record-backed helical sweep candidates in both writers and rank crossing
   circular profiles using corroborating reference rims. Complete shape checks
   remain required for delivery.
