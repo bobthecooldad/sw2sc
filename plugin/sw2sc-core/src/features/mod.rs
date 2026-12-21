@@ -225,6 +225,8 @@ pub struct Sketch {
     pub dropped: Vec<String>,
     /// Point id -> the byte after its header's `80 BF`.
     pub point_flags: IndexMap<u32, u8>,
+    /// Ids of the free points the user placed (what a hole is drilled at).
+    pub placed_points: Vec<u32>,
     /// Point id -> how many circles and arcs have it as their centre.
     pub centre_of: IndexMap<u32, u16>,
     /// (kind, curve id) the file's region names.

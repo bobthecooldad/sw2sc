@@ -5,6 +5,31 @@ lists open work and [clean-room notes](clean-room.md) describe the format eviden
 Keep detailed local diagnostics in the ignored working log. Describe inputs by their
 record structure and behavior. Avoid file-specific tests, identifiers and expectations.
 
+## 2026-12-21 — Hole Wizard placement
+
+- Problem: of the 57 Hole Wizard holes read from the 11 public NIST SolidWorks 2018
+  parts, 38 had points matching the hole walls tagged in the saved solid. Ten of the
+  others used an outside reference's plane or could not tell hole points from
+  construction points. Blind counterbores lost their drill point, a loss of 136 mm³
+  for a 12 mm hole at 118°.
+- Change: a hole's placement sketch uses the last plane reference in its records, and
+  the points its records mark as placed are tried first. A placed point at the sketch
+  origin is drilled with the others. Counterbores and countersinks carry the tip angle.
+  Python and Rust changed together. The findings are in the clean-room notes.
+- Rust alone skipped placement sketches with no dimensions, which KeyWords lists as
+  plain sketches, and drilled at the hole's profile sketch instead: six holes in two
+  parts. It now takes such a sketch where its record comes right after a hole.
+- Measured: 48 of 57 holes now have points matching the saved walls. Each of the 54
+  holes with a placement sketch was also written by the normal writer into a plain
+  block and built by SolidCraft, using only the first candidate plane and points. The
+  walls agreed both ways in radius, axis and position for 49 of 54, against 39 before.
+  Wall lengths were not required to agree, as a part's own faces cut its holes short.
+- Open: three holes have no placement sketch read (each beside an unread 3D sketch).
+  In one part all six holes, like its first extrude, are offset or turned from the
+  saved solid as a whole, so its base frame needs work before its holes can be judged.
+  In two holes the extra walls lie on an axis another feature has already cut.
+- These are measurements of the holes alone, not of finished parts.
+
 ## 2026-12-21 — Random delivery audit
 
 - A seeded selection of 22 parts and four assemblies was checked in the actual

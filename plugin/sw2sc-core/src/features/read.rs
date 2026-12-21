@@ -340,6 +340,20 @@ fn kw_features(kw: &str) -> Vec<(String, String, Option<String>)> {
     out
 }
 
+/// KeyWords' 2D sketches with no dimensions of their own (`Type="Sketch"`, not dissectable), which
+/// kw_features leaves out.
+fn kw_plain_sketches(kw: &str) -> Vec<String> {
+    static E: OnceLock<Regex> = OnceLock::new();
+    static N: OnceLock<Regex> = OnceLock::new();
+    let e_re = E.get_or_init(|| Regex::new(r"<Sketch ([^>]*)>").unwrap());
+    let n_re = N.get_or_init(|| Regex::new(r#"Name="([^"]+)""#).unwrap());
+    e_re.captures_iter(kw)
+        .filter(|c| c[1].contains(r#"Type="Sketch""#) && !c[1].contains(r#"Dissectable="true""#))
+        .filter_map(|c| n_re.captures(&c[1]).map(|n| unescape(&n[1])))
+        .filter(|n| !n.starts_with("3D") && !ORIGIN_NAMES.contains(&n.as_str()))
+        .collect()
+}
+
 fn ci(pattern: &str) -> Regex {
     Regex::new(&format!("(?i){pattern}")).unwrap()
 }
@@ -532,6 +546,27 @@ fn recover(b: &[u8], named: Vec<Named>, kw: &str) -> Vec<Named> {
     }
     let mut all: Vec<Named> = named.into_iter().chain(extra).collect();
     all.sort_by_key(|x| x.1.offset); // stable
+    // A hole's placement sketch with no dimensions is listed as a plain sketch. Its name alone
+    // can be another record's, so it is taken only where it comes right after a hole.
+    for nm in kw_plain_sketches(kw) {
+        let n_chars = nm.chars().count();
+        if n_chars > 255 || all.iter().any(|x| x.2 == nm) {
+            continue;
+        }
+        let mut needle = vec![0xff, 0xfe, 0xff, n_chars as u8];
+        needle.extend(nm.encode_utf16().flat_map(|u| u.to_le_bytes()));
+        let mut i = crate::swfile::find(b, &needle, 0);
+        while let Some(at) = i {
+            if at >= 4 && b[at - 1] & 0x80 != 0 && b[at - 3] & 0x80 != 0 {
+                let place = all.partition_point(|x| x.1.offset < at - 4);
+                if place > 0 && all[place - 1].1.cls == HOLE && all.get(place).is_none_or(|x| x.1.offset != at - 4) {
+                    all.insert(place, (None, Record { offset: at - 4, number: -1, cls: SKETCH.into(), new_class: false }, nm.clone()));
+                    break;
+                }
+            }
+            i = crate::swfile::find(b, &needle, at + 1);
+        }
+    }
     all
 }
 
@@ -1535,6 +1570,8 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
             }
             recover_radius_dimensions(b, &tags, &mut sk, &kw, &kw_sk_shown.get(nm).cloned().unwrap_or_default());
             let (pl, how) = sketch_plane(b, &recs, k, &by_id, &by_off);
+            // the sketch right after a Hole Wizard hole is its placement sketch
+            let placement = out.last().is_some_and(|x| x.cls == HOLE);
             if pl.is_some() {
                 add_got(&mut sk, pl, &how, false);
             } else {
@@ -1546,13 +1583,13 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
                         add_got(&mut sk, pl, &format!("plane reference before it: {how}"), false);
                         // some files write a sketch's plane reference after it, among its own
                         // records (the one before is then another's): tried too
-                        let (pl2, how2) = plane_inside(b, &recs, r.offset, end, &by_id, &by_off);
+                        let (pl2, how2) = plane_inside(b, &recs, r.offset, end, &by_id, &by_off, placement);
                         add_got(&mut sk, pl2, &format!("plane reference after it: {how2}"), false);
                     }
                 }
             }
             if sk.planes.is_empty() {
-                let (pl, how) = plane_inside(b, &recs, r.offset, end, &by_id, &by_off);
+                let (pl, how) = plane_inside(b, &recs, r.offset, end, &by_id, &by_off, placement);
                 add_got(&mut sk, pl, &how, false);
             }
             // a sketch with references outside the part (drawn in an assembly, in context):
@@ -4688,6 +4725,30 @@ mod tests {
         b.extend(wrapper(12, false, 18000));
         assert_eq!(split_profile(&b, &conflicting, 0, b.len(), &fs), (true, None));
     }
+    #[test]
+    fn a_plain_sketch_is_taken_by_name_only_right_after_a_hole() {
+        use super::*;
+
+        let record = |name: &str| {
+            let mut b = vec![0x20, 0x80, 0x01, 0x80, 0xff, 0xfe, 0xff, name.len() as u8];
+            for c in name.encode_utf16() { b.extend(c.to_le_bytes()); }
+            b.extend([0; 16]);
+            b
+        };
+        let parts = [record("Sketch8"), record("Hole1"), record("Sketch8"), record("Sketch9")];
+        let b = parts.concat();
+        let at: Vec<usize> = (0..4).map(|n| parts[..n].iter().map(Vec::len).sum()).collect();
+        let hole = r#"<HoleWizard id="3" Name="Hole1" DissectableChildren="2"/><Sketch id="2" Name="Sketch9" Dissectable="true"/>"#;
+        let names = |kw: &str| recover(&b, vec![], kw).into_iter().map(|(_, r, nm)| (r.offset, r.cls, nm)).collect::<Vec<_>>();
+        let plain = r#"<Sketch id="1" Name="Sketch8" Type="Sketch"/>"#;
+        assert_eq!(names(&format!("{hole}{plain}")), vec![
+            (at[1], HOLE.to_string(), "Hole1".to_string()),
+            (at[2], SKETCH.to_string(), "Sketch8".to_string()),
+            (at[3], SKETCH.to_string(), "Sketch9".to_string()),
+        ]);
+        assert!(names(plain).is_empty());
+    }
+
     #[test]
     fn untyped_extrusions_require_a_known_class_or_direction() {
         use super::*;

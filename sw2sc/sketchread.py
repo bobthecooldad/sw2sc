@@ -345,6 +345,10 @@ def _read_sketch_once(b: bytes, tags: dict, sk: Sketch, s: int, e: int, learned:
         sk.points[pid] = (x, y)
         if i + 18 <= len(b):
             sk.point_flags[pid] = b[i + 17]     # 0 a point SolidWorks made, 1 / 2 one the user placed (so far)
+        # a point the user placed: kind 1 after its coordinates and state 4 in its header (curve
+        # ends have kind 0; no hole was found at a free point only of another kind or state)
+        if b[j + 18:j + 20] == b"\x01\x00" and b[i + 37] == 4 and pid not in sk.placed_points:
+            sk.placed_points.append(pid)
         k = j + 18 + 4
         n_on = 0
         pts_order.append(pid)

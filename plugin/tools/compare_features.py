@@ -51,6 +51,7 @@ def py_feature(f):
         "arc_construction": sorted(s.arc_construction),
         "alt_centres": [[k, v[0], v[1]] for k, v in s.alt_centres.items()],
         "dropped": list(s.dropped), "point_flags": [[k, v] for k, v in s.point_flags.items()],
+        "placed_points": list(s.placed_points),
         "region": [list(x) for x in s.region], "chain": list(s.chain), "arcs": [list(a) for a in s.arcs],
         "circles": [list(c) for c in s.circles],
         "ellipses": [list(e) for e in s.ellipses], "conics": [list(c) for c in s.conics],

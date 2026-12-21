@@ -364,6 +364,7 @@ class Sketch:
     alt_centres: dict = field(default_factory=dict)   # arc index -> the other centre it may have (x, y)
     dropped: list = field(default_factory=list)       # curves left out (a line with one end read)
     point_flags: dict = field(default_factory=dict)   # point id -> the byte after its header's `80 BF`
+    placed_points: list = field(default_factory=list)  # ids of the free points the user placed (what a hole is drilled at)
     centre_of: dict = field(default_factory=dict)     # point id -> recorded count of curves centred there
     region: list = field(default_factory=list)        # (kind, curve id) the file's region names
     chain: list = field(default_factory=list)         # the point ids a chain record names, in order
@@ -907,6 +908,8 @@ def read(sw) -> list[Feature] | None:
                 sk.dims = [d for d in sk.dims if d[0] in keep]
             _recover_radius_dimensions(b, tags, sk, kw, kw_shown.get(nm, []))
             pl, how = _sketch_plane(b, recs, k, by_id, by_off)
+            # the sketch right after a Hole Wizard hole is its placement sketch
+            placement = bool(out) and out[-1].cls == HOLE
             if pl:
                 sk.add_plane(pl, how)
             else:
@@ -918,11 +921,11 @@ def read(sw) -> list[Feature] | None:
                         sk.add_plane(pl, "plane reference before it: " + how)
                         # some files write a sketch's plane reference after it, among its own
                         # records (the one before is then another's): tried too
-                        pl2, how2 = _plane_inside(b, recs, r.offset, end, by_id, by_off)
+                        pl2, how2 = _plane_inside(b, recs, r.offset, end, by_id, by_off, placement)
                         for one in (pl2 if isinstance(pl2, list) else [pl2] if pl2 else []):
                             sk.add_plane(one, "plane reference after it: " + how2)
             if not sk.planes:
-                pl, how = _plane_inside(b, recs, r.offset, end, by_id, by_off)
+                pl, how = _plane_inside(b, recs, r.offset, end, by_id, by_off, placement)
                 for one in (pl if isinstance(pl, list) else [pl] if pl else []):
                     sk.add_plane(one, how)
             # References to external components can precede a second plane frame.
