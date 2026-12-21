@@ -5,6 +5,11 @@ Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
 
+### Added
+- Checks that a delivered model follows every source dimension and matches the
+  saved solid by surface distance and by picture, and generated right and wrong
+  models that test the delivery audit itself.
+
 ### Changed
 - Retain record-backed helical sweep candidates in both writers and rank crossing
   circular profiles using corroborating reference rims. Complete shape checks

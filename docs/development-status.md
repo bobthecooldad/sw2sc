@@ -5,6 +5,30 @@ lists open work and [clean-room notes](clean-room.md) describe the format eviden
 Keep detailed local diagnostics in the ignored working log. Describe inputs by their
 record structure and behavior. Avoid file-specific tests, identifiers and expectations.
 
+## 2026-12-21 — Independent checks on the delivery audit
+
+- Problem: the delivery audit accepted some models that were wrong and refused
+  a right one, so its pass counts could not be relied on.
+- `plugin/tools/tester_cases.py` generates 24 small models (7 right, 17 wrong)
+  and runs any version of a delivery check on them unchanged. The audit in its
+  present form handles 14 correctly. It accepts a feature moved 0.05 mm on a
+  1000 mm plate, a small hole that stops short, dimensions that drive only a
+  spare circle, an unlinked or wrongly valued depth, a locked dimension and an
+  import the summary claims the source had. It refuses a right two-body part
+  and gives no verdict on one with a moved body.
+- `check_dimensions.py` changes each source dimension and requires the solid to
+  follow. On one public part that keeps 58 of 64 sketch dimensions, 46 of all 77
+  sketch and feature dimensions respond, 19 make the model fail, 6 are missing
+  and 6 do nothing. Most of the failures are a fillet losing its edges.
+- `check_shape.py` measures the distance between both surfaces in millimetres and
+  compares eleven pictures from fixed cameras. It handles all 15 shape cases
+  correctly and verifies the same public part to 0.0025 mm.
+- Python and Rust write different saved-solid STEP for 8 of 11 public parts. Of
+  the seven compared by surface, four agree within 0.01 mm. Two differ on blend
+  faces by about 0.3 and 0.7 mm³ in total. One opens as loose surfaces from
+  either writer, so no shape check against it can establish a pass.
+- The comparison tools that named Windows programs now also run on Linux.
+
 ## 2026-12-21 — Random delivery audit
 
 - A seeded selection of 22 parts and four assemblies was checked in the actual

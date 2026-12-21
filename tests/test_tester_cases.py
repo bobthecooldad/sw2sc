@@ -67,3 +67,41 @@ def test_dimension_check_judges_the_case(name, tmp_path):
     design = json.loads((tmp_path / "delivered.solidcraft").read_text(encoding="utf-8"))
     result = check_dimensions.check(CLI, tmp_path, CASES[name]["source"], design)
     assert result["status"] == ("verified" if CASES[name]["fault"] is None else "failed"), result
+
+
+def test_bodies_are_matched_by_place_not_by_order():
+    import check_shape
+    def body(name, x):
+        return {"name": name, "bbox": {"min": [x, 0, 0], "max": [x + 1, 1, 1]}, "center_of_mass": [x + 0.5, 0.5, 0.5]}
+    pairs = check_shape.pair_bodies([body("a", 0), body("b", 9)], [body("c", 9.1), body("d", 0)])
+    assert sorted(pairs) == [("a", "d"), ("b", "c")]
+
+
+def test_pictures_differ_by_moved_lines_but_not_by_smoothing():
+    pytest.importorskip("PIL")
+    from PIL import Image
+    import check_shape
+
+    def picture(column, shade=0):
+        image = Image.new("RGB", (40, 40), "white")
+        image.paste((shade,) * 3, (column, 5, column + 1, 35))
+        return image
+
+    def pixels(a, b):
+        return check_shape.differing(a, b).histogram()[255]
+    assert pixels(picture(10), picture(10)) == 0
+    assert pixels(picture(10), picture(11)) == 0
+    assert pixels(picture(10), picture(14)) > check_shape.SPECKS
+
+
+@pytest.mark.skipif(not CLI, reason="needs solidcraft-cli")
+@pytest.mark.parametrize("name", [n for n, c in CASES.items() if c["fault"] in (None, "shape")])
+def test_shape_check_judges_the_case(name, tmp_path):
+    pytest.importorskip("PIL")
+    import check_shape
+    import delivery_common
+    tester_cases.prepare(CASES[name], tmp_path, CLI)
+    design = delivery_common.read_design(tmp_path / "delivered.solidcraft")
+    reference = delivery_common.import_design((tmp_path / "original.step").read_text(encoding="utf-8"))
+    result = check_shape.check(CLI, tmp_path, design, reference)
+    assert result["status"] == ("verified" if CASES[name]["fault"] is None else "failed"), result
