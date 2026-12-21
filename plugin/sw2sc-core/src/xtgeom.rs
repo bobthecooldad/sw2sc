@@ -73,6 +73,8 @@ static NEXT_ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize:
 /// How far a sample of an approximated intersection edge may lie off the curve (Parasolid
 /// works in metres: 1e-8 is 0.00001 mm, what a STEP reader takes as on the surface).
 const SNAP_TOL: f64 = 1e-8;
+/// A point moving this many times its distance from two surfaces: they touch there.
+const TOUCHING: f64 = 200.0;
 
 /// Surfaces whose closest point is computed exactly.
 const ANALYTIC: [&str; 5] = ["PLANE", "CYLINDER", "CONE", "SPHERE", "TORUS"];
@@ -570,7 +572,22 @@ impl<'a> Converter<'a> {
             }
             return cands.into_iter().min_by(|a, b| dist(*a, q).total_cmp(&dist(*b, q))).ok_or(GeomError("no supports".into()));
         }
-        self.solve_two(q, s0, 0.0, s1, 0.0, 12)
+        self.meeting_point(q, s0, s1)
+    }
+
+    /// The point nearest q that lies on both surfaces. Where they all but touch along their
+    /// meeting line (a fillet running out), the least error in either surface sends that point far
+    /// along them: a q that would move hundreds of times its distance from them is as good a
+    /// point of the line as can be told, and only goes onto the surfaces.
+    fn meeting_point(&mut self, q: V, s0: i64, s1: i64) -> Result<V, GeomError> {
+        let p = self.solve_two(q, s0, 0.0, s1, 0.0, 12)?;
+        if dist(p, q) > SNAP_TOL {
+            let (a, b) = (self.foot(s0, q, 0)?.0, self.foot(s1, q, 0)?.0);
+            if dist(p, q) > TOUCHING * dist(a, q).max(dist(b, q)) {
+                return Ok(mul(add(a, b), 0.5));
+            }
+        }
+        Ok(p)
     }
 
     /// The point of `on` nearest q.
@@ -578,7 +595,7 @@ impl<'a> Converter<'a> {
         let was = std::mem::replace(&mut self.careful, true);
         let out = match on {
             On::Intersection(n) => self.on_intersection(n, q),
-            On::Surfaces(s0, s1) => self.solve_two(q, s0, 0.0, s1, 0.0, 12),
+            On::Surfaces(s0, s1) => self.meeting_point(q, s0, s1),
         };
         self.careful = was;
         out
@@ -804,13 +821,18 @@ impl<'a> Converter<'a> {
         let (gu, gv, diag) = (*gu, *gv, *diag);
         let d2 = |q: &V| (q[0] - p[0]).powi(2) + (q[1] - p[1]).powi(2) + (q[2] - p[2]).powi(2);
         let (hu, hv) = ((u1 - u0) * 1e-6, (v1 - v0) * 1e-6);
+        // (a periodic surface has no border at its seam: it goes on round the period there)
+        let round = match &*f {
+            SurfFn::B(s) => s.periodic,
+            _ => [false; 2],
+        };
+        let within = |u: f64, v: f64| (if round[0] { u } else { u.max(u0).min(u1) }, if round[1] { v } else { v.max(v0).min(v1) });
         let tangents = |u: f64, v: f64| -> Result<(V, V), GeomError> {
-            let (ua, ub) = ((u - hu).max(u0), (u + hu).min(u1));
-            let (va, vb) = ((v - hv).max(v0), (v + hv).min(v1));
+            let ((ua, va), (ub, vb)) = (within(u - hu, v - hv), within(u + hu, v + hv));
             Ok((mul(sub(f.at(ub, v), f.at(ua, v)), div(1.0, ub - ua)?), mul(sub(f.at(u, vb), f.at(u, va)), div(1.0, vb - va)?)))
         };
         let ext = |u: f64, v: f64| -> Result<(V, Option<(V, V)>), GeomError> {
-            let (uc, vc) = (u.max(u0).min(u1), v.max(v0).min(v1));
+            let (uc, vc) = within(u, v);
             let q = f.at(uc, vc);
             if uc == u && vc == v {
                 return Ok((q, None));
@@ -1322,7 +1344,7 @@ impl<'a> Converter<'a> {
                 let grid: Vec<Vec<V>> = (0..nu)
                     .map(|i| (0..nv).map(|j| at_ext(&f, du, dv, eu.0 + (eu.1 - eu.0) * i as f64 / (nu - 1) as f64, ev.0 + (ev.1 - ev.0) * j as f64 / (nv - 1) as f64)).collect())
                     .collect();
-                return Ok(SurfSpec::BSpline(nurbs::interpolate_grid(&grid, 3)?));
+                return Ok(SurfSpec::BSpline(nurbs::interpolate_grid(&grid, 3, false)?));
             }
         }
         Ok(SurfSpec::BSpline(sample_surface(&f, du, dv, 24, 24)?))
@@ -2026,7 +2048,7 @@ impl<'a> Converter<'a> {
         let mut lo = params.iter().copied().fold(f64::INFINITY, f64::min);
         let mut hi = params.iter().copied().fold(f64::NEG_INFINITY, f64::max);
         let (face_lo, face_hi) = (lo, hi);
-        let whole = if closed && hi - lo > 0.9 * n_seg {
+        let whole = if closed && (hi - lo > 0.9 * n_seg || runs_round(&spine, loops)) {
             lo = 0.0;
             hi = n_seg;
             true
@@ -2112,7 +2134,9 @@ impl<'a> Converter<'a> {
         if !whole {
             rows = extend_rows(rows, 0.02);
         }
-        Ok(nurbs::interpolate_grid(&rows, 3)?)
+        // (a ring whose last row is its first, point for point, has no ends)
+        let ring = whole && rows[0].iter().zip(&rows[rows.len() - 1]).all(|(a, b)| dist(*a, *b) < 1e-9);
+        Ok(nurbs::interpolate_grid(&rows, 3, ring)?)
     }
 
     fn blend_surface_fit(&mut self, sn: &Node, loops: &[Loop]) -> Result<Surface, GeomError> {
@@ -2197,7 +2221,7 @@ impl<'a> Converter<'a> {
             );
         }
         let rows = extend_rows(rows, 0.04);
-        Ok(nurbs::interpolate_grid(&rows, 3)?)
+        Ok(nurbs::interpolate_grid(&rows, 3, false)?)
     }
 
     /// Orientation of a fitted surface: match the outward normal of a tangent neighbour.
@@ -2363,8 +2387,17 @@ fn shell_size(sh: &Shell) -> f64 {
     dist(lo, hi)
 }
 
+/// Cubic B-spline through points; round a smooth loop it has no ends (interpolate_ring).
 fn interp(pts: &[V]) -> Result<Curve, GeomError> {
-    Ok(nurbs::interpolate(&pts.iter().map(|p| p.to_vec()).collect::<Vec<_>>(), 3, None, true)?)
+    let mut r = vec![pts[0]];
+    r.extend(pts.windows(2).filter(|w| dist(w[0], w[1]) > 1e-12).map(|w| w[1]));
+    let n = r.len();
+    let as_points = |q: &[V]| q.iter().map(|p| p.to_vec()).collect::<Vec<_>>();
+    if n > 8 && dist(r[0], r[n - 1]) < 1e-9 && dot(unit(sub(r[1], r[0])), unit(sub(r[n - 1], r[n - 2]))) > 0.9 {
+        r[n - 1] = r[0];
+        return Ok(nurbs::interpolate_ring(&as_points(&r), 3)?);
+    }
+    Ok(nurbs::interpolate(&as_points(pts), 3, None, true)?)
 }
 
 /// A clamped B-spline closed onto p: its end control points put there, where both ends lie
@@ -2425,7 +2458,7 @@ fn sample_surface(f: &SurfFn, du: (f64, f64), dv: (f64, f64), nu: usize, nv: usi
     let grid: Vec<Vec<V>> = (0..nu)
         .map(|i| (0..nv).map(|j| f.at(du.0 + (du.1 - du.0) * i as f64 / (nu - 1) as f64, dv.0 + (dv.1 - dv.0) * j as f64 / (nv - 1) as f64)).collect())
         .collect();
-    Ok(nurbs::interpolate_grid(&grid, 3)?)
+    Ok(nurbs::interpolate_grid(&grid, 3, false)?)
 }
 
 #[cfg(test)]
@@ -2746,6 +2779,30 @@ fn project_param(pts: &[V], q: V) -> (f64, f64) {
     best
 }
 
+/// Whether a loop of a face goes all the way round a closed spine. The samples alone cannot
+/// tell: spread evenly over a ring, nine leave an eighth of it unseen beside the seam.
+fn runs_round(spine: &[V], loops: &[Loop]) -> bool {
+    let n = (spine.len() - 1) as f64;
+    loops.iter().any(|lp| {
+        let (mut turned, mut last) = (0.0, None);
+        for (e, fwd) in &lp.edges {
+            let mut pts = edge_samples(e, 9);
+            if !fwd {
+                pts.reverse();
+            }
+            for q in pts {
+                let s = project_param(spine, q).0;
+                if let Some(l) = last {
+                    let step = (s - l as f64).rem_euclid(n);
+                    turned += if step > n / 2.0 { step - n } else { step };
+                }
+                last = Some(s);
+            }
+        }
+        turned.abs() > 0.5 * n
+    })
+}
+
 fn at(pts: &[V], s: f64) -> V {
     let i = (s as usize).min(pts.len() - 2);
     let t = s - i as f64;
@@ -2918,5 +2975,69 @@ mod tests {
         assert_eq!(loops_round(&[meridian.clone()], o, z, None), 0);
         assert_eq!(loops_round(&[meridian], o, z, centre), 1);
         assert_eq!(loops_round(&[small], o, z, centre), 0);
+    }
+
+    #[test]
+    fn a_ring_is_seen_wherever_its_vertex_is() {
+        // nine samples of a closed edge leave an eighth of the ring unseen
+        let spine: Vec<V> = (0..=64).map(|i| 2.0 * PI * (i % 64) as f64 / 64.0).map(|t| [12.0 * t.cos(), 12.0 * t.sin(), 0.0]).collect();
+        let (o, z) = ([0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+        for start in [0.0f64, 0.3, PI / 8.0, 3.0] {
+            assert!(runs_round(&spine, &[ring(o, z, [start.cos(), start.sin(), 0.0], 10.0)]), "vertex at {start}");
+        }
+        for at in [[12.0, 0.0, 0.0], [0.0, -12.0, 0.0]] {
+            assert!(!runs_round(&spine, &[ring(at, z, [1.0, 0.0, 0.0], 1.0)]), "loop at {at:?}");
+        }
+    }
+
+    #[test]
+    fn a_foot_beside_a_periodic_surfaces_seam_goes_round_it() {
+        // a tube: uniform cubic round it, linear along it
+        let n = 24;
+        let g: Vec<Vec<V>> = (0..n + 3).map(|i| 2.0 * PI * (i % n) as f64 / n as f64).map(|t| vec![[t.cos(), t.sin(), 0.0], [t.cos(), t.sin(), 1.0]]).collect();
+        let mut s = Surface::new(3, 1, (0..n + 7).map(|i| i as f64 - 3.0).collect(), vec![0.0, 0.0, 1.0, 1.0], g, None).unwrap();
+        s.periodic = [true, false];
+        let s = s.clamped().unwrap();
+        let (du, dv) = s.domain();
+        let q = s.at(0.0, 0.5);
+        let seam = q[1].atan2(q[0]);
+        let part = Partition { modeller: String::new(), schema: String::new(), nodes: Default::default(), order: vec![], warnings: vec![] };
+        let mut c = Converter::new(&part);
+        c.surf_eval.insert(5, (Rc::new(SurfFn::B(s)), (Some(du), Some(dv))));
+        for d in [-0.05f64, -1e-3, 0.0, 1e-3, 0.05] {
+            let t = seam + d;
+            let (_, _, q, _) = c.foot_uv(5, [1.2 * t.cos(), 1.2 * t.sin(), 0.5]).unwrap();
+            assert!((q[1].atan2(q[0]) - t).abs() < 2e-4, "{d} beside the seam: {}", q[1].atan2(q[0]) - t);
+        }
+    }
+
+    #[test]
+    fn a_loop_with_a_corner_at_its_start_keeps_it() {
+        let mut p: Vec<V> = (0..8).map(|i| [i as f64 / 8.0, 0.0, 0.0]).collect();
+        p.extend((0..9).map(|i| [1.0 - i as f64 / 8.0, i as f64 / 8.0, 0.0]));
+        p.extend((1..9).map(|i| [0.0, 1.0 - i as f64 / 8.0, 0.0]));
+        let c = interp(&p).unwrap();
+        let k = c.pts.len();
+        assert!(c.pts[1][1].abs() < 0.02 && c.pts[k - 2][0].abs() < 0.02);
+    }
+
+    #[test]
+    fn a_point_of_a_grazing_line_stays_there() {
+        // two cylinders along z that meet along the line x = 0.01, y = 0 at a small angle or a large one
+        let meet = |angle: f64, q: V| {
+            let cylinder = |index: i64, c: V| {
+                let f = [("pvec", F::V3(c)), ("axis", F::V3([0.0, 0.0, 1.0])), ("x_axis", F::V3([1.0, 0.0, 0.0])), ("radius", F::Real(0.01))];
+                (index, Node { ty: 51, name: "CYLINDER".into(), index, f: f.into_iter().map(|(k, v)| (k.to_string(), v)).collect() })
+            };
+            let nodes = [cylinder(1, [0.0; 3]), cylinder(2, [0.01 - 0.01 * angle.cos(), -0.01 * angle.sin(), 0.0])];
+            let part = Partition { modeller: String::new(), schema: String::new(), nodes: nodes.into_iter().collect(), order: vec![1, 2], warnings: vec![] };
+            let mut c = Converter::new(&part);
+            (c.meeting_point(q, 1, 2).unwrap(), c.solve_two(q, 1, 0.0, 2, 0.0, 12).unwrap())
+        };
+        let q = [0.01, 2e-6, 0.003];
+        let (kept, solved) = meet(0.0005, q);
+        assert!(dist(kept, q) < 1e-9 && dist(solved, q) > 1e-6, "{kept:?} {solved:?}");
+        // where they cross, a point goes onto the line
+        assert!(dist(meet(0.5, [0.0101, 1e-4, 0.003]).0, [0.01, 0.0, 0.003]) < 1e-9);
     }
 }

@@ -647,3 +647,22 @@ record structure and behavior. Avoid file-specific tests, identifiers and expect
   before, 3 s). The draft step takes about 1 s of it. An earlier cut is accepted with a
   start offset before the opposite direction is tried, and an earlier boss is misplaced.
 - A part without drafts converted in 41.7 s, against 41.9 s before, with the same result.
+## 2026-12-21 — Saved solid: closed fillets and the two writers
+
+- One of the 11 public NIST parts opened in SolidCraft 0.68.0 as loose surfaces from
+  both writers, with 4 of its 488 faces refused. All four are fillets round a closed edge
+  that were built with a slice missing. It now opens as a closed solid from both, and the two
+  volumes differ by less than 0.0001 mm³ in 47.1 million.
+- The volume is the converter's own result. No independent figure for the part was available
+  to check it against; what was checked is that every edge lies on the faces it bounds,
+  within 0.0009 mm.
+- Where the two writers disagreed on fillet faces, on one part the Python edges lay up to
+  0.25 mm off the fillets they bound, against 0.0005 mm in Rust. Python now moves its edges onto
+  their surfaces the same way. On another part the two solids have the same volume, and the
+  0.02 mm between them comes from the meshes they are measured by.
+- Comparing the two solids by surface found a 0.3 mm hook at the end of two fillet edges, in both
+  writers, where two surfaces graze each other. It is fixed in both, and that part now passes
+  SolidCraft's check with no failed test (it had several before).
+- All 11 open as closed solids from both writers. SolidCraft's check still lists failed tests on
+  two: edges up to 0.0009 mm off a fillet whose supports change curvature abruptly, and four
+  surfaces whose control points double back, which were there before.
