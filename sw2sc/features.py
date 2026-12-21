@@ -281,6 +281,13 @@ def straight_pattern_directions(sk: Sketch, choice=0) -> list:
     return [direction, [-v for v in direction]]
 
 
+def _shown_as(text: str | None, mm: float) -> bool:
+    """Whether KeyWords shows this length, in some unit and rounded as it shows it (or shows none)."""
+    m = re.search(r"\d+(?:\.(\d+))?", html.unescape(text or ""))
+    half = 0.5 * 10 ** -len(m.group(1) or "") if m else 0
+    return not m or any(abs(mm / u - float(m.group())) <= half + 1e-9 for u in _UNITS)
+
+
 def _fixed_pattern_dims(dims: dict) -> dict:
     """A linear pattern's FIX_n pair: spacing first, then instance count."""
     if len(dims) != 2:
@@ -844,6 +851,7 @@ def read(sw) -> list[Feature] | None:
     kw_shown = _kw_sketch_dimensions(kw)
     kw_feature_types = {name: kind for _element, name, kind in _kw_features(kw) if kind}
     kw_feature_names = {html.unescape(m.group(1)) for m in re.finditer(r'<Feature id="\d+" Name="([^"]*)"', kw)}
+    kw_listed = {name for _element, name, _kind in _kw_features(kw)}   # extrudes and holes too
     kw_dims = {name: {nm for nm, _text in dims} for name, dims in kw_shown.items()}
     kw_sketches = {html.unescape(m.group(1)) for m in re.finditer(r'<Sketch id="\d+" Name="([^"]*)"', kw)}
     tags = _class_tags(recs)
@@ -851,7 +859,6 @@ def read(sw) -> list[Feature] | None:
     named = []
     origin_seen = False
     for k, r in enumerate(recs):
-    kw_listed = {name for _element, name, _kind in _kw_features(kw)}   # extrudes and holes too
         if r.cls == "moOriginProfileFeature_c":
             origin_seen = True   # the three standard planes come before it; planes after it are features
         if not is_feature_class(r.cls) or (r.cls == "moRefPlane_c" and not origin_seen):
@@ -1258,12 +1265,20 @@ def read(sw) -> list[Feature] | None:
                 dims = {**_fixed_pattern_dims(dims), **dims}
             val = lambda k: (lambda x: float(x.group()) if x else None)(re.search(r"-?\d+(?:\.\d+)?", html.unescape(dims.get(k, ""))))  # noqa: E731
             angle = next((val(k) for k, v in dims.items() if "°" in html.unescape(v)), None)
-            f.pattern = {"kind": kind, "count1": val("D1")}
+            from .patternread import placement, recorded_values
+            held = recorded_values(b, r.offset, end, kind)
+            f.pattern = {"kind": kind, "count1": val("D1") or held["count1"]}
             if kind == "circular":
-                f.pattern["angle"] = angle
+                f.pattern["angle"] = angle or held["angle"]
             else:
-                f.pattern.update(spacing1=_kw_length(dims.get("D3"), b, r.offset, end, unit), count2=val("D2"),
-                                 spacing2=_kw_length(dims.get("D4"), b, r.offset, end, unit))
+                # the record's own spacing where it rounds to the one shown: a shown `2` alone
+                # would also take another length near it
+                length = lambda k, v: v if v and _shown_as(dims.get(k), v) else _kw_length(dims.get(k), b, r.offset, end, unit)  # noqa: E731
+                f.pattern["spacing1"] = length("D3", held["spacing1"])
+                f.pattern["count2"] = val("D2") or (held["count2"] if (held["count2"] or 0) > 1 else None)
+                f.pattern["spacing2"] = length("D4", held["spacing2"]) if f.pattern["count2"] else None
+            if kind != "curve":
+                f.pattern.update(placement(b, r.offset, end, kind, (f.pattern.get("count2") or 1) > 1))
             if kind == "curve":
                 f.path = _straight_pattern_path(b, r.offset, end, out)
                 f.pattern["kind"] = "linear"
@@ -1417,9 +1432,9 @@ def read(sw) -> list[Feature] | None:
                 origin = tuple(sum(offset[j] * axes[j][k] for j in range(3)) for k in range(3))
                 sk.add_plane((axes, origin), how + ", its offset in the plane's axes")
     sheetread.finalize(out)
-    out = _place_holes(out)
     from .patternread import read_pattern_records
     read_pattern_records(b, recs, out)
+    out = _place_holes(out)
     # NOTE: the saved solid is used ONLY by the rebuild check (verify), never to source feature
     # geometry here. The former solid-evidence passes (_correct_repeated_sketches, _edge_lines,
     # _hole_planes, _hole_point_axes, _final_planes, _ribs, _absorb_surface_inputs) reconstructed

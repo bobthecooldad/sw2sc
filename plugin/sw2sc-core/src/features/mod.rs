@@ -9,6 +9,7 @@
 //! part's model space.
 
 pub mod endrefs;
+mod patterns;
 pub mod planes;
 pub mod read;
 pub mod sketch;

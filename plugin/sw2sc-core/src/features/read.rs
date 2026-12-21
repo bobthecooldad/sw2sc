@@ -204,6 +204,14 @@ fn kw_length(text: Option<&str>, b: &[u8], lo: usize, hi: usize, unit: &mut Opti
     Some(v * unit.unwrap_or(1.0))
 }
 
+/// Whether KeyWords shows this length, in some unit and rounded as it shows it (or shows none).
+fn shown_as(text: Option<&str>, mm: f64) -> bool {
+    text.and_then(shown_number).is_none_or(|(v, dec)| {
+        let half = 0.5 * 10f64.powi(-dec);
+        UNITS.iter().any(|u| (mm / u - v.abs()).abs() <= half + 1e-9)
+    })
+}
+
 /// The unit KeyWords shows lengths in (as mm), from a sketch's dimensions: KeyWords' value of
 /// a length dimension against the sketch's own (exact, in metres).
 fn sketch_unit(kw: &str, sk: &Sketch) -> Option<f64> {
@@ -1461,6 +1469,7 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
     let mut origin_seen = false;
     // a record named as a dimension (`D2`) that KeyWords doesn't list as a feature is a
     // dimension's object under a drifted tag, not a feature
+    let kw_listed: HashSet<String> = kw_features(&kw).into_iter().map(|x| x.1).collect(); // extrudes and holes too
     let kw_feature_names: HashSet<String> = Regex::new(r#"<Feature id="\d+" Name="([^"]*)""#).unwrap().captures_iter(&kw).map(|c| unescape(&c[1])).collect();
     let dim_name = Regex::new(r"^D\d+$").unwrap();
     for (k, r) in recs.iter().enumerate() {
@@ -1469,7 +1478,6 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
         }
         if !is_feature_class(&r.cls) || (r.cls == "moRefPlane_c" && !origin_seen) {
             continue;
-    let kw_listed: HashSet<String> = kw_features(&kw).into_iter().map(|x| x.1).collect(); // extrudes and holes too
         }
         if let Some(nm) = planes::listed_name(b, r, &kw_listed) {
             if dim_name.is_match(&nm) && !kw_feature_names.contains(&nm) && !kw.is_empty() {
@@ -2350,16 +2358,35 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
             }
             let val = |k: &str| dmap.get(k).and_then(|v| first_number(&unescape(v), true));
             let angle = dims.iter().find(|(_, v)| unescape(v).contains('°')).and_then(|(k, _)| val(k));
+            let held = super::patterns::recorded_values(b, r.offset, end, kind);
+            let some = |x: Option<f64>| x.filter(|&v| v != 0.0);
+            let count1 = some(val("D1")).or(held.count1).or(val("D1"));
+            let angle = some(angle).or(held.angle).or(angle);
+            let mut spacing1 = None;
             f.pattern.insert("kind".into(), json!(kind));
-            f.pattern.insert("count1".into(), num_or_null(val("D1")));
+            f.pattern.insert("count1".into(), num_or_null(count1));
+            let mut second = false;
             if kind == "circular" {
                 f.pattern.insert("angle".into(), num_or_null(angle));
             } else {
-                let s1 = kw_length(dmap.get("D3").map(|s| s.as_str()), b, r.offset, end, &mut unit);
-                f.pattern.insert("spacing1".into(), num_or_null(s1));
-                f.pattern.insert("count2".into(), num_or_null(val("D2")));
-                let s2 = kw_length(dmap.get("D4").map(|s| s.as_str()), b, r.offset, end, &mut unit);
-                f.pattern.insert("spacing2".into(), num_or_null(s2));
+                // the record's own spacing where it rounds to the one shown: a shown `2` alone
+                // would also take another length near it
+                let mut length = |k: &str, v: Option<f64>| {
+                    let shown = dmap.get(k).map(|s| s.as_str());
+                    v.filter(|&v| shown_as(shown, v)).or_else(|| kw_length(shown, b, r.offset, end, &mut unit))
+                };
+                spacing1 = length("D3", held.spacing1);
+                let count2 = some(val("D2")).or(held.count2.filter(|&n| n > 1.0));
+                let spacing2 = count2.and_then(|_| length("D4", held.spacing2));
+                second = count2.is_some_and(|n| n > 1.0);
+                f.pattern.insert("spacing1".into(), num_or_null(spacing1));
+                f.pattern.insert("count2".into(), num_or_null(count2));
+                f.pattern.insert("spacing2".into(), num_or_null(spacing2));
+            }
+            if kind != "curve" {
+                for (k, v) in super::patterns::placement(b, r.offset, end, kind, second) {
+                    f.pattern.insert(k.into(), v);
+                }
             }
             if kind == "curve" {
                 f.path = straight_pattern_path(b, r.offset, end, &out);
@@ -2370,10 +2397,10 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
                 f.pattern.insert("skip".into(), json!(skip));
             }
             let zero = |x: Option<f64>| x.is_none_or(|v| v == 0.0);
-            if kind == "curve" && (zero(val("D1")) || zero(val("D3")) || f.path.is_none()) {
+            if kind == "curve" && (zero(count1) || zero(spacing1) || f.path.is_none()) {
                 f.kind = "tbd".into();
                 f.reason = "curve pattern's straight path, count or spacing not read".into();
-            } else if zero(val("D1")) || (kind == "circular" && zero(angle)) || (kind == "linear" && zero(val("D3"))) {
+            } else if zero(count1) || (kind == "circular" && zero(angle)) || (kind == "linear" && zero(spacing1)) {
                 f.kind = "tbd".into();
                 f.reason = "pattern's counts not read".into();
             }
@@ -2776,6 +2803,7 @@ pub fn feature_refs(sw: &SwFile, name: &str) -> Vec<(String, u32, u32, usize)> {
     let Some(start) = archive::start_number(b) else { return vec![] };
     let kw = sw.xml("swXmlContents/KeyWords").unwrap_or_default();
     let recs = archive::records_typed(b, Some(start), None, true, Some(&kw_feature_types(&kw)));
+    let kw_listed: HashSet<String> = kw_features(&kw).into_iter().map(|x| x.1).collect();
     let mut named: Vec<Named> = Vec::new();
     for (k, r) in recs.iter().enumerate() {
         if is_feature_class(&r.cls) {
@@ -2803,7 +2831,6 @@ pub fn feature_refs(sw: &SwFile, name: &str) -> Vec<(String, u32, u32, usize)> {
     out
 }
 
-    let kw_listed: HashSet<String> = kw_features(&kw).into_iter().map(|x| x.1).collect();
 /// A Hole Wizard hole's sizes: its named parameters, lengths in mm, angles in degrees.
 /// A scale's x, y and z factors: the first three doubles in a row, each a size (between a
 /// thousandth and a thousand), after its name.
