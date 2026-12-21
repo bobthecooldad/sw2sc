@@ -431,6 +431,42 @@ pass the usual geometric comparison with the saved solid. The public issue
 samples verify the point, plane and offset cases in both implementations.
 The current span representation cannot describe an angled end plane.
 
+### Extrude direction and end condition
+
+Found by comparing the records of the 11 public NIST SolidWorks 2018 parts with their own saved
+solids; no outside code or documentation was used. An extrusion's `moEndSpec_c` data holds, from
+its start: u16 0, u16 1, six zero bytes, a u32 direction flag at +10, two zero bytes, the u32 end
+type at +16 and a u32 0 at +20. An end with a dimension has that dimension's class tag at +24,
+eight zero bytes, and `ff ff 00 00 01 ff ff ff ff` (or `03` for the `01`) at +42. An end without
+one has four zero bytes at +24 and `01 00` or `01 01` at +28. Every later object in a file carries
+the same class tag, so both readers find it by this layout where the record list has drifted.
+
+Flag 0 is the default side: along the sketch normal for a boss and against it for a cut. Flag 1 is
+the other side. 50 of the 60 extrusions of the parts have exactly one record of this layout. The
+layout with u16 0 at +2 and records with a nonzero word at +20 are not read. Where the edges of
+the saved solid show the side by themselves, it agrees in all 22 extrusions and differs in none.
+Those are both flag values for bosses but only flag 0 for cuts; flag 1 for a cut rests on the
+rebuilt volume of one part. The recorded side is
+an order for the search, not a decision: a candidate frame can have its normal the other way.
+
+The same record supplies the end type where the record list gave none: 1 through all, 2 up to next,
+4 up to a surface and 5 offset from a surface were found this way. Type 3 is left unread because
+its point is not resolved here.
+
+### The two ends of a depth
+
+An extrusion's own depth parameter, named D1 (and D2 for a second side), holds its value 30 bytes
+after its name marker and, from +61, six doubles: the two model-space points it measures between,
+in metres. Files saved before 2017 have them from +59 (seen on other files, not on the public ones,
+which are all from 2018). The first point lies on the sketch's plane and the second on the end
+face. The second can sit to one side, so only the distance along the plane's normal equals the
+depth. For a mid-plane depth the plane is half way between them. All 59 extrusions of the 11 public
+parts that have the record agree with a plane: 55 with one already read, though often not the first
+in the list, and 4 with one that had been misread. Two extrusions have a D2 from the same point the
+opposite way; both go two ways, and their end record has u16 0 at +2 instead of 1.
+
+Planes that agree are tried first. The others stay available and the saved solid decides.
+
 ### Up-to-next and thin cuts
 
 The public issue #7 sample carries end-spec type 2 and no blind depth. A
