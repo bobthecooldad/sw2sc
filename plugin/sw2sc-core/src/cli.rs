@@ -283,6 +283,8 @@ impl CliEvaluator {
 }
 
 impl Evaluator for CliEvaluator {
+    fn verifies_joint_motion(&self) -> bool { true }
+
     fn evaluate(&mut self, design: &Value) -> Option<Eval> {
         if let Some(s) = self.session(design) {
             match s.measure() {

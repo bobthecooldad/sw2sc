@@ -6,6 +6,7 @@ pub mod cfb;
 pub mod swfile;
 pub mod archive;
 pub mod design;
+pub mod line_regions;
 pub mod features;
 pub mod pyfmt;
 pub mod verify;

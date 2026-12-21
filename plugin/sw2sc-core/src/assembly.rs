@@ -1588,8 +1588,11 @@ pub fn add_joints(sw: &SwFile, design: &mut Value, ev: &mut dyn crate::verify::E
         for (k, s, x) in [("a", &sides[0], xa_l), ("b", &sides[1], xb_l)] {
             pj[k]["snap"] = json!({"type": "frame", "origin": s.2, "z": s.3, "x": x});
         }
+        // Host staging can report the original placements without solving the joints.
+        // In that case use the source-derived frames, whose positions and axes we know,
+        // instead of unverified face references that may resolve to different geometry.
+        joints.push(joint_for_check(j, &pj, ev.verifies_joint_motion()));
         pjoints.push(pj);
-        joints.push(j);
     }
     let mut taken = 0;
     if !joints.is_empty() {
@@ -1728,6 +1731,12 @@ pub fn add_joints(sw: &SwFile, design: &mut Value, ev: &mut dyn crate::verify::E
             design.as_object_mut().map(|o| o.remove("assembly"));
         }
     }    (taken, skipped)
+}
+
+/// Without a solved-placement check, a face reference may resolve differently when the
+/// assembly is opened. Use the corresponding local frames, which retain the saved placement.
+fn joint_for_check(faces: Value, frames: &Value, checks_motion: bool) -> Value {
+    if checks_motion { faces } else { frames.clone() }
 }
 
 /// The joints of `all` that keep every part in place together, found by halves: a chunk is
@@ -2178,7 +2187,7 @@ pub fn add_patterns(sw: &SwFile, design: &mut Value, ev: &mut dyn crate::verify:
 
 #[cfg(test)]
 mod tests {
-    use super::{coaxial, legacy_owner_issue, lookup_paths, outer_centre, parse_tree, placement, saved_path_ends, split_missing, unique_legacy_pair};
+    use super::{coaxial, joint_for_check, legacy_owner_issue, lookup_paths, outer_centre, parse_tree, placement, saved_path_ends, split_missing, unique_legacy_pair};
 
     #[test]
     fn legacy_owner_does_not_bind_an_unplaced_part_to_its_copy() {
@@ -2196,6 +2205,16 @@ mod tests {
     }
     use crate::mates::Entity;
     use serde_json::json;
+
+    #[test]
+    fn unverified_face_snaps_use_the_saved_local_frames() {
+        let faces = serde_json::json!({"a": {"occurrence": 1, "snap": {"type": "face_center", "face": "F1:face:1"}},
+                                       "b": {"occurrence": 2, "snap": {"type": "circle_center", "face": "F2:face:2"}}});
+        let frames = serde_json::json!({"a": {"occurrence": 1, "snap": {"type": "frame", "origin": [1, 2, 3], "z": [0, 0, 1]}},
+                                        "b": {"occurrence": 2, "snap": {"type": "frame", "origin": [4, 5, 6], "z": [1, 0, 0]}}});
+        assert_eq!(joint_for_check(faces.clone(), &frames, false), frames);
+        assert_eq!(joint_for_check(faces.clone(), &frames, true), faces);
+    }
 
     #[test]
     fn legacy_planes_require_one_pair_in_the_saved_placement() {

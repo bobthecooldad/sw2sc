@@ -402,7 +402,8 @@ def convert(path: str, search_dir: str | None = None, with_geometry: bool = True
         design["visibility"] = {"hidden_occurrences": hidden_paths}
     design["next_id"] = next_id
     if feature_tree and with_geometry and top.tree is None and part_files:
-        design = _feature_tree(design, top.path, top.name, rep)
+        partial = _sketches_without_solid(design, top.path, top.name, rep) if not design["features"] else None
+        design = partial if partial is not None else _feature_tree(design, top.path, top.name, rep)
     if top.tree is not None and with_geometry:
         from . import assembly_mates, assembly_patterns, mates, verify
         from .assembly_eval import Evaluator
@@ -457,6 +458,43 @@ def _renumbered_features(built: dict, base: int, cid) -> list:
     return feats_out
 
 
+def _sketches_without_solid(design: dict, path: str, name: str, rep: Report) -> dict | None:
+    """Preserve readable sketches when no saved solid could be decoded or checked."""
+    from . import design as writer, features as tree, verify
+    try:
+        feats = tree.read(SwFile(path))
+    except Exception:  # An unreadable tree cannot supply a partial design.
+        return None
+    if not feats or any(f.kind not in ("sketch", "absorbed") for f in feats):
+        return None
+    written = []
+    for f in feats:
+        sk = f.sketch if f.kind == "sketch" else None
+        if sk is None or sk.plane is None:
+            continue
+        if not any(getattr(sk, key, []) for key in
+                   ("lines", "arcs", "circles", "ellipses", "conics", "splines", "spatial_lines")):
+            continue
+        written.append(writer.sketch_feature(sk, len(written) + 1, True))
+    if not written:
+        return None
+    built = writer.design_tail(name, feats, written, len(written) + 1)
+    summary = verify.tree_summary(feats)
+    names = {f["name"] for f in written}
+    for item in summary:
+        if item["kind"] == "sketch" and item["name"] not in names:
+            item.update(status="tbd", why="no readable sketch curves or plane")
+    cid = design["components"][0]["id"]
+    base = design["next_id"]
+    features = _renumbered_features(built, base, cid)
+    result = dict(design, format=built["format"], params=list(design.get("params", [])) + built["params"],
+                  features=features, next_id=base + len(features))
+    result["metadata"][METADATA_KEY]["feature_tree"] = summary
+    rep.warn(f"{name}: only decoded sketches were delivered; no saved solid could be checked")
+    rep.stats["feature_tree"] = "read; sketches only (no saved solid checked)"
+    return result
+
+
 def _feature_tree(design: dict, path: str, name: str, rep: Report) -> dict:
     """A part's own feature tree (F-006): recorded in the metadata, and used in place of the
     imported solid when every feature is decoded and its rebuild in SolidCraft matches the solid
@@ -474,14 +512,46 @@ def _feature_tree(design: dict, path: str, name: str, rep: Report) -> dict:
     tbd = [f.name for f in feats if f.kind == "tbd"]
     if tbd:
         rep.stats["features_tbd"] = len(tbd)
+    from . import standalone
+    summary = design["metadata"][METADATA_KEY]["feature_tree"]
     cli = verify.find_cli()
     if not cli:
+        if standalone.applies(feats):
+            _candidate, _count = standalone.append(feats, design, summary)
+            standalone.reject(summary)
         rep.stats["feature_tree"] = "read; not rebuilt (solidcraft-cli not found to check it)"
         return design
     status = verify.kernel_status(cli)   # what checked the rebuild, and whether it is current
     design["metadata"][METADATA_KEY]["rebuild_check"] = verify.kernel_line(status)
     if status["stale"]:
         rep.warn(f"{name}: the rebuild was checked with a stale SolidCraft ({status['why']})")
+    if standalone.applies(feats):
+        import json
+        import tempfile
+        candidate, count = standalone.append(feats, design, summary)
+        checked = count == 0
+        if count:
+            try:
+                with tempfile.TemporaryDirectory(prefix="sw2sc-sketches-") as tmp:
+                    a, b = os.path.join(tmp, "reference.solidcraft"), os.path.join(tmp, "candidate.solidcraft")
+                    with open(a, "w", encoding="utf-8") as f:
+                        json.dump(design, f, allow_nan=False)
+                    with open(b, "w", encoding="utf-8") as f:
+                        json.dump(candidate, f, allow_nan=False)
+                    checked = verify.same(verify.evaluate(cli, b), verify.evaluate(cli, a)) and verify.same_shape(cli, a, b)
+            except (OSError, ValueError, TypeError):
+                checked = False
+        if checked:
+            design = candidate
+        else:
+            standalone.reject(summary)
+        design["metadata"][METADATA_KEY]["feature_tree"] = summary
+        for entry in summary:
+            if entry["status"] == "tbd":
+                rep.warn(f"{entry['name']}: {entry.get('why', 'unresolved')}")
+        rep.stats["sketch_dimensions"] = verify.sketch_dimension_coverage(feats, design)
+        rep.stats["feature_tree"] = f"imported solid with {count if checked else 0} independent sketches"
+        return design
     built = verify.rebuild(feats, design, name, cli)
     if not built:
         rep.stats["feature_tree"] = "read; kept the imported solid (not every feature converts yet)" \

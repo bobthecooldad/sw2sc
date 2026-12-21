@@ -680,7 +680,25 @@ fn prefer_raw_dimension_points(sk: &Sketch, p: &IndexMap<u32, (f64, f64)>, origi
         pairs.insert((h.min(j), h.max(j)));
         if let Some(first) = first_value { different_value |= (first-d.value).abs() >= 1e-9; } else { first_value = Some(d.value); }
     }
-    pairs.len() >= 3 && different_value
+    if !different_value { return false; }
+    if pairs.len() >= 3 { return true; }
+    // Two independent distances can also establish the record numbering for
+    // three circle centres in a right angle. Require the shared centre and
+    // both independent directions to be present in the actual sketch.
+    if pairs.len() != 2 { return false; }
+    let mut it = pairs.iter();
+    let (&(a, b), &(c, d)) = (it.next().unwrap(), it.next().unwrap());
+    let (shared, left, right) = if a == c { (a, b, d) }
+        else if a == d { (a, b, c) }
+        else if b == c { (b, a, d) }
+        else if b == d { (b, a, c) }
+        else { return false; };
+    let centre = |h: u32| sk.raw_point_ids.get(h as usize).copied().flatten()
+        .filter(|id| sk.circles.iter().any(|(c, _)| c == id)).and_then(|id| p.get(&id).copied());
+    let (Some(o), Some(a), Some(b)) = (centre(shared), centre(left), centre(right)) else { return false; };
+    let (u, v) = ((a.0-o.0, a.1-o.1), (b.0-o.0, b.1-o.1));
+    let scale = u.0.hypot(u.1) * v.0.hypot(v.1);
+    scale.is_finite() && scale > 1e-18 && (u.0*v.0 + u.1*v.1).abs() < 1e-9 * scale
 }
 
 // Diameter dimensions can reference the vertical origin axis, which has no
@@ -3069,6 +3087,11 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                 if pick("dimensions_only").and_then(Value::as_bool) == Some(true) {
                     retain_sketch_dimensions(&mut g);
                 }
+                if pick(&format!("line_region:{}", fm.name)).is_some() {
+                    if let Some((splits, _)) = crate::line_regions::line_regions(&sk) {
+                        crate::line_regions::apply_line_regions(&mut g, &sk, &splits, constraints);
+                    }
+                }
                 // moved in its plane (mm along its x and y), where the origin the file gives for a
                 // sketch on a face puts it off its place (the search reads where from the part)
                 if let Some(s) = shift.as_ref() {
@@ -3117,11 +3140,16 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                     .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
                     .unwrap_or_default();
                 // Through-all and offset end references retain their recorded semantics.
-                let profiles = if pick(&format!("outer:{}", f.name)).and_then(Value::as_bool).unwrap_or(false) {
+                let mut profiles = if pick(&format!("outer:{}", f.name)).and_then(Value::as_bool).unwrap_or(false) {
                     profile_loops_outer_skip(sk, &skip)
                 } else {
                     profile_loops_skip(sk, &skip)
                 };
+                if let Some(n) = pick(&format!("line_region:{prof}")).and_then(Value::as_u64) {
+                    if let Some((_, outlines)) = crate::line_regions::line_regions(sk) {
+                        if let Some(outline) = outlines.get(n as usize) { profiles = vec![outline.clone()]; }
+                    }
+                }
                 let to = pick(&format!("to:{}", f.name));
                 let all = to.is_some_and(|t| t.as_str() == Some("all"));
                 let mut g = extrude_feature(f, nid, ids[&prof], &d, &op, &profiles, to.filter(|_| !all));
@@ -4819,6 +4847,27 @@ mod tests {
         assert!(are_arc_endpoints(&sk, 31, 22));
         assert!(are_arc_endpoints(&sk, 22, 15));
         assert!(!are_arc_endpoints(&sk, 15, 23));
+    }
+
+    #[test]
+    fn two_circle_centre_distances_require_independent_corroboration() {
+        let mut sk = Sketch::new("S", 0);
+        sk.points.extend([(1, (0.0, 0.0)), (2, (0.02, 0.0)), (3, (0.02, 0.01))]);
+        sk.raw_point_ids = vec![Some(2), Some(1), None, Some(3)];
+        sk.circles = vec![(1, 0.001), (2, 0.001), (3, 0.001)];
+        sk.dims = [("A", 0.02, 0, 1), ("B", 0.01, 0, 3)].into_iter()
+            .map(|(name, value, a, b)| crate::features::Dim { name: name.into(), cls: "sgPntPntDist".into(), value,
+                handles: vec![Handle { cls: "sgPointHandle".into(), id: a }, Handle { cls: "sgPointHandle".into(), id: b }] }).collect();
+        assert!(prefer_raw_dimension_points(&sk, &sk.points, &[0]));
+        sk.circles.pop();
+        assert!(!prefer_raw_dimension_points(&sk, &sk.points, &[0]));
+        sk.circles.push((3, 0.001));
+        sk.points.insert(3, (0.01, 0.01));
+        sk.dims[1].value = 0.0002_f64.sqrt();
+        assert!(!prefer_raw_dimension_points(&sk, &sk.points, &[0]));
+        sk.points.insert(3, (0.02, 0.01));
+        sk.dims[1].value = 0.012;
+        assert!(!prefer_raw_dimension_points(&sk, &sk.points, &[0]));
     }
 
     #[test]

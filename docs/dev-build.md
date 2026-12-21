@@ -43,6 +43,27 @@ and Rust from 2,761 to 2,775. Neither lost or changed an existing assignment.
 Two partial sketches became full in each implementation. Six closed sketch
 extrusions matched their baseline shapes in SolidCraft 0.68.0, and one open
 sketch solved with valid wires. Full-part equivalence remains unverified.
+
+## Delivered part checks
+
+Build the matching Rust examples and set `SOLIDCRAFT_CLI` to the verified
+SolidCraft executable. Run
+`python plugin/tools/compare_delivered.py --delivery delivered.sc source.SLDPRT`
+against the document saved by the host. Set `SW2SC_AUDIT_EXAMPLES` if the example
+executables are outside the default build directory. The check compares the
+source tree, delivered feature types, profile boundaries and linked dimensions.
+It also compares the delivered solid with the saved reference. An incomplete
+timeline, missing dimension or unverified shape produces a nonzero exit code.
+Review the per-input result before interpreting a host test as a full conversion.
+
+## Assembly delivery checks
+
+Run `python plugin/tools/compare_assembly.py source.SLDASM delivered.sc` against
+an actual host-saved document. The audit compares the expanded component graph,
+placements and hidden occurrence paths, and checks for delivered component
+geometry. It reports decoded and delivered mate names separately. Matching
+names do not establish joint behavior, and geometry presence does not establish
+shape equivalence. Compare each component's solid against its source separately.
 Python passed 395 tests with 29 skipped, and the Rust release library passed 201.
 
 The preceding Priority 1 batch was checked with SolidCraft 0.68.0. Across 356 readable

@@ -5,6 +5,46 @@ lists open work and [clean-room notes](clean-room.md) describe the format eviden
 Keep detailed local diagnostics in the ignored working log. Describe inputs by their
 record structure and behavior. Avoid file-specific tests, identifiers and expectations.
 
+## 2026-12-21 — Random delivery audit
+
+- A seeded selection of 22 parts and four assemblies was checked in the actual
+  SolidCraft host using a freshly built plugin. Ten parts initially passed the
+  editable-tree, linked-dimension and two-way shape checks. Three matched shape
+  with missing dimensions, two had partial timelines, six delivered imported
+  geometry only, and one was not recognized by the host.
+- The assembly comparison exposed three moved occurrences in one host delivery.
+  The host now uses source-local joint frames when it cannot verify face-driven
+  motion. The checked placements and visibility agree with the saved tree.
+  Component shape checks produced eight Boolean matches and two face matches.
+  Some mate names and joint behavior remain unresolved.
+- A unique stored point-line attachment raised one shape-matched result from
+  four of eight linked dimensions to eight of eight. The final selection had
+  eleven fully verified editable parts, two shape matches with incomplete
+  dimensions, two partial timelines, six imported-only results and one
+  unrecognized input. All ten previously verified parts retained their linked
+  dimensions and passed the two-way shape check. The four assembly graphs,
+  placements and visibility matched. Eight of ten component shape checks had
+  Boolean evidence and two had face-only evidence. Joint behavior remains open.
+- Eight supplied public parts also passed the strict host delivery check. The
+  paired reader/writer scan covered 393 inputs. Both revisions read 361, rejected
+  30 as unreadable and timed out on two. One additional parallel timeout
+  completed on an isolated retry with the same mismatch as before. The final
+  comparison found no lost agreements, one gained agreement and no changed
+  existing mismatches.
+- A separate reciprocal arc-centre check matched the reference shape with eight
+  of thirteen dimensions linked. In the eight-dimension result, a guarded
+  orthogonal circle-centre rule recovered two dimensions before the attachment
+  recovery linked the remaining two. The straight-line region candidate
+  preserves source dimension targets, while the
+  automatic search can still stop before selecting the matching region.
+- The Python reader now uses the same radius-line and adjacent-arc ranking as
+  Rust. The integrated Python suite passed 528 pytest cases with 29 skipped.
+  Unittest ran 317 cases with 29 skipped. Native Python checks of eight supplied
+  parts produced seven two-way Boolean matches and one face-only match. The
+  Rust core passed 289 tests, the
+  plugin passed four regular tests, and its SolidCraft Boolean test passed.
+  The publication privacy scan passed. The WASM build completed successfully.
+
 ## 2026-12-21 — Integrated delivery verification
 
 - Eight supplied public parts passed the strict native and SolidCraft host delivery
@@ -411,3 +451,18 @@ record structure and behavior. Avoid file-specific tests, identifiers and expect
   unreadable inputs and two timeouts. No completed agreement or existing
   mismatch changed. General spline tools and the other open Priority 1
   scopes still require separate verification.
+
+## 2026-12-21 — Additional random host survey
+
+- A further ten distinct parts were selected with a recorded local seed and checked
+  through the freshly built plugin. One delivered an editable tree with a two-way
+  shape match and all four decoded sketch dimensions linked. The other nine
+  delivered imported geometry only. One of those retained a partial source summary.
+- Two inputs had only imported or derived history according to the reader. Four
+  had unresolved source features, including sketch planes, fillets and surface
+  references. Three had readable histories but did not deliver a matching tree
+  within the host search. A separate bounded native probe stopped at a cut in
+  one case and found a volume mismatch in another. A third probe timed out.
+- The survey provides no evidence of a general conversion rate. Full local
+  evidence is retained privately. Further work needs feature-by-feature shape
+  comparisons and independent verification of any proposed recovery rule.

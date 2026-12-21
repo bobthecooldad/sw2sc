@@ -1853,6 +1853,19 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
             yield d
             return
         f = order[i]
+        if (f.kind in ("boss", "cut") and not f.from_face and f.thin_mm is None and f.profile
+                and "line_regions_tried:" + f.profile not in picked
+                and not any(k.startswith("line_region:") for k in picked)
+                and sum(g.profile == f.profile for g in feats) == 1 and f.selected_loops is None):
+            from .line_regions import line_regions
+            sk = next((g.sketch for g in feats if g.name == f.profile), None)
+            plan = line_regions(sk) if sk else None
+            if plan:
+                base = dict(picked, **{"line_regions_tried:" + f.profile: True})
+                yield from step(i, choices, base, vol, planes)
+                for n in range(len(plan[1])):
+                    yield from step(i, choices, dict(base, **{"line_region:" + f.profile: n}), vol, planes)
+                return
         if f.kind in ("revolve", "revcut") and f.profile and "revolve_profile:" + f.name not in picked:
             from .profile_candidates import revolve_closures
             sk = next((g.sketch for g in feats if g.name == f.profile), None)
@@ -1862,6 +1875,7 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                 yield from step(i, choices, p2, vol, planes)
         if (f.kind in ("boss", "cut", "revolve", "revcut") and not getattr(f, "thin_mm", None)
                 and f.profile and "profile_lines:" + f.profile not in picked
+                and "line_region:" + f.profile not in picked
                 and not any(g.profile == f.profile and g.selected_loops is not None for g in feats)):
             from .profile_candidates import recoverable_profile_lines
             sk = next((g.sketch for g in feats if g.name == f.profile), None)
@@ -2502,14 +2516,14 @@ def tree_summary(feats: list | None) -> list[dict]:
     converted."""
     out = []
     for f in feats or []:
-        status = "tbd" if f.kind == "tbd" or f.reason or (f.kind == "sketch" and (not f.sketch.planes or f.sketch.problems)) else "read"
+        status = "tbd" if f.kind == "tbd" or f.reason or (f.kind == "sketch" and (not f.sketch or not f.sketch.planes or f.sketch.problems)) else "read"
         if f.kind == "absorbed":
             status = "kept"   # in the tree, making no solid (an unused sketch, a reference axis …): no blocker
         item = {"name": f.name, "kind": f.kind, "status": status}
         if status in ("tbd", "kept") and f.reason:
             item["why"] = f.reason
         if status == "tbd":
-            item["why"] = f.reason or ("; ".join(f.sketch.problems) if f.kind == "sketch" and f.sketch.problems else
+            item["why"] = f.reason or ("; ".join(f.sketch.problems) if f.kind == "sketch" and f.sketch and f.sketch.problems else
                                        "sketch plane not read" if f.kind == "sketch" else "")
             if f.kind == "tbd":
                 item["solidworks_class"] = f.cls

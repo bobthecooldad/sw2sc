@@ -480,33 +480,8 @@ def _read_sketch_once(b: bytes, tags: dict, sk: Sketch, s: int, e: int, learned:
                     sorted((c for c in plain if d(c, ends[0]) > TOL), key=lambda c: d(c, ends[0]))   # a ring's shared centre
                 return near[0] if near else None
             return cands[0]
-        # an arc: a point on no curve at the same distance from both ends. Several can be (the
-        # far corner of a slot, the next fillet's centre); prefer the one that makes the arc
-        # tangent to the lines it meets (fillets, slots, rounded outlines), then SolidWorks' id
-        # order (start, end, centre), then the nearest.
-        cands = [c for c in plain if c not in used and abs(d(c, ends[0]) - d(c, ends[1])) < TOL
-                 and d(c, ends[0]) > TOL]
-        if not cands:
-            # concentric arcs share their centre: a point another arc already has will do
-            cands = [c for c in plain if abs(d(c, ends[0]) - d(c, ends[1])) < TOL and d(c, ends[0]) > TOL]
-        if not cands:
-            # a centre a line is drawn from (a slot's axis, a radius line): a point on a curve
-            cands = [c for c in P if c not in ends and abs(d(c, ends[0]) - d(c, ends[1])) < TOL and d(c, ends[0]) > TOL]
-        if not cands:
-            return None
+        return _arc_centre(ends, P, plain, used, line_ends, curves)
 
-        def tangent_joins(c: int) -> int:
-            n = 0
-            for e in ends:
-                for a2, b2 in line_ends:
-                    if e in (a2, b2):
-                        o = b2 if e == a2 else a2
-                        ux, uy = P[o][0] - P[e][0], P[o][1] - P[e][1]
-                        rx, ry = P[e][0] - P[c][0], P[e][1] - P[c][1]
-                        if abs(ux * rx + uy * ry) <= 1e-6 * math.hypot(ux, uy) * math.hypot(rx, ry):
-                            n += 1
-            return n
-        return min(cands, key=lambda c: (-tangent_joins(c), c <= top, d(c, ends[0]), c))
 
     for (cname, cid), ps in sorted(curves.items(), key=lambda kv: max(kv[1])):
         ps = list(dict.fromkeys(ps))
@@ -638,6 +613,73 @@ def _read_sketch_once(b: bytes, tags: dict, sk: Sketch, s: int, e: int, learned:
     _recorded_arc_centres(sk)
     sk.ensure_implicit_origin()
     return tags, listed
+
+
+def _arc_centre(ends, points, plain, used, line_ends, curves):
+    """Rank possible centres using radius lines and tangencies to adjacent arcs.
+
+    This follows the same evidence and tie breaking as the native reader.
+    """
+    def distance(a, b):
+        return math.hypot(points[a][0] - points[b][0], points[a][1] - points[b][1])
+
+    def tangent_joins(c):
+        n = 0
+        for e in ends:
+            for a, b in line_ends:
+                if e in (a, b):
+                    o = b if e == a else a
+                    ux, uy = points[o][0] - points[e][0], points[o][1] - points[e][1]
+                    rx, ry = points[e][0] - points[c][0], points[e][1] - points[c][1]
+                    if abs(ux * rx + uy * ry) <= 1e-6 * math.hypot(ux, uy) * math.hypot(rx, ry):
+                        n += 1
+        return n
+
+    # Each neighbouring arc can supply a radius direction through a possible
+    # centre equidistant from that arc's ends. Compute those witnesses once.
+    neighbours = []
+    for e in ends:
+        for (kind, _cid), ps in curves.items():
+            v = list(dict.fromkeys(ps))
+            if kind != "sgArcHandle" or len(v) != 2 or e not in v or all(x in v for x in ends):
+                continue
+            o = v[1] if v[0] == e else v[0]
+            witnesses = [(xy[0] - points[e][0], xy[1] - points[e][1]) for q, xy in points.items()
+                         if q not in (e, o) and abs(distance(q, e) - distance(q, o)) < TOL
+                         and distance(q, e) > TOL]
+            neighbours.append((e, witnesses))
+
+    def more_joins(c):
+        n = 0
+        for e in ends:
+            for a, b in line_ends:
+                for x, o in ((a, b), (b, a)):
+                    if distance(x, e) < TOL and distance(o, c) < TOL:
+                        n += 1
+        for e, witnesses in neighbours:
+            cx, cy = points[c][0] - points[e][0], points[c][1] - points[e][1]
+            if any(abs(cx * qy - cy * qx) <= 1e-6 * math.hypot(cx, cy) * math.hypot(qx, qy)
+                   for qx, qy in witnesses):
+                n += 1
+        return n
+
+    plain = set(plain)
+    def pool(c):
+        return 0 if c in plain and c not in used else 1 if c in plain else 2
+
+    candidates = [c for c in points if c not in ends and
+                  abs(distance(c, ends[0]) - distance(c, ends[1])) < TOL and distance(c, ends[0]) > TOL]
+    if not candidates:
+        return None
+    joins = {c: more_joins(c) for c in candidates}
+    best = max(joins.values())
+    if best > 0:
+        candidates = [c for c in candidates if joins[c] == best]
+    else:
+        lowest = min(map(pool, candidates))
+        candidates = [c for c in candidates if pool(c) == lowest]
+    top = max(ends)
+    return min(candidates, key=lambda c: (-tangent_joins(c), pool(c), c <= top, distance(c, ends[0]), c))
 
 
 def _exchanged_centres(sk: Sketch, radii: list[float], ids: list[int]) -> None:
@@ -955,6 +997,38 @@ def _recorded_arc_centres(sk: Sketch) -> None:
         a, b, _c = sk.arcs[n]
         sk.arcs[n] = (a, b, q)
         sk.alt_centres.pop(n, None)
+
+    # Reciprocal swaps preserve centre counts. Require unique endpoint records
+    # for both arcs and require each record to name the other's current centre.
+    exchanges = {}
+    for n, (a, b, centre) in enumerate(sk.arcs):
+        key = frozenset((a, b))
+        qs = records.get(key, [])
+        if pairs[key] != 1 or len(qs) != 1:
+            continue
+        q = qs[0]
+        if (q == centre or not 0 < sk.centre_of.get(centre, 0) < 1000
+                or not 0 < sk.centre_of.get(q, 0) < 1000
+                or any(i not in P for i in (a, b, centre, q))):
+            continue
+        radius, old_radius = math.dist(P[q], P[a]), math.dist(P[centre], P[a])
+        if (not math.isfinite(radius) or not math.isfinite(old_radius)
+                or radius <= TOL or old_radius <= TOL
+                or abs(radius - math.dist(P[q], P[b])) > 1e-6 * radius
+                or abs(old_radius - math.dist(P[centre], P[b])) > 1e-6 * old_radius):
+            continue
+        exchanges.setdefault((centre, q), []).append(n)
+    for (centre, q), indexes in exchanges.items():
+        reverse = exchanges.get((q, centre), [])
+        if len(indexes) != 1 or len(reverse) != 1 or indexes[0] >= reverse[0]:
+            continue
+        a, b = indexes[0], reverse[0]
+        x, y, _ = sk.arcs[a]
+        sk.arcs[a] = (x, y, q)
+        x, y, _ = sk.arcs[b]
+        sk.arcs[b] = (x, y, centre)
+        sk.alt_centres.pop(a, None)
+        sk.alt_centres.pop(b, None)
 
 
 def _tangent_centres(sk: Sketch) -> None:
@@ -2348,6 +2422,70 @@ def _recover_relation_record_lines(sk: Sketch, flags: dict) -> None:
         sk.curve_of[("line", h)] = f"l{n + 1}"
 
 
+def _link_attachment_line(sk, handle, line):
+    ids = []
+    for xy in line:
+        existing = next((q for q, p in sk.points.items() if math.dist(p, xy) < 1e-12), None)
+        if existing is None:
+            existing = max(sk.points, default=0) + 1
+            sk.points[existing] = xy
+        ids.append(existing)
+    # Preserve an edge's existing index and construction status.
+    existing = next((i for i, edge in enumerate(sk.lines) if set(edge) == set(ids)), None)
+    if existing is None:
+        sk.lines.append(tuple(ids))
+        existing = len(sk.lines) - 1
+        sk.construction.add(existing)
+    sk.curve_of[("line", handle)] = f"l{existing + 1}"
+
+
+def _recover_point_line_attachments(b, sk, s, e):
+    """Recover a projected line from a unique attachment and its raw point record.
+
+    Reject a second fitting line or a different plausible point numbering.
+    """
+    order = sk.point_order or list(sk.points)
+    for _name, cls, value, handles in sk.dims:
+        if cls != "sgPntLineDist" or len(handles) != 2 or not math.isfinite(value) or value <= 1e-9:
+            continue
+        points = [h for kind, h in handles if kind == "sgPointHandle"]
+        lines = [h for kind, h in handles if kind == "sgLineHandle"]
+        if len(points) != 1 or len(lines) != 1:
+            continue
+        h, lh = points[0], lines[0]
+        if not 0 <= h < len(sk.raw_point_ids) or not 0 <= lh <= 65535:
+            continue
+        if ("line", lh) in sk.curve_of or ("line", lh) in sk.srec_geom:
+            continue
+        anchor = sk.points.get(sk.raw_point_ids[h])
+        if anchor is None or not all(math.isfinite(x) for x in anchor):
+            continue
+        ids = {h, h + 1 + sk.handle_shift}
+        if h < len(order):
+            ids.add(order[h])
+        if 0 < h <= len(order):
+            ids.add(order[h - 1])
+        alternatives = [sk.points.get(q, (0., 0.) if q == 0 else None) for q in ids]
+        if h == 0:
+            alternatives.append((0., 0.))
+        candidates, ambiguous = [], False
+        for line in _attachment_lines(b, s, e, value):
+            a, c = line
+            dx, dy = c[0] - a[0], c[1] - a[1]
+            length = math.hypot(dx, dy)
+            def distance(p):
+                return abs((p[0] - a[0]) * dy - (p[1] - a[1]) * dx) / length
+            if any(p is not None and math.dist(p, anchor) >= 1e-12 and
+                   abs(distance(p) - value) < 1e-9 for p in alternatives):
+                ambiguous = True
+            if abs(distance(anchor) - value) < 1e-9 and not any(
+                    (math.dist(p, a) < 1e-12 and math.dist(q, c) < 1e-12) or
+                    (math.dist(p, c) < 1e-12 and math.dist(q, a) < 1e-12) for p, q in candidates):
+                candidates.append(line)
+        if not ambiguous and len(candidates) == 1:
+            _link_attachment_line(sk, lh, candidates[0])
+
+
 def _recover_attachment_lines(b: bytes, sk: Sketch, s: int, e: int) -> None:
     """An sgLLDist whose one line handle names no line read can reference projected model
     geometry: the sketch stores the dimension's attachment — the projected edge's endpoints and
@@ -2383,24 +2521,8 @@ def _recover_attachment_lines(b: bytes, sk: Sketch, s: int, e: int) -> None:
         cands = list(dict.fromkeys(cands))
         if len(cands) != 1:
             continue
-        (x1, y1), (x2, y2) = cands[0]
-        ids = []
-        for xy in ((x1, y1), (x2, y2)):
-            existing = [q for q, p2 in sk.points.items() if math.dist(p2, xy) < 1e-12]
-            if existing:
-                ids.append(existing[0])
-            else:
-                nid = max(sk.points) + 1 if sk.points else 1
-                sk.points[nid] = xy
-                ids.append(nid)
-        # An attachment may name an edge already read under another handle.
-        # Preserve that edge's index and construction status.
-        existing = next((i for i, edge in enumerate(sk.lines) if set(edge) == set(ids)), None)
-        if existing is None:
-            sk.lines.append((ids[0], ids[1]))
-            existing = len(sk.lines) - 1
-            sk.construction.add(existing)
-        sk.curve_of[("line", missing[0])] = f"l{existing + 1}"
+        _link_attachment_line(sk, missing[0], cands[0])
+    _recover_point_line_attachments(b, sk, s, e)
 
 
 def _attachment_lines(b: bytes, s: int, e: int, v: float) -> list:

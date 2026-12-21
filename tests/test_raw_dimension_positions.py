@@ -17,6 +17,24 @@ def example():
 
 
 class RawDimensionPositions(unittest.TestCase):
+    def test_two_independent_circle_centre_distances_require_corroboration(self):
+        sk = Sketch("S", 0)
+        sk.points.update({1: (0., 0.), 2: (.02, 0.), 3: (.02, .01), 4: (.02, .01)})
+        sk.raw_point_ids = [2, 1, None, 3]
+        sk.circles = [(1, .001), (2, .001), (3, .001)]
+        sk.dims = [("A", "sgPntPntDist", .02, [("sgPointHandle", 0), ("sgPointHandle", 1)]),
+                   ("B", "sgPntPntDist", .01, [("sgPointHandle", 0), ("sgPointHandle", 3)])]
+        self.assertTrue(design._prefer_raw_dimension_points(sk, sk.points, [0]))
+        sk.circles.pop()
+        self.assertFalse(design._prefer_raw_dimension_points(sk, sk.points, [0]))
+        sk.circles.append((3, .001))
+        sk.points[3] = (.01, .01)
+        sk.dims[1] = ("B", "sgPntPntDist", (.0002 ** .5), sk.dims[1][3])
+        self.assertFalse(design._prefer_raw_dimension_points(sk, sk.points, [0]))
+        sk.points[3] = (.02, .01)
+        sk.dims[1] = ("B", "sgPntPntDist", .012, sk.dims[1][3])
+        self.assertFalse(design._prefer_raw_dimension_points(sk, sk.points, [0]))
+
     def test_existing_equal_distance_keeps_its_endpoints(self):
         sk = example()
         sk.points.update({1: (.1, 0.), 2: (.11, 0.)})

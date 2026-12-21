@@ -33,6 +33,37 @@ class AttachmentLines(unittest.TestCase):
 
 
 class RecoverAttachmentLines(unittest.TestCase):
+    def _point_line_sketch(self):
+        sk = Sketch("S", 0, 0)
+        sk.points = {1: (-.04, .07), 2: (.05, .08), 3: (0., .02)}
+        sk.point_order = [1, 2, 3]
+        sk.raw_point_ids = [None, None, 3]
+        sk.dims = [("D1", "sgPntLineDist", .01, [("sgPointHandle", 2), ("sgLineHandle", 7)])]
+        return sk
+
+    def test_point_line_attachment_links_unique_projected_edge(self):
+        sk = self._point_line_sketch()
+        b = _attachment(.01, (-.02, .01), (.03, .01))
+        features._recover_attachment_lines(b, sk, 0, len(b))
+        self.assertEqual(sk.curve_of[("line", 7)], "l1")
+        self.assertIn(0, sk.construction)
+        self.assertEqual(tuple(sk.points[p] for p in sk.lines[0]), ((-.02, .01), (.03, .01)))
+
+    def test_point_line_attachment_rejects_ambiguous_or_missing_records(self):
+        b = _attachment(.01, (-.02, .01), (.03, .01))
+        for case in ("point", "line", "raw", "resolved", "record", "distance"):
+            sk = self._point_line_sketch()
+            data = b
+            if case == "point": sk.points[2] = (.05, 0.)
+            if case == "line": data += _attachment(.01, (-.04, .03), (.05, .03))
+            if case == "raw": sk.raw_point_ids[2] = None
+            if case == "resolved": sk.curve_of[("line", 7)] = "l9"
+            if case == "record": sk.srec_geom[("line", 7)] = (1, 2)
+            if case == "distance": sk.points[3] = (0., .04)
+            features._recover_attachment_lines(data, sk, 0, len(data))
+            self.assertFalse(sk.lines, case)
+            self.assertEqual(sk.curve_of.get(("line", 7)), "l9" if case == "resolved" else None, case)
+
     def _sketch(self):
         sk = Sketch("Sketch1", 0, 0)
         sk.points = {1: (0.0, 0.0), 2: (0.05, 0.0)}

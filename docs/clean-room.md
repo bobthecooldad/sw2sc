@@ -863,3 +863,36 @@ can try the axes of their shared orthonormal sketch frame after the existing wor
 axes. Missing or conflicting source frames leave the previous search unchanged.
 A synthetic oblique pattern was compared with independently placed cuts in
 SolidCraft. The public inputs have not established a new full-part match.
+
+### Reciprocal arc centres and straight-line regions
+
+Some arc handles select each other's centres while the segment records identify
+the opposite pairing. Both readers require unique endpoint-pair records, valid
+equal endpoint radii and a reciprocal exchange between counted centres. The
+existing sweep candidates remain available. Both readers rank candidate centres
+using radius lines and tangencies to adjacent arcs before applying the same tie
+breaks. A full shape comparison is required before a rebuilt solid is delivered.
+
+For straight sketches with recorded endpoints on other lines, the writers can
+enumerate a bounded set of single-boundary region unions. The original lines
+remain as construction geometry for dimension references. Split segments reuse
+recorded points and retain point-on-line constraints. Overlaps, unrecorded
+crossings, disconnected graphs and mixed curves are excluded. The selected
+region and later feature choices still require a full shape match.
+
+### Orthogonal circle-centre dimensions
+
+Two distinct saved point distances can corroborate raw point numbering when
+they share one of three actual circle centres and their measured directions
+are perpendicular. Each saved value must agree with the corresponding points.
+Other two-pair arrangements remain subject to the existing recovery rules.
+
+### Point-line attachment records
+
+When a point-line dimension names an unread projected line, both readers can
+recover it from the dimension's stored attachment. The raw point record must
+identify an anchor, the saved distance must agree with exactly one attachment,
+and alternative point numberings must not explain the same distance with a
+different point. The recovered line uses the stored endpoints. Existing line
+indices and construction status are preserved. Missing or ambiguous records
+leave the dimension unresolved.

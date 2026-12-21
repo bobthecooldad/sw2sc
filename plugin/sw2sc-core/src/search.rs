@@ -3194,6 +3194,27 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
     }
     let f = sh.order[i].clone();
     let rf = ctx.rf.clone();
+    // Exhaust the existing search for this prefix first. A straight-line union
+    // is only an additional, bounded alternative, and still needs the full gate.
+    if matches!(f.kind.as_str(), "boss" | "cut") && !f.from_face && f.thin_mm.is_none() {
+        if let Some(profile) = f.profile.as_deref() {
+            let tried = format!("line_regions_tried:{profile}");
+            if picks.get(&tried).is_none() && !picks.v.keys().any(|k| k.starts_with("line_region:"))
+                && ctx.feats.iter().filter(|g| g.profile.as_deref() == Some(profile)).count() == 1
+                && f.selected_loops.is_none() {
+                if let Some((_, outlines)) = ctx.by_fname(profile).and_then(|g| g.sketch.as_ref()).and_then(crate::line_regions::line_regions) {
+                    let base = picks.with(&tried, json!(true));
+                    if step(ctx, sh, i, choices, &base, vol, sink) { return true; }
+                    for n in 0..outlines.len() {
+                        if ctx.late() { break; }
+                        let p2 = base.with(&format!("line_region:{profile}"), json!(n));
+                        if step(ctx, sh, i, choices, &p2, vol, sink) { return true; }
+                    }
+                    return false;
+                }
+            }
+        }
+    }
     if matches!(f.kind.as_str(), "revolve" | "revcut") && picks.get(&format!("revolve_profile:{}", f.name)).is_none() {
         if let Some(sk) = f.profile.as_deref().and_then(|p| ctx.by_fname(p)).and_then(|g| g.sketch.as_ref()) {
             for (line, axis, curves) in design::revolve_closures(sk) {
@@ -3208,7 +3229,8 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
     if matches!(f.kind.as_str(), "boss" | "cut" | "revolve" | "revcut") && !f.thin_mm.is_some_and(|t| t != 0.0) {
         if let Some(profile) = f.profile.as_deref() {
             let key = format!("profile_lines:{profile}");
-            if picks.get(&key).is_none() && !ctx.feats.iter().any(|g| g.profile.as_deref() == Some(profile) && g.selected_loops.is_some()) {
+            if picks.get(&key).is_none() && picks.get(&format!("line_region:{profile}")).is_none()
+                && !ctx.feats.iter().any(|g| g.profile.as_deref() == Some(profile) && g.selected_loops.is_some()) {
                 let lines = ctx.by_fname(profile).and_then(|g| g.sketch.as_ref()).map(design::recoverable_profile_lines).unwrap_or_default();
                 if !lines.is_empty() {
                     let p2 = picks.with(&key, json!(lines));

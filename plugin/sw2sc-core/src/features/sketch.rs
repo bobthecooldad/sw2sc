@@ -887,11 +887,73 @@ mod relation_record_line_tests {
     }
 }
 
-/// An sgLLDist whose one line handle names no line read can reference projected model
-/// geometry: the sketch stores the dimension's attachment — the projected edge's endpoints and
-/// the measured value (F-038). The stored line is taken only when it is exactly parallel to the
-/// resolved line at exactly the saved distance, and only one stored line fits. It is added as a
-/// construction line from the file's own coordinates.
+/// Link the stored endpoints, preserving an existing edge's construction status.
+fn link_attachment_line(sk: &mut Sketch, handle: u16, line: ((f64, f64), (f64, f64))) {
+    let mut ids = Vec::new();
+    for xy in [line.0, line.1] {
+        let existing = sk.points.iter().find(|(_, p)| hypot(**p, xy) < 1e-12).map(|(q, _)| *q);
+        match existing {
+            Some(q) => ids.push(q),
+            None => {
+                let nid = sk.points.keys().max().copied().unwrap_or(0) + 1;
+                sk.points.insert(nid, xy);
+                ids.push(nid);
+            }
+        }
+    }
+    let n = match sk.lines.iter().position(|l| (l.0 == ids[0] && l.1 == ids[1]) || (l.0 == ids[1] && l.1 == ids[0])) {
+        Some(n) => n,
+        None => {
+            sk.lines.push((ids[0], ids[1]));
+            let n = sk.lines.len() - 1;
+            sk.construction.insert(n);
+            n
+        }
+    };
+    sk.curve_of.insert(("line".to_string(), handle), format!("l{}", n + 1));
+}
+
+// A point-line dimension may name a projected edge absent from the sketch's
+// curve records. Accept its stored attachment only when the raw point record
+// and all other plausible point numberings identify one line and one point.
+fn recover_point_line_attachments(b: &[u8], sk: &mut Sketch, s: usize, e: usize) {
+    let order = if sk.point_order.is_empty() { sk.points.keys().copied().collect::<Vec<_>>() } else { sk.point_order.clone() };
+    for d in sk.dims.clone().iter() {
+        if d.cls != "sgPntLineDist" || d.handles.len() != 2 || !d.value.is_finite() || d.value <= 1e-9 { continue; }
+        let (Some(point), Some(line)) = (d.handles.iter().find(|h| h.cls == "sgPointHandle"),
+                                          d.handles.iter().find(|h| h.cls == LINE)) else { continue; };
+        let Ok(lh) = u16::try_from(line.id) else { continue; };
+        let key = ("line".to_string(), lh);
+        if sk.curve_of.contains_key(&key) || sk.srec_geom.contains_key(&key) { continue; }
+        let Some(anchor) = sk.raw_point_ids.get(point.id as usize).copied().flatten().and_then(|id| sk.points.get(&id).copied()) else { continue; };
+        if !anchor.0.is_finite() || !anchor.1.is_finite() { continue; }
+        let h = point.id;
+        let ids = [Some(h), h.checked_add(1).and_then(|n| n.checked_add(sk.handle_shift)),
+                   order.get(h as usize).copied(), h.checked_sub(1).and_then(|n| order.get(n as usize).copied())];
+        let mut alternatives: Vec<(f64, f64)> = ids.into_iter().flatten().filter_map(|id| {
+            sk.points.get(&id).copied().or_else(|| if id == 0 { Some((0.0, 0.0)) } else { None })
+        }).collect();
+        if h == 0 { alternatives.push((0.0, 0.0)); }
+        let mut candidates: Vec<((f64, f64), (f64, f64))> = Vec::new();
+        let mut ambiguous = false;
+        for line in attachment_lines(b, s, e, d.value) {
+            let (a, c) = line;
+            let (dx, dy) = (c.0 - a.0, c.1 - a.1);
+            let length = dx.hypot(dy);
+            let distance = |p: (f64, f64)| ((p.0 - a.0) * dy - (p.1 - a.1) * dx).abs() / length;
+            if alternatives.iter().any(|&p| hypot(p, anchor) >= 1e-12 && (distance(p) - d.value).abs() < 1e-9) {
+                ambiguous = true;
+            }
+            if (distance(anchor) - d.value).abs() < 1e-9 && !candidates.iter().any(|&(p, q)|
+                (hypot(p, a) < 1e-12 && hypot(q, c) < 1e-12) || (hypot(p, c) < 1e-12 && hypot(q, a) < 1e-12)) {
+                candidates.push(line);
+            }
+        }
+        if !ambiguous && candidates.len() == 1 { link_attachment_line(sk, lh, candidates[0]); }
+    }
+}
+
+/// Recover a missing line from a unique stored attachment at the measured distance.
 fn recover_attachment_lines(b: &[u8], sk: &mut Sketch, s: usize, e: usize) {
     let dims = sk.dims.clone();
     for d in &dims {
@@ -931,31 +993,9 @@ fn recover_attachment_lines(b: &[u8], sk: &mut Sketch, s: usize, e: usize) {
         if cands.len() != 1 {
             continue;
         }
-        let ((x1, y1), (x2, y2)) = cands[0];
-        let mut ids = Vec::new();
-        for xy in [(x1, y1), (x2, y2)] {
-            let existing = sk.points.iter().find(|(_, p)| (p.0 - xy.0).hypot(p.1 - xy.1) < 1e-12).map(|(q, _)| *q);
-            match existing {
-                Some(q) => ids.push(q),
-                None => {
-                    let nid = sk.points.keys().max().copied().unwrap_or(0) + 1;
-                    sk.points.insert(nid, xy);
-                    ids.push(nid);
-                }
-            }
-        }
-        // (a line with these ends read already is the one meant, not a second over it)
-        let n = match sk.lines.iter().position(|l| (l.0 == ids[0] && l.1 == ids[1]) || (l.0 == ids[1] && l.1 == ids[0])) {
-            Some(n) => n,
-            None => {
-                sk.lines.push((ids[0], ids[1]));
-                let n = sk.lines.len() - 1;
-                sk.construction.insert(n);
-                n
-            }
-        };
-        sk.curve_of.insert(("line".to_string(), missing[0]), format!("l{}", n + 1));
+        link_attachment_line(sk, missing[0], cands[0]);
     }
+    recover_point_line_attachments(b, sk, s, e);
 }
 
 /// Two circles an equal relation (14) ties whose radii, as read, differ: the one whose point has
@@ -1362,6 +1402,38 @@ fn recorded_arc_centres(sk: &mut Sketch) {
         sk.arcs[index].2 = q;
         sk.alt_centres.shift_remove(&index);
     }
+    // A pair of valid centres can be exchanged even when neither point's
+    // capacity is exceeded. Require both unique segment records to point to
+    // the other's current centre, and preserve the number of uses.
+    let mut exchanges: HashMap<(u32, u32), Vec<usize>> = HashMap::new();
+    for (index, &(a, b, centre)) in sk.arcs.iter().enumerate() {
+        let key = pair(a, b);
+        let Some(qs) = records.get(&key).filter(|v| v.len() == 1) else { continue };
+        let q = qs[0];
+        if pairs.get(&key) != Some(&1) || q == centre
+            || !sk.centre_of.get(&centre).is_some_and(|n| *n > 0 && *n < 1000)
+            || !sk.centre_of.get(&q).is_some_and(|n| *n > 0 && *n < 1000)
+            || [a, b, centre, q].iter().any(|id| !p.contains_key(id)) {
+            continue;
+        }
+        let radius = d(q, a);
+        let old_radius = d(centre, a);
+        if !radius.is_finite() || !old_radius.is_finite() || radius <= TOL || old_radius <= TOL
+            || (radius - d(q, b)).abs() > 1e-6 * radius
+            || (old_radius - d(centre, b)).abs() > 1e-6 * old_radius {
+            continue;
+        }
+        exchanges.entry((centre, q)).or_default().push(index);
+    }
+    for (&(centre, q), indexes) in &exchanges {
+        let Some(reverse) = exchanges.get(&(q, centre)) else { continue };
+        if indexes.len() != 1 || reverse.len() != 1 || indexes[0] >= reverse[0] { continue; }
+        let (a, b) = (indexes[0], reverse[0]);
+        sk.arcs[a].2 = q;
+        sk.arcs[b].2 = centre;
+        sk.alt_centres.shift_remove(&a);
+        sk.alt_centres.shift_remove(&b);
+    }
 }
 
 #[cfg(test)]
@@ -1452,6 +1524,34 @@ mod recorded_arc_tests {
     }
 
     #[test]
+    fn reciprocal_centres_require_two_unique_segment_records() {
+        let make = || {
+            let mut sk = Sketch::new("synthetic", 0);
+            sk.points.extend([(1, (0.0, -1.0)), (2, (0.0, 1.0)),
+                (3, (0.0, -2.0)), (4, (0.0, 2.0)), (5, (-1.0, 0.0)), (6, (1.0, 0.0))]);
+            sk.arcs.extend([(1, 2, 5), (3, 4, 6)]);
+            sk.centre_of.extend([(5, 1), (6, 1)]);
+            sk.srec_geom.insert(("arc".into(), 10), (1, 2, Some(6)));
+            sk.srec_geom.insert(("arc".into(), 11), (3, 4, Some(5)));
+            sk
+        };
+        let mut sk = make();
+        recorded_arc_centres(&mut sk);
+        assert_eq!(sk.arcs, [(1, 2, 6), (3, 4, 5)]);
+        for ambiguity in 0..3 {
+            let mut sk = make();
+            match ambiguity {
+                0 => { sk.srec_geom.remove(&("arc".into(), 11)); }
+                1 => { sk.srec_geom.insert(("arc".into(), 12), (2, 1, Some(6))); }
+                _ => { sk.points.insert(6, (1.0, 0.5)); }
+            }
+            let before = sk.arcs.clone();
+            recorded_arc_centres(&mut sk);
+            assert_eq!(sk.arcs, before);
+        }
+    }
+
+    #[test]
     fn sweep_indices_survive_profile_selection() {
         let mut sk = sketch();
         recorded_arc_centres(&mut sk);
@@ -1467,6 +1567,7 @@ mod recorded_arc_tests {
         assert_eq!(kept.long_arcs, [0].into_iter().collect());
         assert_eq!(crate::design::arc_ends_at(&kept, 0), (before[1].1, before[1].0));
     }
+
 }
 
 /// A circle or arc whose centre, as chosen, the file says is no curve's centre (`centre_of` 0):
@@ -4555,6 +4656,48 @@ mod attachment_tests {
             handles: vec![Handle { cls: "sgLineHandle".into(), id: 0 }, Handle { cls: "sgLineHandle".into(), id: 7 }] }];
         sk.curve_of.insert(("line".to_string(), 0), "l1".to_string());
         sk
+    }
+
+    fn point_line_sketch() -> Sketch {
+        let mut sk = Sketch::new("S", 0);
+        sk.points.extend([(1, (-0.04, 0.07)), (2, (0.05, 0.08)), (3, (0.0, 0.02))]);
+        sk.point_order = vec![1, 2, 3];
+        sk.raw_point_ids = vec![None, None, Some(3)];
+        sk.dims = vec![Dim { name: "D1".into(), cls: "sgPntLineDist".into(), value: 0.01,
+            handles: vec![Handle { cls: "sgPointHandle".into(), id: 2 }, Handle { cls: "sgLineHandle".into(), id: 7 }] }];
+        sk
+    }
+
+    #[test]
+    fn point_line_attachment_links_unique_projected_edge() {
+        let mut sk = point_line_sketch();
+        let b = attachment(0.01, (-0.02, 0.01), (0.03, 0.01));
+        recover_attachment_lines(&b, &mut sk, 0, b.len());
+        assert_eq!(sk.curve_of[&("line".into(), 7)], "l1");
+        assert!(sk.construction.contains(&0));
+        let (a, c) = sk.lines[0];
+        assert_eq!((sk.points[&a], sk.points[&c]), ((-0.02, 0.01), (0.03, 0.01)));
+    }
+
+    #[test]
+    fn point_line_attachment_rejects_ambiguous_or_missing_records() {
+        let b = attachment(0.01, (-0.02, 0.01), (0.03, 0.01));
+        for case in ["point", "line", "raw", "resolved", "record", "distance"] {
+            let mut sk = point_line_sketch();
+            let mut data = b.clone();
+            match case {
+                "point" => { sk.points.insert(2, (0.05, 0.0)); }
+                "line" => data.extend(attachment(0.01, (-0.04, 0.03), (0.05, 0.03))),
+                "raw" => sk.raw_point_ids[2] = None,
+                "resolved" => { sk.curve_of.insert(("line".into(), 7), "l9".into()); }
+                "record" => { sk.srec_geom.insert(("line".into(), 7), (1, 2, None)); }
+                "distance" => { sk.points.insert(3, (0.0, 0.04)); }
+                _ => unreachable!(),
+            }
+            recover_attachment_lines(&data, &mut sk, 0, data.len());
+            assert!(sk.lines.is_empty(), "{case}");
+            assert_eq!(sk.curve_of.get(&("line".into(), 7)).map(String::as_str), if case == "resolved" { Some("l9") } else { None }, "{case}");
+        }
     }
 
     #[test]
