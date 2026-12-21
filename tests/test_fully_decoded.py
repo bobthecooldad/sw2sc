@@ -30,11 +30,14 @@ class FullyDecodedTests(unittest.TestCase):
         self.assertTrue(verify.fully_decoded([feat("import", import_body=b"x"), sketch()]))
         self.assertTrue(verify.fully_decoded([feat("import", import_body=b"x"), sketch(), feat("boss")]))
 
-    def test_tbd_feature_blocks_only_without_a_solid_kind(self):
-        # NB: the solid_tbd check in fully_decoded is dead code (f.kind == "tbd" can never be
-        # in solid_tbd) -- a tbd feature blocks only through the no-solid-kind rule below it.
+    def test_unresolved_features_block_even_after_a_solid(self):
         self.assertFalse(verify.fully_decoded([feat(kind="tbd", name="hole")]))
-        self.assertTrue(verify.fully_decoded([feat("boss"), feat(kind="tbd", name="hole")]))
+        self.assertFalse(verify.fully_decoded([feat("boss"), feat(kind="tbd", name="hole")]))
+        self.assertFalse(verify.fully_decoded([feat("boss"), sketch(problems=("sketch text: unknown outline", "missing arc"))]))
+
+    def test_only_documented_non_solid_features_can_be_absorbed(self):
+        self.assertTrue(verify.fully_decoded([feat("boss"), feat("absorbed", reason="reference plane")]))
+        self.assertFalse(verify.fully_decoded([feat("boss"), feat("plane", reason="placement unresolved")]))
 
 
 if __name__ == "__main__":

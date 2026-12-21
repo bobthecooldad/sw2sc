@@ -17,8 +17,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Python test dependencies
+        run: python -m pip install pytest
+
       - name: Python tests
-        run: python3 -m unittest discover -s tests
+        run: |
+          python -m unittest discover -s tests
+          python -m pytest -q
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -38,7 +47,9 @@ jobs:
 
       - name: Rust tests
         working-directory: plugin
-        run: cargo test --release -p sw2sc-core
+        run: |
+          cargo test --release -p sw2sc-core
+          cargo test --release -p sw2sc-plugin --lib
 
       - name: Build the plugin
         working-directory: plugin

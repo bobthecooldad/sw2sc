@@ -42,6 +42,21 @@ class GeomError(Exception):
     pass
 
 
+def torus_surface(center, axis, x_axis, major, minor):
+    """Exact rational surface for a torus whose tube reaches the axis."""
+    axis = unit(axis)
+    x = unit(sub(x_axis, mul(axis, dot(x_axis, axis))))
+    y = cross(axis, x)
+    if norm(axis) < 0.5 or norm(x) < 0.5 or not math.isfinite(major) or not math.isfinite(minor) or minor <= 0:
+        raise GeomError("invalid torus frame or radii")
+    circle = [(1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1), (0, -1), (1, -1), (1, 0)]
+    weights = [1.0 if i % 2 == 0 else math.sqrt(0.5) for i in range(9)]
+    knots = [0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 4]
+    grid = [[add(center, add(mul(add(mul(x, cu), mul(y, su)), major + minor * cv), mul(axis, minor * sv)))
+             for cv, sv in circle] for cu, su in circle]
+    return nurbs.Surface(2, 2, knots, knots, grid, [[a * b for b in weights] for a in weights])
+
+
 # --- neutral B-rep ------------------------------------------------------------------------
 @dataclass(eq=False)
 class Vertex:
@@ -604,7 +619,8 @@ class Converter:
             return ("sphere", f["centre"], unit(f["axis"]), unit(f["x_axis"]), f["radius"]), False, False
         if t == "TORUS":
             if f["major_radius"] <= f["minor_radius"]:
-                return self._sampled(idx, loops), False, True
+                return ("bspline", torus_surface(f["centre"], f["axis"], f["x_axis"],
+                                                f["major_radius"], f["minor_radius"])), False, False
             return ("torus", f["centre"], unit(f["axis"]), unit(f["x_axis"]),
                     f["major_radius"], f["minor_radius"]), False, False
         if t == "B_SURFACE":
@@ -775,6 +791,55 @@ class Converter:
             # The sampled surface keeps the natural parameterisation, so the natural normal.
             pass
         return Face(spec, natural != bool(flip), loops, approx, snode.name, colour)
+
+    def face_point(self, idx: int, step: float = 0.0005):
+        """A point inside face `idx` (metres), clear of its edges, or None: for a SolidCraft face
+        appearance, which finds its face again by a point on it. Parasolid keeps a face on the
+        left of its fins seen from outside, so from the middle of an edge the point steps left of
+        the fin's direction, square to the face's outward normal, by `step` (at most a fifth of
+        the edge), and back onto the surface. A point that lands near any of the face's edges is
+        refused and the next edge, longest first, is tried."""
+        fn = self.p.get(idx)
+        if fn is None or fn.name != "FACE":
+            return None
+        sidx = fn.f.get("surface")
+        snode = self.p.get(sidx)
+        if snode is None:
+            return None
+        natural = (fn.f.get("sense") != "-") == (snode.f.get("sense", "+") != "-")
+        rims, bound, li, guard = [], [], fn.f.get("loop"), 0
+        try:
+            while li and guard < 100000:
+                for e, fwd in self.loop(li).edges:
+                    if e.start is None or e.end is None:
+                        continue
+                    s = _edge_samples(e, 17)
+                    s = s if fwd else s[::-1]
+                    bound += s
+                    rims.append((sum(norm(sub(b, a)) for a, b in zip(s, s[1:])), s))
+                li = self.p.get(li).f.get("next")
+                guard += 1
+        except (GeomError, KeyError, TypeError, ValueError, ZeroDivisionError):
+            return None
+        for length, s in sorted(rims, key=lambda r: -r[0]):
+            if length <= 0:
+                continue
+            p, t = s[8], sub(s[9], s[7])
+            try:
+                n0 = self._exact_normal(snode, p)
+                if n0 is None:
+                    n0 = self.foot(sidx, p)[1]
+                n = n0 if natural else mul(n0, -1.0)
+                d = cross(n, t)
+                if norm(d) < 1e-12:
+                    continue
+                h = min(step, 0.2 * length)
+                q, _n = self.foot(sidx, add(p, mul(unit(d), h)))
+            except (GeomError, KeyError, TypeError, ValueError, ZeroDivisionError):
+                continue
+            if all(c == c and abs(c) < 1e6 for c in q) and min(norm(sub(q, b)) for b in bound) >= 0.4 * h:
+                return q
+        return None
 
     # ---- blends ----
     def _blend_surface(self, snode: Node, loops: list) -> nurbs.Surface:

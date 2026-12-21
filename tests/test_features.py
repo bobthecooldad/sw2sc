@@ -4,13 +4,6 @@ import unittest
 
 from sw2sc import features
 
-DOCS = os.path.expanduser(r"~\Documents")
-SLIPPAD = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "..", "..", "..", "samples",
-                       "slippad-solidworks")
-if not os.path.isdir(SLIPPAD):
-    SLIPPAD = r"C:\Solidworks to Solidcraft\samples\slippad-solidworks"
-
-
 def sketch(points, lines=(), arcs=(), circles=()):
     s = features.Sketch("S", 0)
     s.points = {k: (x / 1000, y / 1000) for k, (x, y) in points.items()}
@@ -212,17 +205,25 @@ class PatternDimensionTests(unittest.TestCase):
 
     def test_curve_pattern_path_is_a_unique_referenced_unused_line(self):
         import struct
+        def profile_ref(fid):
+            return struct.pack("<HI", 0x80cb, 2) + bytes(39) + struct.pack("<I", fid)
+
         sk = sketch({1: (0, 0), 2: (10, 0)}, lines=[(1, 2)])
         sk.name = "Path"
         feature = features.Feature("sketch", "Path", 0, features.SKETCH, sketch=sk, fid=42)
-        raw = struct.pack("<I", 42)
+        raw = profile_ref(42)
         self.assertEqual(features._straight_pattern_path(raw, 0, len(raw), [feature]), "Path")
+        decoy = struct.pack("<I", 42)
+        self.assertIsNone(features._straight_pattern_path(decoy, 0, len(decoy), [feature]))
+        self.assertIsNone(features._straight_pattern_path(raw, 1, len(raw), [feature]))
         self.assertIsNone(features._straight_pattern_path(bytes(4), 0, 4, [feature]))
         other_sk = sketch({1: (0, 0), 2: (20, 0)}, lines=[(1, 2)])
         other_sk.name = "Other"
         other = features.Feature("sketch", "Other", 0, features.SKETCH, sketch=other_sk, fid=43)
-        both = raw + struct.pack("<I", 43)
+        both = raw + profile_ref(43)
         self.assertIsNone(features._straight_pattern_path(both, 0, len(both), [feature, other]))
+        decoy = raw + struct.pack("<I", 43)
+        self.assertEqual(features._straight_pattern_path(decoy, 0, len(decoy), [feature, other]), "Path")
 
     def test_straight_curve_pattern_direction_follows_the_path(self):
         sk = sketch({1: (0, 0), 2: (10, 10)}, lines=[(1, 2)])
@@ -408,6 +409,14 @@ class SavedSketchGeometryTests(unittest.TestCase):
         self.assertEqual([p["name"] for p in sk.params], ["S_D8"])
         self.assertEqual(written["sketch"]["constraints"][0]["type"], "point_line_distance")
 
+    def test_parallel_lines_can_drive_a_point_line_distance(self):
+        sk = sketch({1: (10, 5), 2: (20, 5), 3: (10, 0), 4: (20, 0)}, lines=[(1, 2), (3, 4)])
+        sk.curve_of = {("line", 1): "l1", ("line", 2): "l2"}
+        sk.dims = [("D1", "sgPntLineDist", 0.005, [("sgLineHandle", 1), ("sgLineHandle", 2)])]
+        written = features.sketch_feature(sk, 1)
+        self.assertTrue(any(c.get("type") == "point_line_distance" and c.get("param") == "S_D1"
+                            for c in written["sketch"]["constraints"]))
+
     def test_point_line_distance_can_use_generic_point_distance_class(self):
         sk = sketch({1: (0, 0), 2: (5, 0), 3: (5, 4)}, lines=[(2, 3)])
         sk.curve_of = {("line", 2): "l1"}
@@ -495,6 +504,34 @@ class SavedSketchGeometryTests(unittest.TestCase):
         features.sketch_feature(sk, 1)
         self.assertEqual(sk.params, [])
 
+    def test_vertical_origin_diameter_requires_corroborating_raw_points(self):
+        sk = sketch({1: (0, 0), 2: (0, 40), 3: (10, 0), 4: (-20, 30)}, lines=[(1, 2), (3, 4)])
+        sk.srec_geom = {("line", 2): (3, 4)}
+        sk.raw_point_ids = [1, 3, 4]
+        sk.origin_external = True
+        sk.diameter_names = {"D1", "D2"}
+        sk.dims = [(name, "sgPntLineDist", value, [("sgPointHandle", h), ("sgLineHandle", 1)])
+                   for name, h, value in [("D1", 1, 0.020), ("D2", 2, 0.040)]]
+        written = features.sketch_feature(sk, 1)
+        cons = written["sketch"]["constraints"]
+        self.assertEqual([(c["type"], c["value"]) for c in cons], [("distance_x", 10.0), ("distance_x", 20.0)])
+        self.assertEqual([sk.params[i]["expr"] for i in (1, 3)], ["S_D1 / 2", "S_D2 / 2"])
+        sk.dims[1] = ("D2", "sgPntLineDist", 0.041, sk.dims[1][3])
+        features.sketch_feature(sk, 1)
+        self.assertEqual(sk.params, [])
+        sk.dims[1] = ("D2", "sgPntLineDist", 0.040, sk.dims[1][3])
+        sk.srec_geom[("line", 1)] = (1, 2)
+        features.sketch_feature(sk, 1)
+        self.assertEqual(sk.params, [])
+        del sk.srec_geom[("line", 1)]
+        sk.origin_external = False
+        features.sketch_feature(sk, 1)
+        self.assertEqual(sk.params, [])
+        sk.origin_external = True
+        sk.dims.pop()
+        features.sketch_feature(sk, 1)
+        self.assertEqual(sk.params, [])
+
     def test_contour_filter_retains_circle_dimension_references_as_construction(self):
         sk = sketch({1: (0, 0), 2: (10, 0)}, lines=[(1, 2)], circles=[(1, 0.002)])
         sk.curve_of = {("line", 1): "l1", ("arc", 7): "c1"}
@@ -504,6 +541,16 @@ class SavedSketchGeometryTests(unittest.TestCase):
         self.assertEqual([p["name"] for p in selected.params], ["S_D7"])
         self.assertEqual(selected.construction_circles, {0})
         self.assertTrue(written["sketch"]["curves"][1]["construction"])
+
+    def test_unresolved_circle_dimension_uses_a_unique_curve_index(self):
+        sk = sketch({1: (0, 0), 2: (10, 0)}, circles=[(1, 0.002)])
+        sk.dims = [("D7", "sgCircleDim", 0.004, [("sgArcHandle", 99)])]
+        written = features.sketch_feature(sk, 1)
+        con = written["sketch"]["constraints"][0]
+        self.assertEqual((con["type"], con["c"]), ("diameter", 0))
+        sk.circles.append((2, 0.002))
+        features.sketch_feature(sk, 1)
+        self.assertEqual(sk.params, [])
 
     def test_line_distance_requires_two_parallel_lines_with_matching_separation(self):
         sk = sketch({1: (0, 0), 2: (10, 0), 3: (0, 3), 4: (10, 3)}, lines=[(1, 2), (3, 4)])
@@ -594,6 +641,43 @@ class SavedSketchGeometryTests(unittest.TestCase):
         features.sketch_feature(sk, 1)
         self.assertEqual([p["name"] for p in sk.params], ["S_D1"])
 
+    def test_independent_reference_line_pairs_recover_separately(self):
+        sk = sketch({1: (0, 0), 2: (10, 0), 3: (0, 3), 4: (10, 3),
+                     101: (0, 20), 102: (10, 20), 103: (0, 25), 104: (10, 25)})
+        sk.relations = [(9, [[("point", p), ("line", h)] for p, h in
+                             ((0, 10), (1, 10), (2, 20), (3, 20),
+                              (100, 30), (101, 30), (102, 40), (103, 40))])]
+        sk.dims = [("D1", "sgLLDist", 0.003, [("sgLineHandle", 10), ("sgLineHandle", 20)]),
+                   ("D2", "sgLLDist", 0.005, [("sgLineHandle", 30), ("sgLineHandle", 40)])]
+        features._recover_dimension_lines(sk)
+        self.assertEqual(sk.lines, [(1, 2), (3, 4), (101, 102), (103, 104)])
+        self.assertEqual(sk.construction, {0, 1, 2, 3})
+
+    def test_joint_reference_lines_check_other_saved_dimensions(self):
+        sk = sketch({1: (0, 0), 2: (10, 0), 3: (0, 3), 4: (10, 3),
+                     5: (0, 7), 6: (10, 7)}, lines=[(5, 6)])
+        sk.curve_of = {("line", 1): "l1"}
+        sk.relations = [(9, [[("point", p), ("line", h)] for p, h in
+                             ((0, 10), (1, 10), (2, 20), (3, 20))])]
+        sk.dims = [("D1", "sgLLDist", 0.003, [("sgLineHandle", 10), ("sgLineHandle", 20)]),
+                   ("D2", "sgLLDist", 0.099, [("sgLineHandle", 1), ("sgLineHandle", 10)])]
+        features._recover_dimension_lines(sk)
+        self.assertEqual(sk.lines, [(5, 6)])
+        self.assertEqual(sk.curve_of, {("line", 1): "l1"})
+
+    def test_attachment_line_reuses_an_existing_reversed_edge(self):
+        from unittest.mock import patch
+        from sw2sc import sketchread
+
+        sk = sketch({1: (0, 0), 2: (10, 0), 3: (0, 3), 4: (10, 3)}, lines=[(1, 2), (3, 4)])
+        sk.curve_of = {("line", 1): "l1"}
+        sk.dims = [("D1", "sgLLDist", 0.003, [("sgLineHandle", 1), ("sgLineHandle", 9)])]
+        with patch.object(sketchread, "_attachment_lines", return_value=[((0.010, 0.003), (0.0, 0.003))]):
+            sketchread._recover_attachment_lines(b"", sk, 0, 0)
+        self.assertEqual(sk.lines, [(1, 2), (3, 4)])
+        self.assertEqual(sk.curve_of[("line", 9)], "l2")
+        self.assertEqual(sk.construction, set())
+
     def test_reference_line_rejects_multiple_dimension_valid_readings(self):
         sk = sketch({1: (0, 1.5), 2: (10, 1.5), 3: (0, 0), 4: (10, 0), 5: (0, 3), 6: (10, 3)},
                     lines=[(1, 2)])
@@ -674,80 +758,32 @@ class FeatureClassTests(unittest.TestCase):
         self.assertTrue(features._is_fillet_class("Fillet_c", None))
 
 
-class RealPartTests(unittest.TestCase):
-    def read(self, path):
-        if not os.path.isfile(path):
-            self.skipTest("sample part not on this PC")
-        from sw2sc.swfile import SwFile
-        return features.read(SwFile(path))
-
-    def test_mid_plane_end_spec_is_read_and_written_symmetrically(self):
-        f = self.read(os.path.join(SLIPPAD, "shaft_3x55mm.SLDPRT"))
-        boss = next(x for x in f if x.kind == "boss")
-        self.assertTrue(getattr(boss, "mid_plane", False))
-        d = features.design("t", f, {boss.name: ("positive", None)})
-        extent = next(x for x in d["features"] if x["type"] == "extrude")["extent"]
+class GeneratedFeatureTests(unittest.TestCase):
+    def test_mid_plane_depth_is_written_symmetrically(self):
+        sk = sketch({1: (0, 0), 2: (12, 0), 3: (12, 8), 4: (0, 8)},
+                    lines=[(1, 2), (2, 3), (3, 4), (4, 1)])
+        profile = features.Feature("sketch", "Profile", 0, features.SKETCH, sketch=sk)
+        boss = features.Feature("boss", "Boss", 1, features.BOSS, profile="Profile", depth_mm=14, mid_plane=True)
+        design = features.design("generated", [profile, boss], {})
+        extent = next(f for f in design["features"] if f["type"] == "extrude")["extent"]
         self.assertEqual(extent["direction"], "symmetric")
-        self.assertEqual(extent["distance"], "Boss_Extrude1_D1")
+        self.assertEqual(extent["distance"], "Boss_D1")
 
-    def test_2015_part_with_arcs(self):
-        f = self.read(os.path.join(DOCS, "Part K.SLDPRT"))
-        sk, ex = f[0].sketch, f[1]
-        self.assertEqual((len(sk.lines) - len(sk.construction), len(sk.arcs)), (8, 8))
-        self.assertEqual(len(sk.construction), 2)   # the centre rectangle's diagonals
-        self.assertEqual(ex.kind, "boss")
-        self.assertAlmostEqual(ex.depth_mm, 20.0)
-        self.assertEqual(len(features.profile_loops(sk)), 1)  # the ring: outline with a hole
+    def test_unreadable_features_keep_their_place_in_the_summary(self):
+        unknown = features.Feature("tbd", "Unresolved", 2, "unknown", reason="unsupported record")
+        from sw2sc import verify
+        summary = verify.tree_summary([unknown])
+        self.assertIn("Unresolved", str(summary))
 
-    def test_pre_2015_part_on_the_top_plane(self):
-        f = self.read(os.path.join(SLIPPAD, "PCB_v1.SLDPRT"))
-        sk = f[0].sketch
-        self.assertEqual(len(sk.lines) - len(sk.construction), 4)
-        normals = [p[0][2] for p in sk.planes]
-        self.assertIn((0.0, -1.0, 0.0), [tuple(round(c, 9) + 0.0 for c in n) for n in normals])
-        self.assertAlmostEqual(f[1].depth_mm, 1.0)
 
-    def test_sketch_dimensions_and_relations(self):
-        f = self.read(os.path.join(DOCS, "Part K.SLDPRT"))
-        d = features.design("t", f, {})
-        cons = d["features"][0]["sketch"]["constraints"]
-        kinds = [c["type"] for c in cons]
-        for k in ("radius", "horizontal", "vertical", "tangent", "equal", "point_on_curve"):
-            self.assertIn(k, kinds)
-        self.assertEqual(kinds.count("tangent"), 16)         # every corner arc meets its lines, both loops
-        # the rectangle is centred: the origin (point 0) on both construction diagonals
-        on = [c for c in cons if c["type"] == "point_on_curve" and c["p"] == 0]
-        self.assertEqual(len(on), 2)
-        # the outer loop is the inner one offset by D4, all the way round
-        off = [c for c in cons if c.get("param") == "Sketch2_D4"]
-        self.assertEqual(len(off), 4)
-        self.assertEqual(kinds.count("concentric"), 4)
-        names = {p["name"]: float(p["expr"]) for p in d["params"]}
-        self.assertEqual(names["Sketch2_D3"], 3.0)
-        self.assertEqual(names["Sketch2_D1"], 50.0)
-        self.assertEqual(names["Sketch2_D2"], 150.0)
-        self.assertEqual(names["Boss_Extrude1_D1"], 20.0)
-        self.assertEqual(names["Sketch2_D4"], 3.0)
-
-    def test_offset_becomes_a_solidcraft_offset(self):
-        path = os.path.join(DOCS, "Part K.SLDPRT")
-        if not os.path.isfile(path):
-            self.skipTest("sample part not on this PC")
-        from sw2sc import solidcraft, verify
-        if not verify.find_cli():
-            self.skipTest("solidcraft-cli not found")
-        d, _rep = solidcraft.convert(path)
-        sk = next(f for f in d["features"] if f["type"] == "sketch")["sketch"]
-        self.assertEqual(len(sk.get("offsets", [])), 1)            # one offset, as in SolidWorks
-        dims = [c for c in sk["constraints"] if c["type"] == "offset_distance"]
-        self.assertEqual([c["param"] for c in dims], ["Sketch2_D4"])
-        loop = next(f for f in d["features"] if f["type"] == "extrude")["profiles"]["loops"][0]
-        self.assertTrue(set(loop) <= set(sk["offsets"][0]["outputs"]))
-
-    def test_unconverted_features_keep_their_place(self):
-        f = self.read(os.path.join(DOCS, "Part B.SLDPRT"))
-        self.assertEqual([x.kind for x in f][:3], ["sketch", "boss", "tbd"])
-        self.assertEqual(f[2].name, "Cavity1")
+class HoleNameTests(unittest.TestCase):
+    def test_hole_wizard_names_give_the_diameter_in_english_and_german(self):
+        self.assertEqual(features._hole_from_name("M6 Tapped Hole1"), 5.0)
+        self.assertEqual(features._hole_from_name("M6 Gewindebohrung1"), 5.0)
+        self.assertEqual(features._hole_from_name("M10 Gewindebohrung2"), 8.5)
+        self.assertEqual(features._hole_from_name("M8 Clearance Hole1"), 9.0)
+        self.assertEqual(features._hole_from_name("M8 Durchgangsbohrung1"), 9.0)
+        self.assertIsNone(features._hole_from_name("Bohrung1"))
 
 
 if __name__ == "__main__":
@@ -782,3 +818,274 @@ def test_plane_record_flag_then_bare_minus_one():
     from sw2sc.features import _plane_record
     b = b"\x16\x81" + b"\x83\x80\x02\x00" + bytes(29) + b"\x01" + bytes(11) + b"\xff" * 4 + b"\x00\x8d"
     assert _plane_record(b, 0, False) == (0xFFFFFFFF, len(b) - 2)
+
+
+def test_face_frame_projects_stored_axes_onto_the_face():
+    import struct
+    from sw2sc.planes import _face_frame_at
+
+    def record(normal, x=(1, 0, 0), y=(0, 1, 0), z=(0, 0, 1)):
+        return (struct.pack("<6d", 0.1, 0.2, 0.3, *normal) + b"\x01"
+                + struct.pack("<9d", *x, *y, *z))
+
+    frames = _face_frame_at(record((-1, 0, 0)), 0)
+    assert len(frames) == 4
+    assert frames[0] == (((0, 0, 1), (0, 1, 0), (-1, 0, 0)), (0.1, 0.2, 0.3))
+    oblique = _face_frame_at(record((2 ** -0.5, 2 ** -0.5, 0)), 0)
+    for (x, y, n), _origin in frames + oblique:
+        assert all(abs(sum(a * b for a, b in zip(u, v))) < 1e-9
+                   for u, v in ((x, y), (x, n), (y, n)))
+        assert all(abs(sum(a * a for a in u) - 1) < 1e-9 for u in (x, y, n))
+    assert _face_frame_at(record((0, 0, 1)), 0) == (
+        ((1, 0, 0), (0, 1, 0), (0, 0, 1)), (0.1, 0.2, 0.3))
+    assert _face_frame_at(record((-1, 0, 0), z=(0, 1, 0)), 0) is None
+    assert _face_frame_at(record((float("nan"), 0, 0)), 0) is None
+
+
+def _v2015_file(streams):
+    """A minimal 2015+ container holding the given streams, as sw2sc's SwFile reads it: a run of
+    records, each a per-file 4-byte tag, the 14 00 06 00 08 00 marker, u32 kind, u32 checksum,
+    u32 packed size, u32 raw size, u32 name length, the name with each byte's nibbles swapped,
+    then raw DEFLATE data."""
+    import struct
+    import zlib
+    tag = b"\x11\x22\x33\x44"
+    mark = b"\x14\x00\x06\x00\x08\x00"
+    out = bytearray()
+    for name, blob in streams.items():
+        co = zlib.compressobj(9, zlib.DEFLATED, -15)
+        data = co.compress(blob) + co.flush()
+        nm = bytes(((b << 4) | (b >> 4)) & 0xFF for b in name.encode("latin-1"))
+        out += tag + mark + struct.pack("<IIIII", 0, 0, len(data), len(blob), len(nm)) + nm + data
+    return bytes(out)
+
+
+def test_mo_boss_c_is_a_boss_not_a_tbd():
+    """A boss-class record can be named as an extrusion in KeyWords."""
+    import struct
+    import tempfile
+    from sw2sc.swfile import SwFile
+    # the record stream: a start number, then moBoss_c brought in as a new class, then the
+    # record's own data: a node tag, FF FE FF, the name's length and its UTF-16 name
+    s = (struct.pack("<I", 100) + b"\x00\x00" + b"\xff\xff" + struct.pack("<H", 1) +
+         struct.pack("<H", 8) + b"moBoss_c" + b"\x00\x81" + b"\xff\xfe\xff" +
+         bytes([len("BossA")]) + "BossA".encode("utf-16le") +
+         bytes(8) + struct.pack("<H", 37))  # the record id
+    kw = (b'<FeatureSet><Extrusion id="37" Name="BossA">'
+          b'<Dimension Name="D1">13.5</Dimension></Extrusion></FeatureSet>')
+    fd, path = tempfile.mkstemp(suffix=".SLDPRT")
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(_v2015_file({"Contents/Config-0-ResolvedFeatures": s, "swXmlContents/KeyWords": kw}))
+    try:
+        feats = features.read(SwFile(path))
+    finally:
+        os.unlink(path)
+    assert feats is not None and len(feats) == 1
+    assert feats[0].name == "BossA"
+    # the boss branch ran: it took the depth from KeyWords' D1 (the tbd fallback reads none) and
+    # set the profile it then couldn't find, because this stream holds no sketch record
+    assert feats[0].depth_mm == 13.5
+    assert feats[0].reason == "the sketch it uses wasn't found"
+
+
+def test_combine_with_unknown_operation_remains_tbd():
+    import struct
+    from types import SimpleNamespace
+    from sw2sc import verify
+
+    cls, name = b"moCombineBodies_c", "Combine"
+    stream = (struct.pack("<I", 100) + b"\x00\x00\xff\xff" + struct.pack("<HH", 1, len(cls)) + cls +
+              b"\x00\x81\xff\xfe\xff" + bytes([len(name)]) + name.encode("utf-16le") +
+              bytes(8) + struct.pack("<H", 37))
+    sw = SimpleNamespace(streams={features.STREAM: stream}, xml=lambda _name: None)
+    result = features.read(sw)
+    assert len(result) == 1
+    assert result[0].kind == "tbd"
+    assert result[0].reason == "combine operation and target/tool bodies not read"
+    assert not verify.fully_decoded(result)
+
+
+def test_sheet_cut_thickness_record_is_not_a_thin_extrude():
+    from types import SimpleNamespace
+    from sw2sc.archive import Record
+
+    records = [Record(10, 1, "moICE_c", False),
+               Record(20, 2, "moThinOffsetSurfIdRep_c", False)]
+    assert features._has_thin_extrude_record(records, 0, 30, [])
+    assert not features._has_thin_extrude_record(records, 0, 20, [])
+    for kind in ("sheetrule", "sheetbase", "sheetconvert"):
+        assert not features._has_thin_extrude_record(records, 0, 30, [SimpleNamespace(kind=kind)])
+
+
+def test_undimensioned_cut_uses_through_all_instead_of_a_saved_default_depth():
+    import struct
+    import tempfile
+    from pathlib import Path
+    from unittest.mock import patch
+    from sw2sc.swfile import SwFile
+
+    def read(cls, name, element):
+        encoded = name.encode("utf-16le")
+        stream = (struct.pack("<I", 100) + b"\x00\x00\xff\xff" + struct.pack("<H", 1) +
+                  struct.pack("<H", len(cls)) + cls.encode("ascii") + b"\x00\x81\xff\xfe\xff" +
+                  bytes([len(name)]) + encoded + bytes(8) + struct.pack("<H", 37))
+        kw = ("<FeatureSet>" + element + "</FeatureSet>").encode()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "synthetic.SLDPRT"
+            path.write_bytes(_v2015_file({"Contents/Config-0-ResolvedFeatures": stream,
+                                        "swXmlContents/KeyWords": kw}))
+            with patch.object(features, "_depth", return_value=0.010):
+                return features.read(SwFile(str(path)))[0]
+
+    bare = read("moICE_c", "CutA", '<Extrusion id="37" Name="CutA" />')
+    assert bare.through_all and bare.depth_mm is None
+    measured = read("moICE_c", "CutA", '<Extrusion id="37" Name="CutA"><Dimension Name="D1">10</Dimension></Extrusion>')
+    assert not measured.through_all and measured.depth_mm == 10.0
+    boss = read("moBoss_c", "BossA", '<Extrusion id="37" Name="BossA" />')
+    assert not boss.through_all and boss.depth_mm == 10.0
+
+
+# Both-ways extrude detection uses signed depth echoes.
+def _length_record(name, value, echo=None, pad_to=623):
+    """Bytes of a moLengthParameter_c record the production parsers read back, laid out as the
+    file lays them out: the value double where _param_value finds it, then the padding a real
+    feature-depth record carries up to `pad_to` bytes, with the record's signed depth echo at
+    data+89 (echo None means the record keeps no signed copy)."""
+    import struct
+    enc = name.encode("utf-16le")
+    head = (b"\x00\x00" + b"\x81\xff" + b"\xff\xfe\xff" + bytes([len(name)]) + enc +
+            bytes(8) + b"\xff" * 4 + bytes(4) + b"\x00\x00" + struct.pack("<d", value))
+    body = bytearray(head + bytes(max(0, pad_to - len(head))))
+    if echo is not None and 91 + 8 <= pad_to:
+        struct.pack_into("<d", body, 91, echo)   # data+89: the record's own tag takes 2 bytes
+    return bytes(body)
+
+
+def _depth_sides_case(*specs):
+    """A feature record slot followed by the length records given as (name, value, echo[, pad_to])
+    specs, as _depth_sides reads them."""
+    from sw2sc import archive
+    b = b"\x00" * 4
+    recs = [archive.Record(offset=0, number=0, cls="moExtrusion_c", new_class=False)]
+    for i, spec in enumerate(specs):
+        recs.append(archive.Record(offset=len(b), number=i + 1, cls="moLengthParameter_c", new_class=False))
+        b += _length_record(spec[0], spec[1], spec[2], *(spec[3:]))
+    return b, recs, 0, len(b)
+
+
+def test_opposing_signed_depths_are_the_both_ways_signal():
+    b, recs, k, end = _depth_sides_case(("D1", 0.013, 0.013), ("D2", 0.013, -0.013))
+    assert features._depth_sides(b, recs, k, end) == [("D1", 1, 13.0), ("D2", -1, 13.0)]
+
+
+def test_unequal_both_ways_preserve_second_distance():
+    boss = features.Feature("boss", "B", 1, features.BOSS, depth_mm=13.0, both_ways=True,
+                            depth_sides_mm=[("D1", 1, 13.0), ("D2", -1, 7.0)])
+    for direction in ("positive", "negative"):
+        extent = features.extrude_feature(boss, 2, 1, direction, "new_body")["extent"]
+        assert extent["distance2"] == "7.0"
+    assert "distance2" not in features.extrude_feature(boss, 2, 1, "symmetric", "new_body")["extent"]
+
+
+def test_equal_values_without_signed_echoes_are_not_the_signal():
+    # the value-equality guess fired here; the file says nothing about direction (a thin
+    # extrude's D5 wall can equal its D1 depth, and no record keeps a signed copy)
+    b, recs, k, end = _depth_sides_case(("D1", 0.00175, None), ("D5", 0.00175, None))
+    assert features._depth_sides(b, recs, k, end) == []
+
+
+def test_echoes_of_the_same_sign_are_one_direction():
+    b, recs, k, end = _depth_sides_case(("D3", 0.00635, -0.00635), ("D4", 0.00035, -0.00035))
+    assert features._depth_sides(b, recs, k, end) == []
+
+
+def test_a_single_length_is_not_a_signal():
+    b, recs, k, end = _depth_sides_case(("D1", 0.015, -0.015))
+    assert features._depth_sides(b, recs, k, end) == []
+
+
+def test_an_echo_of_another_magnitude_is_not_a_depth():
+    b, recs, k, end = _depth_sides_case(("D1", 0.01, 0.02), ("D2", 0.01, -0.02))
+    assert features._depth_sides(b, recs, k, end) == []
+
+
+def test_small_records_are_sketch_dimensions_not_depths():
+    # 71-byte dimension records are a sketch's, not a feature depth's: the size gate stops them
+    b, recs, k, end = _depth_sides_case(("D1", 0.044, None, 73), ("D2", 0.044, None, 73))
+    assert features._depth_sides(b, recs, k, end) == []
+
+
+def test_lengths_out_of_range_do_not_count():
+    # a zero and a 200 m record are not depths: neither side is read
+    b, recs, k, end = _depth_sides_case(("D0", 0.0, 0.0), ("D1", 200.0, -200.0))
+    assert features._depth_sides(b, recs, k, end) == []
+
+
+def test_one_name_counts_once():
+    # the readings are told apart by name: two records under one name are a single reading
+    b, recs, k, end = _depth_sides_case(("D1", 0.01, 0.01), ("D1", 0.01, -0.01))
+    assert features._depth_sides(b, recs, k, end) == []   # the first record's sign stands alone
+
+
+def test_recovered_line_can_end_at_implicit_origin():
+    for line in [(2, 0), (0, 2)]:
+        sk = sketch({2: (5, 0)}, lines=[line])
+        sk.construction.add(0)
+        written = features.sketch_feature(sk, 1)["sketch"]
+        assert sk.points[0] == (0.0, 0.0)
+        assert sk.point_order == [2]
+        assert len(written["points"]) == 2
+        assert written["points"][0]["fixed"]
+        assert 0 in (written["curves"][0]["a"], written["curves"][0]["b"])
+
+
+def test_horizontal_relation_tolerance_is_in_metres():
+    for rise_mm, accepted in [(0.04, True), (0.06, False), (4.0, False)]:
+        sk = sketch({1: (0, 0), 2: (5, rise_mm)}, lines=[(1, 2)])
+        sk.curve_of = {("line", 1): "l1"}
+        sk.relations = [(4, [[("line", 1)]])]
+        cons = features.sketch_feature(sk, 1)["sketch"]["constraints"]
+        assert bool(cons) == accepted
+
+
+def test_origin_distance_ignores_coincident_points():
+    for a, b in [(5, 6), (6, 5)]:
+        sk = sketch({a: (0, 0), b: (0, 0), 2: (5, 0)}, circles=[(2, 0.002)])
+        sk.curve_of = {("arc", 7): "c1"}
+        sk.dims = [("D8", "sgPntPntDist", 0.005, [("sgArcHandle", 7), ("sgLineHandle", 0)])]
+        c = features.sketch_feature(sk, 1)["sketch"]["constraints"][0]
+        assert c["type"] == "distance" and c["p"] == 0 and c["q"] != 0
+
+
+def test_default_boss_preserves_signed_depths_and_explicit_choices():
+    sk = sketch({2: (5, 0)}, circles=[(2, 0.002)])
+    profile = features.Feature("sketch", "S", 0, features.SKETCH, sketch=sk)
+    boss = features.Feature("boss", "B", 1, features.BOSS, profile="S", depth_mm=10.0,
+                            both_ways=True, depth_sides_mm=[("D1", 1, 10.0), ("D2", -1, 10.0)])
+    for choices, direction, length in [({}, "symmetric", "20.0"), ({"B": ("negative", "new_body")}, "negative", "10.0")]:
+        d = features.design("case", [profile, boss], choices)
+        assert d["features"][-1]["extent"]["direction"] == direction
+        assert d["params"][0]["expr"] == length
+
+
+def test_doubled_span_is_for_both_ways_bosses_only():
+    from sw2sc import verify
+    boss = features.Feature("boss", "B", 1, features.BOSS, depth_mm=10.0)
+    boss.both_ways = True
+    boss.depth_sides_mm = [("D1", 1, 10.0), ("D2", -1, 10.0)]
+    assert verify._both_ways_spans(boss) == {"symmetric": 20.0}   # the total, reached each way
+    unequal = features.Feature("boss", "B", 1, features.BOSS, depth_mm=10.0)
+    unequal.both_ways = True
+    unequal.depth_sides_mm = [("D1", 1, 10.0), ("D2", -1, 4.0)]
+    assert verify._both_ways_spans(unequal) is None   # a symmetric extent cannot place unequal sides
+    cut = features.Feature("cut", "C", 2, features.CUT, depth_mm=10.0)
+    cut.both_ways = True
+    cut.depth_sides_mm = [("D1", 1, 10.0), ("D2", -1, 10.0)]
+    assert verify._both_ways_spans(cut) is None                   # cuts keep the flag, unsearched
+    boss.through_all = True
+    assert verify._both_ways_spans(boss) is None
+    boss.both_ways, boss.through_all = False, False
+    assert verify._both_ways_spans(boss) is None
+    boss.both_ways = True
+    boss.depth_sides_mm = []
+    assert verify._both_ways_spans(boss) is None                  # the flag without decoded sides

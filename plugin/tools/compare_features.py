@@ -1,8 +1,11 @@
-"""Compare the Rust port's feature reading with the Python reader's on every sample part."""
-import glob
+"""Compare reader output. Agreement does not verify editable delivery or geometry.
+
+Use compare_delivered.py to check the actual converted timeline and reference solid.
+"""
 import json
 import math
 import os
+from pathlib import Path
 import subprocess
 import sys
 
@@ -11,7 +14,23 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(HERE)))
 from sw2sc import features  # noqa: E402
 from sw2sc.swfile import SwFile  # noqa: E402
 
-EXE = os.path.join(os.path.dirname(HERE), "target", os.environ.get("PROFILE", "debug"), "examples", "dump_features.exe")
+EXE = os.environ.get("SW2SC_DUMP_FEATURES") or os.path.join(
+    os.environ.get("CARGO_TARGET_DIR", os.path.join(os.path.dirname(HERE), "target")),
+    os.environ.get("PROFILE", "debug"), "examples", "dump_features.exe" if os.name == "nt" else "dump_features")
+
+
+def collect_paths(roots):
+    """Accept explicit files and directories containing part files."""
+    found = set()
+    for root in roots:
+        p = Path(root).resolve()
+        if p.is_file():
+            found.add(p)
+        elif p.is_dir():
+            found.update(q.resolve() for q in p.rglob("*") if q.is_file() and q.suffix.lower() == ".sldprt")
+        else:
+            raise FileNotFoundError(str(p))
+    return [str(p) for p in sorted(found, key=lambda p: str(p).casefold())]
 
 
 def face(f):
@@ -28,33 +47,51 @@ def py_feature(f):
     sk = None if s is None else {
         "name": s.name, "offset": s.offset, "end": s.end,
         "points": [[k, v[0], v[1]] for k, v in s.points.items()],
-        "lines": [list(x) for x in s.lines], "construction": sorted(s.construction),
+        "lines": [list(x) for x in s.lines], "spatial_lines": s.spatial_lines, "construction": sorted(s.construction),
+        "arc_construction": sorted(s.arc_construction),
         "alt_centres": [[k, v[0], v[1]] for k, v in s.alt_centres.items()],
         "dropped": list(s.dropped), "point_flags": [[k, v] for k, v in s.point_flags.items()],
         "region": [list(x) for x in s.region], "chain": list(s.chain), "arcs": [list(a) for a in s.arcs],
         "circles": [list(c) for c in s.circles],
+        "ellipses": [list(e) for e in s.ellipses], "conics": [list(c) for c in s.conics],
+        "handle_shift": s.handle_shift,
         "planes": [[frame((p[0], p[1])), p[2]] for p in s.planes], "problems": list(s.problems),
         "curve_of": [[k[0], k[1], v] for k, v in s.curve_of.items()],
         "dims": [[d[0], d[1], d[2], [list(h) for h in d[3]]] for d in s.dims],
         "relations": [[r[0], [[list(h) for h in g] for g in r[1]]] for r in s.relations],
         "used": s.used,
     }
-    return {
+    out = {
         "kind": f.kind, "name": f.name, "offset": f.offset, "cls": f.cls, "sketch": sk,
-        "depth_mm": f.depth_mm, "profile": f.profile, "selected_loops": f.selected_loops,
+        "depth_mm": f.depth_mm, "profile": f.profile, "selected_loops": f.selected_loops, "split_chain": f.split_chain,
         "reason": f.reason, "frame": frame(f.frame) if f.frame else None,
-        "through_all": f.through_all, "mid_plane": f.mid_plane, "angle_deg": f.angle_deg, "fid": f.fid, "radius_mm": f.radius_mm,
+        "end_type": f.end_type, "end_plane": frame(f.end_plane) if f.end_plane else None, "end_point": f.end_point,
+        "through_all": f.through_all, "mid_plane": f.mid_plane, "both_ways": f.both_ways, "depth_sides_mm": f.depth_sides_mm, "angle_deg": f.angle_deg, "fid": f.fid, "radius_mm": f.radius_mm,
         "chamfer_deg": f.chamfer_deg, "chamfer_mm2": f.chamfer_mm2, "hole": dict(f.hole), "alt_kind": f.alt_kind, "from_face": f.from_face,
         "edge_lines": f.edge_lines, "round_axes": f.round_axes,
         "mirror_face": face(f.mirror_face), "mirror_planes": [frame(p) for p in f.mirror_planes],
-        "thread": dict(f.thread), "pattern": dict(f.pattern), "thin_mm": f.thin_mm, "dome_mm": f.dome_mm, "path": f.path, "translate": f.translate, "rib": [f.rib["origin"], f.rib["x"], f.rib["y"], f.rib["chain"]] if f.rib else None,
+        "thread": dict(f.thread), "pattern": dict(f.pattern), "thin_mm": f.thin_mm, "alt_thin_mm": f.alt_thin_mm, "dome_mm": f.dome_mm, "path": f.path, "translate": f.translate, "rib": [f.rib["origin"], f.rib["x"], f.rib["y"], f.rib["chain"]] if f.rib else None,
         "scale": list(f.scale) if f.scale else None,
-        "draft_deg": f.draft_deg, "move_mm": f.move_mm,
+        "draft_deg": f.draft_deg, "draft_selection": f.draft_selection, "move_selection": [list(x) for x in f.move_selection], "move_mm": f.move_mm, "move_translation": f.move_translation,
+        "variable_radii_mm": f.variable_radii_mm, "variable_edge_ids": f.variable_edge_ids,
+        "variable_radius_points": f.variable_radius_points,
+        "variable_edge_controls": f.variable_edge_controls,
         "edges": [[face(a), face(b)] for a, b in f.edges], "edge_ends": [[face(a), face(b)] for a, b in f.edge_ends],
     }
+    if f.rips:
+        out["rips"] = f.rips
+    if f.sources:
+        out["sources"] = f.sources
+    if f.draft_faces:
+        out["draft_faces"] = [face(x) for x in f.draft_faces]
+    return out
 
 
 def diff(a, b, path=""):
+    # Curve IDs form a map. Recovery may insert the same entries in a different order.
+    if path.endswith(".curve_of") and isinstance(a, list) and isinstance(b, list):
+        a = sorted(a, key=lambda entry: (entry[0], entry[1]))
+        b = sorted(b, key=lambda entry: (entry[0], entry[1]))
     num = (int, float)
     if isinstance(a, num) and isinstance(b, num) and not isinstance(a, bool) and not isinstance(b, bool):
         if a == b or (math.isnan(a) and math.isnan(b)) or abs(a - b) <= 1e-9 * max(1.0, abs(a)):
@@ -80,9 +117,11 @@ def diff(a, b, path=""):
 
 
 def main():
-    roots = sys.argv[1:]
-    files = sorted({p for r in roots for ext in ("SLDPRT", "sldprt")
-                    for p in glob.glob(os.path.join(r, "**", "*." + ext), recursive=True)})
+    if len(sys.argv) < 2:
+        sys.exit("usage: compare_features.py FILE_OR_DIRECTORY [FILE_OR_DIRECTORY ...]")
+    files = collect_paths(sys.argv[1:])
+    if not files:
+        sys.exit("no part files found")
     rust = {}
     for i in range(0, len(files), 40):
         out = subprocess.run([EXE] + files[i:i + 40], capture_output=True, text=True, encoding="utf-8")
@@ -91,7 +130,7 @@ def main():
             rust[d["file"]] = d
         if out.returncode:
             print("rust failed on a batch:", out.stderr[-1500:])
-    bad = 0
+    bad = unreadable = 0
     for p in files:
         try:
             fs = features.read(SwFile(p))
@@ -101,16 +140,24 @@ def main():
         r = rust.get(p)
         if r is None:
             d = "no rust output"
+        elif isinstance(py, str) and r.get("error") == py.removeprefix("error: "):
+            # Both readers reject this input. Keep it separate from successful decodes.
+            unreadable += 1
+            d = None
         elif isinstance(py, str):
-            d = None if "error" in r else f"python {py}"
+            d = f"python {py}" + (f"; rust {r['error']}" if "error" in r else "")
+        elif "error" in r:
+            d = f"rust {r['error']}"
         else:
             d = diff(py, r.get("features"), "")
         if d:
             bad += 1
             if bad <= 12:
                 print("DIFF", os.path.basename(p), d[:500])
-    print("files", len(files), "differ", bad)
+    print("files", len(files), "differ", bad, "both unreadable", unreadable,
+          "(reader parity only, geometry unverified)")
+    return int(bad != 0)
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

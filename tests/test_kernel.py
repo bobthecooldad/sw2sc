@@ -6,6 +6,18 @@ from sw2sc import verify
 
 
 class VersionTests(unittest.TestCase):
+    def test_portable_release_is_discovered_without_an_inherited_environment(self):
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = os.path.join(tmp, "0.99.0", "extracted", "solidcraft-cli-0.99.0-windows-x64")
+            os.makedirs(directory)
+            cli = os.path.join(directory, "solidcraft-cli.exe")
+            open(cli, "w").close()
+            open(os.path.join(directory, "solidcraft-cli.release.json"), "w").close()
+            with mock.patch.dict(os.environ, {"SOLIDCRAFT_CLI": "", "SOLIDCRAFT_RELEASES": tmp}), \
+                 mock.patch.object(verify, "_cli_rank", side_effect=lambda p: (p == cli,)):
+                self.assertEqual(verify.find_cli(), cli)
+
     def test_rebuild_budget_is_five_minutes(self):
         self.assertEqual(verify.TIME_BUDGET, 300)
 
@@ -50,6 +62,12 @@ class SignatureTests(unittest.TestCase):
 
 
 class CheckoutTests(unittest.TestCase):
+    def setUp(self):
+        from unittest import mock
+        source = mock.patch.dict(os.environ, {"SOLIDCRAFT_SRC": ""})
+        source.start()
+        self.addCleanup(source.stop)
+
     def checkout(self):
         tmp = tempfile.mkdtemp(prefix="sw2sc-k-")
         with open(os.path.join(tmp, "Cargo.toml"), "w", encoding="utf-8") as fh:
@@ -72,13 +90,49 @@ class CheckoutTests(unittest.TestCase):
         self.assertIn("0.99.0", line)           # the checkout's version
         self.assertIn("STALE", line)
 
+    def test_a_newer_cli_is_also_stale_against_the_checkout(self):
+        from unittest import mock
+        _tmp, cli = self.checkout()
+        with mock.patch.object(verify, "cli_version", return_value=(1, 0, 0)), \
+             mock.patch.object(verify, "checkout_commit", return_value=(None, None)):
+            status = verify._kernel_status(cli)
+        self.assertTrue(status["stale"])
+        self.assertIn("0.99.0", status["why"])
+
     def test_a_checkout_build_outranks_an_installed_copy_at_the_same_version(self):
+        from unittest import mock
         # the app updates itself: same version, not the checkout's build (B-022)
         tmp, built = self.checkout()
         with tempfile.TemporaryDirectory() as other:
             installed = os.path.join(other, "solidcraft-cli.exe")
             open(installed, "w").close()
-            self.assertGreater(verify._cli_rank(built), verify._cli_rank(installed))
+            with mock.patch.object(verify, "checkout_dir", return_value=tmp), \
+                 mock.patch.object(verify, "cli_version", return_value=(0, 99, 0)):
+                self.assertGreater(verify._cli_rank(built), verify._cli_rank(installed))
+
+    def test_matching_checkout_version_outranks_a_newer_mismatched_build(self):
+        from unittest import mock
+        tmp, built = self.checkout()
+        with tempfile.TemporaryDirectory() as other:
+            installed = os.path.join(other, "solidcraft-cli.exe")
+            open(installed, "w").close()
+            versions = {built: (0, 66, 0), installed: (0, 63, 0)}
+            with mock.patch.object(verify, "cli_version", side_effect=versions.get), \
+                 mock.patch.object(verify, "checkout_dir", return_value=tmp), \
+                 mock.patch.object(verify, "checkout_version", return_value=(0, 63, 0)):
+                self.assertGreater(verify._cli_rank(installed), verify._cli_rank(built))
+
+    def test_a_build_from_another_checkout_is_stale_even_at_the_same_version(self):
+        from unittest import mock
+        _tmp, cli = self.checkout()
+        with tempfile.TemporaryDirectory() as other:
+            with mock.patch.object(verify, "checkout_dir", return_value=other), \
+                 mock.patch.object(verify, "checkout_version", return_value=(0, 99, 0)), \
+                 mock.patch.object(verify, "cli_version", return_value=(0, 99, 0)), \
+                 mock.patch.object(verify, "checkout_commit", return_value=(None, None)):
+                status = verify._kernel_status(cli)
+            self.assertTrue(status["stale"])
+            self.assertIn("different checkout", status["why"])
 
     def test_an_installed_copy_is_stale_even_at_the_checkout_version(self):
         from unittest import mock
@@ -90,6 +144,43 @@ class CheckoutTests(unittest.TestCase):
                 status = verify.kernel_status(installed)
                 self.assertTrue(status["stale"])
                 self.assertIn("installed copy", status["why"])
+
+    def test_official_release_must_match_binary_tag_and_clean_checkout(self):
+        import hashlib
+        import json
+        from types import SimpleNamespace
+        from unittest import mock
+
+        commit = "a" * 40
+        with tempfile.TemporaryDirectory() as tmp:
+            cli = os.path.join(tmp, "solidcraft-cli.exe")
+            with open(cli, "wb") as fh:
+                fh.write(b"release binary")
+            manifest = os.path.join(tmp, "solidcraft-cli.release.json")
+            with open(manifest, "w", encoding="utf-8") as fh:
+                json.dump({"version": "0.99.0", "tag": "v0.99.0", "commit": commit,
+                           "release_url": "https://github.com/tangency-labs/solidcraft/releases/tag/v0.99.0",
+                           "cli_sha256": hashlib.sha256(b"release binary").hexdigest()}, fh)
+            tag = SimpleNamespace(returncode=0, stdout=(commit + "\n").encode())
+            clean = SimpleNamespace(returncode=0, stdout=b"")
+            dirty = SimpleNamespace(returncode=0, stdout=b" M src/lib.rs\n")
+            with mock.patch.object(verify, "checkout_dir", return_value=tmp), \
+                 mock.patch.object(verify, "checkout_version", return_value=(0, 99, 0)), \
+                 mock.patch.object(verify, "checkout_commit", return_value=(commit, None)), \
+                 mock.patch.object(verify, "cli_version", return_value=(0, 99, 0)):
+                with mock.patch.object(verify.subprocess, "run", side_effect=[tag, clean]):
+                    status = verify._kernel_status(cli)
+                self.assertFalse(status["stale"])
+                self.assertEqual(status["release"], "v0.99.0")
+                self.assertIn("verified release", verify.kernel_line(status))
+                with mock.patch.object(verify.subprocess, "run", side_effect=[tag, dirty]):
+                    self.assertTrue(verify._kernel_status(cli)["stale"])
+                wrong_tag = SimpleNamespace(returncode=0, stdout=("b" * 40).encode())
+                with mock.patch.object(verify.subprocess, "run", return_value=wrong_tag):
+                    self.assertTrue(verify._kernel_status(cli)["stale"])
+                with open(cli, "ab") as fh:
+                    fh.write(b" modified")
+                self.assertTrue(verify._kernel_status(cli)["stale"])
 
     def test_no_checkout_leaves_a_reason_but_no_warning(self):
         from unittest import mock

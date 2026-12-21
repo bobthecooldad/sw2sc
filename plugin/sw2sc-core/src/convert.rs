@@ -5,7 +5,7 @@
 //! solid SolidWorks saved (read from the part's Parasolid body); otherwise the part keeps that
 //! solid, and the report says which features are still TBD.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use serde_json::{json, Value};
 
@@ -13,10 +13,41 @@ use crate::features::{read, Feature};
 use crate::search::{rebuild, Outcome};
 use crate::step::{part_to_step, VERSION};
 use crate::swfile::SwFile;
-use crate::verify::{fully_decoded, mismatch_signature, same, Evaluator};
+use crate::verify::{fully_decoded, mismatch_signature, same, same_volume, Evaluator};
+
+#[path = "standalone.rs"]
+mod standalone;
 
 pub const FORMAT: &str = "solidcraft/28";
 pub const METADATA_KEY: &str = "io.sw2sc.solidworks";
+
+/// Count decoded dimensions actually linked to model parameters in the delivered sketches.
+fn sketch_dimension_coverage(feats: &[Feature], design: &Value) -> Value {
+    let params: HashMap<&str, &Value> = design["params"].as_array().into_iter().flatten()
+        .filter(|p| p["model"] == true).filter_map(|p| Some((p["name"].as_str()?, p))).collect();
+    let features = design["features"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let mut expected = BTreeSet::new();
+    let mut retained = BTreeSet::new();
+    for f in feats.iter().filter(|f| f.kind == "sketch") {
+        let Some(sk) = &f.sketch else { continue };
+        let linked: HashSet<&str> = features.iter()
+            .filter(|g| g["type"] == "sketch" && g["name"] == f.name && g["suppressed"] != true)
+            .filter_map(|g| g["sketch"]["constraints"].as_array()).flatten()
+            .filter_map(|c| c["param"].as_str()).collect();
+        for dim in &sk.dims {
+            if dim.name.is_empty() { continue; }
+            let name = crate::design::param_name(&f.name, &dim.name);
+            let radial_expr = format!("{name} / 2");
+            let drives = params.contains_key(name.as_str()) && (linked.contains(name.as_str()) || params.iter().any(|(alias, p)| {
+                linked.contains(*alias) && p["expr"].as_str() == Some(radial_expr.as_str())
+            }));
+            if drives { retained.insert(name.clone()); }
+            expected.insert(name);
+        }
+    }
+    let missing: Vec<_> = expected.difference(&retained).collect();
+    json!({"decoded": expected.len(), "retained": retained.len(), "missing": missing})
+}
 
 /// What happened to the part, for the import report.
 #[derive(Debug, Default)]
@@ -30,17 +61,37 @@ pub struct Report {
 }
 
 impl Report {
-    fn item(&mut self, severity: &str, title: &str, subject: &str, message: &str, code: &str) {
+    pub fn item(&mut self, severity: &str, title: &str, subject: &str, message: &str, code: &str) {
         self.items.push((severity.into(), title.into(), subject.into(), message.into(), code.into()));
     }
 
-    /// The loss report SolidCraft's importer interface takes.
+    /// The loss report SolidCraft's importer interface accepts. Keep full
+    /// feature details in `details` when the host's display limits are reached.
     pub fn to_json(&self) -> Value {
-        json!({
-            "summary": self.summary,
-            "items": self.items.iter().map(|(s, t, sub, m, c)| json!({"severity": s, "title": t, "subject": sub, "message": m, "code": c})).collect::<Vec<_>>(),
-            "details": self.details,
-        })
+        fn printable(text: &str, max: usize) -> String {
+            text.chars().map(|c| if c.is_control() { ' ' } else { c }).take(max).collect::<String>().trim().to_string()
+        }
+        const MAX_ITEMS: usize = 4096;
+        let keep = if self.items.len() > MAX_ITEMS { MAX_ITEMS - 1 } else { self.items.len() };
+        let mut items: Vec<Value> = self.items.iter().take(keep).map(|(s, t, sub, m, c)| {
+            let message = printable(m, 1024);
+            let message = if message.is_empty() { "No additional details were recorded.".into() } else { message };
+            json!({"severity": s, "title": printable(t, 120), "subject": printable(sub, 256),
+                   "message": message, "code": printable(c, 128)})
+        }).collect();
+        if keep < self.items.len() {
+            items.push(json!({"severity": "info", "title": "Additional report entries",
+                "subject": "", "message": format!("{} additional entries are available in the report details.", self.items.len() - keep),
+                "code": "report_truncated"}));
+        }
+        let mut details = self.details.clone();
+        if keep < self.items.len() {
+            if !details.is_object() {
+                details = json!({"original_details": details});
+            }
+            details["report_items"] = json!(self.items);
+        }
+        json!({"summary": printable(&self.summary, 240), "items": items, "details": details})
     }
 }
 
@@ -82,8 +133,132 @@ fn identity() -> Value {
     json!([[1.0, 0, 0, 0], [0, 1.0, 0, 0], [0, 0, 1.0, 0], [0, 0, 0, 1.0]])
 }
 
-/// The part as SolidCraft design JSON, with the loss report.
+/// The part as SolidCraft design JSON, with the loss report: its solid or its rebuilt tree,
+/// then its properties and material (`props`).
 pub fn convert_part(sw: &SwFile, name: &str, file_name: &str, ev: &mut dyn Evaluator) -> Result<(Value, Report), String> {
+    let (mut design, mut rep) = convert_shape(sw, name, file_name, ev)?;
+    let bodies = ev.evaluate(&design).map(|e| e.names).unwrap_or_default();
+    if !rep.tree {
+        // a sheet metal part whose tree didn't rebuild: its solid recognised as sheet metal, so
+        // it has its flat pattern, bend table and DXF (its flanges aren't features to edit)
+        if let Some(mut feats) = read(sw) {
+            // the thickness read first, then the other one the file states
+            let mut rules: Vec<Value> = crate::design::sheet_rules(&feats).into_iter().collect();
+            if let Some(r) = feats.iter_mut().find(|f| f.kind == "sheetrule" && f.alt_thin_mm.is_some()) {
+                r.thin_mm = r.alt_thin_mm;
+                rules.extend(crate::design::sheet_rules(&feats));
+            }
+            let kept = recognise_sheet(&mut design, &bodies, &rules, ev);
+            if !kept.is_empty() {
+                rep.item("info", "Recognised as sheet metal", name, &format!("{}: flat pattern, bend table and DXF available; its flanges aren't editable features", kept.join(", ")), "sheet_recognised");
+                rep.summary = format!("{}; recognised as sheet metal", rep.summary);
+            }
+        }
+    }
+    let done = crate::props::apply(sw, &mut design, &bodies, METADATA_KEY);
+    if !done.is_empty() {
+        rep.item("info", "Properties taken over", name, &done.join(", "), "properties");
+    }
+    Ok((design, rep))
+}
+
+/// How far (a fraction of the volume) recognising sheet metal may change the solid.
+const RECOGNISE_TOL: f64 = 0.01;
+
+/// Preserve readable sketch geometry when no saved solid can be decoded.
+/// Without a reference solid this is always a partial, unverified delivery.
+fn sketches_without_solid(name: &str, file_name: &str, mut feats: Vec<Feature>) -> Option<(Value, Report)> {
+    if !feats.iter().all(|f| ["sketch", "absorbed"].contains(&f.kind.as_str())) {
+        return None;
+    }
+    let mut written = Vec::new();
+    for f in &mut feats {
+        let Some(sk) = f.sketch.as_mut().filter(|_| f.kind == "sketch") else { continue };
+        let has_curves = !sk.lines.is_empty() || !sk.arcs.is_empty() || !sk.circles.is_empty()
+            || !sk.ellipses.is_empty() || !sk.conics.is_empty() || !sk.splines.is_empty()
+            || !sk.spatial_lines.is_empty();
+        if sk.plane().is_none() || !has_curves { continue; }
+        written.push(crate::design::sketch_feature(sk, written.len() as i64 + 1, true));
+    }
+    if written.is_empty() { return None; }
+    let built = crate::design::design_tail(name, &feats, written.clone(), written.len() as i64 + 1);
+    let features = renumbered_features(&built, 3);
+    let mut summary = tree_summary(&feats);
+    for s in &mut summary {
+        if s["kind"] == "sketch" && !written.iter().any(|g| g["name"] == s["name"]) {
+            s["status"] = json!("tbd");
+            s["why"] = json!("no readable sketch curves or plane");
+        }
+    }
+    let design = json!({
+        "format": built["format"], "name": name, "units": "mm", "params": built["params"],
+        "metadata": {METADATA_KEY: {"converter": format!("sw2sc {} (plugin)", VERSION.trim()), "feature_tree": summary}},
+        "components": [{"id": 1, "name": name, "parent": 0, "metadata": {METADATA_KEY: {"file": file_name}}}],
+        "occurrences": [{"id": 2, "component": 1, "parent": 0, "name": format!("{name}:1"), "transform": identity(), "grounded": true}],
+        "next_id": 3 + features.len(), "features": features
+    });
+    let mut rep = Report::default();
+    rep.summary = format!("{name}: readable sketches only; no saved solid was decoded or checked");
+    rep.item("degraded", "Sketches without a reference solid", name,
+             "Only decoded sketch geometry was delivered. Its completeness and shape could not be checked against a saved solid.", "sketches_unverified");
+    for s in &summary {
+        if s["status"] == "tbd" {
+            rep.item("dropped", "Features not converted yet", s["name"].as_str().unwrap_or(""),
+                     s["why"].as_str().unwrap_or("unresolved"), "feature_tbd");
+        }
+    }
+    rep.details = json!({"feature_tree": summary, "shape_check": "unverified: no saved solid decoded"});
+    Some((design, rep))
+}
+
+/// Adds SolidCraft's "recognise sheet metal" for each body, with the part's own sheet metal rule
+/// (its thickness, bend radius and K-factor, so the flat pattern comes out as SolidWorks'); a
+/// body SolidCraft can't take as sheet metal (two thicknesses, …) is left as it is, and so is
+/// one the rule would change by more than RECOGNISE_TOL (SolidCraft remakes the body at the
+/// rule's thickness: a rule whose thickness isn't the body's would change the part). `rules` are
+/// the candidates; the one changing the volume least is kept. Returns the bodies recognised.
+fn recognise_sheet(design: &mut Value, bodies: &[String], rules: &[Value], ev: &mut dyn Evaluator) -> Vec<String> {
+    let mut kept: Vec<String> = Vec::new();
+    let Some(before) = ev.evaluate(design).and_then(|e| e.volume).filter(|v| *v > 0.0) else { return kept };
+    // SolidCraft remakes the bends as it takes them (a few tenths of a percent of the volume on
+    // the parts tried); a rule of the wrong thickness changes it by far more
+    let off = |v: f64| (v - before).abs() / before.abs().max(1.0);
+    for b in bodies {
+        let mut best: Option<(f64, Value)> = None;
+        for rules in rules {
+            let Some(rule) = rules["active"].as_str() else { continue };
+            let mut trial = design.clone();
+            let next = trial["next_id"].as_i64().unwrap_or(4);
+            let mut feats = trial["features"].as_array().cloned().unwrap_or_default();
+            feats.push(json!({"id": next, "name": format!("Sheet metal ({b})"), "suppressed": false, "component": 1,
+                              "type": "sheet_recognize", "body": b, "rule": rule}));
+            trial["features"] = json!(feats);
+            trial["next_id"] = json!(next + 1);
+            trial["sheet"] = rules.clone();
+            // the format that knows sheet metal
+            if trial["format"].as_str().is_some_and(|f| f < "solidcraft/55") {
+                trial["format"] = json!("solidcraft/55");
+            }
+            let got = ev.evaluate(&trial);
+            if std::env::var_os("SW2SC_TRACE").is_some() {
+                let t = rules["rules"][0]["thickness"].clone();
+                eprintln!("trace: recognise {b} at {t}: volume {:?} (solid {before}), errors {:?}", got.as_ref().and_then(|e| e.volume), got.as_ref().map(|e| &e.errors));
+            }
+            if let Some(o) = got.filter(|e| e.errors.is_empty()).and_then(|e| e.volume).map(off).filter(|o| *o <= RECOGNISE_TOL) {
+                if best.as_ref().is_none_or(|(bo, _)| o < *bo) {
+                    best = Some((o, trial));
+                }
+            }
+        }
+        if let Some((_, trial)) = best {
+            *design = trial;
+            kept.push(b.clone());
+        }
+    }
+    kept
+}
+
+fn convert_shape(sw: &SwFile, name: &str, file_name: &str, ev: &mut dyn Evaluator) -> Result<(Value, Report), String> {
     let mut rep = Report::default();
     let (step, warnings, left_out) = part_to_step(sw, name);
     for w in warnings.iter().filter(|w| !w.starts_with("face ")) {
@@ -93,6 +268,9 @@ pub fn convert_part(sw: &SwFile, name: &str, file_name: &str, ev: &mut dyn Evalu
         rep.item("degraded", "Faces left out of the solid", name, &format!("{left_out} faces left out; the body will be open"), "faces_left_out");
     }
     let Some(step) = step else {
+        if let Some(result) = read(sw).and_then(|feats| sketches_without_solid(name, file_name, feats)) {
+            return Ok(result);
+        }
         return Err(warnings.first().cloned().unwrap_or_else(|| "no geometry in the part".into()));
     };
     let base = json!({
@@ -112,6 +290,33 @@ pub fn convert_part(sw: &SwFile, name: &str, file_name: &str, ev: &mut dyn Evalu
         }
     };
     let mut design = base;
+    if standalone::applies(&feats) {
+        let mut summary = tree_summary(&feats);
+        let (candidate, count) = standalone::append(&feats, &design, &mut summary);
+        let checked = if count == 0 { true } else {
+            let reference = ev.evaluate(&design);
+            let proposed = ev.evaluate(&candidate);
+            same(proposed.as_ref(), reference.as_ref()) && same_volume(proposed.as_ref(), reference.as_ref())
+                && ev.shape_matches(&design, &candidate)
+        };
+        if checked {
+            design = candidate;
+        } else {
+            standalone::reject(&mut summary);
+        }
+        design["metadata"][METADATA_KEY]["feature_tree"] = json!(summary);
+        for s in &summary {
+            if s["status"] == "tbd" {
+                rep.item("dropped", "Features not converted yet", s["name"].as_str().unwrap_or(""), s["why"].as_str().unwrap_or(""), "feature_tbd");
+            } else if s["status"] == "kept" {
+                rep.item("info", "Kept in the tree, making no solid", s["name"].as_str().unwrap_or(""), s["why"].as_str().unwrap_or(""), "feature_kept");
+            }
+        }
+        rep.details = json!({"feature_tree": summary, "sketch_dimensions": sketch_dimension_coverage(&feats, &design)});
+        rep.summary = format!("{name}: its imported solid, with {} independent sketches", if checked { count } else { 0 });
+        rep.item("info", "No editable solid feature history", name, "the solid was imported or derived from another part file", "no_history");
+        return Ok((design, rep));
+    }
     let summary = tree_summary(&feats);
     design["metadata"][METADATA_KEY]["feature_tree"] = json!(summary);
     for s in &summary {
@@ -127,14 +332,18 @@ pub fn convert_part(sw: &SwFile, name: &str, file_name: &str, ev: &mut dyn Evalu
     let (built, outcome): (Option<Value>, Outcome) = if decoded { rebuild(&mut feats, &design, name, ev) } else { (None, Outcome::default()) };
     rep.details = json!({
         "feature_tree": summary,
-        "rebuild": {"tries": outcome.tries, "timed_out": outcome.timed_out,
+        "rebuild": {"tries": outcome.tries, "timed_out": outcome.timed_out, "gave_up": outcome.gave_up, "stuck": outcome.stuck, "refused": outcome.refused,
                     "closest": if built.is_none() && decoded { json!(mismatch_signature(outcome.closest.as_ref(), outcome.reference.as_ref())) } else { Value::Null }},
     });
     let Some(built) = built else {
         if decoded {
             rep.summary = format!("{name}: its solid, with the feature tree in the metadata (the tree's rebuild didn't match the solid)");
             rep.item("degraded", "Feature tree read but not used", name,
-                     &format!("its rebuild didn't match the part's own solid: {}", mismatch_signature(outcome.closest.as_ref(), outcome.reference.as_ref())),
+                     &match (&outcome.closest, &outcome.stuck) {
+                         // no whole build to compare: where it got no further says more
+                         (None, Some(at)) => format!("its rebuild stops at {at}"),
+                         _ => format!("its rebuild didn't match the part's own solid: {}", mismatch_signature(outcome.closest.as_ref(), outcome.reference.as_ref())),
+                     },
                      "tree_mismatch");
         } else if feats.iter().all(|f| ["import", "sketch", "plane", "absorbed"].contains(&f.kind.as_str()))
             && (feats.is_empty() || feats.iter().any(|f| f.kind == "import"))
@@ -157,27 +366,57 @@ pub fn convert_part(sw: &SwFile, name: &str, file_name: &str, ev: &mut dyn Evalu
     params.extend(built["params"].as_array().cloned().unwrap_or_default());
     final_design["params"] = json!(params);
     final_design["features"] = json!(feats_out);
+    if let Some(sheet) = built.get("sheet").filter(|s| !s.is_null()) {
+        // sheet metal's rule goes with the flanges that use it
+        final_design["sheet"] = sheet.clone();
+    }
     // the final design, components and all, must still match the imported solid
     let a = ev.evaluate(&design);
     let b = ev.evaluate(&final_design);
-    if !same(b.as_ref(), a.as_ref()) {
+    if !same(b.as_ref(), a.as_ref()) || !same_volume(b.as_ref(), a.as_ref())
+        || !ev.shape_matches(&design, &final_design) {
+        if std::env::var_os("SW2SC_TRACE").is_some() {
+            eprintln!("trace: placed in its component: {:?}, the solid {:?}", b.as_ref().map(|e| (e.volume, e.area, e.com, &e.errors)), a.as_ref().map(|e| (e.volume, e.area, e.com)));
+        }
         rep.summary = format!("{name}: its solid, with the feature tree in the metadata (the rebuilt design didn't match)");
         rep.item("degraded", "Feature tree read but not used", name, "the rebuilt design, placed in its component, didn't match the solid", "tree_mismatch");
         return Ok((design, rep));
     }
     rep.tree = true;
     let n = feats_out.len();
-    rep.summary = format!("{name}: rebuilt from its {n} features (matches the solid SolidWorks saved)");
+    let coverage = sketch_dimension_coverage(&feats, &final_design);
+    let missing = coverage["missing"].as_array().map_or(0, Vec::len);
+    rep.details["sketch_dimensions"] = coverage;
+    if let Some(note) = ev.shape_check_note() {
+        rep.details["shape_check"] = json!(note);
+        rep.item("info", "Shape comparison", name, note, "shape_comparison");
+    }
+    rep.summary = format!("{name}: rebuilt from its {n} features (shape checked)");
+    if missing > 0 {
+        rep.item("degraded", "Sketch dimensions not retained", name,
+            &format!("{missing} decoded sketch dimensions do not drive constraints in the delivered tree."), "dimensions_incomplete");
+    }
+    // the part's colours, which the imported solid carried in its STEP styles (F-014)
+    let bodies: Vec<String> = feats_out
+        .iter()
+        .filter_map(|g| g.get("body_names").and_then(Value::as_array))
+        .flatten()
+        .filter_map(|v| v.as_str().map(String::from))
+        .collect();
+    let (looks, said) = crate::colours::appearances(sw, &bodies);
+    if let Some(looks) = looks {
+        final_design["appearances"] = looks;
+    }
+    rep.details["colours"] = json!(said);
     Ok((final_design, rep))
 }
 
 /// The rebuilt features, renumbered after the part's own ids and placed in its component. Every
 /// reference a feature makes to another feature follows the renumbering: its sketch, a hole's
-/// sketch, a fillet's edge names, and a mirror's or pattern's repeated features.
+/// sketch, a fillet's edge names (`renamed_edge`), and a mirror's or pattern's repeated features.
 pub fn renumbered_features(built: &Value, base_id: i64) -> Vec<Value> {
     let bf = built["features"].as_array().cloned().unwrap_or_default();
     let remap: HashMap<i64, i64> = bf.iter().enumerate().map(|(i, f)| (f["id"].as_i64().unwrap_or(0), base_id + i as i64)).collect();
-    let fref = regex::Regex::new(r"F(\d+):").unwrap();
     let mut feats_out = Vec::new();
     for f in &bf {
         let mut g = f.clone();
@@ -190,17 +429,7 @@ pub fn renumbered_features(built: &Value, base_id: i64) -> Vec<Value> {
         }
         if let Some(names) = g.get("edge_names").and_then(Value::as_array).cloned() {
             // a fillet's edges are named after the features that made them
-            let renamed: Vec<Value> = names
-                .iter()
-                .map(|n| {
-                    let n = n.as_str().unwrap_or("");
-                    json!(fref.replace_all(n, |c: &regex::Captures| {
-                        let id: i64 = c[1].parse().unwrap_or(0);
-                        format!("F{}:", remap.get(&id).copied().unwrap_or(id))
-                    }).into_owned())
-                })
-                .collect();
-            g["edge_names"] = json!(renamed);
+            g["edge_names"] = json!(names.iter().map(|n| renamed_edge(n.as_str().unwrap_or(""), &remap)).collect::<Vec<_>>());
         }
         if let Some(ids) = g.get("features").and_then(Value::as_array).cloned() {
             // a mirror's or pattern's features are the features they repeat
@@ -216,9 +445,108 @@ pub fn renumbered_features(built: &Value, base_id: i64) -> Vec<Value> {
     feats_out
 }
 
+/// An edge's name with the features in it numbered anew, wherever they stand in it: the one that
+/// made a face (`F26:bottom`), the mirror or pattern that copied it (`@F64.1`), a face recognised
+/// as sheet metal (`F50/face83`).
+fn renamed_edge(name: &str, remap: &HashMap<i64, i64>) -> String {
+    let fref = regex::Regex::new(r"\bF(\d+)\b").unwrap();
+    fref.replace_all(name, |c: &regex::Captures| {
+        let id: i64 = c[1].parse().unwrap_or(0);
+        format!("F{}", remap.get(&id).copied().unwrap_or(id))
+    })
+    .into_owned()
+}
+
+#[cfg(test)]
+mod report_tests {
+    use super::renamed_edge;
+
+    #[test]
+    fn every_feature_in_an_edges_name_is_renumbered() {
+        let remap = [(26, 29), (64, 67), (50, 53)].into_iter().collect();
+        assert_eq!(renamed_edge("F26:bottom@F64.1|F26:side:l2@F64.1", &remap), "F29:bottom@F67.1|F29:side:l2@F67.1");
+        assert_eq!(renamed_edge("F50/face83|F50:end0#[F26:top]", &remap), "F53/face83|F53:end0#[F29:top]");
+        assert_eq!(renamed_edge("F7:top", &remap), "F7:top");
+    }
+}
+
+#[cfg(test)]
+mod sketch_only_tests {
+    use super::*;
+    use crate::features::{Sketch, FRONT};
+
+    #[test]
+    fn a_sketch_without_a_saved_solid_is_delivered_as_unverified() {
+        let mut sketch = Sketch::new("Path", 0);
+        sketch.add_plane(&(FRONT, [0.0; 3]), "sketch frame", false);
+        sketch.spatial_lines.push((7, [0.0; 3], [0.001, 0.002, 0.003]));
+        sketch.problems.push("remaining curves unresolved".into());
+        let mut feature = Feature::new("sketch", "Path", 0, "");
+        feature.sketch = Some(sketch);
+        let (design, report) = sketches_without_solid("Part", "part.sldprt", vec![feature]).unwrap();
+        assert_eq!(design["features"][0]["type"], "sketch");
+        assert_eq!(design["features"][0]["component"], 1);
+        assert_eq!(design["features"][0]["sketch"]["wires"][0]["pts"][1], json!([1.0, 2.0, 3.0]));
+        assert_eq!(design["metadata"][METADATA_KEY]["feature_tree"][0]["status"], "tbd");
+        assert!(!report.tree);
+        assert_eq!(report.details["shape_check"], "unverified: no saved solid decoded");
+    }
+
+    #[test]
+    fn a_missing_solid_cannot_hide_a_solid_feature_or_an_empty_sketch() {
+        assert!(sketches_without_solid("Part", "part.sldprt", vec![Feature::new("boss", "Boss", 0, "")]).is_none());
+        let mut feature = Feature::new("sketch", "Sketch", 0, "");
+        feature.sketch = Some(Sketch::new("Sketch", 0));
+        assert!(sketches_without_solid("Part", "part.sldprt", vec![feature]).is_none());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn coverage_requires_a_linked_model_dimension() {
+        let mut sketch = crate::features::Sketch::new("Profile", 0);
+        for name in ["D1", "D2"] {
+            sketch.dims.push(crate::features::Dim { name: name.into(), cls: "distance".into(), value: 0.01, handles: vec![] });
+        }
+        let mut feature = Feature::new("sketch", "Profile", 0, "sketch");
+        feature.sketch = Some(sketch);
+        let mut design = json!({"params": [{"name": "Profile_D1", "model": true}, {"name": "Profile_D2", "model": true}],
+            "features": [{"name": "Profile", "type": "sketch", "sketch": {"constraints": [{"param": "Profile_D1"}]}}]});
+        assert_eq!(sketch_dimension_coverage(&[feature], &design),
+            json!({"decoded": 2, "retained": 1, "missing": ["Profile_D2"]}));
+        design["params"].as_array_mut().unwrap().push(json!({"name": "radial", "model": true, "expr": "Profile_D2 / 2"}));
+        design["features"][0]["sketch"]["constraints"].as_array_mut().unwrap().push(json!({"param": "radial"}));
+        let mut feature = Feature::new("sketch", "Profile", 0, "sketch");
+        let mut sketch = crate::features::Sketch::new("Profile", 0);
+        for name in ["D1", "D2"] {
+            sketch.dims.push(crate::features::Dim { name: name.into(), cls: "distance".into(), value: 0.01, handles: vec![] });
+        }
+        feature.sketch = Some(sketch);
+        assert_eq!(sketch_dimension_coverage(&[feature], &design), json!({"decoded": 2, "retained": 2, "missing": []}));
+    }
+
+    #[test]
+    fn report_fits_host_limits_and_keeps_full_details() {
+        let mut report = Report { summary: "é\n".repeat(300), details: json!({"full": true}), ..Default::default() };
+        report.item("info", &"é".repeat(150), &"x".repeat(300), "\n", &"c".repeat(150));
+        let value = report.to_json();
+        assert!(value["summary"].as_str().unwrap().chars().count() <= 240);
+        let item = &value["items"][0];
+        for (field, max) in [("title", 120), ("subject", 256), ("message", 1024), ("code", 128)] {
+            let text = item[field].as_str().unwrap();
+            assert!(text.chars().count() <= max && !text.chars().any(char::is_control));
+        }
+        assert!(!item["message"].as_str().unwrap().trim().is_empty());
+        for _ in 0..4096 { report.item("info", "", "", "kept", ""); }
+        let value = report.to_json();
+        assert_eq!(value["items"].as_array().unwrap().len(), 4096);
+        assert_eq!(value["items"][4095]["code"], "report_truncated");
+        assert_eq!(value["details"]["full"], true);
+        assert_eq!(value["details"]["report_items"].as_array().unwrap().len(), 4097);
+    }
 
     #[test]
     fn mirror_and_pattern_feature_references_follow_the_renumbering() {

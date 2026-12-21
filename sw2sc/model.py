@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import ntpath
 import os
+import re
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 
@@ -100,7 +101,27 @@ def _floats(s: str | None) -> list[float] | None:
         return None
 
 
-def parse_tree(xml_text: str) -> Tree:
+def _instance_number(s: str | None) -> int:
+    """Read a signed 64-bit instance number, using zero for invalid values."""
+    if not s or not re.fullmatch(r"[+-]?[0-9]+", s):
+        return 0
+    try:
+        n = int(s)
+    except ValueError:
+        return 0
+    return n if -(1 << 63) <= n < (1 << 63) else 0
+
+
+def _transform_values(s: str) -> list[float] | None:
+    """Read decimal transform values without accepting Python-only numeric syntax."""
+    tokens = s.split()
+    number = r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?"
+    if len(tokens) != 16 or any(not re.fullmatch(number, t) for t in tokens):
+        return None
+    return _floats(s)
+
+
+def parse_tree(xml_text: str) -> Tree | None:
     root = ET.fromstring(xml_text.encode("utf-8"))
     files = {e.get("id"): e for e in root.iter() if _tag(e) == "swFile"}
     models: dict[str, ModelDef] = {}
@@ -119,31 +140,34 @@ def parse_tree(xml_text: str) -> Tree:
         for r in m:
             if _tag(r) != "swReference":
                 continue
-            t = _floats(r.get("swTransform")) or []
+            raw_transform = r.get("swTransform")
+            t = _transform_values(raw_transform) if raw_transform is not None else None
             md.refs.append(Reference(
                 id=r.get("id", ""),
                 name=r.get("swName", ""),
-                number=int(r.get("swReferenceNumber", "0") or 0),
+                number=_instance_number(r.get("swReferenceNumber")),
                 model_ref=r.get("swModelRef", ""),
                 configuration=r.get("swConfigurationName", ""),
                 suppressed=r.get("swSuppressed") == "YES",
                 hidden=r.get("swHidden") == "YES",
                 exclude_from_bom=r.get("swExcludeFromBOM") == "YES",
                 virtual=r.get("swIsVirtualComponent") == "YES",
-                transform=t if len(t) == 16 else [],
+                # An absent transform means identity. Preserve malformed input as
+                # invalid so it cannot silently become an identity placement.
+                transform=[] if raw_transform is None else t if t and len(t) == 16 else [float("nan")],
             ))
         models[md.id] = md
-    # Root: the configuration's model, else the one nobody references.
-    root_id = None
-    for c in root.iter():
-        if _tag(c) == "swConfiguration" and c.get("swModelRef") in models:
-            root_id = c.get("swModelRef")
-            if c.get("swMostRecentConfiguration") == "YES":
-                break
-    if root_id is None:
+    if not models:
+        return None
+    # Prefer the most recent valid configuration, then the first valid one.
+    # With no configuration, use the first unreferenced model in document order.
+    configs = [c for c in root.iter() if _tag(c) == "swConfiguration" and c.get("swModelRef") in models]
+    recent = next((c for c in configs if c.get("swMostRecentConfiguration") == "YES"), None)
+    if recent is not None or configs:
+        root_id = (recent if recent is not None else configs[0]).get("swModelRef")
+    else:
         used = {r.model_ref for m in models.values() for r in m.refs}
-        roots = [k for k in models if k not in used]
-        root_id = roots[0] if roots else next(iter(models), "")
+        root_id = next((k for k in models if k not in used), next(iter(models), ""))
     return Tree(models=models, root=root_id)
 
 
@@ -202,6 +226,8 @@ def load(path: str) -> SwDocument:
         try:
             tree = parse_tree(tree_xml)
             sw_version = ET.fromstring(tree_xml.encode("utf-8")).get("swVersion")
+            if tree is None and doc_type == "ASSEMBLY":
+                warnings.append("assembly component tree has no models")
         except ET.ParseError as e:
             warnings.append(f"component tree unreadable: {e}")
     elif doc_type == "ASSEMBLY":

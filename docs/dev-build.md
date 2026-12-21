@@ -1,3 +1,105 @@
+# Development verification, 2026-12-19
+
+The current Priority 1 work preserves open, straight split-tool chains in both
+converters. Three transformed SolidCraft 0.68.0 checks produced the expected
+split volumes. The full source rebuild remains blocked by an earlier sheet
+operation. The dimension-recovery batch retained 16 of 22 reference matches,
+with no observed losses and one timed-out pair. Five affected full-part checks
+produced no new matches. See the [working log](development-status.md) for scope.
+
+The latest public-fixture Python suite passed 299 pytest cases with eight skipped.
+Unittest ran 248 cases with eight skipped.
+The release Rust suite passed 155 tests. The rebuilt WASM package passed all eight
+host cases. Each produced an editable tree and passed the metric and shape checks
+against its reference. Seven passed two-way difference checks. One used exact face
+comparison after one boolean difference was unavailable. The public sketch audit
+retained 637 of 796 dimensions.
+
+The earlier reader comparison agreed across 219 inputs. Seven decoded designs differed
+in STEP entity sequences; the structure comparison excludes STEP text. Full geometry
+equivalence of those differing STEP payloads remains open.
+
+## SolidCraft verification CLI
+
+Use the current stable SolidCraft release for rebuild measurements. Fetch its official GitHub
+tag in the source checkout and use the corresponding official release CLI archive when available.
+Verify the archive against the release checksums before extracting it. Keep the executable and
+its accompanying files together. Set `SOLIDCRAFT_CLI` to the executable and `SOLIDCRAFT_SRC` to
+the matching checkout when the defaults do not apply.
+
+For a portable release, record `version`, `tag`, `commit`, `release_url` and `cli_sha256` in
+`solidcraft-cli.release.json` next to the executable. The verifier checks the executable hash,
+the checkout's clean state and the release tag's commit. It reports unverified installed copies
+as stale. Portable releases under `SOLIDCRAFT_RELEASES` are also discovered automatically when
+they use the `VERSION/extracted/solidcraft-cli-*/` directory structure. Record the CLI version
+and checkout commit with each measurement.
+
+Unset `SOLIDCRAFT_SRC` when running tests that create temporary checkouts so those tests can
+discover their own checkout. Set it for rebuild measurements against the verified release.
+
+The latest raw point-position batch added 14 matching dimensions in Python and
+Rust across 356 readable public pairs. Python rose from 2,774 to 2,788 of 3,579
+and Rust from 2,761 to 2,775. Neither lost or changed an existing assignment.
+Two partial sketches became full in each implementation. Six closed sketch
+extrusions matched their baseline shapes in SolidCraft 0.68.0, and one open
+sketch solved with valid wires. Full-part equivalence remains unverified.
+
+## Delivered part checks
+
+Build the matching Rust examples and set `SOLIDCRAFT_CLI` to the verified
+SolidCraft executable. Run
+`python plugin/tools/compare_delivered.py --delivery delivered.sc source.SLDPRT`
+against the document saved by the host. Set `SW2SC_AUDIT_EXAMPLES` if the example
+executables are outside the default build directory. The check compares the
+source tree, delivered feature types, profile boundaries and linked dimensions.
+It also compares the delivered solid with the saved reference. An incomplete
+timeline, missing dimension or unverified shape produces a nonzero exit code.
+Review the per-input result before interpreting a host test as a full conversion.
+
+## Assembly delivery checks
+
+Run `python plugin/tools/compare_assembly.py source.SLDASM delivered.sc` against
+an actual host-saved document. The audit compares the expanded component graph,
+placements and hidden occurrence paths, and checks for delivered component
+geometry. It reports decoded and delivered mate names separately. Matching
+names do not establish joint behavior, and geometry presence does not establish
+shape equivalence. Compare each component's solid against its source separately.
+Python passed 395 tests with 29 skipped, and the Rust release library passed 201.
+
+The preceding Priority 1 batch was checked with SolidCraft 0.68.0. Across 356 readable
+public pairs, delivered sketch dimensions rose from 2,748 to 2,774 of 3,579 and
+geometric constraints from 12,280 to 12,298. The dimension identity comparison
+found no lost or changed existing assignments. The 22-part reference rebuild
+comparison retained 16 matches with no observed gains or losses and one timed-out
+pair. The full NIST set below remains historical.
+
+Python passed 391 pytest cases with 29 skipped. The release Rust library suite
+passed 198 tests and the debug integration suites passed 12. The release WASM
+built, plugin validation reported no errors, and nine host cases passed.
+Validation warned that the plugin requests 4,096 MiB and 10 trillion fuel,
+above the host's default ceilings. The reader comparison found 341 matches,
+21 differences, 30 shared rejections and one timeout. See the
+[working log](development-status.md) for scope and remaining work.
+The bounded design comparison also found 61 differences across 393 inputs,
+with 30 shared rejections and five unverified inputs. Of the differences,
+59 reproduced in both versions and two paired reruns timed out.
+
+A native rebuild now passes the geometry gate after the
+search tries the recorded non-origin hole placements. The candidate's volume and
+area are within 0.1% of the reference, and both geometric differences pass the
+same tolerance. The reader retains the earlier placement candidates.
+
+The PR 17 integration passed 364 pytest cases with 29 skipped, 264 unittest cases with
+29 skipped, and 194 release Rust tests. The release WASM built and nine host cases
+passed. The paired 22-part regression retained 16 matches with zero losses. Across
+393 public inputs, the feature comparison found 27 differences and 30 shared
+rejections. The design comparison found 67 differences and 30 shared rejections.
+STEP entity-sequence agreement alone does not establish geometric equivalence.
+See the [working log](development-status.md) for the scope and remaining checks.
+
+The NIST table below records an earlier full run. Its counts are historical until
+the full set has been rerun with the current changes.
+
 ## What's new on dev since 0.17.3
 
 - **More of the feature tree converts:** Draft, Move Face, Rib, Revolve, Body Move/Copy (translation) and Split (as Split Body).
@@ -19,12 +121,13 @@ Full detail: `CHANGELOG.md` **0.18.0** and `logs/working-log.md` on the dev bran
 
 A part counts as **converted** only when its editable feature tree rebuilds in SolidCraft and
 matches the part's own solid (volume, area and bounding box within 0.1%, followed by geometric
-evidence). Native checks use two-way boolean differences; the read-only host compares exact face
-surfaces, areas and centres. Expected sketch dimensions must also reach the delivered model; report
+evidence). Native checks use two-way boolean differences at the shape tolerance. The read-only
+host compares face surfaces, areas and centres at the metric tolerance. This approximate check
+cannot establish the same volume-difference bound. Expected sketch dimensions must also reach the delivered model; report
 geometric matches and dimension retention separately. An imported-solid fallback is not counted as
 conversion success.
 
-Latest full eight-job run: **0 of 19 converted; 12 of 19 fully decoded and attempted a rebuild;
+Earlier full eight-job run: **0 of 19 converted; 12 of 19 fully decoded and attempted a rebuild;
 7 of 19 still blocked by unread features or sketches.** Before this batch those figures were 0,
 4 and 15 respectively.
 

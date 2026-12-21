@@ -4,11 +4,14 @@ Converts SolidWorks part (`.sldprt`) and assembly (`.sldasm`) files into
 [SolidCraft](https://github.com/tangency-labs/solidcraft) designs (`.solidcraft`),
 keeping the model **structure**.
 
+Development links [Roadmap](ROADMAP.md) · [Working log](docs/development-status.md) ·
+[Open issues and investigations](ISSUES.md)
+
 * **Clean-room.** Reads the files directly. It does not use the SolidWorks API or
   SDK, needs no SolidWorks licence, and contains no proprietary code. File layouts
   come from public specifications (Microsoft MS-CFB and MS-OLEPS, the Office
   custom-properties schema) and from studying sample files. See `docs/clean-room.md`.
-* **No dependencies.** Python 3.9+ standard library only.
+* **Python reader.** Python 3.9+ standard library. Verified feature rebuilds also require `solidcraft-cli`.
 
 ## Usage
 
@@ -26,32 +29,44 @@ python tools/feature_check.py <folder> --jobs 8          # rebuild feature trees
 python tools/rebuild_triage.py <folder> --names A,B --jobs 8  # where parts' rebuilds stop
 ```
 
-Keep referenced part files next to the assembly (any subfolder works). Without them the
+Keep referenced part files next to the assembly or in its subfolders. Saved path suffixes help distinguish
+repeated filenames. Ambiguous references remain unresolved. Without the files the
 structure still converts, but those parts' properties and feature trees are missing.
 
-## What is migrated (v0.17.1)
+## What is migrated
+
+The latest released version is 0.19.1. See the [changelog](CHANGELOG.md) for changes since that release.
+
+The Python converter handles parts and assemblies. The Rust plugin opens `.sldprt` and
+`.sldasm` files directly in SolidCraft (below). Assembly conversion is also available
+through the Python command line.
 
 | SolidWorks | SolidCraft |
 |---|---|
-| Assembly tree, nested subassemblies at any depth | components + occurrences (a definition used many times is one component) |
-| Instance placement (4×4, metres) | occurrence `transform` (mm), grounded |
-| Instance numbers (`bearing<3>`) | occurrence name `bearing:3` |
-| Hidden / suppressed instances | `visibility.hidden_occurrences` (suppressed ones are logged too) |
-| Custom properties | component `metadata` (description, part number, revision, author…) and `properties` |
-| Feature tree: sketches (points, lines, arcs, circles, construction lines, dimensions, relations, offsets), extrudes and cuts (thin, up to a face, through all), revolves, fillets, chamfers, Hole Wizard holes, mirrors, patterns, threads, domes, shells | SolidCraft features of the same kind, each sketch dimension and depth a model parameter (`Sketch2_D1`, `Boss_Extrude1_D1`). A part is written this way only when rebuilding its tree in SolidCraft matches SolidWorks' own solid (volume, area and box within 0.1 %); otherwise it keeps the imported solid and the tree is listed with what is missing |
-| Feature tree (names, types, sketch use, dimension values), material, configurations, source file | component metadata under `io.sw2sc.solidworks`, including a TBD entry for every feature not converted |
+| Assembly tree and nested subassemblies | Components and occurrences. Repeated definitions share a component. Assembly traversal has depth and size limits. |
+| Instance placement and number (`bearing<3>`) | Occurrence with a `transform` in millimetres and a name such as `bearing:3`. Root occurrences are grounded. |
+| Hidden or suppressed instances | Occurrence paths in `visibility.hidden_occurrences`. Suppressed instances are also reported. |
+| Custom properties | The Python converter maps recognized fields to `metadata` and other values to `properties` where available. |
+| Sketches and dimensions | Supported points, lines, arcs, circles, construction geometry, dimensions and relations become editable sketch data and model parameters when the tree rebuilds. |
+| Part features | Supported cases include bosses and cuts, including planar up-to-next and thin cuts, revolves, fillets, chamfers, holes, mirrors, patterns, sweeps, shells, threads and domes. Converted depths and sketch dimensions can be model parameters. |
+| Saved part solid | The converter checks the rebuilt tree against the solid saved in the file. Checks include volume, area and bounding box at a 0.1% tolerance, plus geometric comparison. If rebuilding cannot be verified, it keeps the imported solid when available. |
+| Feature history and document information | `io.sw2sc.solidworks` metadata records source information and feature status. The Python reader also records available material, configuration names and feature details. Import reports identify features that remain TBD. |
 
-Part geometry comes from the Parasolid solids stored inside each part, written as STEP text
-into an Import feature in the part's component. It is exact for analytic and B-spline faces.
-Fillets and a few other surface types are close fits, and some of those parts open in
-SolidCraft as surfaces instead of closed solids. Each conversion reports how many faces were
-fitted or left out; `--no-geometry` converts structure only.
+The Python feature-tree check requires `solidcraft-cli`. The plugin uses SolidCraft's
+evaluation interface. Assembly components are imported as solids by the Python
+assembly conversion. Keep referenced files available for their geometry and properties.
 
-**Not yet:** mates → joints; draft; full-round fillets; some sketches whose arcs are read as
-circles (their second end has no point record); standing models up (SolidWorks is Y-up).
-See `ISSUES.md`.
+Imported geometry is reconstructed from the Parasolid data saved in the part and
+written as a STEP Import feature. Some surfaces are approximated or omitted, which
+can leave an open body. Conversion reports describe these losses. Use `--no-geometry`
+for structure and properties only.
 
-## SolidCraft plugin: open `.sldprt` files directly
+**Current limits** include some assembly mate and pattern layouts, independent configuration
+models, and some feature and surface layouts. The converters retain saved placements when
+a joint or pattern cannot be verified. See [ISSUES.md](ISSUES.md) and
+[ROADMAP.md](ROADMAP.md) for current work.
+
+## SolidCraft plugin: open `.sldprt` and `.sldasm` files directly
 
 `plugin/` is the same converter in Rust, built as a SolidCraft importer plugin: File › Open
 in SolidCraft offers SolidWorks parts and opens each one as a new design with its feature tree,
@@ -72,7 +87,17 @@ powershell -File plugin/build.ps1      # writes plugin/sw2sc.zip
 ```
 
 Install in SolidCraft: Preferences › Plugins › Install plugin…, choose `plugin/sw2sc.zip`, and
-allow the memory it asks for. Assemblies aren't converted by the plugin yet.
+allow the memory it asks for and reading the folder of the file you open.
+
+Assemblies (`.sldasm`) open with their parts from that folder, placed as SolidWorks placed
+them, with the part number and description (Benennung) of each part and subassembly, and their
+own mates as joints: coincident, distance, parallel, concentric, angle and perpendicular, slot
+(pin-slot), a cylinder on, off or tangent to a plane (line-on-plane) and lock (rigid); distances
+and angles as parameters. Supported linear and circular component patterns become
+SolidCraft component patterns.
+Every joint is checked to leave each part where SolidWorks placed it; the import report lists
+the mates left out and why (most: mates left over in the file from an earlier state of the
+assembly).
 
 ## Project files
 

@@ -20,6 +20,8 @@ Import feature in the part's component (see geometry.py).
 from __future__ import annotations
 
 import json
+import ntpath
+import math
 import os
 from dataclasses import dataclass, field
 
@@ -59,32 +61,50 @@ class Report:
 
 
 class FileIndex:
-    """Finds referenced files by name near the opened file (stored paths are absolute
-    paths on the author's machine, so only the file name is used)."""
+    """Resolve saved paths within the indexed tree, preserving duplicate names."""
 
     def __init__(self, root_dir: str, limit: int = 20000):
+        self.root = os.path.abspath(root_dir)
         self.by_name: dict[str, list[str]] = {}
+        self.by_path: dict[str, str] = {}
         n = 0
-        for d, _dirs, files in os.walk(root_dir):
+        for d, _dirs, files in os.walk(self.root):
             for f in files:
                 if f.lower().endswith((".sldprt", ".sldasm")):
-                    self.by_name.setdefault(f.lower(), []).append(os.path.join(d, f))
+                    path = os.path.join(d, f)
+                    self.by_name.setdefault(f.lower(), []).append(path)
+                    self.by_path[os.path.normcase(os.path.abspath(path))] = path
                     n += 1
             if n > limit:
                 break
 
     def find(self, sw_path: str, near: str | None = None) -> str | None:
-        """The file with this name; when several folders hold one, the nearest to `near`."""
-        found = self.by_name.get(model.basename(sw_path).lower())
-        if not found:
+        """Try the saved relative path and path suffixes before an unambiguous name."""
+        if not sw_path:
             return None
-        if len(found) == 1 or not near:
-            return found[0]
-        near = os.path.abspath(near)
-
-        def closeness(p):
-            return len(os.path.commonpath([near, os.path.abspath(os.path.dirname(p))]))
-        return max(found, key=closeness)
+        if ntpath.isabs(sw_path):
+            direct = self.by_path.get(os.path.normcase(os.path.abspath(sw_path)))
+            if direct:
+                return direct
+        base = os.path.abspath(near or self.root)
+        saved = ntpath.normpath(sw_path)
+        base_saved = ntpath.normcase(ntpath.normpath(base)).rstrip("\\")
+        saved_normal = ntpath.normcase(saved)
+        candidates = []
+        if saved_normal.startswith(base_saved + "\\"):
+            candidates.append(saved[len(base_saved) + 1:].split("\\"))
+        _drive, tail = ntpath.splitdrive(saved)
+        parts = [p for p in tail.replace("/", "\\").split("\\") if p and p not in (".", "..")]
+        candidates.extend(parts[k:] for k in range(max(0, len(parts) - 1)))
+        for components in candidates:
+            if any(p in (".", "..") for p in components):
+                continue
+            key = os.path.normcase(os.path.abspath(os.path.join(base, *components)))
+            if key in self.by_path:
+                return self.by_path[key]
+        # A bare name elsewhere in the indexed tree is usable only if unique.
+        found = self.by_name.get(model.basename(sw_path).lower(), [])
+        return found[0] if len(found) == 1 else None
 
 
 def _text(v: str) -> str:
@@ -127,39 +147,27 @@ def _source_meta(doc: model.SwDocument | None, sw_path: str, config: str, rep: R
     return info
 
 
-def _matrix(t: list[float]) -> list[list[float]]:
-    """SolidWorks stores 4 groups of 4: the images of X, Y, Z and the translation (metres).
-    SolidCraft's Mat is the same layout (m[col][row]) in millimetres."""
-    if len(t) != 16:
+def _matrix(t: list[float]) -> list[list[float]] | None:
+    """Convert a rigid placement from metres to millimetres, or reject it."""
+    if not t:
         return [[1.0, 0, 0, 0], [0, 1.0, 0, 0], [0, 0, 1.0, 0], [0, 0, 0, 1.0]]
-    m = [[float(t[4 * c + r]) for r in range(4)] for c in range(4)]
-    for c in range(3):
-        m[c][3] = 0.0
-    m[3] = [t[12] * 1000.0, t[13] * 1000.0, t[14] * 1000.0, 1.0]
-    return m
-
-
-def _is_placement(m) -> bool:
-    import math
-    ax = [m[i][:3] for i in range(3)]
+    if len(t) != 16 or not all(math.isfinite(v) for v in t) or any(abs(v) > 1e6 for v in t[12:15]):
+        return None
+    ax = [t[4 * c:4 * c + 3] for c in range(3)]
     dot = lambda a, b: sum(x * y for x, y in zip(a, b))
     cross = lambda a, b: [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
-    return (all(math.isfinite(v) for row in m for v in row)
-            and all(abs(dot(a, a) - 1) < 1e-6 for a in ax)
-            and abs(dot(ax[0], ax[1])) < 1e-6 and abs(dot(ax[0], ax[2])) < 1e-6 and abs(dot(ax[1], ax[2])) < 1e-6
-            and dot(cross(ax[0], ax[1]), ax[2]) > 0 and all(abs(v) <= 1e9 for v in m[3][:3]))
-
-
-def _orthonormalise(m):
-    """Re-orthonormalise a nearly-rigid rotation (stored values carry float noise)."""
-    import math
-    x, y = m[0][:3], m[1][:3]
-    n = lambda v: [c / (math.sqrt(sum(k * k for k in v)) or 1) for c in v]
-    x = n(x)
-    d = sum(a * b for a, b in zip(x, y))
-    y = n([b - d * a for a, b in zip(x, y)])
-    z = [x[1] * y[2] - x[2] * y[1], x[2] * y[0] - x[0] * y[2], x[0] * y[1] - x[1] * y[0]]
-    return [x + [0.0], y + [0.0], z + [0.0], m[3]]
+    # Correct small numerical drift only. A reflection or scale cannot be represented
+    # by an occurrence rotation and must not be silently changed into one.
+    if (any(abs(dot(a, a) - 1.0) > 1e-4 for a in ax)
+            or any(abs(dot(ax[i], ax[j])) > 1e-4 for i, j in ((0, 1), (0, 2), (1, 2)))
+            or dot(cross(ax[0], ax[1]), ax[2]) <= 0):
+        return None
+    x = [v / math.sqrt(dot(ax[0], ax[0])) for v in ax[0]]
+    d = dot(x, ax[1])
+    y0 = [b - d * a for a, b in zip(x, ax[1])]
+    y = [v / math.sqrt(dot(y0, y0)) for v in y0]
+    z = cross(x, y)
+    return [x + [0.0], y + [0.0], z + [0.0], [v * 1000.0 for v in t[12:15]] + [1.0]]
 
 
 def convert(path: str, search_dir: str | None = None, with_geometry: bool = True,
@@ -176,15 +184,16 @@ def convert(path: str, search_dir: str | None = None, with_geometry: bool = True
         rep.warn(f"{top.name}: {w}")
     here = os.path.dirname(os.path.abspath(path))
     index = index or FileIndex(search_dir or here)
-    loaded: dict[str, model.SwDocument | None] = {}
+    loaded: dict[tuple[str, str], model.SwDocument | None] = {}
 
     def doc_for(sw_path: str) -> model.SwDocument | None:
-        key = model.basename(sw_path).lower()
+        found = index.find(sw_path, here)
+        key = (("path", os.path.normcase(os.path.abspath(found))) if found else
+               ("missing", ntpath.normcase(ntpath.normpath(sw_path))))
         if key not in loaded:
-            found = index.find(sw_path, here)
             loaded[key] = None
             if found is None:
-                rep.warn(f"referenced file not found next to the assembly: {model.basename(sw_path)} "
+                rep.warn(f"referenced file is missing or ambiguous: {model.basename(sw_path)} "
                          "(structure kept; its properties and feature tree are missing)")
             else:
                 try:
@@ -304,20 +313,18 @@ def convert(path: str, search_dir: str | None = None, with_geometry: bool = True
                 if r.model_ref not in tree.models:
                     rep.warn(f"{md.name}: instance {r.name}<{r.number}> points at a missing definition")
                     continue
-                child_comp = component_for(r.model_ref, comp_id)
                 m = _matrix(r.transform)
-                if not _is_placement(m):
-                    m = _orthonormalise(m)
-                    if not _is_placement(m):
-                        rep.warn(f"{md.name}: instance {r.name}<{r.number}> has a non-rigid transform; placed at origin")
-                        m = _matrix([])
+                if m is None:
+                    rep.warn(f"{md.name}: instance {r.name}<{r.number}> has a non-rigid or invalid transform; not placed")
+                    continue
+                child_comp = component_for(r.model_ref, comp_id)
                 oid = nid()
                 occ_count += 1
                 if occ_count > MAX_OCCURRENCES:
                     raise ValueError("too many occurrences")
                 design["occurrences"].append({
                     "id": oid, "component": child_comp, "parent": comp_id,
-                    "name": f"{r.name}:{r.number}", "transform": m, "grounded": True,
+                    "name": f"{r.name}:{r.number}", "transform": m, "grounded": comp_id == 0,
                 })
                 if r.suppressed:
                     rep.warn(f"{md.name}: {r.name}<{r.number}> is suppressed in SolidWorks; kept hidden")
@@ -395,7 +402,35 @@ def convert(path: str, search_dir: str | None = None, with_geometry: bool = True
         design["visibility"] = {"hidden_occurrences": hidden_paths}
     design["next_id"] = next_id
     if feature_tree and with_geometry and top.tree is None and part_files:
-        design = _feature_tree(design, top.path, top.name, rep)
+        partial = _sketches_without_solid(design, top.path, top.name, rep) if not design["features"] else None
+        design = partial if partial is not None else _feature_tree(design, top.path, top.name, rep)
+    if top.tree is not None and with_geometry:
+        from . import assembly_mates, assembly_patterns, mates, verify
+        from .assembly_eval import Evaluator
+        try:
+            sw = SwFile(path)
+            saved_mates = mates.read(sw)
+            keywords = sw.xml("swXmlContents/KeyWords")
+            if saved_mates or assembly_patterns.read_patterns(keywords):
+                cli = verify.find_cli()
+                if not cli:
+                    rep.warn("assembly patterns and mates kept as placements (solidcraft-cli not found to check them)")
+                else:
+                    ev = Evaluator(cli)
+                    try:
+                        patterns, left = assembly_patterns.add_patterns(keywords, saved_mates, design, ev)
+                        rep.stats["component_patterns"] = len(patterns)
+                        for name, why in left:
+                            rep.warn(f"{name}: component pattern kept as placements ({why})")
+                        model_paths = {cid: tree.models[mid].file_path for mid, cid in comp_of.items() if mid in tree.models}
+                        count, skipped = assembly_mates.add_joints(saved_mates, design, ev, part_files, model_paths)
+                        rep.stats["assembly_joints"] = count
+                        for name, why in skipped:
+                            rep.warn(f"{name}: mate not converted ({why})")
+                    finally:
+                        ev.close()
+        except (OSError, ValueError, KeyError, TypeError, OverflowError) as e:
+            rep.warn(f"{top.name}: assembly patterns or mates not converted ({type(e).__name__}: {e})")
     return design, rep
 
 
@@ -423,6 +458,43 @@ def _renumbered_features(built: dict, base: int, cid) -> list:
     return feats_out
 
 
+def _sketches_without_solid(design: dict, path: str, name: str, rep: Report) -> dict | None:
+    """Preserve readable sketches when no saved solid could be decoded or checked."""
+    from . import design as writer, features as tree, verify
+    try:
+        feats = tree.read(SwFile(path))
+    except Exception:  # An unreadable tree cannot supply a partial design.
+        return None
+    if not feats or any(f.kind not in ("sketch", "absorbed") for f in feats):
+        return None
+    written = []
+    for f in feats:
+        sk = f.sketch if f.kind == "sketch" else None
+        if sk is None or sk.plane is None:
+            continue
+        if not any(getattr(sk, key, []) for key in
+                   ("lines", "arcs", "circles", "ellipses", "conics", "splines", "spatial_lines")):
+            continue
+        written.append(writer.sketch_feature(sk, len(written) + 1, True))
+    if not written:
+        return None
+    built = writer.design_tail(name, feats, written, len(written) + 1)
+    summary = verify.tree_summary(feats)
+    names = {f["name"] for f in written}
+    for item in summary:
+        if item["kind"] == "sketch" and item["name"] not in names:
+            item.update(status="tbd", why="no readable sketch curves or plane")
+    cid = design["components"][0]["id"]
+    base = design["next_id"]
+    features = _renumbered_features(built, base, cid)
+    result = dict(design, format=built["format"], params=list(design.get("params", [])) + built["params"],
+                  features=features, next_id=base + len(features))
+    result["metadata"][METADATA_KEY]["feature_tree"] = summary
+    rep.warn(f"{name}: only decoded sketches were delivered; no saved solid could be checked")
+    rep.stats["feature_tree"] = "read; sketches only (no saved solid checked)"
+    return result
+
+
 def _feature_tree(design: dict, path: str, name: str, rep: Report) -> dict:
     """A part's own feature tree (F-006): recorded in the metadata, and used in place of the
     imported solid when every feature is decoded and its rebuild in SolidCraft matches the solid
@@ -440,14 +512,46 @@ def _feature_tree(design: dict, path: str, name: str, rep: Report) -> dict:
     tbd = [f.name for f in feats if f.kind == "tbd"]
     if tbd:
         rep.stats["features_tbd"] = len(tbd)
+    from . import standalone
+    summary = design["metadata"][METADATA_KEY]["feature_tree"]
     cli = verify.find_cli()
     if not cli:
+        if standalone.applies(feats):
+            _candidate, _count = standalone.append(feats, design, summary)
+            standalone.reject(summary)
         rep.stats["feature_tree"] = "read; not rebuilt (solidcraft-cli not found to check it)"
         return design
     status = verify.kernel_status(cli)   # what checked the rebuild, and whether it is current
     design["metadata"][METADATA_KEY]["rebuild_check"] = verify.kernel_line(status)
     if status["stale"]:
         rep.warn(f"{name}: the rebuild was checked with a stale SolidCraft ({status['why']})")
+    if standalone.applies(feats):
+        import json
+        import tempfile
+        candidate, count = standalone.append(feats, design, summary)
+        checked = count == 0
+        if count:
+            try:
+                with tempfile.TemporaryDirectory(prefix="sw2sc-sketches-") as tmp:
+                    a, b = os.path.join(tmp, "reference.solidcraft"), os.path.join(tmp, "candidate.solidcraft")
+                    with open(a, "w", encoding="utf-8") as f:
+                        json.dump(design, f, allow_nan=False)
+                    with open(b, "w", encoding="utf-8") as f:
+                        json.dump(candidate, f, allow_nan=False)
+                    checked = verify.same(verify.evaluate(cli, b), verify.evaluate(cli, a)) and verify.same_shape(cli, a, b)
+            except (OSError, ValueError, TypeError):
+                checked = False
+        if checked:
+            design = candidate
+        else:
+            standalone.reject(summary)
+        design["metadata"][METADATA_KEY]["feature_tree"] = summary
+        for entry in summary:
+            if entry["status"] == "tbd":
+                rep.warn(f"{entry['name']}: {entry.get('why', 'unresolved')}")
+        rep.stats["sketch_dimensions"] = verify.sketch_dimension_coverage(feats, design)
+        rep.stats["feature_tree"] = f"imported solid with {count if checked else 0} independent sketches"
+        return design
     built = verify.rebuild(feats, design, name, cli)
     if not built:
         rep.stats["feature_tree"] = "read; kept the imported solid (not every feature converts yet)" \
@@ -462,7 +566,7 @@ def _feature_tree(design: dict, path: str, name: str, rep: Report) -> dict:
             a, b_ = os.path.join(tmp, "a.solidcraft"), os.path.join(tmp, "b.solidcraft")
             json.dump(built, open(a, "w", encoding="utf-8"))
             json.dump(nat, open(b_, "w", encoding="utf-8"))
-            if verify.same(verify.evaluate(cli, b_), verify.evaluate(cli, a)):
+            if verify.same(verify.evaluate(cli, b_), verify.evaluate(cli, a)) and verify.same_shape(cli, a, b_):
                 built = nat
                 rep.stats["sketch_offsets"] = "native SolidCraft offsets"
     cid = design["components"][0]["id"] if design.get("components") else None
@@ -476,10 +580,23 @@ def _feature_tree(design: dict, path: str, name: str, rep: Report) -> dict:
         a, b_ = os.path.join(tmp, "a.solidcraft"), os.path.join(tmp, "b.solidcraft")
         json.dump(design, open(a, "w", encoding="utf-8"))
         json.dump(final, open(b_, "w", encoding="utf-8"))
-        if not verify.same(verify.evaluate(cli, b_), verify.evaluate(cli, a)):
+        if not verify.same(verify.evaluate(cli, b_), verify.evaluate(cli, a)) or not verify.same_shape(cli, a, b_):
             rep.stats["feature_tree"] = "read; kept the imported solid (the rebuilt design didn't match)"
             return design
-    rep.stats["feature_tree"] = f"rebuilt from its {len(feats_out)} features (matches the solid)"
+    coverage = verify.sketch_dimension_coverage(feats, final)
+    rep.stats["sketch_dimensions"] = coverage
+    if coverage["missing"]:
+        rep.warn(f"{name}: {len(coverage['missing'])} decoded sketch dimensions do not drive constraints in the delivered tree")
+    rep.stats["feature_tree"] = f"rebuilt from its {len(feats_out)} features (shape checked)"
+    # the part's colours, which the imported solid carried in its STEP styles (F-014)
+    from . import colours
+    try:
+        looks, said = colours.appearances(SwFile(path), [n for g in feats_out for n in g.get("body_names", [])])
+    except Exception as e:  # noqa: BLE001 - colours must not lose the rebuilt tree
+        looks, said = None, f"colours not carried ({type(e).__name__}: {e})"
+    if looks:
+        final["appearances"] = looks
+    rep.stats["colours"] = said
     return final
 
 

@@ -102,7 +102,7 @@ def old_start_number(stream: bytes, outside: set | None = None) -> int | None:
 
 
 def records(stream: bytes, start: int | None = None, outside: set | None = None,
-            resync: bool = False) -> list[Record]:
+            resync: bool = False, types: dict | None = None) -> list[Record]:
     """Every record that can be told apart by its tag, in order, with its number.
 
     `start` is the number the stream carries on from; by default the header's (2015+), else 0.
@@ -111,6 +111,7 @@ def records(stream: bytes, start: int | None = None, outside: set | None = None,
     it every number below `start` is taken as such a class. A two-byte value that only looks
     like a tag inside some object's data is counted too, so numbers can run ahead in streams
     whose layouts aren't known; the checks in the tests say where the numbering is exact.
+    With `types`, saved feature types also help identify classes when the count drifts.
     """
     header = start_number(stream)
     if start is None:
@@ -124,35 +125,86 @@ def records(stream: bytes, start: int | None = None, outside: set | None = None,
     num = (start - 1) if start else 0
     classes: dict[int, str] = {}
     out: list[Record] = []
+    # Keys observed on named records of each class, and the latest confirmed class number.
+    stems: dict[str, set[str]] = {}
+    st = start or 0
+    verified = st - 1
     n = len(stream)
     while pos < n - 1:
         if stream[pos] == 0xFF and stream[pos + 1] == 0xFF and pos + 6 < n:
             ln = struct.unpack_from("<H", stream, pos + 4)[0]
             name = stream[pos + 6:pos + 6 + ln]
-            if 3 <= ln <= 64 and _NAME.fullmatch(name):
+            if 3 <= ln <= 64 and len(name) == ln and _NAME.fullmatch(name):
                 num += 1
-                classes[num] = name.decode()
+                cls = name.decode()
+                classes[num] = cls
                 num += 1
-                out.append(Record(pos, num, classes[num - 1], True))
+                keys = _name_keys_at(stream, pos + 6 + ln, types)
+                if keys:
+                    stems.setdefault(cls, set()).update(keys)
+                out.append(Record(pos, num, cls, True))
                 pos += 6 + ln
                 continue
         tag = struct.unpack_from("<H", stream, pos)[0]
         k = tag & 0x7FFF
-        kind = _anchored(stream, pos) if resync and tag & 0x8000 and tag != 0xFFFF and k not in classes else None
+        real_tag = bool(tag & 0x8000 and tag != 0xFFFF)
+        kind = _anchored(stream, pos) if resync and real_tag and k not in classes else None
+        typed_drift = None
+        if (resync and real_tag and types is not None and k in classes
+                and classes[k] not in stems and _anchored(stream, pos) == "named"):
+            keys = {s for s in _name_keys_at(stream, pos + 2, types) if s.startswith("type:")}
+            candidates = [c for c, nm in classes.items()
+                          if _KIND["named"](nm) and st <= c < k and k - c <= RESYNC_TYPE_MAX
+                          and not keys.isdisjoint(stems.get(nm, ()))]
+            typed_drift = max(candidates, default=None)
+        if typed_drift is not None:
+            # A named record's saved type identifies an earlier class whose count has drifted.
+            x = typed_drift
+            start_at = min((c for c in classes if verified < c and st <= c <= x), default=x) \
+                if x - verified <= RESYNC_CONFIRMED_NEAR else x
+            classes, num = _shift_classes(classes, out, num, start_at, k - x)
+            verified = max(verified, k)
         if kind:
-            # a real object starts here, so k is a class number: the count has drifted (tag-like
-            # bytes inside data were counted). Shift the nearest class of the right kind and all
-            # later ones.
-            fits = [c for c, nm in classes.items() if _KIND[kind](nm) and c >= (start or 0)]
-            near = min(fits, key=lambda c: abs(c - k)) if fits else None
-            if near is not None and 0 < abs(near - k) <= RESYNC_MAX:
-                delta = k - near
-                classes = {(c + delta if c >= near else c): nm for c, nm in classes.items()}
-                for r in out:
-                    if r.number - (1 if r.new_class else 0) >= near and r.offset >= _intro(out, near):
-                        r.number += delta
-                num += delta
-        if tag & 0x8000 and tag != 0xFFFF and (k in classes or (start and 0 < k < start and (outside is None or k in outside))):
+            keys = _name_keys_at(stream, pos + 2, types) if kind == "named" else set()
+            shares = lambda nm: not keys.isdisjoint(stems.get(nm, ()))  # noqa: E731
+            stem_matches = [c for c, nm in classes.items()
+                            if _KIND[kind](nm) and st <= c < k and k - c <= RESYNC_STEM_MAX and shares(nm)]
+            by_stem = min(stem_matches, key=lambda c: (abs(c - k), c), default=None)
+            nearby = [c for c, nm in classes.items()
+                      if _KIND[kind](nm) and c >= st and abs(c - k) <= RESYNC_MAX]
+            near = min(nearby, key=lambda c: (not shares(classes[c]), abs(c - k), c), default=None)
+            x = by_stem if by_stem is not None else near
+            if x is not None and x != k:
+                start_at = min((c for c in classes if verified < c and st <= c <= x), default=x) \
+                    if by_stem is not None and x - verified <= RESYNC_CONFIRMED_NEAR else x
+                classes, num = _shift_classes(classes, out, num, start_at, k - x)
+                if by_stem is not None:
+                    verified = max(verified, k)
+        k_known = k in classes
+        k_outside = bool(st and 0 < k < st and (outside is None or k in outside))
+        if resync and real_tag and not k_known and not k_outside and types is not None and _anchored(stream, pos) == "named":
+            keys = {s for s in _name_keys_at(stream, pos + 2, types) if s.startswith("type:")}
+            matches = [nm for nm in classes.values() if _KIND["named"](nm)
+                       and not keys.isdisjoint(stems.get(nm, ()))]
+            if keys and len(matches) == 1:
+                # No nearby class number can be shifted, but the saved type is unique.
+                out.append(Record(pos, num, matches[0], False))
+                pos += 2
+                continue
+        if resync and real_tag and k_known:
+            keys = _name_keys_at(stream, pos + 2, types)
+            if k > verified:
+                anchored = _anchored(stream, pos)
+                if anchored == "named" and _KIND["named"](classes[k]):
+                    other = any(cls != classes[k] and not keys.isdisjoint(s) for cls, s in stems.items())
+                    if not other:
+                        stems.setdefault(classes[k], set()).update(keys)
+                        verified = k
+                elif anchored and anchored != "named" and _KIND[anchored](classes[k]):
+                    verified = k
+            elif keys and not any(cls != classes[k] and not keys.isdisjoint(s) for cls, s in stems.items()):
+                stems.setdefault(classes[k], set()).update(keys)
+        if real_tag and (k_known or k_outside):
             num += 1
             out.append(Record(pos, num, classes.get(k, f"pre{k}"), False))
             pos += 2
@@ -162,6 +214,47 @@ def records(stream: bytes, start: int | None = None, outside: set | None = None,
 
 
 RESYNC_MAX = 6
+RESYNC_STEM_MAX = 48
+RESYNC_CONFIRMED_NEAR = 24
+RESYNC_TYPE_MAX = 160
+
+# These labels occur on records of the same class in the observed streams.
+_SAME_CLASS = (("Basis-Blech", "Zunge", "Base-Flange", "Tab"),)
+
+
+def _name_keys_at(stream: bytes, at: int, types: dict | None) -> set[str]:
+    """Name stem and, when available, saved feature type of the object at its node tag."""
+    if at < 0 or stream[at + 1:at + 5] != b"\x80\xff\xfe\xff" or at + 6 > len(stream):
+        return set()
+    size = 2 * stream[at + 5]
+    raw = stream[at + 6:at + 6 + size]
+    if len(raw) != size:
+        return set()
+    try:
+        name = raw.decode("utf-16le")
+    except UnicodeDecodeError:
+        return set()
+    words = name.split()
+    stem = words[0].rstrip("0123456789") if words else ""
+    keys = {stem} if len(stem) >= 3 and any(c.isalpha() for c in stem) else set()
+    t = types.get(name) if types is not None and "___EndTag___" not in name else None
+    if t is not None:
+        keys.add("type:" + t)
+        for group in _SAME_CLASS:
+            if t in group:
+                keys.add("type:" + group[0])
+                break
+    return keys
+
+
+def _shift_classes(classes, out, num, start, delta):
+    """Move class numbers and the records written since their introduction together."""
+    first = _intro(out, start)
+    moved = {(c + delta if c >= start else c): nm for c, nm in sorted(classes.items())}
+    for r in out:
+        if r.number - int(r.new_class) >= start and r.offset >= first:
+            r.number += delta
+    return moved, num + delta
 
 
 def _anchored(s: bytes, pos: int) -> str | None:

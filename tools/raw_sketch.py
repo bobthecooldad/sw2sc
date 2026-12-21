@@ -68,7 +68,7 @@ def main():
     ap.add_argument("--delta", type=int, default=6)
     a = ap.parse_args()
     sw = SwFile(a.part)
-    b = sw.streams.get(features.STREAM)
+    b = sw.streams.get(features.feature_stream(sw) or features.STREAM)
     feats = features.read(sw)
     sk = next((f.sketch for f in (feats or []) if f.kind == "sketch" and f.sketch.name == a.sketch), None)
     if sk is None:

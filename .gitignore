@@ -18,3 +18,7 @@ logs/working-log.md
 logs/dim-gap-findings.md
 WORKING_LOG.md
 run-*.cmd
+
+# Local investigation output and editor backups
+logs/feature-check-nist-063.md
+*.bak

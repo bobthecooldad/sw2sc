@@ -8,16 +8,41 @@
 //! tree. Only what has been checked is decoded. Lengths come out in millimetres, positions in the
 //! part's model space.
 
+pub mod endrefs;
 pub mod planes;
 pub mod read;
 pub mod sketch;
+pub mod splines;
+mod sources;
+pub mod spatial;
+
 
 use indexmap::IndexMap;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 pub use read::read;
 
 pub const STREAM: &str = "Contents/Config-0-ResolvedFeatures";
+
+/// The name of the feature-tree stream: `Contents/Config-0-ResolvedFeatures`, or else the part's
+/// only `Contents/Config-N-ResolvedFeatures` (a part whose one configuration carries another
+/// number: `Config-228` in a user's part from an issue). With several and no Config-0, which one
+/// is the tree isn't known here: None. Python `feature_stream`.
+pub fn feature_stream(sw: &crate::swfile::SwFile) -> Option<String> {
+    if sw.streams.contains_key(STREAM) {
+        return Some(STREAM.to_string());
+    }
+    let names: Vec<&String> = sw
+        .streams
+        .keys()
+        .filter(|n| {
+            n.strip_prefix("Contents/Config-")
+                .and_then(|r| r.strip_suffix("-ResolvedFeatures"))
+                .is_some_and(|d| !d.is_empty() && d.bytes().all(|c| c.is_ascii_digit()))
+        })
+        .collect();
+    if names.len() == 1 { Some(names[0].clone()) } else { None }
+}
 pub const SKETCH: &str = "moProfileFeature_c";
 pub const BOSS: &str = "moExtrusion_c";
 pub const REVOLVE: &str = "moRevolution_c";
@@ -28,6 +53,25 @@ pub const HOLE: &str = "moHoleWzd_c";
 pub const MIRRORS: [&str; 2] = ["moMirrorPattern_c", "moMirrorSolid_c"];
 pub const THREAD: &str = "moSweepThread_c";
 pub const CUT: &str = "moICE_c";
+/// Sheet metal: the part's sheet metal settings (thickness, bend radius, K-factor) and its first
+/// flange, made from an open contour or a closed outline.
+pub const SHEET_RULE: &str = "moTemplateSheetMetal_c";
+pub const SHEET_BASE: &str = "moSMBaseFlange_c";
+/// An edge flange: a flange bent up from an edge of the sheet.
+pub const SHEET_EDGE: &str = "moEdgeFlange_c";
+/// Break corner: the sheet's corners rounded or chamfered through its thickness.
+pub const SHEET_CORNER: &str = "moBreakCornerFeat_c";
+/// Sheet metal records that make no solid of their own: the bends a flange makes at its sketch's
+/// corners (listed under it), the flat pattern and its folders, a gauge table. Sketches straight
+/// after the flat pattern records (bend lines, the bounding box) are the flat pattern's too.
+/// (`moPerBodySheetMetalDataNew_c`: a sheet metal body's settings, listed after the others as
+/// `moSheetMetal_c` is)
+pub const SHEET_ABSORBED: [&str; 8] = [
+    "moSketchBend_c", "moOneBend_c", "moSheetMetal_c", "moFlatPattern_c", "moTemplateFlatPattern_c", "moUiBend_c",
+    "moSMEnvTableFeat_c", "moPerBodySheetMetalDataNew_c",
+];
+/// Of those, the ones whose following sketches belong to the flat pattern.
+pub const SHEET_FLAT: [&str; 4] = ["moSheetMetal_c", "moFlatPattern_c", "moTemplateFlatPattern_c", "moUiBend_c"];
 /// A body (or surface) imported, or a mirror of another part file: no tree in this file.
 pub const IMPORTED: [&str; 5] = ["moBaseBody_c", "moRefSurface_c", "moMirrorStock_c", "moMBimport_c", "moSplitBody_c"];
 
@@ -54,6 +98,12 @@ pub fn hole_param(name: &str) -> Option<&'static str> {
         "C-Bore Depth" => "cb_depth",
         "C-Sink Diameter" => "cs_diameter",
         "C-Sink Angle" => "cs_angle",
+        // German
+        "Bohrerdurchmesser" => "diameter",
+        "Bohrungstiefe" => "depth",
+        "Senkdurchmesser" => "cs_diameter",
+        "Senkwinkel" => "cs_angle",
+        "Spitzenwinkel" => "tip_angle",
         // Polish
         "Średnica otworu gwintowanego na wylot" => "diameter",
         "Głębokość otworu gwintowanego na wylot" => "depth",
@@ -119,14 +169,23 @@ impl FaceRef {
 
 pub type Edge = (FaceRef, FaceRef);
 
-pub fn straight_pattern_directions(sk: &Sketch, choice: usize) -> Vec<V3> {
-    if sk.lines.len() != 1 || sk.planes.is_empty() {
-        return Vec::new();
+/// The sole nonconstruction line of a straight pattern path.
+pub fn straight_pattern_line(sk: &Sketch) -> Option<((f64, f64), (f64, f64))> {
+    if !sk.dropped.is_empty() || !sk.spatial_lines.is_empty() || !sk.ellipses.is_empty() || !sk.conics.is_empty() || !sk.splines.is_empty() {
+        return None;
     }
-    let (a, c) = sk.lines[0];
-    let (Some(&p), Some(&q)) = (sk.points.get(&a), sk.points.get(&c)) else {
-        return Vec::new();
-    };
+    let curves = split_curve_ids(sk);
+    if curves.len() != 1 || !curves[0].starts_with('l') { return None; }
+    let index = curves[0][1..].parse::<usize>().ok()?.checked_sub(1)?;
+    let &(a, c) = sk.lines.get(index)?;
+    let (&p, &q) = (sk.points.get(&a)?, sk.points.get(&c)?);
+    let length = (q.0 - p.0).hypot(q.1 - p.1);
+    (length.is_finite() && length >= 1e-12).then_some((p, q))
+}
+
+pub fn straight_pattern_directions(sk: &Sketch, choice: usize) -> Vec<V3> {
+    if sk.planes.is_empty() { return Vec::new(); }
+    let Some((p, q)) = straight_pattern_line(sk) else { return Vec::new() };
     let frame = sk.planes[choice.min(sk.planes.len() - 1)].0.0;
     let (du, dv) = (q.0 - p.0, q.1 - p.1);
     let length = du.hypot(dv);
@@ -150,26 +209,41 @@ pub struct Sketch {
     pub point_order: Vec<u32>,
     /// (point id, point id)
     pub lines: Vec<(u32, u32)>,
+    /// Model-space line handles of a 3D sketch, in metres.
+    pub spatial_lines: Vec<spatial::SpatialLine>,
     /// Indices into lines of construction lines.
     pub construction: BTreeSet<usize>,
     /// Indices into arcs retained as dimension references.
     pub construction_arcs: BTreeSet<usize>,
     /// Indices into circles retained as dimension references.
     pub construction_circles: BTreeSet<usize>,
+    /// Indices into arcs of construction arcs.
+    pub arc_construction: BTreeSet<usize>,
     /// Arc index -> the other centre it may have (x, y).
     pub alt_centres: IndexMap<usize, (f64, f64)>,
     /// Curves left out (a line with one end read): the note.
     pub dropped: Vec<String>,
     /// Point id -> the byte after its header's `80 BF`.
     pub point_flags: IndexMap<u32, u8>,
+    /// Point id -> how many circles and arcs have it as their centre.
+    pub centre_of: IndexMap<u32, u16>,
     /// (kind, curve id) the file's region names.
     pub region: Vec<(String, u16)>,
     /// The point ids a chain record names, in order.
     pub chain: Vec<u32>,
     /// (start id, end id, centre id)
     pub arcs: Vec<(u32, u32, u32)>,
+    /// Ordered point ids of interpolating cubic spline handles.
+    pub splines: Vec<Vec<u32>>,
     /// (centre id, radius m)
     pub circles: Vec<(u32, f64)>,
+    /// Point records used to describe the radius of a whole circle.
+    pub circle_markers: HashSet<u32>,
+    /// Whole ellipses: (centre id, id of the end of the major axis, minor radius m).
+    pub ellipses: Vec<(u32, u32, f64)>,
+    /// Conic pieces (a part of an ellipse): (start id, end id, apex id, rho), as SolidCraft keeps
+    /// a trimmed ellipse; the ids from 20 000 000 are points of their own (no record holds them).
+    pub conics: Vec<(u32, u32, u32, f64)>,
     /// Candidates: (frame, how).
     pub planes: Vec<(Frame, String)>,
     pub problems: Vec<String>,
@@ -184,6 +258,9 @@ pub struct Sketch {
     pub relations_skipped: usize,
     pub relations_written: usize,
     pub raw_point_ids: Vec<Option<u32>>,
+    /// The located point records kept only for relations and dimensions to resolve against: no
+    /// curve was read through them (where the sketch lies is judged without them).
+    pub raw_only: HashSet<u32>,
     pub srec_geom: HashMap<(String, u16), (u32, u32, Option<u32>)>,
     pub srec_of: HashMap<(String, u16), String>,
     /// An external Point1@Origin declaration is present.
@@ -198,6 +275,12 @@ pub struct Sketch {
     pub used: bool,
     /// Which candidate plane the design uses.
     pub choice: usize,
+    /// How far the dimensions' and relations' point handles are off the point ids beyond the
+    /// usual one (handle 0 is point 1, the sketch origin): 1 where the ids start one later.
+    pub handle_shift: u32,
+    /// Arcs (indices into arcs) turned the long way round: an arc with no line along it at
+    /// either end runs the shorter way, unless the search picks the other.
+    pub long_arcs: BTreeSet<usize>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -229,6 +312,33 @@ fn same_frame(a: &Frame, b: &Frame) -> bool {
 impl Sketch {
     pub fn new(name: &str, offset: usize) -> Self {
         Sketch { name: name.into(), offset, ..Default::default() }
+    }
+
+    /// Recovery can name the sketch origin as point 0 without a point record.
+    /// Preserve the file's point order for handle resolution.
+    pub fn ensure_implicit_origin(&mut self) {
+        let uses_origin = self.lines.iter().any(|&(a, b)| a == 0 || b == 0)
+            || self.arcs.iter().any(|&(a, b, c)| a == 0 || b == 0 || c == 0)
+            || self.circles.iter().any(|&(c, _)| c == 0)
+            || self.splines.iter().any(|s| s.contains(&0));
+        if uses_origin && !self.points.contains_key(&0) {
+            if self.point_order.is_empty() {
+                self.point_order.extend(self.points.keys().copied());
+            }
+            self.points.insert(0, (0.0, 0.0));
+        }
+    }
+
+    /// The point a dimension's or relation's point handle names.
+    pub fn handle_point(&self, h: u32) -> u32 {
+        h + 1 + self.handle_shift
+    }
+
+    /// The sketch's origin among its points: the point handle 0 names, where it lies at the
+    /// origin.
+    pub fn origin_point(&self) -> Option<u32> {
+        let pid = self.handle_point(0);
+        self.points.get(&pid).filter(|(u, v)| u.abs() < 1e-12 && v.abs() < 1e-12).map(|_| pid)
     }
 
     pub fn add_plane(&mut self, plane: &Frame, how: &str, first: bool) {
@@ -269,7 +379,7 @@ impl Sketch {
 #[derive(Clone, Debug, Default)]
 pub struct Feature {
     /// sketch / boss / cut / revolve / revcut / fillet / chamfer / hole / mirror / pattern /
-    /// thread / dome / sweep / sweepcut / shell / import / absorbed / tbd
+    /// thread / dome / sweep / sweepcut / shell / draft / import / sheetrule / sheetbase / sheetconvert / sheettab / sheetedge / sheetcorner / sheetunfold / sheetrefold / absorbed / tbd
     pub kind: String,
     pub name: String,
     pub offset: usize,
@@ -280,21 +390,44 @@ pub struct Feature {
     pub profile: Option<String>,
     /// Contours this feature uses, confirmed by its saved faces.
     pub selected_loops: Option<Vec<Vec<String>>>,
+    /// The split uses a complete, explicitly referenced open chain of sketch lines.
+    pub split_chain: bool,
     pub reason: String,
     /// A plane feature's placement.
     pub frame: Option<Frame>,
+    /// Recorded feature bounding-box center in model millimetres, when present.
+    pub bbox_center_mm: Option<V3>,
     /// An extrude with no distance in the file.
     pub through_all: bool,
     /// End type 6: the depth is the total distance about the sketch plane.
     pub mid_plane: bool,
     /// moEndSpec_c type, when read.
     pub end_type: Option<i32>,
+    /// Named plane, sketch point or body face used by an extrude end reference.
+    pub end_plane: Option<Frame>,
+    pub end_point: Option<(u32, u32)>,
+    pub end_face: Option<FaceRef>,
+    /// Two length parameters whose signed depth echoes oppose and no end spec: the extrude
+    /// reaches its per-side depths each way about the plane.
+    pub both_ways: bool,
+    /// A both-ways extrude's decoded sides: [(name, sign, mm)], the file's own per-direction
+    /// depths. Empty unless `both_ways` is set. Mirrors sw2sc Feature.depth_sides_mm.
+    pub depth_sides_mm: Vec<(String, i32, f64)>,
     /// A revolve's angle.
     pub angle_deg: f64,
     /// SolidWorks' id of the feature (what face references name).
     pub fid: u32,
     /// A fillet's radius, a chamfer's distance.
     pub radius_mm: Option<f64>,
+    /// Named radii read from a variable fillet. The converter currently writes one radius per fillet.
+    pub variable_radii_mm: Vec<(String, f64)>,
+    /// The fillet's own face number for each decoded edge, in record order.
+    pub variable_edge_ids: Vec<u32>,
+    /// Repeated model-space points accompanying the named radii, in metres.
+    pub variable_radius_points: Vec<(String, [f64; 3])>,
+    /// Face id and its two ordered (dimension name, radius in mm, center in m) controls.
+    /// Empty if the records do not establish a complete association.
+    pub variable_edge_controls: Vec<(u32, Vec<(String, f64, [f64; 3])>)>,
     /// A chamfer's angle (None: its second distance is chamfer_mm2).
     pub chamfer_deg: Option<f64>,
     pub chamfer_mm2: Option<f64>,
@@ -318,8 +451,15 @@ pub struct Feature {
     pub thread: IndexMap<String, serde_json::Value>,
     /// A pattern's kind, counts, spacings (mm) or angle (deg).
     pub pattern: IndexMap<String, serde_json::Value>,
-    /// A thin extrude's (or shell's) wall thickness.
+    /// The features a mirror or pattern copies, by name, where its record's list was read.
+    pub sources: Vec<String>,
+    /// A thin extrude's (or shell's) wall thickness; sheet metal's thickness.
     pub thin_mm: Option<f64>,
+    /// Sheet metal's K-factor (its bend radius is `radius_mm`).
+    pub k_factor: Option<f64>,
+    /// Sheet metal's other thickness: the part's template where the sheet metal body states
+    /// another (the body may have either).
+    pub alt_thin_mm: Option<f64>,
     /// A dome's height.
     pub dome_mm: Option<f64>,
     /// A rib's mid plane (origin, x, y; mm) and free-edge chain (2D points, mm).
@@ -346,12 +486,25 @@ pub struct Feature {
     pub round_axes: Vec<([f64; 3], [f64; 3], f64)>,
     /// A draft's angle (degrees).
     pub draft_deg: Option<f64>,
-    /// A move face's offset distance (mm).
+    /// Earlier side source id, side count, and neutral-end source id.
+    pub draft_selection: Option<(u32, usize, u32)>,
+    /// Source feature, face number, and whether it is an extrusion end.
+    pub move_selection: Vec<(u32, u32, bool)>,
+    /// A move face's distance (mm).
     pub move_mm: Option<f64>,
+    /// The record names a line direction for a translation.
+    pub move_translation: bool,
     /// A draft's / move face's: the part's own flat faces, (normal, point mm).
     pub final_planes: Vec<([f64; 3], [f64; 3])>,
     /// A sheet-metal rule's values: thickness, bend_radius (mm), k_factor.
     pub rule: Option<SheetRuleData>,
+    /// A draft's faces to tilt (its neutral face is `mirror_face`).
+    pub draft_faces: Vec<FaceRef>,
+    /// A solid made sheet metal: its rip sketches, the sketches whose lines cut faces open.
+    pub rips: Vec<String>,
+    /// A solid made sheet metal whose bends' edges could not all be read (its bends found from
+    /// its faces instead).
+    pub bends_unread: bool,
 }
 
 /// A sheet-metal rule's values (mm, unitless k-factor).
@@ -398,10 +551,170 @@ pub(crate) fn find_in(b: &[u8], needle: &[u8], lo: usize, hi: usize) -> Option<u
     memchr::memmem::find(&b[lo..hi], needle).map(|i| i + lo)
 }
 
+/// Sketch curves that SolidCraft can use individually as split tools.
+pub fn split_curve_ids(sk: &Sketch) -> Vec<String> {
+    let mut ids = Vec::new();
+    ids.extend((0..sk.lines.len()).filter(|i| !sk.construction.contains(i)).map(|i| format!("l{}", i + 1)));
+    ids.extend((0..sk.arcs.len()).filter(|i| !sk.construction_arcs.contains(i) && !sk.arc_construction.contains(i)).map(|i| format!("a{}", i + 1)));
+    ids.extend((0..sk.circles.len()).filter(|i| !sk.construction_circles.contains(i)).map(|i| format!("c{}", i + 1)));
+    ids
+}
+
+pub fn single_split_curve(sk: &Sketch) -> bool {
+    split_curve_ids(sk).len() == 1 && sk.spatial_lines.is_empty() && sk.ellipses.is_empty() && sk.conics.is_empty() && sk.splines.is_empty()
+        && sk.dropped.is_empty() && sk.region.is_empty() && sk.chain.is_empty()
+}
+
+/// Return one open, non-self-intersecting chain of all nonconstruction sketch lines.
+/// Ambiguous endpoints, branches, closed loops and missing geometry remain unresolved.
+pub fn split_curve_chain(sk: &Sketch) -> Vec<String> {
+    const EPS: f64 = 1e-9;
+    if !sk.dropped.is_empty() || !sk.region.is_empty() || !sk.chain.is_empty() || !sk.spatial_lines.is_empty() || !sk.ellipses.is_empty() || !sk.conics.is_empty() || !sk.splines.is_empty()
+        || (0..sk.arcs.len()).any(|i| !sk.construction_arcs.contains(&i) && !sk.arc_construction.contains(&i))
+        || (0..sk.circles.len()).any(|i| !sk.construction_circles.contains(&i)) {
+        return vec![];
+    }
+    let lines: Vec<_> = sk.lines.iter().enumerate().filter(|(i, _)| !sk.construction.contains(i)).collect();
+    if !(2..=512).contains(&lines.len()) { return vec![]; }
+    let dist = |a: (f64, f64), b: (f64, f64)| (a.0-b.0).hypot(a.1-b.1);
+    let mut pts = Vec::new();
+    for (_, &(a, b)) in &lines {
+        let (Some(&p), Some(&q)) = (sk.points.get(&a), sk.points.get(&b)) else { return vec![] };
+        if ![p.0, p.1, q.0, q.1].iter().all(|v| v.is_finite()) || dist(p, q) <= EPS { return vec![]; }
+        pts.extend([p, q]);
+    }
+    let near: Vec<Vec<usize>> = pts.iter().map(|&p| pts.iter().enumerate()
+        .filter_map(|(j, &q)| (dist(p, q) <= EPS).then_some(j)).collect()).collect();
+    if near.iter().any(|n| !(1..=2).contains(&n.len()) || n.iter().any(|&j| near[j] != *n)) { return vec![]; }
+    let ends: Vec<_> = near.iter().enumerate().filter_map(|(i, n)| (n.len() == 1).then_some(i)).collect();
+    if ends.len() != 2 { return vec![]; }
+    let mut used = vec![false; lines.len()];
+    let mut order = Vec::new();
+    let mut at = ends[0];
+    loop {
+        let line = at / 2;
+        if used[line] { return vec![]; }
+        used[line] = true;
+        order.push(line);
+        let other = at ^ 1;
+        if near[other].len() == 1 { break; }
+        let Some(&next) = near[other].iter().find(|&&j| j != other) else { return vec![] };
+        at = next;
+    }
+    if order.len() != lines.len() { return vec![]; }
+    let on = |p: (f64, f64), a: (f64, f64), b: (f64, f64)| {
+        let (dx, dy) = (b.0-a.0, b.1-a.1);
+        let length = dx.hypot(dy);
+        let cross = dx*(p.1-a.1)-dy*(p.0-a.0);
+        let along = ((p.0-a.0)*dx+(p.1-a.1)*dy)/length;
+        cross.abs() <= EPS*length && along >= -EPS && along <= length+EPS
+    };
+    let side = |p: (f64, f64), a: (f64, f64), b: (f64, f64)| {
+        let (dx, dy) = (b.0-a.0, b.1-a.1);
+        let v = (dx*(p.1-a.1)-dy*(p.0-a.0))/dx.hypot(dy);
+        if v > EPS { 1 } else if v < -EPS { -1 } else { 0 }
+    };
+    for i in 0..lines.len() {
+        let (a,b) = (pts[2*i], pts[2*i+1]);
+        for j in i+1..lines.len() {
+            let (c,d) = (pts[2*j], pts[2*j+1]);
+            let shared = [2*i, 2*i+1].iter().any(|&l| [2*j, 2*j+1].iter().any(|k| near[l].contains(k)));
+            if shared {
+                if [a,b].iter().any(|&p| on(p,c,d) && dist(p,c)>EPS && dist(p,d)>EPS)
+                    || [c,d].iter().any(|&p| on(p,a,b) && dist(p,a)>EPS && dist(p,b)>EPS) { return vec![]; }
+            } else if (side(a,c,d)*side(b,c,d)<0 && side(c,a,b)*side(d,a,b)<0)
+                || [a,b].iter().any(|&p| on(p,c,d)) || [c,d].iter().any(|&p| on(p,a,b)) {
+                return vec![];
+            }
+        }
+    }
+    order.iter().map(|&i| format!("l{}", lines[i].0 + 1)).collect()
+}
+
 /// Python's `round(x, nd)`: the nearest decimal with `nd` places, as formatted.
 pub fn py_round(x: f64, nd: usize) -> f64 {
     if !x.is_finite() {
         return x;
     }
     format!("{x:.nd$}").parse().unwrap_or(x)
+}
+
+#[cfg(test)]
+mod split_chain_tests {
+    use super::{split_curve_chain, Sketch};
+
+    fn sketch(points: &[(f64, f64)], lines: &[(u32, u32)]) -> Sketch {
+        let mut s = Sketch::new("Sketch", 0);
+        s.points.extend(points.iter().enumerate().map(|(i, &p)| (i as u32 + 1, p)));
+        s.lines.extend_from_slice(lines);
+        s
+    }
+
+    #[test]
+    fn rejects_unlisted_splines_in_straight_tools() {
+        let mut s = sketch(&[(0., 0.), (1., 0.), (1., 1.)], &[(1, 2)]);
+        assert!(super::straight_pattern_line(&s).is_some());
+        assert!(super::single_split_curve(&s));
+        s.splines.push(vec![1, 2, 3]);
+        assert!(super::straight_pattern_line(&s).is_none());
+        assert!(!super::single_split_curve(&s));
+        s.lines.push((2, 3));
+        assert!(split_curve_chain(&s).is_empty());
+    }
+
+    #[test]
+    fn lists_curved_split_tools_without_construction() {
+        let mut s = sketch(&[(0., 0.), (1., 0.), (0., 1.)], &[(1, 2)]);
+        s.construction.insert(0);
+        s.arcs = vec![(1, 2, 3)];
+        s.circles = vec![(1, 1.)];
+        s.construction_circles.insert(0);
+        assert_eq!(super::split_curve_ids(&s), ["a1"]);
+        assert!(super::single_split_curve(&s));
+        s.arc_construction.insert(0);
+        assert!(super::split_curve_ids(&s).is_empty());
+        s.construction_circles.clear();
+        assert_eq!(super::split_curve_ids(&s), ["c1"]);
+        assert!(super::single_split_curve(&s));
+        s.dropped.push("incomplete".into());
+        assert!(!super::single_split_curve(&s));
+    }
+
+    #[test]
+    fn orders_all_lines_and_ignores_construction() {
+        let mut s = sketch(&[(0.,0.), (1.,0.), (1.,1.), (2.,1.), (5.,5.), (6.,6.)],
+                           &[(2,3), (4,3), (2,1), (5,6)]);
+        s.construction.insert(3);
+        assert_eq!(split_curve_chain(&s), ["l2", "l1", "l3"]);
+        s.arcs.push((1,2,3));
+        assert!(split_curve_chain(&s).is_empty());
+        s.construction_arcs.insert(0);
+        assert_eq!(split_curve_chain(&s), ["l2", "l1", "l3"]);
+        s.circles.push((1, 1.));
+        assert!(split_curve_chain(&s).is_empty());
+        s.construction_circles.insert(0);
+        assert_eq!(split_curve_chain(&s), ["l2", "l1", "l3"]);
+    }
+
+    #[test]
+    fn rejects_closed_disconnected_branched_crossing_and_degenerate() {
+        let cases = [
+            (vec![(0.,0.), (1.,0.), (1.,1.), (0.,1.)], vec![(1,2),(2,3),(3,4),(4,1)]),
+            (vec![(0.,0.), (1.,0.), (2.,0.), (3.,0.)], vec![(1,2),(3,4)]),
+            (vec![(0.,0.), (1.,0.), (2.,0.), (1.,1.)], vec![(1,2),(2,3),(2,4)]),
+            (vec![(0.,0.), (2.,2.), (0.,2.), (2.,0.)], vec![(1,2),(2,3),(3,4)]),
+            (vec![(0.,0.), (2.,0.), (1.,0.)], vec![(1,2),(2,3)]),
+            (vec![(0.,0.), (1.,0.)], vec![(1,2),(2,3)]),
+            (vec![(0.,0.), (1.,0.)], vec![(1,2),(2,2)]),
+        ];
+        for (points, lines) in cases {
+            assert!(split_curve_chain(&sketch(&points, &lines)).is_empty());
+        }
+        let mut s = sketch(&[(0.,0.), (1.,0.), (1.,1.)], &[(1,2),(2,3)]);
+        s.region.push(("line".into(), 1));
+        assert!(split_curve_chain(&s).is_empty());
+        s.region.clear();
+        s.dropped.push("missing".into());
+        assert!(split_curve_chain(&s).is_empty());
+    }
 }

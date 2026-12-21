@@ -11,13 +11,353 @@ import re
 from .features import Feature, Sketch, TOL
 from .planes import _face_plane, _plane_from_ref, _plane_refs, _sketch_plane
 from .sketchread import (_arc_ends, _inside, _loops, _read_sketch, profile_loops,
-                        revolve_axes, revolve_axis_options, select_sketch_loops, with_centres)
+                        revolve_axes, revolve_axis_options, select_sketch_loops, with_centres, with_sweeps)
 
+
+def _origin_point(sk):
+    """The point named by handle zero, when it is actually at the origin."""
+    pid = 1 + getattr(sk, "handle_shift", 0)
+    uv = sk.points.get(pid)
+    return pid if uv is not None and abs(uv[0]) < 1e-12 and abs(uv[1]) < 1e-12 else None
+
+
+def _external_origin_alias(sk):
+    """Resolve a detached origin only when the relation and both record orders agree."""
+    if not sk.origin_external:
+        return None
+    geometry = {p for line in sk.lines for p in line} | {p for arc in sk.arcs for p in arc}
+    geometry.update(c for c, _ in sk.circles)
+    geometry.update(p for c, m, _ in sk.ellipses for p in (c, m))
+    geometry.update(p for a, b, c, _ in sk.conics for p in (a, b, c))
+    geometry.update(p for spline in sk.splines for p in spline)
+    geometry.update(sk.circle_markers)
+
+    def at_origin(pid):
+        return pid in sk.points and all(abs(v) < 1e-12 for v in sk.points[pid])
+
+    aliases = set()
+    for kind, groups in sk.relations:
+        if kind != 9:
+            continue
+        for group in groups:
+            if len(group) != 2 or any(cls != "point" for cls, _ in group):
+                continue
+            ids = []
+            for _, hid in group:
+                if not (0 <= hid < len(sk.raw_point_ids) and hid < len(sk.point_order)):
+                    break
+                pid = sk.raw_point_ids[hid]
+                if pid is None or sk.point_order[hid] != pid:
+                    break
+                ids.append(pid)
+            if len(ids) != 2:
+                continue
+            for a, b in (ids, ids[::-1]):
+                if (a != b and at_origin(a) and at_origin(b) and a not in geometry and b in geometry
+                        and sk.point_flags.get(a, 0) == 0):
+                    aliases.add(a)
+    return next(iter(aliases)) if len(aliases) == 1 else None
+
+
+def _prune_circle_markers(pts, curves, cons, markers):
+    """Remove unused radius records and spline samples, preserving written references."""
+    fields = {"line": ("a", "b"), "arc": ("a", "b", "c"), "circle": ("c",),
+              "ellipse": ("c", "m"), "conic": ("a", "b", "apex"), "spline": ()}
+    used = set()
+    for curve in curves:
+        keys = fields.get(curve.get("type"))
+        if keys is None:
+            return
+        if curve["type"] == "spline":
+            ids = curve.get("pts")
+            if not isinstance(ids, list) or any(type(i) is not int or not 0 <= i < len(pts) for i in ids):
+                return
+            used.update(ids)
+        for key in keys:
+            i = curve.get(key)
+            if not isinstance(i, int) or not 0 <= i < len(pts):
+                return
+            used.add(i)
+    for con in cons:
+        for key in ("p", "q"):
+            i = con.get(key)
+            if isinstance(i, int):
+                if not 0 <= i < len(pts):
+                    return
+                used.add(i)
+    remove = markers - used - {0}
+    if not remove:
+        return
+    remap = {}
+    kept = []
+    for i, point in enumerate(pts):
+        if i not in remove:
+            remap[i] = len(kept)
+            kept.append(point)
+    pts[:] = kept
+    for curve in curves:
+        if curve["type"] == "spline":
+            curve["pts"] = [remap[i] for i in curve["pts"]]
+        for key in fields[curve["type"]]:
+            curve[key] = remap[curve[key]]
+    for con in cons:
+        for key in ("p", "q"):
+            if isinstance(con.get(key), int):
+                con[key] = remap[con[key]]
+
+
+def _recorded_axis_distance(sk, cls, value, handles, index):
+    """Read a line distance to an unrecorded axis when a midpoint fixes its position."""
+    if (cls != "sgLLDist" or len(handles) != 2 or
+            any(k != "sgLineHandle" or not 0 <= h <= 65535 for k, h in handles) or
+            not math.isfinite(value) or value <= 1e-9):
+        return None
+    hs = [h for _, h in handles]
+    missing = [h for h in hs if ("line", h) not in sk.curve_of]
+    if len(missing) != 1 or ("line", missing[0]) in sk.srec_geom:
+        return None
+    other = next(h for h in hs if h != missing[0])
+    cid = sk.curve_of.get(("line", other), "")
+    record = sk.srec_geom.get(("line", other), ())
+    if not cid.startswith("l") or not cid[1:].isdigit() or len(record) != 2:
+        return None
+    n = int(cid[1:]) - 1
+    if not 0 <= n < len(sk.lines):
+        return None
+    a, b = sk.lines[n]
+    if set(record) != {a, b} or a not in sk.points or b not in sk.points:
+        return None
+    pa, pb = sk.points[a], sk.points[b]
+    # A vertical line measures X, a horizontal line measures Y.
+    axes = [axis for axis in (0, 1) if abs(pa[axis] - pb[axis]) < 1e-12
+            and abs(pa[1 - axis] - pb[1 - axis]) > 1e-9]
+    if len(axes) != 1:
+        return None
+    axis = axes[0]
+    if abs(abs(pa[axis]) - value) >= 1e-9:
+        return None
+    witnesses = set()
+    for kind, groups in sk.relations:
+        if kind != 12:
+            continue
+        for group in groups:
+            if len(group) == 2 and ("line", missing[0]) in group:
+                pts = [h for k, h in group if k == "point"]
+                if len(pts) == 1:
+                    witnesses.add(pts[0])
+    if len(witnesses) != 1:
+        return None
+    h = witnesses.pop()
+    order = sk.point_order or list(sk.points)
+    raw = sk.raw_point_ids
+    options = {h, h + 1 + getattr(sk, "handle_shift", 0)}
+    if h == 0:
+        options.add(0)
+    if 0 <= h < len(order):
+        options.add(order[h])
+    if 0 < h <= len(order):
+        options.add(order[h - 1])
+    if 0 <= h < len(raw) and raw[h] is not None:
+        options.add(raw[h])
+    coords = [sk.points[q][axis] if q in sk.points else 0.0 for q in options if q in sk.points or q == 0]
+    if not coords or any(not math.isfinite(x) or abs(x) >= 1e-12 for x in coords):
+        return None
+    pi = index.get(a)
+    if pi is None:
+        return None
+    first, second = (0, pi) if pa[axis] >= 0 else (pi, 0)
+    return {"type": "distance_x" if axis == 0 else "distance_y", "p": first, "q": second}
+
+
+def _recorded_point_axis_distance(sk, cls, value, handles, index):
+    """Resolve point distances to an axis identified by relations and several dimensions.
+
+    A missing line must have an explicit horizontal/vertical relation and a
+    point-on-line relation to the origin axis. All dimensions naming that line
+    must agree under one complete point numbering, including the raw records.
+    """
+    if (cls != "sgPntLineDist" or not sk.origin_external or len(handles) != 2
+            or not math.isfinite(value) or value <= 1e-9):
+        return None
+    points = [h for k, h in handles if k == "sgPointHandle"]
+    lines = [h for k, h in handles if k == "sgLineHandle"]
+    if len(points) != 1 or len(lines) != 1 or not 0 <= lines[0] <= 65535:
+        return None
+    h = lines[0]
+    if ("line", h) in sk.curve_of or ("line", h) in sk.srec_geom:
+        return None
+    axes, anchors = set(), set()
+    for kind, groups in sk.relations:
+        for group in groups:
+            if ("line", h) not in group:
+                continue
+            if kind in (4, 5) and group == [("line", h)]:
+                axes.add(1 if kind == 4 else 0)
+            elif kind == 9 and len(group) == 2 and sum(k == "point" for k, _ in group) == 1:
+                anchors.add(next(q for k, q in group if k == "point"))
+            else:
+                return None
+    if len(axes) != 1 or len(anchors) != 1:
+        return None
+    axis, anchor = next(iter(axes)), next(iter(anchors))
+    dims = []
+    for _name, kind, v, hs in sk.dims:
+        if ("sgLineHandle", h) not in hs:
+            continue
+        ps = [q for k, q in hs if k == "sgPointHandle"]
+        if kind != "sgPntLineDist" or len(hs) != 2 or len(ps) != 1 or not math.isfinite(v) or v <= 1e-9:
+            return None
+        dims.append((v, ps[0]))
+    if len(dims) < 2 or max(v for v, _ in dims) - min(v for v, _ in dims) <= 1e-9:
+        return None
+    order = sk.point_order or list(sk.points)
+
+    def resolve(q, mode):
+        if mode == "direct":
+            return q
+        if mode == "offset":
+            return q + 1 + sk.handle_shift
+        if mode == "position":
+            return order[q] if 0 <= q < len(order) else None
+        if mode == "position1":
+            return order[q - 1] if 0 < q <= len(order) else 0 if q == 0 else None
+        return sk.raw_point_ids[q] if 0 <= q < len(sk.raw_point_ids) else None
+
+    def coord(q):
+        p = sk.points.get(q, (0.0, 0.0) if q == 0 else None)
+        return p[axis] if p is not None and all(math.isfinite(x) for x in p) else None
+
+    matches = {}
+    for mode in ("direct", "offset", "position", "position1", "raw"):
+        qs = tuple(resolve(q, mode) for q in [anchor] + [p for _v, p in dims])
+        coords = [coord(q) for q in qs]
+        if any(c is None for c in coords) or len(set(qs[1:])) < 2 or abs(coords[0]) > 1e-12:
+            continue
+        if any(abs(abs(c) - v) > 1e-9 for c, (v, _p) in zip(coords[1:], dims)):
+            continue
+        matches.setdefault(qs, set()).add(mode)
+    if len(matches) != 1:
+        return None
+    qs, modes = next(iter(matches.items()))
+    if "raw" not in modes:
+        return None
+    selected = [i for i, (v, p) in enumerate(dims) if p == points[0] and abs(v - value) < 1e-12]
+    if len(selected) != 1:
+        return None
+    q = qs[selected[0] + 1]
+    if q not in index or index[q] == 0:
+        return None
+    i = index[q]
+    first, second = (0, i) if coord(q) >= 0 else (i, 0)
+    return {"type": "distance_x" if axis == 0 else "distance_y", "p": first, "q": second}
+
+
+def _are_arc_endpoints(sk, a, b):
+    """An endpoint distance can flip arcs across their centres in the target solver.
+
+    Raw record positions alone do not establish the intended arc branch. Compare
+    coordinates as well as IDs because records can duplicate a point handle.
+    """
+    def same(p, q):
+        return p in sk.points and q in sk.points and math.dist(sk.points[p], sk.points[q]) < 1e-12
+
+    endpoints = [p for u, v, _center in sk.arcs for p in (u, v)]
+    return any(same(a, p) for p in endpoints) and any(same(b, p) for p in endpoints)
+
+
+def _construction_arc(sk, n):
+    return n in sk.construction_arcs or n in getattr(sk, "arc_construction", ())
+
+
+def _sweep_path_curves(sk):
+    """Write the recorded path curves, including a sole full circle."""
+    curves = ([f"l{n + 1}" for n in range(len(sk.lines)) if n not in sk.construction] +
+              [f"a{n + 1}" for n in range(len(sk.arcs)) if not _construction_arc(sk, n)] +
+              [f"s{n + 1}" for n in range(len(sk.splines))] +
+              [f"w{cid + 1}" for cid, _a, _b in sk.spatial_lines])
+    circles = [(n, c, r) for n, (c, r) in enumerate(sk.circles) if n not in sk.construction_circles]
+    if not curves and len(circles) == 1:
+        n, centre, radius = circles[0]
+        if centre in sk.points and math.isfinite(radius) and radius > 0:
+            curves.append(f"c{n + 1}")
+    return curves
+
+
+def _main_chain(sk, curves):
+    """Keep the unique largest connected chain, using coincident endpoints."""
+    ends = []
+    for curve in curves:
+        n = int(curve[1:]) - 1
+        if curve[0] == "l" and n < len(sk.lines):
+            pair = sk.lines[n]
+        elif curve[0] == "a" and n < len(sk.arcs):
+            pair = sk.arcs[n][:2]
+        elif curve[0] == "s" and n < len(sk.splines) and sk.splines[n]:
+            pair = (sk.splines[n][0], sk.splines[n][-1])
+        else:
+            return curves
+        if any(p not in sk.points for p in pair):
+            return curves
+        ends.append({tuple(round(v * 1e7) for v in sk.points[p]) for p in pair})
+    remaining = set(range(len(curves)))
+    groups = []
+    while remaining:
+        todo, group = [min(remaining)], set()
+        while todo:
+            i = todo.pop()
+            if i in group:
+                continue
+            group.add(i)
+            todo.extend(j for j in remaining - group if ends[i] & ends[j])
+        remaining -= group
+        groups.append(group)
+    groups.sort(key=len, reverse=True)
+    if len(groups) < 2 or len(groups[0]) == len(groups[1]):
+        return curves
+    return [c for i, c in enumerate(curves) if i in groups[0]]
+
+
+def _both_ways_spans(f):
+    """Equal opposing depths can be represented as a total symmetric span.
+    Unequal depths use distance2. The current writer applies this to bosses.
+    """
+    if f.kind == "boss" and f.both_ways and not f.through_all:
+        sides = getattr(f, "depth_sides_mm", None) or []
+        if len(sides) != 2 or {name for name, _, _ in sides} != {"D1", "D2"}:
+            return None
+        (_, s1, d1), (_, s2, d2) = sides
+        if (s1 in (-1, 1) and s1 == -s2 and math.isfinite(d1) and math.isfinite(d2) and
+                d1 > 0 and d2 > 0 and abs(d1 - d2) <= 1e-9 * max(1.0, d1)):
+            return {"symmetric": d1 + d2}
+    return None
+
+
+def _both_ways_depth2(f):
+    """The second blind distance when a symmetric extent cannot represent both sides."""
+    if f.kind == "boss" and f.both_ways and not f.through_all and not f.mid_plane:
+        sides = {name: (sign, mm) for name, sign, mm in f.depth_sides_mm}
+        if len(f.depth_sides_mm) == 2 and set(sides) == {"D1", "D2"}:
+            (s1, d1), (s2, d2) = sides["D1"], sides["D2"]
+            if s1 == -s2 and d1 > 0 and d2 > 0 and abs(d1 - d2) > 1e-9 * max(1.0, d1):
+                return d2
+    return None
 
 # --- SolidCraft features ------------------------------------------------------------------------
+def _retain_sketch_dimensions(feature: dict) -> None:
+    sketch = feature.get("sketch")
+    if not sketch:
+        return
+    cons = [c for c in sketch["constraints"] if isinstance(c.get("param"), str)]
+    for i, c in enumerate(cons, 1):
+        c["id"] = f"k{i}"
+    sketch["constraints"] = cons
+    sketch["counters"]["k"] = len(cons)
+
+
 def sketch_feature(sk: Sketch, fid: int, constraints: bool = True) -> dict:
     """A SolidCraft sketch feature: the sketch on a custom plane (origin, x and y directions in
     model space, mm), its points and curves."""
+    sk.ensure_implicit_origin()
     if sk.plane is None:
         # the plane reference is undecoded: the sketch still carries its curves, dimensions and
         # relations, which live in the plane's own 2-D space, so it is written on the default
@@ -29,11 +369,12 @@ def sketch_feature(sk: Sketch, fid: int, constraints: bool = True) -> dict:
     (x, y, _n), t = sk.plane
     pts = [{"fixed": True, "id": "origin", "pos": [0.0, 0.0]}]
     index = {}
+    origin_alias = _external_origin_alias(sk)
 
     def pt(pid):
         if pid not in index:
             u, v = sk.points[pid]
-            if pid == 1 and abs(u) < 1e-12 and abs(v) < 1e-12:
+            if pid in (0, _origin_point(sk), origin_alias) and abs(u) < 1e-12 and abs(v) < 1e-12:
                 index[pid] = 0          # SolidWorks' point 1 is the sketch origin: SolidCraft's fixed origin
                 return 0
             index[pid] = len(pts)
@@ -47,18 +388,50 @@ def sketch_feature(sk: Sketch, fid: int, constraints: bool = True) -> dict:
         # SolidCraft runs an arc anticlockwise from a to b; the file's handles don't say which end
         # is the start. Where a line meets the arc smoothly, the arc must carry on in the line's
         # direction (else the outline doubles back); otherwise take the shorter way round.
-        a, c = _arc_ends(sk, a, c, ctr)
-        curves.append({"a": pt(a), "b": pt(c), "c": pt(ctr), "construction": n in sk.construction_arcs, "id": f"a{n + 1}", "type": "arc"})
+        a, c = _arc_ends(sk, a, c, ctr, n)
+        curves.append({"a": pt(a), "b": pt(c), "c": pt(ctr), "construction": _construction_arc(sk, n), "id": f"a{n + 1}", "type": "arc"})
     for n, (ctr, r) in enumerate(sk.circles):
         curves.append({"c": pt(ctr), "construction": n in sk.construction_circles, "id": f"c{n + 1}", "r": r * 1000, "type": "circle"})
+    for n, (ctr, major, radius) in enumerate(getattr(sk, "ellipses", [])):
+        curves.append({"c": pt(ctr), "m": pt(major), "construction": False, "id": f"e{n + 1}",
+                       "r": radius * 1000, "type": "ellipse"})
+    for n, (a, b, apex, rho) in enumerate(getattr(sk, "conics", [])):
+        curves.append({"a": pt(a), "b": pt(b), "apex": pt(apex), "rho": rho,
+                       "construction": False, "id": f"n{n + 1}", "type": "conic"})
+    from .splines import cubic
+    spline_samples = []
+    for n, fit in enumerate(sk.splines):
+        data = cubic([sk.points[pid] for pid in fit])
+        if data is None:
+            continue
+        controls, knots = data
+        spline_samples.extend(fit[1:-1])
+        ids = [pt(fit[0])]
+        for k, (cx, cy) in enumerate(controls[1:-1], 1):
+            ids.append(len(pts))
+            pts.append({"id": f"sp{n+1}_{k}", "pos": [cx*1000, cy*1000], "fixed": True})
+        ids.append(pt(fit[-1]))
+        curves.append({"id": f"s{n+1}", "type": "spline", "pts": ids, "degree": 3,
+                       "control": True, "nurbs": {"knots": knots}})
     for pid in sorted(sk.points):   # the rest (virtual sharps, centres, points on no curve)
         pt(pid)
     plane = {"type": "custom", "plane": {"origin": [c * 1000 for c in t], "x_dir": list(x), "y_dir": list(y)}}
     cons, params = sketch_constraints(sk, index, curves) if constraints else ([], [])
+    markers = {index[pid] for pid in sk.circle_markers if sk.point_flags.get(pid) == 0 and pid in index}
+    markers.update(index[pid] for pid in spline_samples if pid in index)
+    _prune_circle_markers(pts, curves, cons, markers)
     sk.params = params
-    return {"id": fid, "name": sk.name, "plane": plane, "suppressed": False, "type": "sketch",
-            "sketch": {"constraints": cons, "curves": curves, "points": pts,
-                       "counters": {"a": len(sk.arcs), "c": len(sk.circles), "k": len(cons), "l": len(sk.lines)}}}
+    result = {"id": fid, "name": sk.name, "plane": plane, "suppressed": False, "type": "sketch",
+              "sketch": {"constraints": cons, "curves": curves, "points": pts,
+                         "counters": {"a": len(sk.arcs), "c": len(sk.circles), "e": len(getattr(sk, "ellipses", [])),
+                                      "k": len(cons), "l": len(sk.lines), "n": len(getattr(sk, "conics", [])), "s": len(sk.splines)}}}
+    if sk.spatial_lines:
+        result["sketch"]["wires"] = [
+            {"id": f"w{cid + 1}", "space": "component",
+             "pts": [[v * 1000 for v in p] for p in (a, b)],
+             "fit": [[v * 1000 for v in p] for p in (a, b)]}
+            for cid, a, b in sk.spatial_lines]
+    return result
 
 
 def param_name(sketch: str, dim: str) -> str:
@@ -69,10 +442,134 @@ def param_name(sketch: str, dim: str) -> str:
     return "_" + n if n[:1] in "0123456789" and n else n
 
 
+def _recovered_line(sk, curves, index, a, b):
+    """Reuse directed segments across dimension and relation handles."""
+    # A coincident profile edge must not absorb a construction axis.
+    for i, segment in enumerate(sk.lines):
+        if segment == (a, b) and i in sk.construction:
+            return f"l{i + 1}"
+    sk.construction.add(len(sk.lines))
+    sk.lines.append((a, b))
+    cid = f"l{len(sk.lines)}"
+    curves.append({"a": index[a], "b": index[b], "construction": True, "id": cid, "type": "line"})
+    return cid
+
+
+def _loose_curves(out, ids, sketches):
+    """Mark unused lines and arcs crossing profile holes as construction geometry.
+
+    A sketch also used as an axis, path or another feature input is left unchanged.
+    """
+    def mentions(value, sid):
+        if isinstance(value, dict):
+            return any(("sketch" in key and type(v) is int and v == sid) or mentions(v, sid)
+                       for key, v in value.items())
+        if isinstance(value, list):
+            return any(mentions(v, sid) for v in value)
+        return False
+
+    def crosses(path, poly):
+        states = {_inside((a[0] + (b[0] - a[0]) * (i + 0.5) / 32,
+                           a[1] + (b[1] - a[1]) * (i + 0.5) / 32), poly)
+                  for a, b in zip(path, path[1:]) for i in range(32)}
+        return len(states) == 2
+
+    def path(sk, cid):
+        if not re.fullmatch(r"[la]\d+", cid):
+            return []
+        n = int(cid[1:]) - 1
+        if n < 0:
+            return []
+        p = sk.points
+        if cid[0] == "l":
+            return [p[x] for x in sk.lines[n]] if n < len(sk.lines) else []
+        if n >= len(sk.arcs):
+            return []
+        a, b, ctr = sk.arcs[n]
+        a, b = _arc_ends(sk, a, b, ctr, n)
+        cx, cy = p[ctr]
+        r = math.dist(p[a], p[ctr])
+        t0, t1 = (math.atan2(p[k][1] - cy, p[k][0] - cx) for k in (a, b))
+        if t1 <= t0:
+            t1 += 2 * math.pi
+        count = max(2, math.ceil((t1 - t0) / (math.pi / 8)))
+        return [(cx + r * math.cos(t0 + (t1 - t0) * i / count),
+                 cy + r * math.sin(t0 + (t1 - t0) * i / count)) for i in range(count + 1)]
+
+    for name, sid in ids.items():
+        if name not in sketches:
+            continue
+        users = [g for g in out if g.get("type") != "sketch" and mentions(g, sid)]
+        if not users or any(g.get("type") not in ("extrude", "sheet_base") or
+                            (g.get("profiles") or {}).get("type") != "curves" for g in users):
+            continue
+        named = {cid for g in users for loop in g["profiles"].get("loops", []) for cid in loop}
+        loops = _loops(sketches[name])
+        used = named | {cid for curves, _poly in loops for cid in curves}
+        holes = [poly for curves, poly in loops if not named.intersection(curves)]
+        written = next((g for g in out if g.get("type") == "sketch" and g.get("id") == sid), None)
+        if not written or not holes:
+            continue
+        for curve in written["sketch"]["curves"]:
+            cid = curve["id"]
+            if curve["type"] in ("line", "arc") and cid not in used and any(crosses(path(sketches[name], cid), h) for h in holes):
+                curve["construction"] = True
+    return out
+
+
+def _prefer_raw_dimension_points(sk: Sketch, P: dict, origin: list) -> bool:
+    # Point handles can number raw records, including gaps. Use that numbering
+    # to recover unresolved dimensions when independent dimensions agree.
+    raw_pairs = set()
+    raw_values = []
+    raw_valid = True
+    for _name, cls, value, handles in sk.dims:
+        if cls not in ("sgPntPntDist", "sgPntPntHorDist", "sgPntPntVertDist") or len(handles) != 2 or any(k != "sgPointHandle" for k, _h in handles):
+            continue
+        h, j = (v for _k, v in handles)
+        raw = sk.raw_point_ids
+        if h >= len(raw) or j >= len(raw) or raw[h] not in P or raw[j] not in P or not math.isfinite(value) or value <= 1e-9:
+            raw_valid = False
+            break
+        a, b = raw[h], raw[j]
+        if any(pid in origin and math.hypot(*P[pid]) >= 1e-12 for pid in (a, b)):
+            raw_valid = False
+            break
+        (x, y), (u, v) = P[a], P[b]
+        distance = math.hypot(x - u, y - v) if cls == "sgPntPntDist" else abs(x - u) if cls == "sgPntPntHorDist" else abs(y - v)
+        if not math.isfinite(distance) or abs(distance - value) >= 1e-9:
+            raw_valid = False
+            break
+        raw_pairs.add(tuple(sorted((h, j))))
+        raw_values.append(value)
+    different_values = bool(raw_values) and any(abs(v - raw_values[0]) >= 1e-9 for v in raw_values[1:])
+    raw_preferred = raw_valid and len(raw_pairs) >= 3 and different_values
+    if raw_valid and len(raw_pairs) == 2 and different_values:
+        # Two independent distances can corroborate three circle centres
+        # when they share one centre and meet at a right angle.
+        (a, b), (c, d) = raw_pairs
+        shared = set((a, b)).intersection((c, d))
+        if len(shared) == 1:
+            h = next(iter(shared))
+            left = set((a, b, c, d)) - shared
+            if len(left) == 2:
+                i, j = left
+                centres = {centre for centre, _radius in sk.circles}
+                ids = [sk.raw_point_ids[q] for q in (h, i, j)]
+                if all(pid in centres for pid in ids):
+                    o, a, b = (P[pid] for pid in ids)
+                    u, v = (a[0] - o[0], a[1] - o[1]), (b[0] - o[0], b[1] - o[1])
+                    scale = math.hypot(*u) * math.hypot(*v)
+                    raw_preferred = math.isfinite(scale) and scale > 1e-18 and abs(u[0]*v[0] + u[1]*v[1]) < 1e-9 * scale
+    return raw_preferred
+
+
 def sketch_constraints(sk: Sketch, index: dict, curves: list) -> tuple[list, list]:
     """The sketch's dimensions as SolidCraft driving dimensions, each with a model parameter
     named after the SolidWorks one. A dimension whose stored value doesn't match a reading of its
     points or curve is left out (its meaning isn't decoded) and noted in sk.problems_soft."""
+    # Recovered curve records can change between writes of the same sketch.
+    sk._curve_shift_cache = None
     P = dict(sk.points)
     order = sk.point_order or list(sk.points)
     P.setdefault(0, (0.0, 0.0))   # point handle 0 can name the origin directly
@@ -81,10 +578,43 @@ def sketch_constraints(sk: Sketch, index: dict, curves: list) -> tuple[list, lis
     sk.dims_skipped = []
     sk.offsets = []
     offset_done: set = set()
-    origin = [0] + [pid for pid, (u, v) in P.items() if pid == 1 and abs(u) < 1e-12 and abs(v) < 1e-12]
+    origin = [0, _origin_point(sk)]
+    raw_preferred = _prefer_raw_dimension_points(sk, P, origin)
     origin_horizontal = (sk.origin_external and ("line", 0) not in sk.curve_of and
                          any(pid != 0 and abs(u) < 1e-12 and abs(v) < 1e-12 for pid, (u, v) in P.items()) and
                          any(t == 4 and any(group == [("line", 0)] for group in groups) for t, groups in sk.relations))
+
+    # An unrecorded vertical axis can be the shared reference for diameter
+    # dimensions. Accept it only when independent dimensions agree with the
+    # raw point records and the sketch contains a vertical line on the axis.
+    vertical = {}
+    if sk.origin_external and sk.srec_geom and any(
+            a in P and b in P and abs(P[a][0]) < 1e-12 and abs(P[b][0]) < 1e-12 and
+            abs(P[a][1] - P[b][1]) > 1e-9 for a, b in sk.lines):
+        groups = {}
+        for name, cls, value, handles in sk.dims:
+            if cls != "sgPntLineDist" or name not in sk.diameter_names or len(handles) != 2:
+                continue
+            points = [h for k, h in handles if k == "sgPointHandle"]
+            lines = [h for k, h in handles if k == "sgLineHandle"]
+            if len(points) != 1 or len(lines) != 1 or not 0 < lines[0] <= 65535 or ("line", lines[0]) in sk.srec_geom:
+                continue
+            h = points[0]
+            pid = sk.raw_point_ids[h] if 0 <= h < len(sk.raw_point_ids) else None
+            groups.setdefault(lines[0], []).append((name, value, pid))
+        for group in groups.values():
+            radii, matches = [], []
+            for name, value, pid in group:
+                if pid not in P or not math.isfinite(value) or value <= 0:
+                    break
+                x = P[pid][0]
+                if not math.isfinite(x) or abs(x) < 1e-9 or abs(2 * abs(x) - value) >= 1e-9:
+                    break
+                if not any(abs(r - abs(x)) < 1e-9 for r in radii):
+                    radii.append(abs(x))
+                matches.append((name, pid))
+            if len(matches) == len(group) and len(radii) >= 2:
+                vertical.update(matches)
 
     def pidx(pid):
         if pid in origin:
@@ -95,7 +625,11 @@ def sketch_constraints(sk: Sketch, index: dict, curves: list) -> tuple[list, lis
         out = []
         for c, h in dict.fromkeys((c, h) for c, h in handles if c == "sgPointHandle"):
             if mode == "offset":
-                out.append([h + 1] if h + 1 in P else [])
+                pid = h + 1 + getattr(sk, "handle_shift", 0)
+                out.append([pid] if pid in P else [])
+            elif mode == "rawpos":
+                pid = sk.raw_point_ids[h] if h < len(sk.raw_point_ids) else None
+                out.append([pid] if pid in P else [])
             elif mode == "position":
                 out.append([order[h]] if h < len(order) else [])
             elif mode == "position1":
@@ -140,6 +674,19 @@ def sketch_constraints(sk: Sketch, index: dict, curves: list) -> tuple[list, lis
         mm = val * 1000
         con = None
         shifts = _curve_shifts(sk)
+
+        if nm in vertical:
+            pid = vertical[nm]
+            pi = pidx(pid)
+            if pi is not None:
+                first, second = (0, pi) if P[pid][0] >= 0 else (pi, 0)
+                pname = param_name(sk.name, nm)
+                radial = pname + "_radial"
+                cons.append({"type": "distance_x", "p": first, "q": second,
+                             "id": f"k{len(cons) + 1}", "param": radial, "value": round(abs(mm) / 2, 9)})
+                params.append({"name": pname, "expr": repr(round(mm, 9)), "model": True, "unit": "mm"})
+                params.append({"name": radial, "expr": f"{pname} / 2", "model": True, "unit": "mm"})
+                return True
 
         def curve_id(kind, h):
             """The curve record this dimension's handle names. The file numbers curve handles for
@@ -188,9 +735,9 @@ def sketch_constraints(sk: Sketch, index: dict, curves: list) -> tuple[list, lis
                     centres.append(sk.circles[int(cid[1:]) - 1][0])
             if len(centres) == 2 and centres[0] != centres[1]:
                 con = point_distance(cls, *centres)
-        elif cls == "sgPntPntDist" and len(crv) == 2 and all(kind == "line" for kind, _h in crv):
+        elif cls in ("sgPntPntDist", "sgPntLineDist") and len(crv) == 2 and all(kind == "line" for kind, _h in crv):
             matches = []
-            for curve in crv:
+            for curve in (crv if cls == "sgPntPntDist" else []):
                 cid = curve_id(curve[0], curve[1])
                 if cid and cid.startswith("l") and 0 < int(cid[1:]) <= len(sk.lines):
                     a, b = sk.lines[int(cid[1:]) - 1]
@@ -209,10 +756,26 @@ def sketch_constraints(sk: Sketch, index: dict, curves: list) -> tuple[list, lis
                     if lu > 0 and lv > 0 and abs(u[0] * v[1] - u[1] * v[0]) <= 1e-9 * lu * lv:
                         for pid in (a, b):
                             distance = abs((P[pid][0] - pc[0]) * v[1] - (P[pid][1] - pc[1]) * v[0]) / lv
-                            if abs(distance - abs(val)) < 1e-9:
+                            if abs(distance - abs(val)) < 1e-9 and pidx(pid) is not None:
                                 cons.append({"type": "parallel", "a": cindex[cids[0]], "b": cindex[cids[1]], "id": f"k{len(cons) + 1}"})
                                 con = {"type": "point_line_distance", "p": pidx(pid), "l": cindex[cids[1]]}
                                 break
+        elif cls in ("sgPntLineDist", "sgPntPntDist") and len(crv) == 2 and len({k for k, _h in crv}) == 2 \
+                and ("line", 0) in crv and ("line", 0) not in sk.curve_of:
+            # A "line" handle numbered 0 is the sketch origin: the origin_horizontal branch above
+            # already reads it that way. Require the measured distance to match and the centre
+            # to be a distinct point that the design can constrain.
+            arc = next((c for c in crv if c[0] == "arc"), None)
+            centre = None
+            if arc and curve_id(*arc):
+                cid = curve_id(*arc)
+                if cid[0] == "c" and 0 < int(cid[1:]) <= len(sk.circles):
+                    centre = sk.circles[int(cid[1:]) - 1][0]
+                elif cid[0] == "a" and 0 < int(cid[1:]) <= len(sk.arcs):
+                    centre = sk.arcs[int(cid[1:]) - 1][2]
+            # A coincident free point is not the fixed sketch origin.
+            if centre in P and pidx(centre) not in (None, 0) and abs(math.hypot(*P[centre]) - val) < 1e-9:
+                con = {"type": "distance", "p": 0, "q": pidx(centre)}
         elif cls in ("sgPntPntDist", "sgPntPntHorDist", "sgPntPntVertDist") and not (cls == "sgPntPntDist" and len(crv) == 1):
             for mode in ("offset", "direct", "position", "position1"):
                 pts = point_options(handles, mode)
@@ -256,27 +819,6 @@ def sketch_constraints(sk: Sketch, index: dict, curves: list) -> tuple[list, lis
                 distance = abs((p[0] - pa[0]) * dy - (p[1] - pa[1]) * dx) / length if length else -1
                 if abs(distance - val) < 1e-9 and pidx(centre) is not None:
                     con = {"type": "point_line_distance", "p": pidx(centre), "l": cindex[line_cid]}
-        elif cls in ("sgPntLineDist", "sgPntPntDist") and len(crv) == 2 and len({k for k, _h in crv}) == 2 \
-                and any(k == "line" and h == 0 for k, h in crv):
-            # A "line" handle numbered 0 is the sketch origin: the origin_horizontal branch above
-            # already reads it that way, and ampoule.SLDPRT proves the point - its Esquisse6 D2 is
-            # 3.8750mm between the origin and a circle's centre, in a sketch that reads no lines at
-            # all, so no line record could ever name that handle. The value still has to match and
-            # both ends still have to be points the design can constrain, so a wrong guess costs
-            # nothing but the dimension it was already losing.
-            arc = next((c for c in crv if c[0] == "arc"), None)
-            centre = None
-            if arc and curve_id(*arc):
-                cid = curve_id(*arc)
-                if cid[0] == "c" and 0 < int(cid[1:]) <= len(sk.circles):
-                    centre = sk.circles[int(cid[1:]) - 1][0]
-                elif cid[0] == "a" and 0 < int(cid[1:]) <= len(sk.arcs):
-                    centre = sk.arcs[int(cid[1:]) - 1][2]
-            if centre is not None:
-                org = next((pid for pid, pt in P.items() if abs(pt[0]) < TOL and abs(pt[1]) < TOL), None)
-                if org is not None and org != centre and abs(math.dist(P[org], P[centre]) - val) < 1e-9 \
-                        and pidx(org) is not None and pidx(centre) is not None:
-                    con = {"type": "distance", "p": pidx(org), "q": pidx(centre)}
         elif cls in ("sgPntLineDist", "sgPntPntDist") and len(crv) == 1 and crv[0][0] == "line" and sum(c == "sgPointHandle" for c, _h in handles) == 1:
             for mode in ("offset", "direct", "position", "position1"):
                 pts = point_options(handles, mode)
@@ -302,17 +844,53 @@ def sketch_constraints(sk: Sketch, index: dict, curves: list) -> tuple[list, lis
                     con = next(iter(matches.values()))
                 if matches:
                     break
+            if con is None and not matches and not phase2:
+                # Dimension handles can be shifted relative to the emitted curve
+                # table. Accept a shifted line only when the saved distance
+                # identifies one point/line pair for the same point numbering.
+                for mode in ("offset", "direct", "position", "position1"):
+                    matches = {}
+                    for options in point_options(handles, mode):
+                        for pid in options:
+                            for shift in shifts:
+                                cid = sk.curve_of.get(("line", crv[0][1] + shift))
+                                if not cid or not cid.startswith("l") or cid not in cindex or pidx(pid) is None:
+                                    continue
+                                n = int(cid[1:]) - 1
+                                if not 0 <= n < len(sk.lines):
+                                    continue
+                                a, b = sk.lines[n]
+                                pa, pb, p = P[a], P[b], P[pid]
+                                dx, dy = pb[0] - pa[0], pb[1] - pa[1]
+                                length = math.hypot(dx, dy)
+                                if length and abs(abs((p[0] - pa[0]) * dy - (p[1] - pa[1]) * dx) / length - val) < 1e-9:
+                                    candidate = {"type": "point_line_distance", "p": pidx(pid), "l": cindex[cid]}
+                                    matches[tuple(sorted(candidate.items()))] = candidate
+                    if matches:
+                        if len(matches) == 1:
+                            con = next(iter(matches.values()))
+                        break
         elif cls == "sgAnglDim" and len(crv) == 2 and all(kind == "line" and (kind, h) in sk.curve_of for kind, h in crv):
             cids = [sk.curve_of[c] for c in crv]
-            if cids[0] != cids[1] and all(cid.startswith("l") and cid in cindex for cid in cids):
+            if (math.isfinite(val) and 0 < val < 2 * math.pi and cids[0] != cids[1]
+                    and all(cid.startswith("l") and cid in cindex for cid in cids)):
                 directions = []
                 for cid in cids:
                     a, b = sk.lines[int(cid[1:]) - 1]
                     pa, pb = P[a], P[b]
+                    if math.dist(pa, pb) <= 1e-9:
+                        break
                     directions.append(math.atan2(pb[1] - pa[1], pb[0] - pa[0]))
-                turn = math.atan2(math.sin(directions[1] - directions[0]), math.cos(directions[1] - directions[0]))
-                if abs(turn - val) < 1e-9:
-                    con = {"type": "angle", "a": cindex[cids[0]], "b": cindex[cids[1]], "flip": False}
+                if len(directions) == 2:
+                    turn = directions[1] - directions[0]
+                    # Line records may run in either direction. SolidCraft's angle
+                    # can reverse the order and can measure to the reversed line.
+                    for swap, flip in ((False, False), (True, False), (False, True), (True, True)):
+                        actual = -turn if swap else turn
+                        if abs(math.remainder(actual - val - (math.pi if flip else 0), 2 * math.pi)) < 1e-9:
+                            a, b = cids[::-1] if swap else cids
+                            con = {"type": "angle", "a": cindex[a], "b": cindex[b], "flip": flip}
+                            break
         elif cls == "sgLLDist" and len(crv) == 2 and all(c in sk.curve_of for c in crv):
             cids = [sk.curve_of[c] for c in crv]
             if cids[0] != cids[1] and all(cid.startswith("l") and cid in cindex for cid in cids):
@@ -334,13 +912,15 @@ def sketch_constraints(sk: Sketch, index: dict, curves: list) -> tuple[list, lis
         elif cls == "sgSkOffsetDim":
             pname = param_name(sk.name, nm)
             off, loop, sources = _offset_constraints(sk, index, cindex, val, pname, offset_done)
+            if not off:
+                off, loop, sources = _capped_offset_constraints(sk, index, cindex, val, pname, offset_done)
             if off:
                 sk.offsets.append({"loop": loop, "sources": sources, "param": pname, "value": round(mm, 9)})
                 for c in off:
                     c["id"] = f"k{len(cons) + 1}"
                     cons.append(c)
                 params.append({"name": pname, "expr": repr(round(mm, 9)), "model": True, "unit": "mm"})
-                return False
+                return True
         if not phase2 and con is None and cls in ("sgPntPntDist", "sgPntPntHorDist", "sgPntPntVertDist") \
                 and sum(c == "sgPointHandle" for c, _h in handles) == 2:
             # the handles resolved to no points that fit: the pair is found by the saved value —
@@ -382,7 +962,7 @@ def sketch_constraints(sk: Sketch, index: dict, curves: list) -> tuple[list, lis
                 matches.setdefault(sig, (c["id"], "radius" if abs(r - mm) < 1e-6 else "diameter"))
             if len(matches) == 1:
                 cid, kind = next(iter(matches.values()))
-                con = {"type": kind, "c": cid}
+                con = {"type": kind, "c": cindex[cid]}
         if not phase2 and con is None and cls == "sgLLDist" and len(crv) == 2:
             # the handles named no lines read, or lines that don't fit: the pair is found by the
             # saved value instead — two emitted lines exactly parallel at exactly that distance,
@@ -417,6 +997,10 @@ def sketch_constraints(sk: Sketch, index: dict, curves: list) -> tuple[list, lis
                              "id": f"k{len(cons) + 1}"})
                 con = {"type": "point_line_distance", "p": pidx(pid), "l": cindex[f"l{j + 1}"]}
         if con is None:
+            con = _recorded_axis_distance(sk, cls, val, handles, index)
+        if con is None:
+            con = _recorded_point_axis_distance(sk, cls, val, handles, index)
+        if con is None:
             return False
         pname = param_name(sk.name, nm)
         is_angle = cls == "sgAnglDim"
@@ -433,6 +1017,7 @@ def sketch_constraints(sk: Sketch, index: dict, curves: list) -> tuple[list, lis
     # phase 2: the curve records' own numbering, per dimension — the record curves are
     # materialized as construction from the file's own endpoints and overlaid for this
     # dimension's handles only, so no other dimension's reading can change
+    remaining = []
     for nm, cls, val, handles in unwritten:
         overlay = {}
         for c, h in handles:
@@ -448,21 +1033,7 @@ def sketch_constraints(sk: Sketch, index: dict, curves: list) -> tuple[list, lis
                     pa, pc = geom[0], geom[1]
                     if pa not in index or pc not in index:
                         continue
-                    # A handle the reader already has a segment for must not become a second copy:
-                    # ampoule's Esquisse3 names line handles 0, 1 and 2, and 0 and 2 recover to the
-                    # same segment as 1, so the sketch ended up with three identical lines. The
-                    # duplicates were registered in no curve table, so the relation that named them
-                    # still could not resolve - and as lines on no loop they were offered back as
-                    # revolve centrelines, multiplying a search that could not change the answer.
-                    dup = next((i for i, have in enumerate(sk.lines) if have == (pa, pc)), None)
-                    if dup is None:
-                        sk.lines.append((pa, pc))
-                        sk.construction.add(len(sk.lines) - 1)
-                        cid = f"l{len(sk.lines)}"
-                    else:
-                        cid = f"l{dup + 1}"
-                    sk.srec_of[key] = cid   # as the later recovery below does, so the operand resolves
-                    curves.append({"a": index[pa], "b": index[pc], "construction": True, "id": cid, "type": "line"})
+                    cid = _recovered_line(sk, curves, index, pa, pc)
                 else:
                     pa, pc, pk = geom
                     if pa not in index or pc not in index or pk not in index:
@@ -474,7 +1045,7 @@ def sketch_constraints(sk: Sketch, index: dict, curves: list) -> tuple[list, lis
                     curves.append({"a": index[a2], "b": index[c2], "c": index[pk], "construction": True,
                                    "id": cid, "type": "arc"})
                 sk.srec_of[key] = cid
-                cindex[cid] = len(curves) - 1
+                cindex.setdefault(cid, len(curves) - 1)
             overlay[key] = sk.srec_of[key]
         written = False
         if overlay:
@@ -488,6 +1059,22 @@ def sketch_constraints(sk: Sketch, index: dict, curves: list) -> tuple[list, lis
                 else:
                     del sk.curve_of[k]
         if not written:
+            remaining.append((nm, cls, val, handles))
+    # A raw-position reading is the last resort. Earlier searches can resolve
+    # the same distance to a different pair, and their results must be kept.
+    for nm, cls, val, handles in remaining:
+        con = None
+        if (raw_preferred and cls in ("sgPntPntDist", "sgPntPntHorDist", "sgPntPntVertDist")
+                and len(handles) == 2 and all(c == "sgPointHandle" for c, _ in handles)):
+            pts = point_options(handles, "rawpos")
+            if len(pts) == 2 and all(pts) and not _are_arc_endpoints(sk, pts[0][0], pts[1][0]):
+                con = point_distance(cls, pts[0][0], pts[1][0])
+        if con is not None:
+            pname = param_name(sk.name, nm)
+            con.update({"id": f"k{len(cons) + 1}", "param": pname, "value": round(val * 1000, 9)})
+            cons.append(con)
+            params.append({"name": pname, "expr": repr(round(val * 1000, 9)), "model": True, "unit": "mm"})
+        else:
             sk.dims_skipped.append(f"{nm} ({cls})")
     for con in relation_constraints(sk, index, curves):
         con["id"] = f"k{len(cons) + 1}"
@@ -503,6 +1090,8 @@ def _offset_constraints(sk: Sketch, index: dict, cindex: dict, val: float, pname
     parallel + point-line distance (driven by the offset's parameter) and concentric, plus
     tangent where an offset arc meets an offset line smoothly. Nothing if any offset curve has
     no partner."""
+    if not math.isfinite(val) or val <= 1e-7:
+        return [], [], []
     P = sk.points
     named = set()
     for _t, groups in sk.relations:
@@ -537,10 +1126,20 @@ def _offset_constraints(sk: Sketch, index: dict, cindex: dict, val: float, pname
         partner = None
         if k in lines:
             a, b = lines[k]
+            u = (P[b][0] - P[a][0], P[b][1] - P[a][1])
+            lu = math.hypot(*u)
+            matches = []
             for k2, ln2 in lines.items():
-                if k2 in named and abs(dist_pl(P[a], ln2) - val) < T and abs(dist_pl(P[b], ln2) - val) < T:
-                    partner = k2
-                    break
+                if k2 not in named:
+                    continue
+                p, q = (P[i] for i in ln2)
+                v = (q[0] - p[0], q[1] - p[1])
+                lv = math.hypot(*v)
+                if (lu > T and lv > T and abs(u[0]*v[1] - u[1]*v[0]) <= 1e-9*lu*lv
+                        and abs(dist_pl(P[a], ln2) - val) < T and abs(dist_pl(P[b], ln2) - val) < T):
+                    matches.append(k2)
+            if len(matches) == 1:
+                partner = matches[0]
             if partner is None:
                 return [], [], []
             sources.append(partner)
@@ -549,10 +1148,10 @@ def _offset_constraints(sk: Sketch, index: dict, cindex: dict, val: float, pname
                      "value": round(val * 1000, 9)}]
         else:
             c, r = arcs[k]
-            for k2, (c2, r2) in arcs.items():
-                if k2 in named and math.dist(c, c2) < T and abs(abs(r - r2) - val) < T:
-                    partner = k2
-                    break
+            matches = [k2 for k2, (c2, r2) in arcs.items()
+                       if k2 in named and math.dist(c, c2) < T and abs(abs(r - r2) - val) < T]
+            if len(matches) == 1:
+                partner = matches[0]
             if partner is None:
                 return [], [], []
             sources.append(partner)
@@ -568,6 +1167,113 @@ def _offset_constraints(sk: Sketch, index: dict, cindex: dict, val: float, pname
                             out.append({"type": "tangent", "a": cindex[k], "b": cindex[kl]})
     done.update(free)
     return out, free, sources
+
+
+def _capped_offset_constraints(sk: Sketch, index: dict, cindex: dict, val: float, pname: str, done: set) -> tuple:
+    """Read a single open offset closed by two straight caps.
+
+    The profile must consist of two corresponding paths and their caps. Every
+    curve must have one geometric partner at the saved distance. Driving
+    dimensions must identify only one of the paths as the source.
+    """
+    t = 1e-7
+    empty = ([], [], [])
+    if not math.isfinite(val) or val <= t or done or sk.circles or \
+            sum(cls == "sgSkOffsetDim" for _, cls, _, _ in sk.dims) != 1:
+        return empty
+    p = sk.points
+    lines = {f"l{i+1}": ln for i, ln in enumerate(sk.lines) if i not in sk.construction}
+    arcs = {f"a{i+1}": arc for i, arc in enumerate(sk.arcs) if i not in sk.construction_arcs}
+    keys = set(lines) | set(arcs)
+    if not 4 <= len(keys) <= 64 or not keys <= cindex.keys():
+        return empty
+    loops = _loops(sk)
+    if len(loops) != 1 or len(loops[0][0]) != len(keys) or set(loops[0][0]) != keys:
+        return empty
+
+    def line_match(l1, l2):
+        a, b, c, d = (p[i] for i in (*l1, *l2))
+        u = (b[0]-a[0], b[1]-a[1]); v = (d[0]-c[0], d[1]-c[1])
+        lu, lv = math.hypot(*u), math.hypot(*v)
+        if min(lu, lv) <= t or abs(u[0]*v[1]-u[1]*v[0]) > t*lu*lv:
+            return False
+        if any(abs(abs((z[0]-a[0])*u[1]-(z[1]-a[1])*u[0])/lu-val) > t for z in (c, d)):
+            return False
+        ts = [((z[0]-a[0])*u[0]+(z[1]-a[1])*u[1])/lu for z in (c, d)]
+        return min(lu, max(ts))-max(0., min(ts)) > t
+
+    matches = {k: [] for k in keys}
+    for k, ln in lines.items():
+        for k2, ln2 in lines.items():
+            if k < k2 and line_match(ln, ln2) and line_match(ln2, ln):
+                matches[k].append(k2); matches[k2].append(k)
+    for k, (a, _, c) in arcs.items():
+        for k2, (a2, _, c2) in arcs.items():
+            if k < k2 and math.dist(p[c], p[c2]) < t and \
+                    abs(abs(math.dist(p[a], p[c])-math.dist(p[a2], p[c2]))-val) < t:
+                matches[k].append(k2); matches[k2].append(k)
+    if any(len(v) > 1 for v in matches.values()):
+        return empty
+    caps = {k for k, v in matches.items() if not v}
+    if len(caps) != 2 or not caps <= lines.keys() or \
+            any(abs(math.dist(p[lines[k][0]], p[lines[k][1]])-val) > t for k in caps):
+        return empty
+    ends = {k: {tuple(round(v, 9) for v in p[i]) for i in (lines[k] if k in lines else arcs[k][:2])}
+            for k in keys}
+    pending, components = keys - caps, []
+    while pending:
+        todo, comp = [min(pending)], set()
+        while todo:
+            k = todo.pop()
+            if k in comp:
+                continue
+            comp.add(k)
+            todo.extend(n for n in pending-comp if ends[k] & ends[n])
+        pending -= comp; components.append(comp)
+    if len(components) != 2 or len(components[0]) != len(components[1]) or \
+            any(matches[k][0] not in components[1] for k in components[0]):
+        return empty
+    if any(not all(any(ends[cap] & ends[k] for k in comp) for comp in components) for cap in caps):
+        return empty
+    for k in components[0]:
+        for k2 in components[0] - {k}:
+            if bool(ends[k] & ends[k2]) != bool(ends[matches[k][0]] & ends[matches[k2][0]]):
+                return empty
+    dim_curves = set()
+    for _, cls, _, handles in sk.dims:
+        if cls != "sgSkOffsetDim":
+            dim_curves.update(sk.curve_of.get(("line" if kind == "sgLineHandle" else "arc", h))
+                              for kind, h in handles if kind in ("sgLineHandle", "sgArcHandle"))
+    scores = [len(comp & dim_curves) for comp in components]
+    if min(scores) != 0 or max(scores) == 0 or caps & dim_curves:
+        return empty
+    target = components[1-scores.index(max(scores))]
+    out, sources = [], []
+    tangent_arcs = set()
+    for k in sorted(target):
+        partner = matches[k][0]
+        sources.append(partner)
+        if k in lines:
+            out += [{"type": "parallel", "a": cindex[k], "b": cindex[partner]},
+                    {"type": "point_line_distance", "p": index[lines[k][0]], "l": cindex[partner],
+                     "param": pname, "value": round(val*1000, 9)}]
+        else:
+            out.append({"type": "concentric", "a": cindex[k], "b": cindex[partner]})
+            a, _, ctr = arcs[k]; radius = math.dist(p[a], p[ctr])
+            for k2 in sorted(target & lines.keys()):
+                l1, l2 = lines[k2]
+                if ends[k] & ends[k2]:
+                    u, v = p[l1], p[l2]; length = math.dist(u, v)
+                    distance = abs((p[ctr][0]-u[0])*(v[1]-u[1])-(p[ctr][1]-u[1])*(v[0]-u[0]))/length if length else -1
+                    if abs(distance-radius) < t:
+                        out.append({"type": "tangent", "a": cindex[k], "b": cindex[k2]})
+                        tangent_arcs.add(k)
+    # Concentricity and a tangent offset line determine an arc's radius.
+    # An isolated arc would leave the saved offset distance undriven.
+    if not (target & lines.keys()) or not (target & arcs.keys()) <= tangent_arcs:
+        return empty
+    done.update(target)
+    return out, sorted(target), sources
 
 
 def _relation_constraints_mode(sk: Sketch, index: dict, curves: list, point_mode: str, tol: float = 1e-9,
@@ -592,7 +1298,7 @@ def _relation_constraints_mode(sk: Sketch, index: dict, curves: list, point_mode
 
     def ent(kind, hid, mode="offset"):
         if kind == "point":
-            pid = (hid + 1 if mode == "offset" else hid if mode == "direct" else
+            pid = (hid + 1 + getattr(sk, "handle_shift", 0) if mode == "offset" else hid if mode == "direct" else
                    order[hid] if mode == "position" and hid < len(order) else
                    order[hid - 1] if mode == "position1" and 0 < hid <= len(order) else
                    sk.raw_point_ids[hid] if mode == "rawpos" and hid < len(sk.raw_point_ids) else None)
@@ -937,29 +1643,14 @@ def _operand_resolves(sk: "Sketch", h: tuple) -> bool:
     if k == "point":
         order = sk.point_order or list(sk.points)
         raw = getattr(sk, "raw_point_ids", None) or []
-        return (hid + 1 in sk.points or hid in sk.points or 0 <= hid < len(order)
+        return (hid + 1 + getattr(sk, "handle_shift", 0) in sk.points or hid in sk.points or 0 <= hid < len(order)
                 or 0 < hid <= len(order) or hid < len(raw))
     return any(sk.srec_of.get((k, hid + c)) or sk.curve_of.get((k, hid + c)) for c in _curve_shifts(sk))
 
 
-# Relation kinds whose own checks are absolute distances (mm), so a looser tier means "the
-# file's point sits a hair off the line it names" and not "a different angle is acceptable":
-# horizontal/vertical (per-axis), coincident/point-on-curve/midpoint/intersection (point-line
-# distance), level/plumb (coordinate difference), equal (length/radius difference), concentric
-# (centre distance). The angle-semantics kinds (6 tangent, 7 parallel, 8 perpendicular, 11
-# symmetric, 27 collinear) keep the strict tiers: measured corpus-wide their residuals are large
-# (parallel's median is 0.5 mm) or the check is relative (a 0.05 tier would wave through 3 deg).
-_LOOSE_TOL_KINDS = (4, 5, 9, 12, 13, 14, 25, 26, 28, 56, 57)
-
-
+# Sketch coordinates are metres. The relaxed pass is 0.05 mm, as in Rust.
 def _tol_tiers(kind: int) -> tuple:
-    """The tolerance tiers a relation kind is read at, strictest first: the file's own numbers
-    exactly, a polishing tier, then - only for the absolute-distance kinds and only when nothing
-    holds tighter - 0.05 mm. Measured (out/reldiag-corpus-after.json): the geometry drops that
-    survive the strict tiers have residuals quantised at 0.0175/0.02/0.04 mm on sketches whose
-    features are 0.03 mm - the file's own point genuinely sits that far off the curve it names,
-    and the relation is the file's assertion either way; the rebuild check gates the solid."""
-    return (1e-9, 5e-5, 5e-2) if kind in _LOOSE_TOL_KINDS else (1e-9, 5e-5)
+    return (1e-9, 5e-5)
 
 
 def _unique_reading(sk: "Sketch", index: dict, curves: list, kind: int, group: list,
@@ -1042,19 +1733,7 @@ def relation_constraints(sk: Sketch, index: dict, curves: list) -> list:
             if key[0] == "line":
                 pa, pc = geom
                 if pa in index and pc in index:
-                    # Dedupe as above: a handle whose segment the sketch already has must reuse it,
-                    # not add a copy. ampoule's Esquisse3 recovered handles 1 and 2 onto the same
-                    # segment the reader had already read as l1, giving three identical lines, two of
-                    # them offered back as revolve centrelines that could not change the answer.
-                    dup = next((i for i, have in enumerate(sk.lines) if have == (pa, pc)), None)
-                    if dup is None:
-                        sk.lines.append((pa, pc))
-                        sk.construction.add(len(sk.lines) - 1)
-                        cid = f"l{len(sk.lines)}"
-                    else:
-                        cid = f"l{dup + 1}"
-                    curves.append({"a": index[pa], "b": index[pc], "construction": True, "id": cid, "type": "line"})
-                    sk.srec_of[key] = cid
+                    sk.srec_of[key] = _recovered_line(sk, curves, index, pa, pc)
             else:
                 pa, pc, pk = geom
                 if pa in index and pc in index and pk in index:
@@ -1065,6 +1744,9 @@ def relation_constraints(sk: Sketch, index: dict, curves: list) -> list:
                     curves.append({"a": index[a2], "b": index[c2], "c": index[pk], "construction": True,
                                    "id": cid, "type": "arc"})
                     sk.srec_of[key] = cid
+    # Dimension and relation recovery above may have resolved previously missing
+    # handles. Rank shifts again using the current record table.
+    sk._curve_shift_cache = None
     import itertools
     for kind, groups in sk.relations:
         for group in itertools.chain.from_iterable(_relation_subgroups(kind, g) for g in groups):
@@ -1202,9 +1884,9 @@ def _sweep_perp_profile(prof: Sketch, path: Sketch) -> tuple | None:
     the mitre exactly. Returns (origin mm, x_dir, y_dir, [cx, cy] mm, radius mm, ordered path
     curve ids) for that perpendicular profile and the full path, or None when it isn't this case.
     Both planes come from the sketches' chosen planes, so they follow the rebuild's plane choices."""
-    if len(prof.circles) != 1 or any(n not in prof.construction for n in range(len(prof.lines))) or prof.arcs:
+    if len(prof.circles) != 1 or any(n not in prof.construction for n in range(len(prof.lines))) or prof.arcs or prof.splines:
         return None
-    if prof.plane is None or path.plane is None or path.arcs:
+    if prof.plane is None or path.plane is None or path.arcs or path.splines:
         return None
     (px, py, pn), pt = prof.plane
     (qx, qy, qn), qt = path.plane
@@ -1265,17 +1947,21 @@ def extrude_feature(f: Feature, fid: int, sketch_id: int, direction: str, operat
     direction = "symmetric" if f.mid_plane else direction
     prof = {"type": "curves", "loops": loops} if loops else {"type": "all"}
     if to is not None:    # up to a face (SolidWorks' up to next / up to surface): a point on it
-        distance = repr(round(f.depth_mm, 9)) if f.end_type == 5 and f.depth_mm is not None else "0"
+        distance = repr(round(f.depth_mm or 0, 9)) if f.end_type == 5 and f.depth_mm is not None else "0"
         return {"id": fid, "name": f.name, "type": "extrude", "sketch": sketch_id, "suppressed": False,
                 "operation": operation, "profiles": prof,
                 "extent": {"convention": "total_distance", "direction": direction, "distance": distance, "to": list(to)},
                 **({"body_names": [f.name]} if operation == "new_body" else {})}
-    return {"id": fid, "name": f.name, "type": "extrude", "sketch": sketch_id, "suppressed": False,
+    result = {"id": fid, "name": f.name, "type": "extrude", "sketch": sketch_id, "suppressed": False,
             "operation": operation, "profiles": prof,
             "extent": ({"convention": "total_distance", "direction": direction, "distance": "0", "through_all": True}
                        if f.through_all else
-                       {"convention": "total_distance", "direction": direction, "distance": repr(round(f.depth_mm, 9))}),
+                       {"convention": "total_distance", "direction": direction, "distance": repr(round(f.depth_mm or 0, 9))}),
             **({"body_names": [f.name]} if operation == "new_body" else {})}
+    depth2 = _both_ways_depth2(f) if direction in ("positive", "negative") else None
+    if depth2 is not None and not f.through_all:
+        result["extent"]["distance2"] = repr(round(depth2, 9))
+    return result
 
 
 def face_sketch(name: str, fid: int, at, body: str) -> dict:
@@ -1308,7 +1994,7 @@ def skip(name: str, why: str) -> None:
 
 
 def design(name: str, feats: list[Feature], choices: dict, planes: dict | None = None,
-           constraints: bool = True, fillets: dict | None = None, upto: str | None = None) -> dict:
+           constraints: bool | str = True, fillets: dict | None = None, upto: str | None = None) -> dict:
     """A single-body SolidCraft design from fully decoded features. `choices` gives each extrude's
     (direction, operation) by name; defaults: positive, new body first then join (cut for cuts).
     `upto`: stop after that feature."""
@@ -1328,26 +2014,41 @@ def design(name: str, feats: list[Feature], choices: dict, planes: dict | None =
             if g.kind != "sketch" or g.name in have:
                 continue
             g.sketch.choice = (planes or {}).get(g.name, 0)
-            sk2 = with_centres(g.sketch, choices.get("arcs:" + g.name))
+            sk2 = with_sweeps(with_centres(g.sketch, choices.get("arcs:" + g.name)),
+                              choices.get("sweeps:" + g.name))
             if g.name in selected:
                 sk2 = select_sketch_loops(sk2, selected[g.name])
             if sk2.plane is None:
                 continue
             at = face_of.get(g.name)
             body = next((x["body_names"][0] for x in out if x.get("body_names")), None)
-            out.append(face_sketch(g.name, nid, at, body) if at and body else sketch_feature(sk2, nid, constraints))
+            feature = face_sketch(g.name, nid, at, body) if at and body else sketch_feature(sk2, nid, bool(constraints))
+            if constraints == "dimensions":
+                _retain_sketch_dimensions(feature)
+            out.append(feature)
             g.sketch.params = sk2.params
             g.sketch.relations_written = max(g.sketch.relations_written, sk2.relations_written)
             g.sketch.relations_skipped = sk2.relations_skipped
             nid += 1
-        return design_tail(name, feats, out, nid)
+        return design_tail(name, feats, _loose_curves(out, ids, sk_of), nid, fillets)
 
     for f in feats:
         if f.kind == "sketch":
             f.sketch.choice = (planes or {}).get(f.name, 0)
-            sk = with_centres(f.sketch, choices.get("arcs:" + f.name))
+            sk = with_sweeps(with_centres(f.sketch, choices.get("arcs:" + f.name)),
+                             choices.get("sweeps:" + f.name))
             if f.name in selected:
                 sk = select_sketch_loops(sk, selected[f.name])
+            recovered = (fillets or {}).get("profile_lines:" + f.name)
+            if recovered:
+                import copy
+                sk = copy.copy(sk)
+                sk.construction = sk.construction.difference(recovered)
+            closure = (fillets or {}).get("revolve_closure:" + f.name)
+            if closure is not None:
+                import copy
+                sk = copy.copy(sk)
+                sk.construction = sk.construction.difference([closure])
             if sk.plane is None:
                 d = pend_tail(out, nid)
                 skip(f.name, "its sketch plane was never read")
@@ -1355,25 +2056,49 @@ def design(name: str, feats: list[Feature], choices: dict, planes: dict | None =
                 return d
             at = face_of.get(f.name)
             body = next((g["body_names"][0] for g in out if g.get("body_names")), None)
-            out.append(face_sketch(f.name, nid, at, body) if at and body else sketch_feature(sk, nid, constraints))
+            g = face_sketch(f.name, nid, at, body) if at and body else sketch_feature(sk, nid, bool(constraints))
+            if constraints == "dimensions":
+                _retain_sketch_dimensions(g)
+            if (fillets or {}).get("line_region:" + f.name) is not None and not (at and body):
+                from .line_regions import apply_line_regions, line_regions
+                plan = line_regions(sk)
+                if plan:
+                    apply_line_regions(g, sk, plan[0], bool(constraints))
+            out.append(g)
             ids[f.name] = nid; sk_of[f.name] = sk
             f.sketch.params = sk.params   # (a copy with an arc turned holds them)
             f.sketch.relations_written = max(f.sketch.relations_written, sk.relations_written)
             f.sketch.relations_skipped = sk.relations_skipped
         elif f.kind in ("boss", "cut"):
+            span = (fillets or {}).get("span:" + f.name)
             d, op = choices.get(f.name, ("positive", None))
+            if f.name not in choices and span is None:
+                sides = _both_ways_spans(f)
+                if sides:
+                    d, span = "symmetric", sides["symmetric"]
             if op is None:
                 op = "new_body" if first else ("cut" if f.kind == "cut" else "join")
-            if f.end_type == 5 and "to:" + f.name not in (fillets or {}):
+            if f.end_type in (2, 3, 4, 5) and span is None and "to:" + f.name not in (fillets or {}):
                 d = pend_tail(out, nid)
-                skip(f.name, "its extrude ends at a face the rebuild must pick (end condition 5)")
+                skip(f.name, "its extrude needs a resolved end reference")
                 d["pending"] = f.name
                 return d
             # loops the search leaves out (a stray curve reaching past the part); the local is
             # not named `skip`, which would shadow the reporting function for the whole loop
             drop_loops = frozenset((fillets or {}).get("drop:" + f.name) or ())
-            g = extrude_feature(f, nid, ids[f.profile], d, op, profile_loops(sk_of[f.profile], drop_loops),
+            profiles = profile_loops(sk_of[f.profile], drop_loops,
+                                     outer=bool((fillets or {}).get("outer:" + f.name)))
+            region = (fillets or {}).get("line_region:" + f.profile)
+            if region is not None:
+                from .line_regions import line_regions
+                plan = line_regions(sk_of[f.profile])
+                if plan and 0 <= region < len(plan[1]):
+                    profiles = [plan[1][region]]
+            g = extrude_feature(f, nid, ids[f.profile], d, op, profiles,
                                 (fillets or {}).get("to:" + f.name))
+            to_offset = (fillets or {}).get("tooffset:" + f.name)
+            if to_offset is not None and "to" in g["extent"]:
+                g["extent"]["to_offset"] = repr(round(to_offset, 9))
             if f.kind == "cut" and (fillets or {}).get("flipside:" + f.name):
                 # flip side to cut: the profile kept, the rest taken. A square far round the
                 # sketch's loops makes them holes in one region, cut instead (SolidCraft has no flip)
@@ -1393,8 +2118,7 @@ def design(name: str, feats: list[Feature], choices: dict, planes: dict | None =
                 # the square's region: its outer loop the square, the sketch's loops its holes
                 g["id"], g["sketch"] = nid, sk_g["id"]
                 g["profiles"] = {"type": "curves", "loops": [[f"l{nl + n + 1}" for n in range(4)]]}
-            span = (fillets or {}).get("span:" + f.name)
-            if span is not None:   # a boss through all: as far as the body reaches (verify)
+            if span is not None:
                 g["extent"] = {"convention": "total_distance", "direction": d, "distance": repr(round(span, 9))}
             start = (fillets or {}).get("start:" + f.name)
             if start is not None:   # starting at a face of the body so far (verify)
@@ -1402,7 +2126,8 @@ def design(name: str, feats: list[Feature], choices: dict, planes: dict | None =
             if f.thin_mm:   # a wall along all its sketch's curves, on the side the search chooses
                 sk = sk_of[f.profile]
                 cur = [f"l{n + 1}" for n in range(len(sk.lines)) if n not in sk.construction] + \
-                      [f"a{n + 1}" for n in range(len(sk.arcs))] + [f"c{n + 1}" for n in range(len(sk.circles))]
+                      [f"a{n + 1}" for n in range(len(sk.arcs)) if not _construction_arc(sk, n)] + \
+                      [f"c{n + 1}" for n in range(len(sk.circles))]
                 g["thin"] = {"curves": cur, "thickness": repr(f.thin_mm),
                              "side": (fillets or {}).get("thin:" + f.name, "center")}
                 g["profiles"] = {"type": "all"}
@@ -1413,9 +2138,10 @@ def design(name: str, feats: list[Feature], choices: dict, planes: dict | None =
             axes = revolve_axis_options(sk)
             ai, sign = choices.get(f.name, (0, 1))
             op = "new_body" if first else ("cut" if f.kind == "revcut" else "join")
+            closure = (fillets or {}).get("revolve_profile:" + f.name)
             out.append({"id": nid, "name": f.name, "type": "revolve", "sketch": ids[f.profile], "suppressed": False,
-                        "operation": op, "profiles": {"type": "curves", "loops": profile_loops(sk)},
-                        "axis": axes[ai % len(axes)],
+                        "operation": op, "profiles": {"type": "curves", "loops": [closure["loop"]] if closure else profile_loops(sk)},
+                        "axis": {"type": "sketch_axis", "axis": closure["axis"]} if closure else axes[ai % len(axes)],
                         "angle": repr(round(sign * f.angle_deg, 9)), "convention": "sketch_normal",
                         **({"body_names": [f.name]} if op == "new_body" else {})})
             first = False
@@ -1427,7 +2153,7 @@ def design(name: str, feats: list[Feature], choices: dict, planes: dict | None =
                 d["pending"] = f.name
                 return d
             picked = list({n: (m, n) for m, n in picked}.values())   # an edge two SolidWorks faces share: once
-            g = {"id": nid, "name": f.name, "type": f.kind, "suppressed": False,
+            g = {"id": nid, "name": f.name, "type": f.kind, "suppressed": not picked,
                  "edges": [list(m) for m, _n in picked], "edge_names": [n for _m, n in picked]}
             if f.kind == "fillet":
                 g["tangent_chain"] = False
@@ -1451,25 +2177,176 @@ def design(name: str, feats: list[Feature], choices: dict, planes: dict | None =
                 return d
             out.append({"id": nid, "name": f.name, "type": "shell", "suppressed": False,
                         "faces": [list(p) for p in got], "thickness": repr(f.thin_mm)})
-        elif f.kind == "sheetbase":
+        elif f.kind == "sheetedge":
+            picked = (fillets or {}).get(f.name)
+            if picked is None:
+                d = pend_tail(out, nid)
+                skip(f.name, "a flange: its edges are picked in the rebuild")
+                d["pending"] = f.name
+                return d
+            once = {name: mid for mid, name in picked}
+            how = (fillets or {}).get("edgeopt:" + f.name) or []
+            height = (fillets or {}).get("edgeh:" + f.name)
+            height = height if height is not None else f.depth_mm if f.depth_mm is not None else 10.0
+            g = {"id": nid, "name": f.name, "type": "sheet_flange", "suppressed": False,
+                 "edges": list(once.values()), "edge_names": list(once),
+                 "height": repr(round(height, 9)), "angle": f"{round(f.angle_deg, 9)} deg",
+                 "position": how[0] if how else "inside"}
+            if len(how) > 1 and how[1]:
+                g["flip"] = True
+            if (fillets or {}).get("edgeoff:" + f.name) and f.hole.get("offset_mm") is not None:
+                g["offset"] = repr(round(f.hole["offset_mm"], 9))
+            if f.radius_mm is not None:
+                g["radius"] = repr(round(f.radius_mm, 9))
+            if len(how) > 3 and how[3]:
+                g["bend_relief_shape"] = how[3]
+            backs = how[2] if len(how) > 2 else []
+
+            def setbacks(feature, back):
+                for key, value in zip(("start_setback", "end_setback"), back):
+                    if value > 0:
+                        feature[key] = repr(round(value, 9))
+
+            if len(backs) != len(picked) or not backs or all(b == backs[0] for b in backs):
+                if backs:
+                    setbacks(g, backs[0])
+                out.append(g)
+            else:
+                for k, ((mid, name), back) in enumerate(zip(picked, backs)):
+                    h = {**g, "id": nid + k, "name": f.name if not k else f"{f.name} ({k + 1})",
+                         "edges": [mid], "edge_names": [name]}
+                    setbacks(h, back)
+                    out.append(h)
+                nid += len(picked) - 1
+        elif f.kind in ("sheetunfold", "sheetrefold"):
+            g = {"id": nid, "name": f.name, "type": "sheet_unfold", "suppressed": False}
+            if f.kind == "sheetrefold":
+                g["refold"] = True
+            out.append(g)
+        elif f.kind == "sheetclose":
+            pairs = (fillets or {}).get(f.name)
+            if pairs is None:
+                d = pend_tail(out, nid)
+                skip(f.name, "a closed corner: its bends are picked in the rebuild")
+                d["pending"] = f.name
+                return d
+            kind = (fillets or {}).get("closekind:" + f.name, "butt")
+            for k, pair in enumerate(pairs):
+                out.append({"id": nid + k, "name": f.name if not k else f"{f.name} ({k + 1})",
+                            "type": "sheet_corner_join", "suppressed": False,
+                            "covering": pair[0], "covered": pair[1], "kind": kind, "gap": "0.1 mm"})
+            nid += max(0, len(pairs) - 1)
+        elif f.kind == "sheetfold":
+            sk = sk_of.get(f.profile)
+            line = next((n for n in range(len(sk.lines)) if n not in sk.construction), None) if sk else None
+            sj = next((g for g in out if g["id"] == ids.get(f.profile)), None)
+            if line is None or sj is None or "sketch" not in sj:
+                nid += 1
+                continue
+            how = (fillets or {}).get("fold:" + f.name) or []
+            curve = f"l{line + 1}"
+            wire = next((c for c in sj["sketch"]["curves"] if c["id"] == curve), None)
+            if wire is None:
+                nid += 1
+                continue
+            plane = sj["plane"]["plane"]
+
+            def at(key):
+                u, v = sj["sketch"]["points"][wire[key]]["pos"]
+                return [round(o + u * x + v * y, 9)
+                        for o, x, y in zip(plane["origin"], plane["x_dir"], plane["y_dir"])]
+
+            g = {"id": nid, "name": f.name, "type": "sheet_fold", "suppressed": False,
+                 "sketch": ids[f.profile], "curve": curve, "a": at("a"), "b": at("b"),
+                 "angle": repr(round(f.angle_deg, 9)), "position": how[0] if how else "centerline"}
+            if len(how) > 1 and how[1] is not None:
+                g["stays"] = how[1]
+            if f.radius_mm is not None:
+                g["radius"] = repr(round(max(f.radius_mm, 0.001), 9))
+            if len(how) > 2 and how[2]:
+                g["flip"] = True
+            out.append(g)
+        elif f.kind == "sheetcorner":
+            picked = (fillets or {}).get(f.name)
+            if picked is None:
+                d = pend_tail(out, nid)
+                skip(f.name, "a corner: its edges are picked in the rebuild")
+                d["pending"] = f.name
+                return d
+            g = {"id": nid, "name": f.name, "suppressed": False,
+                 "edges": [e[0] for e in picked], "edge_names": [e[1] for e in picked]}
+            size = repr(round(f.radius_mm or 0.0, 9))
+            g.update({"type": "chamfer", "distance": size} if f.chamfer_deg is not None
+                     else {"type": "fillet", "radius": size})
+            out.append(g)
+        elif f.kind == "sheetconvert":
+            for sketch_name, faces in (fillets or {}).get("rips:" + f.name, []):
+                if sketch_name not in ids or not faces:
+                    continue
+                out.append({"id": nid, "name": f"{f.name} ({sketch_name})", "type": "split_face",
+                            "suppressed": False, "faces": faces, "sketch": ids[sketch_name],
+                            "plane": {"name": "XY", "type": "origin"}})
+                nid += 1
+            got = (fillets or {}).get("convert:" + f.name)
+            if got is None:
+                d = pend_tail(out, nid)
+                skip(f.name, "a sheet conversion: its faces are picked in the rebuild")
+                d["pending"] = f.name
+                return d
+            body = next((x["body_names"][0] for x in out if x.get("body_names")), "Body1")
+            if got.get("recognize"):
+                rule = next((x.name for x in feats if x.kind == "sheetrule"), None)
+                out.append({"id": nid, "name": f.name, "type": "sheet_recognize",
+                            "suppressed": False, "body": body, "rule": rule})
+            else:
+                out.append({"id": nid, "name": f.name, "type": "sheet_convert", "suppressed": False,
+                            "body": body, "face": got["face"], "bends": got["bends"],
+                            "direction": got["direction"]})
+        elif f.kind in ("sheetbase", "sheettab"):
+            if f.profile not in sk_of:
+                continue
             sk = sk_of[f.profile]
-            if profile_loops(sk):
-                g = {"id": nid, "name": f.name, "type": "sheet_base", "sketch": ids[f.profile],
-                     "profiles": {"type": "all"}, "suppressed": False}
+            loops = profile_loops(sk)
+            how = (fillets or {}).get("sheet:" + f.name) or []
+            block = (fillets or {}).get("block:" + f.name)
+            g = {"id": nid, "name": f.name, "sketch": ids[f.profile], "suppressed": False}
+            if f.kind == "sheettab" and how and how[0] == "split" and len(loops) > 1:
+                for k, loop in enumerate(loops):
+                    out.append({**g, "id": nid + k, "name": f.name if not k else f"{f.name} ({k + 1})",
+                                "type": "sheet_tab", "profiles": {"type": "curves", "loops": [loop]}})
+                nid += len(loops) - 1
+            elif f.kind == "sheettab" and block is not None:
+                rule = next((x for x in feats if x.kind == "sheetrule"), None)
+                thick = rule.thin_mm if rule and rule.thin_mm is not None else 1.0
+                if rule:
+                    thick = (fillets or {}).get("thickness:" + rule.name, thick)
+                out.append({**g, "type": "extrude", "operation": "join",
+                            "profiles": {"type": "curves", "loops": loops},
+                            "extent": {"convention": "total_distance", "direction": block,
+                                       "distance": repr(round(thick, 9))}})
+            elif f.kind == "sheettab":
+                out.append({**g, "type": "sheet_tab", "profiles": {"type": "all"}})
+            elif loops:
+                profiles = {"type": "all"} if len(how) > 1 and how[1] == "all" else {"type": "curves", "loops": loops}
+                out.append({**g, "type": "sheet_base", "profiles": profiles,
+                            "flip": bool(how[0]) if how and isinstance(how[0], bool) else False,
+                            "body_names": [f.name]})
             else:
                 cur = [f"l{n + 1}" for n in range(len(sk.lines)) if n not in sk.construction] + \
-                      [f"a{n + 1}" for n in range(len(sk.arcs)) if n not in sk.construction_arcs] + \
-                      [f"c{n + 1}" for n in range(len(sk.circles)) if n not in sk.construction_circles]
-                g = {"id": nid, "name": f.name, "type": "sheet_contour", "sketch": ids[f.profile],
-                     "curves": cur, "distance": param_name(f.name, "D2"), "suppressed": False}
-            out.append(g)
+                      [f"a{n + 1}" for n in range(len(sk.arcs)) if not _construction_arc(sk, n)]
+                extent = how[0] if how and isinstance(how[0], str) else "symmetric"
+                depth = f.depth_mm or 0.0
+                dist = depth / 2 if extent == "symmetric" else depth
+                out.append({**g, "type": "sheet_contour", "curves": _main_chain(sk, cur),
+                            "distance": repr(round(dist, 9)), "symmetric": extent in ("symmetric", "symmetric_each"),
+                            "reverse": extent == "negative", "orientation": how[1] if len(how) > 1 else "side1",
+                            "body_names": [f.name]})
             first = False
         elif f.kind in ("sweep", "sweepcut"):
             swap = (fillets or {}).get("swap:" + f.name, False)
             prof, path = (f.path, f.profile) if swap else (f.profile, f.path)
             psk = sk_of[path]
-            path_curves = [f"l{n + 1}" for n in range(len(psk.lines)) if n not in psk.construction] + \
-                          [f"a{n + 1}" for n in range(len(psk.arcs))]
+            path_curves = _sweep_path_curves(psk)
             op = "new_body" if first else ("cut" if f.kind == "sweepcut" else "join")
             perp = None
             if f.kind == "sweepcut" and not first:
@@ -1630,18 +2507,20 @@ def design(name: str, feats: list[Feature], choices: dict, planes: dict | None =
                 return d
             tool, keep = got
             body = next((x["body_names"][0] for x in out if x.get("body_names")), None)
-            if body is None:       # nothing built to split yet: measured on Back Pannel.sldprt, where
-                # the split's body is only named later in the rebuild -- the design so far cannot
-                # name it, so the feature is picked in the rebuild like the other chosen ones
-                # instead of crashing the writer on `None + " (1)"`
+            if body is None:
+                # Defer the split until the rebuild names the target body.
                 d = pend_tail(out, nid)
                 skip(f.name, "a split: the body to split is named later in the rebuild")
                 d["pending"] = f.name
                 return d
             g = {"id": nid, "name": f.name, "type": "split", "suppressed": False, "body": body,
                  "plane": {"type": "origin", "name": "XY"}}
-            if "line" in tool:     # a straight line of the sketch before it
+            if "line" in tool:     # a line or a connected chain of the named sketch
                 g.update({"sketch": ids[f.profile], "line": tool["line"]})
+                if tool.get("curves"):
+                    g["curves"] = tool["curves"]
+            elif "tool" in tool:
+                g["tool"] = tool["tool"]
             else:
                 g["plane"] = {"type": "custom", "plane": tool["plane"]}
             out.append(g)
@@ -1669,6 +2548,19 @@ def design(name: str, feats: list[Feature], choices: dict, planes: dict | None =
                             "tool": {"body": nm_k, "point": list(pt)}})
                 nid += 1
             nid -= 1   # the shared increment below counts the last one
+        elif f.kind == "thicken":
+            got = (fillets or {}).get("thicken:" + f.name)
+            if got is None:
+                d = pend_tail(out, nid)
+                skip(f.name, "a thickened surface: its bodies are picked in the rebuild")
+                d["pending"] = f.name
+                return d
+            out.append({"id": nid, "name": f.name + " (stitch)", "type": "stitch",
+                        "suppressed": False, "bodies": [got["tool"]], "tolerance": "0"})
+            nid += 1
+            out.append({"id": nid, "name": f.name, "type": "combine", "suppressed": False,
+                        "target": got["target"], "tools": [got["tool"]], "operation": got["op"],
+                        "keep_tools": False})
         elif f.kind == "deletebody":
             gone = (fillets or {}).get("deletebody:" + f.name)
             if gone is None:       # the body it removed is chosen in the design so far (verify)
@@ -1749,7 +2641,22 @@ def design(name: str, feats: list[Feature], choices: dict, planes: dict | None =
                 skip(f.name, f"a {f.kind}: its faces are found in the design built so far")
                 d["pending"] = f.name
                 return d
-            if f.kind == "draft":
+            if f.kind == "draft" and isinstance(got, dict):
+                normal = got["normal"]
+                k = min(range(3), key=lambda i: abs(normal[i]))
+                axis = [float(i == k) for i in range(3)]
+                dot = sum(a * n for a, n in zip(axis, normal))
+                x = [a - dot * n for a, n in zip(axis, normal)]
+                ln = math.sqrt(sum(c * c for c in x))
+                x = [c / ln for c in x]
+                y = [normal[1] * x[2] - normal[2] * x[1], normal[2] * x[0] - normal[0] * x[2],
+                     normal[0] * x[1] - normal[1] * x[0]]
+                out.append({"id": nid, "name": f.name, "type": "draft", "suppressed": False,
+                            "faces": [got["face"]], "angle": f"{round(f.draft_deg or 0, 9)} deg",
+                            "neutral": {"type": "custom", "plane": {"origin": got["origin"],
+                                        "x_dir": [round(v, 12) for v in x], "y_dir": [round(v, 12) for v in y]}},
+                            "pull": got["pull"]})
+            elif f.kind == "draft":
                 faces, origin, pull = got
                 a = [1.0, 0.0, 0.0] if abs(pull[0]) < 0.9 else [0.0, 1.0, 0.0]
                 dot = sum(p * q for p, q in zip(a, pull))
@@ -1771,24 +2678,28 @@ def design(name: str, feats: list[Feature], choices: dict, planes: dict | None =
             base = {"type": "custom", "plane": {"origin": [c * 1000 for c in t], "x_dir": list(x), "y_dir": list(y)}}
             out.append({"id": nid, "name": f.name, "type": "construction_plane", "suppressed": False,
                         "plane": {"type": "offset", "base": base, "distance": "0"}})
+        elif f.kind in ("sheetrule", "absorbed"):
+            # These records supply settings or refer to geometry written elsewhere.
+            pass
         else:
             # a kind no branch writes: it would leave the design silently short of the tree
             skip(f.name, f"kind {f.kind!r}: the design writer writes no feature for it")
         nid += 1
         if f.name == upto:
             break
-    return design_tail(name, feats, out, nid)
+    return design_tail(name, feats, _loose_curves(out, ids, sk_of), nid, fillets)
 
 
-def design_tail(name: str, feats: list[Feature], out: list, nid: int) -> dict:
+def design_tail(name: str, feats: list[Feature], out: list, nid: int, fillets: dict | None = None) -> dict:
     """The design from its features: the model parameters the sketches' dimensions, the
     extrudes' depths and the fillets' radii drive."""
     written = {g["name"] for g in out}
     params = [p for f in feats if f.kind == "sketch" and f.name in written for p in f.sketch.params]
     params += [{"name": param_name(f.name, "D1"), "expr": repr(round(f.radius_mm, 9)), "model": True, "unit": "mm"}
                for f in feats if f.kind in ("fillet", "chamfer") and f.name in written]
-    params += [{"name": param_name(f.name, "D1"), "expr": f"{round(f.draft_deg, 9)} deg", "model": True, "unit": "deg"}
-               for f in feats if f.kind == "draft" and f.name in written]
+    by_param = {g["name"] for g in out if g.get("angle") == param_name(g["name"], "D1")}
+    params += [{"name": param_name(f.name, "D1"), "expr": f"{round(f.draft_deg or 0, 9)} deg", "model": True, "unit": "deg"}
+               for f in feats if f.kind == "draft" and f.name in written and f.name in by_param]
     params += [{"name": param_name(f.name, "D1"), "expr": repr(round(f.move_mm, 9)), "model": True, "unit": "mm"}
                for f in feats if f.kind == "moveface" and f.name in written]
     params += [{"name": param_name(f.name, "D2"), "expr": repr(round(f.chamfer_mm2, 9)), "model": True, "unit": "mm"}
@@ -1800,16 +2711,27 @@ def design_tail(name: str, feats: list[Feature], out: list, nid: int) -> dict:
         ext = g.get("extent") if g.get("type") == "extrude" else None
         if ext and not ext.get("through_all"):
             pname = param_name(g["name"], "D1")
-            params.append({"name": pname, "expr": ext["distance"], "model": True, "unit": "mm"})
-            ext["distance"] = pname
-    params += [{"name": param_name(f.name, "D2"), "expr": repr(round(f.depth_mm, 9)), "model": True, "unit": "mm"}
-               for f in feats if f.kind == "sheetbase" and f.name in written]
+            field = "to_offset" if "to_offset" in ext else "distance"
+            params.append({"name": pname, "expr": ext[field], "model": True, "unit": "mm"})
+            ext[field] = pname
+            if "distance2" in ext:
+                pname2 = param_name(g["name"], "D2")
+                params.append({"name": pname2, "expr": ext["distance2"], "model": True, "unit": "mm"})
+                ext["distance2"] = pname2
     d = {"format": "solidcraft/55", "name": name, "units": "mm", "params": params, "features": out, "next_id": nid}
-    rules = [f for f in feats if f.kind == "sheetrule" and f.rule]
-    if rules:
-        d["sheet"] = {"rules": [{"name": f.name,
-                                 "thickness": f"{round(f.rule['thickness'], 9)} mm",
-                                 "k_factor": repr(round(f.rule['k_factor'], 9)),
-                                 "bend_radius": f"{round(f.rule['bend_radius'], 9)} mm"} for f in rules],
-                      "active": rules[0].name}
+    f = next((f for f in feats if f.kind == "sheetrule"), None)
+    if f:
+        rec = f.rule or {}
+        thickness = f.thin_mm if f.thin_mm is not None else rec.get("thickness", 1.0)
+        thickness = (fillets or {}).get("thickness:" + f.name, thickness)
+        radius = f.radius_mm if f.radius_mm is not None else rec.get("bend_radius", 0.0)
+        k = getattr(f, "k_factor", None)
+        k = k if k is not None else rec.get("k_factor", 0.5)
+        rule = {"name": f.name, "thickness": repr(round(thickness, 9)),
+                "bend_radius": repr(round(max(radius, 0.001), 9)), "k_factor": repr(round(k, 9))}
+        gap = next((g.hole["gap_mm"] for g in feats if g.kind == "sheetedge" and
+                    g.hole.get("gap_mm") is not None), None)
+        if gap is not None:
+            rule.update({"gap": repr(round(gap, 9)), "corner_relief_shape": "tear"})
+        d["sheet"] = {"rules": [rule], "active": f.name}
     return d

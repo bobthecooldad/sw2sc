@@ -1,8 +1,8 @@
 {
   "id": "sw2sc",
-  "name": "SolidWorks Parts (sw2sc)",
-  "version": "0.19.0",
-  "description": "Opens SolidWorks parts with their feature tree: sketches, dimensions, constraints and features, checked against the part's own solid.",
+  "name": "SolidWorks Parts and Assemblies (sw2sc)",
+  "version": "0.19.1",
+  "description": "Opens SolidWorks parts with their feature tree: sketches, dimensions, constraints and features, checked against the part's own solid; and assemblies with their parts placed as SolidWorks placed them and their mates as joints.",
   "capabilities": [
     "formats@0.2",
     "evaluate@0.2"
@@ -14,19 +14,31 @@
       {
         "name": "open",
         "kind": "importer",
+        "label": "SolidWorks parts",
+        "file_first": true,
         "extensions": [
           "sldprt"
+        ]
+      },
+      {
+        "name": "open-assembly",
+        "kind": "importer",
+        "label": "SolidWorks assemblies",
+        "file_first": true,
+        "extensions": [
+          "sldasm"
         ]
       }
     ],
     "limits": {
-      "fuel": 100000000000,
-      "memory_mib": 1024,
+      "fuel": 10000000000000,
+      "memory_mib": 4096,
       "deadline_ms": 600000,
       "stack_kib": 16384
     },
     "permissions": {
-      "clock": true
+      "clock": true,
+      "input_folder": true
     }
   }
 }

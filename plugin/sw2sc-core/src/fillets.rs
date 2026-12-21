@@ -26,13 +26,89 @@ pub type ScEdge = (ScPair, Value, String);
 /// SolidWorks face -> SolidCraft face.
 pub type Amap = HashMap<FaceRef, ScFace>;
 
+/// Offer inherited sides at the end of a cut when the ordinary face mapping
+/// collapses distinct selected edges. The prefix's vertices bound the choices.
+fn inherited_edge_sets(
+    fillet: &Feature, design_id: &HashMap<u32, i64>, sc: &[ScEdge], records: &[Value], selected: &[(Value, String)],
+) -> Vec<Solution> {
+    if fillet.edges.len() != fillet.edge_ends.len() || selected.len() != fillet.edges.len() {
+        return vec![];
+    }
+    let mut special = Vec::new();
+    for (i, ((a, b), (c, d))) in fillet.edges.iter().zip(&fillet.edge_ends).enumerate() {
+        if a.side == b.side || a.fid != b.fid || !c.side || !d.side || c.fid != d.fid || c.fid == a.fid {
+            continue;
+        }
+        if let (Some(&target), Some(&older)) = (design_id.get(&a.fid), design_id.get(&c.fid)) {
+            if older < target { special.push((i, target, older)); }
+        }
+    }
+    let Some(&(_, target, older)) = special.first() else { return vec![] };
+    if special.iter().any(|(_, a, b)| *a != target || *b != older) { return vec![]; }
+    let indices: HashSet<usize> = special.iter().map(|x| x.0).collect();
+    let regular: Vec<&(Value, String)> = selected.iter().enumerate().filter(|(i, _)| !indices.contains(i)).map(|(_, x)| x).collect();
+    let names: HashSet<&str> = selected.iter().map(|x| x.1.as_str()).collect();
+    let regular_names: HashSet<&str> = regular.iter().map(|x| x.1.as_str()).collect();
+    if regular.is_empty() || regular_names.len() != regular.len() || names.len() == selected.len() { return vec![]; }
+    let by_name: HashMap<&str, &ScPair> = sc.iter().map(|(fc, _, n)| (n.as_str(), fc)).collect();
+    let mut ends: HashSet<ScFace> = HashSet::new();
+    for &i in &indices {
+        if let Some(fc) = by_name.get(selected[i].1.as_str()) {
+            for face in [&fc.0, &fc.1] {
+                if face.0 == "end" && face.1 == target { ends.insert(face.clone()); }
+            }
+        }
+    }
+    if ends.len() != 1 { return vec![]; }
+    let end = ends.into_iter().next().unwrap();
+    let by_record: HashMap<&str, &Value> = records.iter().filter_map(|e| Some((e["name"].as_str()?, e))).collect();
+    let point = |v: &Value| -> Option<[f64; 3]> { Some([v[0].as_f64()?, v[1].as_f64()?, v[2].as_f64()?]) };
+    let vertices: Vec<[f64; 3]> = regular.iter().filter_map(|x| by_record.get(x.1.as_str()))
+        .flat_map(|e| [point(&e["start"]), point(&e["end"])]).flatten().collect();
+    if vertices.is_empty() { return vec![]; }
+    let near = |p: [f64; 3], q: [f64; 3]| (0..3).map(|k| (p[k] - q[k]).powi(2)).sum::<f64>() <= 1e-10;
+    let mut candidates = Vec::new();
+    for (fc, mid, name) in sc {
+        if !(fc.0 == end || fc.1 == end) || ![&fc.0, &fc.1].iter().any(|f| f.0 == "side" && f.1 == older) { continue; }
+        let Some(e) = by_record.get(name.as_str()) else { continue };
+        let hits = [point(&e["start"]), point(&e["end"])].into_iter().flatten()
+            .filter(|p| vertices.iter().any(|v| near(*p, *v))).count();
+        if hits > 0 { candidates.push((hits, e["length"].as_f64().unwrap_or(f64::INFINITY), name.clone(), mid.clone())); }
+    }
+    candidates.sort_by(|a, b| (a.0 != 1).cmp(&(b.0 != 1)).then(a.1.total_cmp(&b.1)).then(a.2.cmp(&b.2)));
+    candidates.truncate(24);
+    let n = special.len();
+    if candidates.len() < n { return vec![]; }
+    let mut pos: Vec<usize> = (0..n).collect();
+    let mut out = Vec::new();
+    loop {
+        let mut replacement = pos.iter().map(|&i| (candidates[i].3.clone(), candidates[i].2.clone()));
+        let edges: Vec<(Value, String)> = selected.iter().enumerate()
+            .map(|(i, v)| if indices.contains(&i) { replacement.next().unwrap() } else { v.clone() }).collect();
+        if edges.iter().map(|x| x.1.as_str()).collect::<HashSet<_>>().len() == edges.len() { out.push((edges, vec![])); }
+        if out.len() >= 8 { break; }
+        let Some(i) = (0..n).rev().find(|&i| pos[i] < candidates.len() - n + i) else { break };
+        pos[i] += 1;
+        for j in i + 1..n { pos[j] = pos[j - 1] + 1; }
+    }
+    out
+}
+
 fn face_re() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
     R.get_or_init(|| Regex::new(r"^F(\d+):(?:side:([A-Za-z]+\d+)(?:#\[[^\]]*\])?|(start|top|bottom|end)(?:#\[[^\]]*\])?|blend\((.*)\))$").unwrap())
 }
 
+/// A sheet metal flange's face: `F3:top:l1`, `F3:end0:l1#[F8:side:a1]`, `F3:bend.outer:l3`.
+fn sheet_face_re() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    // (an edge flange's faces name the edge it stands on: `F7:top:F6:side:l1`)
+    // (or nothing, where the flange stands on an edge of a plate: `F11:far`)
+    R.get_or_init(|| Regex::new(r"^F(\d+):(top|bottom|end0|end1|far|near|bend\.[a-z0-9]+)(?::([A-Za-z]+\d+|F\d+:[^#|]+))?(?:#\[[^\]]*\])?(?:#\d+)?$").unwrap())
+}
+
 /// An edge name's two faces: split at the `|` outside parentheses.
-fn split(name: &str) -> Vec<String> {
+pub(crate) fn split(name: &str) -> Vec<String> {
     let (mut parts, mut depth, mut cur) = (Vec::new(), 0i32, String::new());
     for ch in name.chars() {
         if ch == '|' && depth == 0 {
@@ -48,8 +124,84 @@ fn split(name: &str) -> Vec<String> {
 
 /// (kind, feature id, which) for each of an edge's two faces.
 pub fn faces(name: &str) -> Option<ScPair> {
+    faces_typed(name, &|_| None)
+}
+
+/// `faces`, with the design's type of each feature (`None` where unknown).
+fn faces_typed(name: &str, type_of: &dyn Fn(i64) -> Option<String>) -> Option<ScPair> {
     let mut out = Vec::new();
     for part in split(name) {
+        static NUMBERED: OnceLock<Regex> = OnceLock::new();
+        let numbered = NUMBERED.get_or_init(|| Regex::new(r"^F(\d+):face:(\d+)(?:#\[[^\]]*\])?(?:#\d+)?$").unwrap());
+        if let Some(m) = numbered.captures(&part) {
+            // a sheet metal plate's faces that no curve names (its arcs, its holes): numbered
+            out.push(("side", m[1].parse().ok()?, format!("face:{}", &m[2])));
+            continue;
+        }
+        static PAST: OnceLock<Regex> = OnceLock::new();
+        let past = PAST.get_or_init(|| Regex::new(r"^F(\d+):(past\d+)(?::[^#|]*)?(?:#\[[^\]]*\])?(?:#\d+)?$").unwrap());
+        if let Some(m) = past.captures(&part) {
+            // a tab's face past the end of the flange it lies on (`F20:past1:F10:bend.end1:…`): a
+            // side of its outline
+            out.push(("side", m[1].parse().ok()?, m[2].to_string()));
+            continue;
+        }
+        if let Some(m) = sheet_face_re().captures(&part) {
+            // a sheet metal flange's faces, named per panel (the sketch curve it runs along): its
+            // two faces are the curve's side faces, its ends the flange's ends, and its bends
+            // none of SolidWorks' kinds
+            let fid: i64 = m[1].parse().ok()?;
+            let what = &m[2];
+            let curve = m.get(3).map_or("", |c| c.as_str());
+            // a flange's end that a later cut has replaced keeps the end's name, with the cut's face
+            // after it (`F3:end0:l1#[F8:side:a1]`): it is that cut's side face
+            static BY: OnceLock<Regex> = OnceLock::new();
+            let by = BY.get_or_init(|| Regex::new(r"#\[F(\d+):side:([A-Za-z]+\d+)\]").unwrap());
+            if what.starts_with("end") {
+                if let Some(c) = by.captures(&part) {
+                    let other: i64 = c[1].parse().ok()?;
+                    if other != fid {
+                        out.push(("side", other, c[2].to_string()));
+                        continue;
+                    }
+                }
+                // one a tab carries on past the flange's end (`F10:end1:…#[F20:past1:…]`): a side of
+                // the tab's outline, the one beside its face past the end
+                static BY_TAB: OnceLock<Regex> = OnceLock::new();
+                let by_tab = BY_TAB.get_or_init(|| Regex::new(r"#\[F(\d+):past\d+:[^\],]*\]$").unwrap());
+                if let Some(c) = by_tab.captures(&part) {
+                    let other: i64 = c[1].parse().ok()?;
+                    if other != fid {
+                        out.push(("side", other, what.to_string()));
+                        continue;
+                    }
+                }
+            }
+            let nested = curve.is_empty() || curve.starts_with('F');
+            let kind = type_of(fid);
+            let edge_flange = nested && kind.as_deref() == Some("sheet_flange");
+            out.push(match what {
+                // an edge flange's faces: SolidWorks draws its outline and gives it the sheet's
+                // thickness, so its two sheet faces are its start and end and the faces at its ends
+                // and far edge its outline's sides, each named once for all its panels (a round on
+                // the corners of its far edges names those short edges as two sides, from start
+                // to end)
+                "top" | "bottom" if edge_flange => ("end", fid, what.to_string()),
+                "end0" | "end1" | "far" | "near" if edge_flange => ("side", fid, what.to_string()),
+                // a face named so alone where the feature is no sheet metal: an extrude's end face
+                // (`F2:side:l9|F2:top`)
+                "top" | "bottom" if curve.is_empty() && kind.as_deref().is_some_and(|t| !t.starts_with("sheet_")) => ("end", fid, what.to_string()),
+                // any other sheet's faces without a curve: each its own
+                "top" | "bottom" | "far" | "near" if nested => ("side", fid, format!("{what}:{curve}")),
+                "top" | "bottom" => ("side", fid, curve.to_string()),
+                "far" | "near" => ("side", fid, format!("{what}:{curve}")),
+                // SolidWorks names a flange's ends once for all its panels (its fillet lists an
+                // edge on each panel with the same two faces): the panel is left out here too
+                "end0" | "end1" => ("end", fid, what.to_string()),
+                _ => ("bend", fid, format!("{what}:{curve}")),
+            });
+            continue;
+        }
         let m = face_re().captures(&part)?;
         let fid: i64 = m[1].parse().ok()?;
         out.push(if let Some(c) = m.get(2) {
@@ -68,6 +220,41 @@ pub fn faces(name: &str) -> Option<ScPair> {
     }
 }
 
+/// `faces`, for a face of the design: an edge flange's faces as SolidWorks counts them, and a face
+/// named `F<n>:top` or `F<n>:bottom` alone an end face where feature n is no sheet metal (an
+/// extrude's, `F2:side:l9|F2:top`); a base plate's keep their own names. A chamfer's
+/// face is named after the two faces of its edge, `A#[B]` for `A|B`: where a chamfer of the
+/// design has that edge, the face is that chamfer's (a blend, as a fillet's, named by its edge).
+pub fn faces_in(name: &str, design: &Value) -> Option<ScPair> {
+    let type_of = |id: i64| {
+        design["features"].as_array().into_iter().flatten().find(|g| g["id"].as_i64() == Some(id)).and_then(|g| g["type"].as_str()).map(String::from)
+    };
+    let (a, b) = faces_typed(name, &type_of)?;
+    let parts = split(name);
+    if parts.len() != 2 || !parts.iter().any(|p| p.ends_with(']')) {
+        return Some((a, b));
+    }
+    let chamfers: Vec<(i64, Vec<String>)> = design["features"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|g| g["type"] == "chamfer")
+        .map(|g| (g["id"].as_i64().unwrap_or(0), g["edge_names"].as_array().map_or(vec![], |e| e.iter().filter_map(|x| x.as_str().map(String::from)).collect())))
+        .collect();
+    let of = |p: &str, f: ScFace| -> ScFace {
+        for (id, names) in &chamfers {
+            for e in names {
+                let ab = split(e);
+                if ab.len() == 2 && (p == format!("{}#[{}]", ab[0], ab[1]) || p == format!("{}#[{}]", ab[1], ab[0])) {
+                    return ("blend", *id, e.clone());
+                }
+            }
+        }
+        f
+    };
+    Some((of(&parts[0], a), of(&parts[1], b)))
+}
+
 /// Every edge of the design's bodies: (faces, mid point, name).
 pub fn body_edges(design: &Value, ev: &mut dyn Evaluator) -> Option<Vec<ScEdge>> {
     body_edges_raw(design, ev).map(|x| x.0)
@@ -76,19 +263,23 @@ pub fn body_edges(design: &Value, ev: &mut dyn Evaluator) -> Option<Vec<ScEdge>>
 /// The same, and every edge as (mid point, name), those whose faces aren't read too (a hole's
 /// bore); see the Python.
 pub fn body_edges_raw(design: &Value, ev: &mut dyn Evaluator) -> Option<(Vec<ScEdge>, Vec<(Value, String)>)> {
-    let all = ev.edges(design)?;
+    body_edges_records(design, ev).map(|(edges, raw, _)| (edges, raw))
+}
+
+fn body_edges_records(design: &Value, ev: &mut dyn Evaluator) -> Option<(Vec<ScEdge>, Vec<(Value, String)>, Vec<Value>)> {
+    let Value::Array(all) = ev.edges(design)? else { return None };
     let mut out = Vec::new();
     let mut raw = Vec::new();
-    for e in all.as_array()? {
+    for e in &all {
         let name = e.get("name").and_then(Value::as_str).unwrap_or("");
         if !e["mid"].is_null() {
             raw.push((e["mid"].clone(), name.to_string()));
         }
-        if let Some(fc) = faces(name) {
+        if let Some(fc) = faces_in(name, design) {
             out.push((fc, e["mid"].clone(), name.to_string()));
         }
     }
-    Some((out, raw))
+    Some((out, raw, all))
 }
 
 /// Every face of the design's bodies as `model.faces` gives it.
@@ -108,8 +299,18 @@ pub type Solution = (Vec<(Value, String)>, Vec<Amap>);
 /// `sc_edges` (see the Python for the search).
 #[allow(clippy::too_many_arguments)]
 pub fn solve(
-    sw_edges: &[Edge], sc_edges: &[ScEdge], design_id: &HashMap<u32, i64>, sketch_curves: &HashMap<i64, Vec<String>>,
+    sw_edges: &[Edge], sc_edges: &[ScEdge], design_id: &HashMap<u32, Vec<i64>>, sketch_curves: &HashMap<i64, Vec<String>>,
     known: Option<&[Amap]>, blends: &HashMap<i64, Vec<String>>, ends: &[Edge], all_edges: &[ScEdge],
+) -> Vec<Solution> {
+    solve_skipping(sw_edges, sc_edges, design_id, sketch_curves, known, blends, ends, all_edges, 0, false)
+}
+
+/// `solve`, leaving out up to `max_skip` of SolidWorks' edges that no assignment can name at all
+/// (each answer then has fewer edges; those with more come first).
+#[allow(clippy::too_many_arguments)]
+fn solve_skipping(
+    sw_edges: &[Edge], sc_edges: &[ScEdge], design_id: &HashMap<u32, Vec<i64>>, sketch_curves: &HashMap<i64, Vec<String>>,
+    known: Option<&[Amap]>, blends: &HashMap<i64, Vec<String>>, ends: &[Edge], all_edges: &[ScEdge], max_skip: usize, distinct: bool,
 ) -> Vec<Solution> {
     let all_edges = if all_edges.is_empty() { sc_edges } else { all_edges };
     let touching: HashSet<(ScFace, ScFace)> = all_edges.iter().map(|(fc, _, _)| key_pair(&fc.0, &fc.1)).collect();
@@ -137,10 +338,10 @@ pub fn solve(
     let split_n: HashMap<(i64, String), usize> = pieces.into_iter().map(|(k, v)| (k, v.len())).collect();
     let no_borders = HashSet::new();
     let fits = |r: &FaceRef, face: &ScFace, amap: &Amap| -> Option<Amap> {
-        let d = *design_id.get(&r.fid)?;
-        if face.1 != d {
+        if !design_id.get(&r.fid)?.contains(&face.1) {
             return None;
         }
+        let d = face.1;
         if let Some(have) = amap.get(r) {
             return if have == face { Some(Amap::new()) } else { None };
         }
@@ -180,10 +381,10 @@ pub fn solve(
         Some(m)
     };
     let kinds_fit = |r: &FaceRef, face: &ScFace| -> bool {
-        let Some(&d) = design_id.get(&r.fid) else { return false };
-        if face.1 != d {
+        if !design_id.get(&r.fid).is_some_and(|ds| ds.contains(&face.1)) {
             return false;
         }
+        let d = face.1;
         if !r.side {
             return face.0 == "end";
         }
@@ -229,6 +430,9 @@ pub fn solve(
                     b2
                 };
                 if used.contains(name) {
+                    if distinct {
+                        continue; // (each SolidWorks edge its own: a solid's bends)
+                    }
                     // an edge already taken: only by an entity sharing its curve with a neighbour
                     let shared = [(&a, f1), (&b, f2)].iter().any(|(r, fb)| r.side && amap.iter().any(|(r2, v)| r2 != *r && v == *fb));
                     if !shared {
@@ -240,9 +444,13 @@ pub fn solve(
                 out.push(((mid.clone(), name.clone()), binds));
             }
         }
-        // faces no other entity has first: sharing a split curve is the exception
+        // faces no other entity has first: sharing a split curve is the exception. Then edges on
+        // a flange's whole end before those on a numbered piece of it (`F10:end1:…#2`): the walls
+        // a cut through the flange's far edge leaves, which SolidCraft numbers as pieces of its end
         let vals: Vec<&ScFace> = amap.values().collect();
-        out.sort_by_key(|o| o.1.values().filter(|fc| vals.contains(fc)).count());
+        static PIECE_OF_END: OnceLock<Regex> = OnceLock::new();
+        let piece_of_end = PIECE_OF_END.get_or_init(|| Regex::new(r"^F\d+:end[01](?::[^#|]*)?#\d+$").unwrap());
+        out.sort_by_key(|o| (o.1.values().filter(|fc| vals.contains(fc)).count(), split(&o.0 .1).iter().filter(|p| piece_of_end.is_match(p)).count()));
         out
     };
     fn walk(
@@ -254,7 +462,7 @@ pub fn solve(
         }
         if left.is_empty() {
             let n = ctx.sw_edges.len();
-            ctx.solutions.push(((0..n).map(|i| picked[&i].clone()).collect(), amap));
+            ctx.solutions.push(((0..n).filter_map(|i| picked.get(&i).cloned()).collect(), amap));
             return;
         }
         let mut best: Option<(usize, Vec<Opt>)> = None;
@@ -289,10 +497,12 @@ pub fn solve(
     };
     for k in starts {
         let firsts: Vec<(usize, Vec<Opt>)> = every.iter().map(|&i| (i, matches(&mut ctx, i, k, &BTreeSet::new()))).collect();
-        if firsts.iter().any(|(_, o)| o.is_empty()) {
+        let dead = firsts.iter().filter(|(_, o)| o.is_empty()).count();
+        if dead > max_skip || dead == firsts.len() {
             continue;
         }
-        let (i0, opts) = firsts.into_iter().min_by_key(|x| x.1.len()).unwrap();
+        let live: Vec<usize> = firsts.iter().filter(|(_, o)| !o.is_empty()).map(|(i, _)| *i).collect();
+        let (i0, opts) = firsts.into_iter().filter(|(_, o)| !o.is_empty()).min_by_key(|x| x.1.len()).unwrap();
         for (e, binds) in opts {
             ctx.work = 0;
             let mut m = k.clone();
@@ -301,7 +511,7 @@ pub fn solve(
             used.insert(e.1.clone());
             let mut p = HashMap::new();
             p.insert(i0, e);
-            walk(&mut ctx, every.iter().copied().filter(|j| *j != i0).collect(), m, used, p, &matches);
+            walk(&mut ctx, live.iter().copied().filter(|j| *j != i0).collect(), m, used, p, &matches);
             if ctx.solutions.len() >= MAX_SOLUTIONS {
                 break;
             }
@@ -322,13 +532,322 @@ pub fn solve(
             groups[g].1 .1.push(amap);
         }
     }
-    groups.into_iter().map(|g| g.1).collect()
+    let mut out: Vec<Solution> = groups.into_iter().map(|g| g.1).collect();
+    out.sort_by_key(|s| std::cmp::Reverse(s.0.len())); // stable
+    out
 }
 
 /// The edge sets the fillet could round in the design `prefix` (everything before it), each with
 /// the assignments that reach it. Smooth edges (an arc running on from a line) are left out.
 pub fn candidates(prefix: &Value, fillet: &Feature, feats: &[Feature], ev: &mut dyn Evaluator, known: Option<&[Amap]>) -> Vec<Solution> {
-    let Some((every, raw)) = body_edges_raw(prefix, ev) else { return vec![] };
+    candidates_with(prefix, fillet, feats, ev, known, false)
+}
+
+/// Where `candidates` finds none: the edge sets with one of the edges SolidWorks names left out
+/// in turn (it may still name one a feature before the fillet cut away: a corner a cut took off
+/// whole), for three or more edges.
+pub fn candidates_less_one(prefix: &Value, fillet: &Feature, feats: &[Feature], ev: &mut dyn Evaluator, known: Option<&[Amap]>) -> Vec<Solution> {
+    if fillet.edges.len() < 3 {
+        return vec![];
+    }
+    candidates_with(prefix, fillet, feats, ev, known, true)
+}
+
+/// Whether a straight edge overlaps a positive length of a planar pad side.
+/// Merged faces can span multiple pads, with the midpoint outside the source pad.
+fn sweep_overlap(a: [f64; 3], b: [f64; 3], origin: [f64; 3], line: [f64; 3],
+                 normal: [f64; 3], side_normal: [f64; 3], lo: f64, hi: f64) -> bool {
+    let sub = |a: [f64; 3], b: [f64; 3]| [0, 1, 2].map(|i| a[i] - b[i]);
+    let dot = |a: [f64; 3], b: [f64; 3]| (0..3).map(|i| a[i]*b[i]).sum::<f64>();
+    let len2 = dot(line, line);
+    let length = dot(sub(a, b), sub(a, b)).sqrt();
+    if len2 <= 1e-18 || length <= 1e-9 { return false; }
+    let (da, db) = (sub(a, origin), sub(b, origin));
+    if dot(da, side_normal).abs() > 1e-5 || dot(db, side_normal).abs() > 1e-5 { return false; }
+    let (mut t0, mut t1) = (0.0_f64, 1.0_f64);
+    for (x, y, low, high) in [
+        (dot(da, line)/len2, dot(db, line)/len2, 0.0, 1.0),
+        (dot(da, normal), dot(db, normal), lo, hi),
+    ] {
+        let delta = y - x;
+        if delta.abs() <= 1e-12 {
+            if x < low - 1e-7 || x > high + 1e-7 { return false; }
+        } else {
+            let (u, v) = ((low-x)/delta, (high-x)/delta);
+            t0 = t0.max(u.min(v));
+            t1 = t1.min(u.max(v));
+        }
+    }
+    (t1 - t0) * length > 1e-5
+}
+
+fn straight_edge(record: &Value) -> Option<([f64; 3], [f64; 3])> {
+    let vec3 = |v: &Value| -> Option<[f64; 3]> {
+        let p = [v[0].as_f64()?, v[1].as_f64()?, v[2].as_f64()?];
+        (v.as_array()?.len() == 3 && p.iter().all(|x| x.is_finite())).then_some(p)
+    };
+    let (a, b, m, length) = (vec3(&record["start"])?, vec3(&record["end"])?,
+                               vec3(&record["mid"])?, record["length"].as_f64()?);
+    let dist = |a: [f64; 3], b: [f64; 3]| (0..3).map(|i| (a[i]-b[i]).powi(2)).sum::<f64>().sqrt();
+    if !length.is_finite() || (length - dist(a, b)).abs() > 1e-5 || dist(m, [0, 1, 2].map(|i| (a[i]+b[i])/2.0)) > 1e-5 {
+        return None;
+    }
+    Some((a, b))
+}
+
+/// Clip a straight edge to a convex cap, requiring positive overlap.
+fn cap_overlap(a: [f64; 3], b: [f64; 3], poly: &[[f64; 3]], n: [f64; 3], origin: [f64; 3]) -> bool {
+    let sub = |a: [f64; 3], b: [f64; 3]| [0, 1, 2].map(|i| a[i] - b[i]);
+    let dot = |a: [f64; 3], b: [f64; 3]| (0..3).map(|i| a[i]*b[i]).sum::<f64>();
+    let cross = |a: [f64; 3], b: [f64; 3]| [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]];
+    if poly.len() < 3 || dot(sub(a, origin), n).abs() > 1e-5 || dot(sub(b, origin), n).abs() > 1e-5 { return false; }
+    let turn = dot(cross(sub(poly[1], poly[0]), sub(poly[2], poly[1])), n);
+    if turn.abs() <= 1e-8 { return false; }
+    let sign = turn.signum();
+    let (mut t0, mut t1) = (0.0_f64, 1.0_f64);
+    for (i, p) in poly.iter().enumerate() {
+        let edge = sub(poly[(i+1)%poly.len()], *p);
+        let (x, y) = (sign * dot(cross(edge, sub(a, *p)), n), sign * dot(cross(edge, sub(b, *p)), n));
+        let delta = y - x;
+        if delta.abs() <= 1e-12 {
+            if x < -1e-7 { return false; }
+        } else if delta > 0.0 {
+            t0 = t0.max(-x/delta);
+        } else {
+            t1 = t1.min(-x/delta);
+        }
+    }
+    (t1 - t0) * dot(sub(a, b), sub(a, b)).sqrt() > 1e-5
+}
+
+/// Prefer existing selections whose source endpoint faces meet the rebuilt
+/// edge's vertices. Split intersections can have identical face pairs.
+fn rank_by_edge_ends(mut solutions: Vec<Solution>, fillet: &Feature, design_id: &HashMap<u32, Vec<i64>>,
+                     edges: &[ScEdge], records: &[Value]) -> Vec<Solution> {
+    const TOL: f64 = 1e-5;
+    if solutions.is_empty() || fillet.edge_ends.is_empty() || fillet.edge_ends.len() != fillet.edges.len() { return solutions; }
+    let point = |v: &Value| -> Option<[f64; 3]> {
+        let p = [v[0].as_f64()?, v[1].as_f64()?, v[2].as_f64()?];
+        (v.as_array()?.len() == 3 && p.iter().all(|x| x.is_finite())).then_some(p)
+    };
+    let key = |p: [f64; 3]| p.map(|x| (x / TOL).floor() as i64);
+    let close = |p: [f64; 3], q: [f64; 3]| (0..3).map(|i| (p[i]-q[i]).powi(2)).sum::<f64>() <= TOL*TOL;
+    let mut faces: HashMap<&str, Option<&ScPair>> = HashMap::new();
+    for (fc, _, name) in edges { faces.entry(name).and_modify(|v| *v = None).or_insert(Some(fc)); }
+    let mut rec: HashMap<&str, Option<&Value>> = HashMap::new();
+    for r in records {
+        if let Some(name) = r["name"].as_str() { rec.entry(name).and_modify(|v| *v = None).or_insert(Some(r)); }
+    }
+    let mut buckets: HashMap<[i64; 3], Vec<([f64; 3], &ScPair)>> = HashMap::new();
+    for (name, fc) in &faces {
+        let (Some(fc), Some(r)) = (*fc, rec.get(name).and_then(|r| *r)) else { continue };
+        for p in [point(&r["start"]), point(&r["end"])].into_iter().flatten() {
+            buckets.entry(key(p)).or_default().push((p, fc));
+        }
+    }
+    let incident = |p: [f64; 3]| -> HashSet<ScFace> {
+        let k = key(p);
+        let mut out = HashSet::new();
+        for x in -1..=1 { for y in -1..=1 { for z in -1..=1 {
+            let b = [k[0].saturating_add(x), k[1].saturating_add(y), k[2].saturating_add(z)];
+            if let Some(items) = buckets.get(&b) {
+                for (q, fc) in items { if close(p, *q) { out.insert(fc.0.clone()); out.insert(fc.1.clone()); } }
+            }
+        }}}
+        out
+    };
+    let supports = |r: FaceRef, main: Edge, own: &ScPair, at: &HashSet<ScFace>| -> bool {
+        let Some(ids) = design_id.get(&r.fid) else { return false };
+        at.iter().any(|f| ids.contains(&f.1) && (if r.side { f.0 == "side" || f.0 == "blend" } else { f.0 == "end" }) &&
+            (r == main.0 || r == main.1 || f != &own.0 && f != &own.1))
+    };
+    let wanted: HashSet<&str> = solutions.iter().filter(|s| s.0.len() == fillet.edges.len())
+        .flat_map(|s| s.0.iter().map(|(_, name)| name.as_str())).collect();
+    let mut scores: HashMap<&str, (&ScPair, HashSet<ScFace>, HashSet<ScFace>)> = HashMap::new();
+    for (name, fc) in &faces {
+        if !wanted.contains(name) { continue; }
+        let (Some(fc), Some(r)) = (*fc, rec.get(name).and_then(|r| *r)) else { continue };
+        let (Some(a), Some(b)) = (point(&r["start"]), point(&r["end"])) else { continue };
+        if !close(a, b) { scores.insert(name, (fc, incident(a), incident(b))); }
+    }
+    drop(wanted);
+    solutions.sort_by_cached_key(|s| {
+        let mut count = 0;
+        // A face already bound by the solver identifies the actual curve, not
+        // just its feature. Score one consistent assignment at a time.
+        let mut exact = vec![0; s.1.len()];
+        if s.0.len() == fillet.edges.len() {
+            for ((main, ends), (_, name)) in fillet.edges.iter().zip(&fillet.edge_ends).zip(&s.0) {
+                let Some((own, a, b)) = scores.get(name.as_str()) else { continue };
+                for (i, map) in s.1.iter().enumerate() {
+                    let matches = |r: FaceRef, at: &HashSet<ScFace>| {
+                        r != main.0 && r != main.1 && map.get(&r)
+                            .is_some_and(|f| f != &own.0 && f != &own.1 && at.contains(f))
+                    };
+                    exact[i] += (matches(ends.0, a) as usize + matches(ends.1, b) as usize)
+                        .max(matches(ends.0, b) as usize + matches(ends.1, a) as usize);
+                }
+                if ![ends.0, ends.1].iter().all(|r| r.fid == main.0.fid || r.fid == main.1.fid) &&
+                    (supports(ends.0, *main, own, a) && supports(ends.1, *main, own, b) ||
+                     supports(ends.0, *main, own, b) && supports(ends.1, *main, own, a)) { count += 1; }
+            }
+        }
+        // Several source edges can collapse to one rebuilt edge after a face
+        // merge. Prefer a complete distinct selection and retain collapsed sets
+        // as fallbacks when the source really did split a collinear face.
+        let distinct = if s.0.len() == fillet.edges.len() {
+            s.0.iter().map(|(_, n)| n.as_str()).collect::<HashSet<_>>().len()
+        } else { 0 };
+        std::cmp::Reverse((distinct, exact.into_iter().max().unwrap_or(0), count))
+    });
+    solutions
+}
+
+/// Alternate names for a later pad's faces when a coplanar face keeps the
+/// earlier pad's name. Only bounded straight sweeps and planar faces qualify.
+fn merged_face_edges(prefix: &Value, feats: &[Feature], sc: &[ScEdge], faces: &[Value], wanted: &HashSet<u32>, records: &[Value]) -> Vec<ScEdge> {
+    type V = [f64; 3];
+    let sub = |a: V, b: V| [0, 1, 2].map(|i| a[i] - b[i]);
+    let dot = |a: V, b: V| (0..3).map(|i| a[i] * b[i]).sum::<f64>();
+    let cross = |a: V, b: V| [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]];
+    let unit = |a: V| { let l = dot(a, a).sqrt(); (l > 1e-9).then(|| a.map(|v| v / l)) };
+    let vec3 = |v: &Value| -> Option<V> { Some([v[0].as_f64()?, v[1].as_f64()?, v[2].as_f64()?]) };
+    let features = prefix["features"].as_array().map_or(&[][..], |v| v.as_slice());
+    let by_id = |id: i64| features.iter().find(|g| g["id"].as_i64() == Some(id));
+    let by_name = |name: &str| features.iter().find(|g| g["name"].as_str() == Some(name));
+    let number = |v: &Value| -> Option<f64> {
+        let t = v.as_str()?;
+        t.parse().ok().or_else(|| prefix["params"].as_array()?.iter()
+            .find(|p| p["name"].as_str() == Some(t))?["expr"].as_str()?.parse().ok())
+    };
+    let mut sweeps: Vec<(i64, String, V, V, V, V, f64, f64)> = vec![];
+    let mut caps: Vec<(i64, String, Vec<V>, V, V)> = vec![];
+    for f in feats.iter().filter(|f| wanted.contains(&f.fid) && f.kind == "boss") {
+        let Some(g) = by_name(&f.name) else { continue };
+        if g["type"] != "extrude" || g["operation"] != "join" || !g["thin"].is_null() || g["profiles"]["type"] != "curves" { continue; }
+        let e = &g["extent"];
+        if e["convention"] != "total_distance" || e["through_all"] == true || !e["to"].is_null() || !e["distance2"].is_null() { continue; }
+        let (Some(depth), Some(start)) = (number(&e["distance"]), if e["start_offset"].is_null() { Some(0.0) } else { number(&e["start_offset"]) }) else { continue };
+        if depth <= 0.0 { continue; }
+        let (lo, hi) = match e["direction"].as_str() {
+            Some("positive") => (start, start + depth), Some("negative") => (start - depth, start),
+            Some("symmetric") => (start - depth/2.0, start + depth/2.0), _ => continue,
+        };
+        let Some(sk) = g["sketch"].as_i64().and_then(by_id) else { continue };
+        if sk["type"] != "sketch" || sk["plane"]["type"] != "custom" { continue; }
+        let p = &sk["plane"]["plane"];
+        let (Some(o), Some(x), Some(y)) = (vec3(&p["origin"]), vec3(&p["x_dir"]), vec3(&p["y_dir"])) else { continue };
+        let Some(n) = unit(cross(x, y)) else { continue };
+        let at = |i: &Value| -> Option<V> {
+            let p = &sk["sketch"]["points"].get(i.as_u64()? as usize)?["pos"];
+            let (u, v) = (p[0].as_f64()?, p[1].as_f64()?);
+            Some([0, 1, 2].map(|k| o[k] + u*x[k] + v*y[k]))
+        };
+        let selected: HashSet<&str> = g["profiles"]["loops"].as_array().into_iter().flatten()
+            .filter_map(Value::as_array).flatten().filter_map(Value::as_str).collect();
+        for c in sk["sketch"]["curves"].as_array().into_iter().flatten() {
+            if c["type"] != "line" || c["construction"] == true || !c["id"].as_str().is_some_and(|id| selected.contains(id)) { continue; }
+            let (Some(a), Some(b), Some(curve), Some(id)) = (at(&c["a"]), at(&c["b"]), c["id"].as_str(), g["id"].as_i64()) else { continue };
+            let line = sub(b, a);
+            if let Some(sn) = unit(cross(line, n)) { sweeps.push((id, curve.into(), a, line, n, sn, lo, hi)); }
+        }
+        // A cap can retain an earlier body's name after two joined pads. Only
+        // a single convex straight loop with no offset has a bounded cap here.
+        if records.is_empty() || start != 0.0 || !matches!(e["direction"].as_str(), Some("positive" | "negative")) { continue; }
+        let polygon = (|| -> Option<Vec<V>> {
+            let loops = g["profiles"]["loops"].as_array()?;
+            if loops.len() != 1 { return None; }
+            let ids = loops[0].as_array()?;
+            if ids.len() < 3 || ids.len() > 1024 { return None; }
+            let curves = sk["sketch"]["curves"].as_array()?;
+            let mut pairs = Vec::new();
+            let mut seen = HashSet::new();
+            for id in ids {
+                let id = id.as_str()?;
+                if !seen.insert(id) { return None; }
+                let c = curves.iter().find(|c| c["id"].as_str() == Some(id))?;
+                if c["type"] != "line" || c["construction"] == true { return None; }
+                pairs.push((c["a"].as_u64()?, c["b"].as_u64()?));
+            }
+            for first in [pairs[0], (pairs[0].1, pairs[0].0)] {
+                let mut chain = vec![first.0, first.1];
+                for &(a, b) in &pairs[1..] {
+                    let last = *chain.last()?;
+                    if last == a { chain.push(b); } else if last == b { chain.push(a); } else { break; }
+                }
+                if chain.len() != pairs.len()+1 || chain.last() != chain.first() { continue; }
+                chain.pop();
+                if chain.iter().collect::<HashSet<_>>().len() != chain.len() { continue; }
+                let poly: Vec<V> = chain.iter().map(|i| at(&Value::from(*i))).collect::<Option<_>>()?;
+                let mut turns = Vec::new();
+                for (i, a) in poly.iter().enumerate() {
+                    for (j, b) in poly.iter().enumerate() {
+                        if j != i && j != (i+1)%poly.len() { turns.push(dot(cross(sub(poly[(i+1)%poly.len()], *a), sub(*b, *a)), n)); }
+                    }
+                }
+                if turns.iter().all(|t| *t > 1e-8) || turns.iter().all(|t| *t < -1e-8) { return Some(poly); }
+            }
+            None
+        })();
+        if let (Some(poly), Some(id)) = (polygon, g["id"].as_i64()) {
+            for (which, h) in [("start", 0.0), ("top", if e["direction"] == "positive" { depth } else { -depth })] {
+                caps.push((id, which.into(), poly.clone(), n, [0, 1, 2].map(|k| o[k] + h*n[k])));
+            }
+        }
+    }
+    let mut planes: HashMap<ScFace, (V, V)> = HashMap::new();
+    for face in faces {
+        let (Some(name), Some(n), Some(p)) = (face["name"].as_str(), vec3(&face["plane_normal"]), vec3(&face["point"])) else { continue };
+        if let Some((a, _)) = faces_in(&format!("{name}|{name}"), prefix) {
+            if a.0 == "side" || a.0 == "end" { planes.insert(a, (n, p)); }
+        }
+    }
+    let mut edge_records: HashMap<&str, Option<&Value>> = HashMap::new();
+    for record in records {
+        if let Some(name) = record["name"].as_str() {
+            edge_records.entry(name).and_modify(|v| *v = None).or_insert(Some(record));
+        }
+    }
+    let mut out = vec![];
+    for ((a, b), mid, name) in sc {
+        let Some(m) = vec3(mid) else { continue };
+        let aliases = |face: &ScFace| {
+            let mut choices = vec![face.clone()];
+            if let Some((fnorm, fp)) = planes.get(face) {
+                for (id, curve, origin, line, n, sn, lo, hi) in &sweeps {
+                    if *id <= face.1 || dot(*fnorm, *sn).abs() < 1.0 - 1e-8 || dot(sub(*fp, *origin), *sn).abs() > 1e-5 { continue; }
+                    let w = sub(m, *origin);
+                    let along = dot(w, *line) / dot(*line, *line);
+                    let height = dot(w, *n);
+                    let segment = edge_records.get(name.as_str()).and_then(|r| *r).and_then(straight_edge);
+                    let overlaps = if let Some((a, b)) = segment {
+                        sweep_overlap(a, b, *origin, *line, *n, *sn, *lo, *hi)
+                    } else {
+                        (-1e-7..=1.0 + 1e-7).contains(&along) && *lo - 1e-5 <= height && height <= *hi + 1e-5
+                    };
+                    if overlaps { choices.push(("side", *id, curve.clone())); }
+                }
+                if let Some((a, b)) = edge_records.get(name.as_str()).and_then(|r| *r).and_then(straight_edge) {
+                    for (id, which, poly, n, cp) in &caps {
+                        if *id <= face.1 || dot(*fnorm, *n).abs() < 1.0-1e-8 || dot(sub(*fp, *cp), *n).abs() > 1e-5 { continue; }
+                        if cap_overlap(a, b, poly, *n, *cp) { choices.push(("end", *id, which.clone())); }
+                    }
+                }
+            }
+            choices
+        };
+        let (aa, bb) = (aliases(a), aliases(b));
+        for x in &aa { for y in &bb {
+            if x != a || y != b { out.push(((x.clone(), y.clone()), mid.clone(), name.clone())); }
+        } }
+    }
+    out
+}
+
+fn candidates_with(prefix: &Value, fillet: &Feature, feats: &[Feature], ev: &mut dyn Evaluator, known: Option<&[Amap]>, less_one: bool) -> Vec<Solution> {
+    // (a solid's bends: each SolidWorks edge a SolidCraft edge of its own)
+    let distinct = fillet.kind == "sheetconvert";
+    let Some((every, raw, records)) = body_edges_records(prefix, ev) else { return vec![] };
     if every.is_empty() {
         return vec![];
     }
@@ -337,13 +856,25 @@ pub fn candidates(prefix: &Value, fillet: &Feature, feats: &[Feature], ev: &mut 
         .iter()
         .filter(|e| {
             let (a, b) = &e.0;
-            !(a.0 == "side" && b.0 == "side" && smooth.contains(&(a.1, key2(&a.2, &b.2))))
+            // (two numbered faces of one plate: a hole's halves, which meet smoothly; two pieces
+            // of one curve's face, the same)
+            let seam = a.0 == "side" && b.0 == "side" && a.1 == b.1 && ((a.2.starts_with("face:") && b.2.starts_with("face:")) || a.2 == b.2);
+            !seam && !(a.0 == "side" && b.0 == "side" && smooth.contains(&(a.1, key2(&a.2, &b.2))))
         })
         .cloned()
         .collect();
     let feats_json = prefix["features"].as_array().cloned().unwrap_or_default();
     let by_name: HashMap<&str, &Value> = feats_json.iter().map(|f| (f["name"].as_str().unwrap_or(""), f)).collect();
-    let design_id: HashMap<u32, i64> = feats.iter().filter_map(|f| by_name.get(f.name.as_str()).map(|g| (f.fid, g["id"].as_i64().unwrap_or(0)))).collect();
+    // (a feature the design builds as several, `Name (2)` on: a tab with an outline on each of two
+    // faces, one tab per outline)
+    let design_id: HashMap<u32, Vec<i64>> = feats
+        .iter()
+        .filter_map(|f| {
+            let id = |n: &str| by_name.get(n).map(|g| g["id"].as_i64().unwrap_or(0));
+            let first = id(&f.name)?;
+            Some((f.fid, std::iter::once(first).chain((2..10).map_while(|k| id(&format!("{} ({k})", f.name)))).collect()))
+        })
+        .collect();
     let sketches: HashMap<i64, &Value> = feats_json.iter().filter(|f| f["type"] == "sketch").map(|f| (f["id"].as_i64().unwrap_or(0), f)).collect();
     let mut curves: HashMap<i64, Vec<String>> = HashMap::new();
     for f in &feats_json {
@@ -354,12 +885,131 @@ pub fn candidates(prefix: &Value, fillet: &Feature, feats: &[Feature], ev: &mut 
             curves.insert(f["id"].as_i64().unwrap_or(0), ids);
         }
     }
+    // a sheet metal plate's numbered faces stand for curves of its sketch too
+    for f in feats_json.iter().filter(|f| f["type"].as_str().is_some_and(|t| t.starts_with("sheet_"))) {
+        let id = f["id"].as_i64().unwrap_or(0);
+        let mut extra: Vec<String> = Vec::new();
+        for e in &sc {
+            for fc in [&e.0 .0, &e.0 .1] {
+                let own = fc.2.starts_with("face:") || (matches!(f["type"].as_str(), Some("sheet_flange" | "sheet_tab")) && fc.0 == "side") || fc.2.starts_with("far:") || fc.2.starts_with("near:");
+                if fc.1 == id && own && !extra.contains(&fc.2) {
+                    extra.push(fc.2.clone());
+                }
+            }
+        }
+        curves.entry(id).or_default().extend(extra);
+    }
     let blends: HashMap<i64, Vec<String>> = feats_json
         .iter()
-        .filter(|f| f["type"] == "fillet")
+        .filter(|f| f["type"] == "fillet" || f["type"] == "chamfer")
         .map(|f| (f["id"].as_i64().unwrap_or(0), f["edge_names"].as_array().map_or(vec![], |a| a.iter().map(|x| x.as_str().unwrap_or("").to_string()).collect())))
         .collect();
-    let mut out = solve(&fillet.edges, &sc, &design_id, &curves, known, &blends, &fillet.edge_ends, &every);
+    if !less_one {
+        let mut out = solve_skipping(&fillet.edges, &sc, &design_id, &curves, known, &blends, &fillet.edge_ends, &every, 0, distinct);
+        let wanted: HashSet<u32> = fillet.edges.iter().flat_map(|e| [e.0, e.1]).map(|r| r.fid).collect();
+        let joined = feats.iter().any(|f| wanted.contains(&f.fid) && f.kind == "boss" &&
+            by_name.get(f.name.as_str()).is_some_and(|g| g["operation"] == "join"));
+        if joined {
+            let aliases = merged_face_edges(prefix, feats, &sc, &body_faces(prefix, ev), &wanted, &records);
+            if !aliases.is_empty() {
+                let augmented: Vec<ScEdge> = aliases.iter().chain(sc.iter()).cloned().collect();
+                let all: Vec<ScEdge> = every.iter().chain(aliases.iter()).cloned().collect();
+                let extra = solve_skipping(&fillet.edges, &augmented, &design_id, &curves, known, &blends, &fillet.edge_ends, &all, 0, distinct);
+                for s in extra {
+                    let names = |x: &Solution| x.0.iter().map(|p| p.1.clone()).collect::<BTreeSet<_>>();
+                    if !out.iter().any(|o| names(o) == names(&s)) { out.push(s); }
+                }
+            }
+        }
+        let out = prefer_own_faces(out, fillet, &raw, &every);
+        let out = include_inherited_edges(out, fillet, &design_id, &sc, prefix, ev);
+        return rank_by_edge_ends(out, fillet, &design_id, &every, &records);
+    }
+    let mut more: Vec<Solution> = Vec::new();
+    for k in 0..fillet.edges.len() {
+        let edges: Vec<Edge> = fillet.edges.iter().enumerate().filter(|(j, _)| *j != k).map(|(_, e)| *e).collect();
+        let ends: Vec<Edge> = if fillet.edge_ends.len() == fillet.edges.len() {
+            fillet.edge_ends.iter().enumerate().filter(|(j, _)| *j != k).map(|(_, e)| *e).collect()
+        } else {
+            fillet.edge_ends.clone()
+        };
+        for s in solve_skipping(&edges, &sc, &design_id, &curves, known, &blends, &ends, &every, 0, distinct) {
+            if more.len() < MAX_SOLUTIONS && !more.iter().any(|m| m.0 == s.0) {
+                more.push(s);
+            }
+        }
+    }
+    // edges SolidWorks still names that a feature before the fillet took off (a fillet made before
+    // a cut that was put in ahead of it later): up to half of them left out
+    if more.is_empty() && fillet.edges.len() >= 4 {
+        for s in solve_skipping(&fillet.edges, &sc, &design_id, &curves, known, &blends, &fillet.edge_ends, &every, fillet.edges.len() / 2, distinct) {
+            if more.len() < MAX_SOLUTIONS && !more.iter().any(|m| m.0 == s.0) {
+                more.push(s);
+            }
+        }
+        // then every edge on a face SolidWorks names that was taken off whole left out at once
+        let mut sides: Vec<FaceRef> = fillet.edges.iter().flat_map(|e| [e.0, e.1]).filter(|r| r.side).collect();
+        sides.sort_by_key(|r| (r.fid, r.v));
+        sides.dedup();
+        for r in sides {
+            let keep: Vec<usize> = (0..fillet.edges.len()).filter(|&j| fillet.edges[j].0 != r && fillet.edges[j].1 != r).collect();
+            if keep.len() < 2 || keep.len() + 1 >= fillet.edges.len() {
+                continue; // (one edge left out: done above)
+            }
+            let edges: Vec<Edge> = keep.iter().map(|&j| fillet.edges[j]).collect();
+            let ends: Vec<Edge> = if fillet.edge_ends.len() == fillet.edges.len() { keep.iter().map(|&j| fillet.edge_ends[j]).collect() } else { fillet.edge_ends.clone() };
+            for s in solve_skipping(&edges, &sc, &design_id, &curves, known, &blends, &ends, &every, 0, distinct) {
+                if more.len() < MAX_SOLUTIONS && !more.iter().any(|m| m.0 == s.0) {
+                    more.push(s);
+                }
+            }
+        }
+    }
+    // (rounds of the same size are one solid to the search: the plate's sides first as its
+    // sketch's region numbers them, side n its n-th entity)
+    let by_region = plate_sides(feats, &design_id);
+    let clashes = |s: &Solution| -> usize {
+        s.1.iter().map(|m| m.iter().filter(|(r, fc)| by_region.get(r).is_some_and(|want| want != *fc)).count()).min().unwrap_or(0)
+    };
+    more.sort_by_key(|s| clashes(s)); // stable
+    include_inherited_edges(more, fillet, &design_id, &sc, prefix, ev)
+}
+
+fn include_inherited_edges(
+    mut solutions: Vec<Solution>, fillet: &Feature, ids: &HashMap<u32, Vec<i64>>,
+    sc: &[ScEdge], prefix: &Value, ev: &mut dyn Evaluator,
+) -> Vec<Solution> {
+    let repeated = |s: &Solution| s.0.iter().map(|x| &x.1).collect::<HashSet<_>>().len() < s.0.len();
+    if !solutions.iter().any(repeated) { return solutions; }
+    let Some(records) = ev.edges(prefix).and_then(|v| v.as_array().cloned()) else { return solutions; };
+    let single_ids: HashMap<u32, i64> = ids.iter().filter_map(|(&fid, ids)|
+        (ids.len() == 1).then(|| (fid, ids[0]))).collect();
+    let extra: Vec<Solution> = solutions.iter()
+        .flat_map(|s| inherited_edge_sets(fillet, &single_ids, sc, &records, &s.0))
+        .take(8).collect();
+    solutions.splice(0..0, extra);
+    solutions
+}
+
+/// A sheet metal plate's sides (a base flange from a closed outline) as its sketch's region
+/// numbers them: side n is the region's n-th entity, where that is a curve of ours.
+fn plate_sides(feats: &[Feature], design_id: &HashMap<u32, Vec<i64>>) -> HashMap<FaceRef, ScFace> {
+    let mut out = HashMap::new();
+    for f in feats.iter().filter(|f| f.kind == "sheetbase" || f.kind == "sheettab") {
+        let (Some(&d), Some(sk)) = (design_id.get(&f.fid).and_then(|v| v.first()), f.profile.as_ref().and_then(|p| feats.iter().find(|x| &x.name == p)).and_then(|x| x.sketch.as_ref())) else { continue };
+        for (n, ent) in sk.region.iter().enumerate() {
+            if let Some(c) = sk.curve_of.get(ent) {
+                out.insert(FaceRef { side: true, fid: f.fid, v: n as u32 + 1 }, ("side", d, c.clone()));
+            }
+        }
+    }
+    out
+}
+
+/// The edges a fillet's own faces in the part's solid round (the nearest edge to each of their
+/// axes), or the edges on the lines its face tags give, put first among the solutions found.
+fn prefer_own_faces(mut out: Vec<Solution>, fillet: &Feature, raw: &[(Value, String)], every: &[ScEdge]) -> Vec<Solution> {
+
     let mid_of = |m: &Value| -> [f64; 3] { [0, 1, 2].map(|k| m.get(k).and_then(Value::as_f64).unwrap_or(f64::NAN)) };
     let off_axis = |m: [f64; 3], p: [f64; 3], d: [f64; 3]| -> f64 {
         let w = [m[0] - p[0], m[1] - p[1], m[2] - p[2]];
@@ -409,7 +1059,7 @@ pub fn candidates(prefix: &Value, fillet: &Feature, feats: &[Feature], ev: &mut 
         let lines: Vec<[[f64; 3]; 2]> = fillet.edge_lines.iter().flatten().copied().collect();
         let mut got: Vec<(Value, String)> = Vec::new();
         for [p, d] in &lines {
-            for e in &every {
+            for e in every {
                 if off_axis(mid_of(&e.1), *p, *d) <= 1e-3 {
                     let item = (e.1.clone(), e.2.clone());
                     if !got.contains(&item) {
@@ -475,4 +1125,272 @@ fn smooth_pairs(design: &Value) -> HashSet<(i64, (String, String))> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn mapped_endpoint_faces_distinguish_sides_of_the_same_feature() {
+        use super::{rank_by_edge_ends, Amap, ScEdge, Solution};
+        use crate::features::{FaceRef, Feature};
+        let side = |fid, v| FaceRef { side: true, fid, v };
+        let end = |fid, v| FaceRef { side: false, fid, v };
+        let mut f = Feature::new("fillet", "Round", 0, "");
+        f.edges = vec![(side(10, 1), end(10, 1))];
+        f.edge_ends = vec![(side(20, 1), side(30, 1))];
+        let base = (("side", 2, "l1".into()), ("end", 2, "top".into()));
+        let side1 = (("side", 4, "l1".into()), ("end", 2, "top".into()));
+        let side2 = (("side", 4, "l2".into()), ("end", 2, "top".into()));
+        let side3 = (("side", 6, "l1".into()), ("end", 2, "top".into()));
+        let edges: Vec<ScEdge> = vec![
+            (base.clone(), json!([5,0,0]), "other".into()),
+            (base, json!([25,0,0]), "matching".into()),
+            (side2, json!([0,1,0]), "other_start".into()),
+            (side3.clone(), json!([10,1,0]), "other_end".into()),
+            (side1, json!([20,1,0]), "matching_end".into()),
+            (side3, json!([30,1,0]), "matching_start".into()),
+        ];
+        let records = vec![
+            json!({"name":"other","start":[0,0,0],"end":[10,0,0]}),
+            json!({"name":"matching","start":[30,0,0],"end":[20,0,0]}),
+            json!({"name":"other_start","start":[0,0,0],"end":[0,2,0]}),
+            json!({"name":"other_end","start":[10,0,0],"end":[10,2,0]}),
+            json!({"name":"matching_end","start":[20,0,0],"end":[20,2,0]}),
+            json!({"name":"matching_start","start":[30,0,0],"end":[30,2,0]}),
+        ];
+        let map = Amap::from([(side(20, 1), ("side", 4, "l1".into())),
+                              (side(30, 1), ("side", 6, "l1".into()))]);
+        let sols: Vec<Solution> = ["other", "matching"].into_iter()
+            .map(|n| (vec![(json!([0,0,0]), n.to_string())], vec![map.clone()])).collect();
+        let ranked = rank_by_edge_ends(sols, &f, &HashMap::from([(10, vec![2]), (20, vec![4]), (30, vec![6])]), &edges, &records);
+        assert_eq!(ranked.iter().map(|s| s.0[0].1.as_str()).collect::<Vec<_>>(), ["matching", "other"]);
+    }
+
+    #[test]
+    fn endpoint_faces_rank_split_edges_without_removing_alternatives() {
+        use super::{rank_by_edge_ends, ScEdge, Solution};
+        use crate::features::{FaceRef, Feature};
+        let side = |fid, v| FaceRef { side: true, fid, v };
+        let end = |fid, v| FaceRef { side: false, fid, v };
+        let mut f = Feature::new("fillet", "Round", 0, "");
+        f.edges = vec![(side(10, 1), end(10, 1))];
+        f.edge_ends = vec![(side(20, 1), side(30, 1))];
+        let base = (("side", 2, "l1".into()), ("end", 2, "top".into()));
+        let cut1 = (("side", 4, "l1".into()), ("end", 2, "top".into()));
+        let cut2 = (("side", 6, "l1".into()), ("end", 2, "top".into()));
+        let edges: Vec<ScEdge> = vec![
+            (base.clone(), json!([5,0,10]), "left".into()),
+            (base.clone(), json!([20,0,10]), "middle".into()),
+            (base, json!([35,0,10]), "right".into()),
+            (cut1.clone(), json!([10,1,10]), "cut1a".into()),
+            (cut1, json!([15,1,10]), "cut1b".into()),
+            (cut2.clone(), json!([25,1,10]), "cut2a".into()),
+            (cut2, json!([30,1,10]), "cut2b".into()),
+        ];
+        let records = vec![
+            json!({"name":"left","start":[0,0,10],"end":[10,0,10]}),
+            json!({"name":"middle","start":[25,0,10],"end":[15,0,10]}),
+            json!({"name":"right","start":[30,0,10],"end":[40,0,10]}),
+            json!({"name":"cut1a","start":[10,0,10],"end":[10,2,10]}),
+            json!({"name":"cut1b","start":[15,0,10],"end":[15,2,10]}),
+            json!({"name":"cut2a","start":[25,0,10],"end":[25,2,10]}),
+            json!({"name":"cut2b","start":[30,0,10],"end":[30,2,10]}),
+        ];
+        let sols: Vec<Solution> = ["left", "right", "middle"].into_iter()
+            .map(|n| (vec![(json!([0,0,0]), n.to_string())], vec![])).collect();
+        let ranked = rank_by_edge_ends(sols, &f, &HashMap::from([(10, vec![2]), (20, vec![4]), (30, vec![6])]), &edges, &records);
+        assert_eq!(ranked.iter().map(|s| s.0[0].1.as_str()).collect::<Vec<_>>(), ["middle", "left", "right"]);
+
+        // A collapsed selection can satisfy more endpoint hints by reusing the
+        // same edge. The distinct selection must still be tried first.
+        f.edges.push((side(10, 2), end(10, 1)));
+        f.edge_ends.push((side(20, 1), side(30, 1)));
+        let collapsed = (vec![(json!([0,0,0]), "middle".into()), (json!([0,0,0]), "middle".into())], vec![]);
+        let distinct = (vec![(json!([0,0,0]), "left".into()), (json!([0,0,0]), "middle".into())], vec![]);
+        let ranked = rank_by_edge_ends(vec![collapsed, distinct], &f,
+            &HashMap::from([(10, vec![2]), (20, vec![4]), (30, vec![6])]), &edges, &records);
+        assert_eq!(ranked[0].0[0].1, "left");
+        assert_eq!(ranked[1].0[0].1, "middle");
+    }
+
+    #[test]
+    fn merged_side_overlap_is_bounded_and_has_positive_length() {
+        let (origin, line, normal, side) = ([30., 0., 0.], [10., 0., 0.], [0., 0., 1.], [0., 1., 0.]);
+        let overlaps = |a, b| super::sweep_overlap(a, b, origin, line, normal, side, 0., 10.);
+        assert!(overlaps([0., 0., 10.], [40., 0., 10.]));
+        assert!(overlaps([40., 0., 10.], [0., 0., 10.]));
+        assert!(!overlaps([0., 0., 10.], [30., 0., 10.]));
+        assert!(!overlaps([0., 1., 10.], [40., 1., 10.]));
+        assert!(!overlaps([30., 0., 11.], [40., 0., 11.]));
+        assert!(overlaps([35., 0., -5.], [35., 0., 15.]));
+        let edge = serde_json::json!({"start":[0,0,10],"end":[40,0,10],"mid":[20,0,10],"length":40});
+        assert!(super::straight_edge(&edge).is_some());
+        let curved = serde_json::json!({"start":[0,0,10],"end":[40,0,10],"mid":[20,0,10],"length":41});
+        assert!(super::straight_edge(&curved).is_none());
+    }
+
+    #[test]
+    fn merged_cap_overlap_clips_to_convex_polygon() {
+        let poly = [[30., 0., 10.], [40., 0., 10.], [40., 10., 10.], [30., 10., 10.]];
+        let overlaps = |a, b| super::cap_overlap(a, b, &poly, [0., 0., 1.], [30., 0., 10.]);
+        assert!(overlaps([0., 0., 10.], [40., 0., 10.]));
+        assert!(overlaps([40., 0., 10.], [0., 0., 10.]));
+        assert!(!overlaps([0., 0., 10.], [30., 0., 10.]));
+        assert!(!overlaps([0., 11., 10.], [40., 11., 10.]));
+        assert!(!overlaps([30., 0., 11.], [40., 0., 11.]));
+        assert!(overlaps([35., -5., 10.], [35., 15., 10.]));
+    }
+
+    #[test]
+    fn merged_edge_can_reach_a_later_pad_without_its_midpoint_in_that_pad() {
+        let design = json!({"features": [
+            {"id":2,"name":"First","type":"extrude"},
+            {"id":3,"name":"Profile","type":"sketch",
+             "plane":{"type":"custom","plane":{"origin":[30,0,0],"x_dir":[1,0,0],"y_dir":[0,1,0]}},
+             "sketch":{"points":[{"pos":[0,0]},{"pos":[10,0]},{"pos":[10,10]},{"pos":[0,10]}],
+             "curves":[{"id":"l1","type":"line","a":0,"b":1},{"id":"l2","type":"line","a":1,"b":2},
+                       {"id":"l3","type":"line","a":2,"b":3},{"id":"l4","type":"line","a":3,"b":0}]}},
+            {"id":4,"name":"Pad","type":"extrude","operation":"join","sketch":3,
+             "profiles":{"type":"curves","loops":[["l1","l2","l3","l4"]]},
+             "extent":{"convention":"total_distance","direction":"positive","distance":"10"}}]});
+        let mut f = Feature::new("boss", "Pad", 0, ""); f.fid = 40;
+        let sc: Vec<ScEdge> = vec![((("side", 2, "l1".into()), ("end", 2, "top".into())),
+                                   json!([20,0,10]), "edge".into())];
+        let faces = vec![json!({"name":"F2:side:l1","plane_normal":[0,-1,0],"point":[5,0,5]}),
+                         json!({"name":"F2:top","plane_normal":[0,0,1],"point":[5,5,10]})];
+        let records = vec![json!({"name":"edge","start":[0,0,10],"end":[40,0,10],"mid":[20,0,10],"length":40})];
+        let aliases = merged_face_edges(&design, &[f], &sc, &faces, &HashSet::from([40]), &records);
+        assert!(aliases.iter().any(|e| e.0 == (("side", 4, "l1".into()), ("end", 4, "top".into()))));
+    }
+
+    #[test]
+    fn extrude_top_is_an_end_face() {
+        // an extrude's top face is an end face, an edge flange's sheet face too (its start or end)
+        let d = serde_json::json!({"features": [{"id": 2, "type": "extrude"}, {"id": 11, "type": "sheet_flange"}]});
+        let (a, b) = super::faces_in("F2:side:l9|F2:top", &d).unwrap();
+        assert_eq!((a.0, a.1, a.2.as_str()), ("side", 2, "l9"));
+        assert_eq!((b.0, b.1, b.2.as_str()), ("end", 2, "top"));
+        let (_a, b) = super::faces_in("F2:side:l9|F11:top", &d).unwrap();
+        assert_eq!((b.0, b.1, b.2.as_str()), ("end", 11, "top"));
+        // an edge flange's far face and its ends are sides, its sheet faces ends, one for all panels
+        let d = serde_json::json!({"features": [{"id": 3, "type": "sheet_base"}, {"id": 10, "type": "sheet_flange"}, {"id": 15, "type": "sheet_flange"}]});
+        let (a, b) = super::faces_in("F10:far:F5:end0:F4:side:l2|F10:top:F5:end0:F4:side:l2", &d).unwrap();
+        assert_eq!((a.0, a.1, a.2.as_str()), ("side", 10, "far"));
+        assert_eq!((b.0, b.1, b.2.as_str()), ("end", 10, "top"));
+        let (a, _b) = super::faces_in("F15:end1|F15:far", &d).unwrap();
+        assert_eq!((a.0, a.1, a.2.as_str()), ("side", 15, "end1"));
+        // a base plate's faces keep their own names
+        let (a, b) = super::faces_in("F3:top|F3:far", &d).unwrap();
+        assert_eq!((a.0, a.1, a.2.as_str()), ("side", 3, "top:"));
+        assert_eq!((b.0, b.1, b.2.as_str()), ("side", 3, "far:"));
+    }
+
+    #[test]
+    fn a_tab_past_a_flange_end_has_its_own_sides() {
+        // the tab's face past the end, and the flange's end it carries on: two sides of the tab
+        let d = serde_json::json!({"features": [{"id": 10, "type": "sheet_flange"}, {"id": 20, "type": "sheet_tab"}]});
+        let (a, b) = super::faces_in("F10:end1:F5:end0:F4:side:l2#[F20:past1:F10:bend.end1:F5:end0:F4:side:l2]|F20:past1:F10:bend.end1:F5:end0:F4:side:l2", &d).unwrap();
+        assert_eq!((a.0, a.1, a.2.as_str()), ("side", 20, "end1"));
+        assert_eq!((b.0, b.1, b.2.as_str()), ("side", 20, "past1"));
+    }
+
+    #[test]
+    fn a_chamfer_face_is_its_chamfers() {
+        // named after its edge's two faces, the one it was cut from first
+        let d = serde_json::json!({"features": [{"id": 5, "type": "sheet_flange"},
+            {"id": 25, "type": "chamfer", "edge_names": ["F5:end1:F4:side:l2|F5:far:F4:side:l2"]}]});
+        let (a, b) = super::faces_in("F5:end1:F4:side:l2#[F5:far:F4:side:l2]|F5:far:F4:side:l2", &d).unwrap();
+        assert_eq!((a.0, a.1, a.2.as_str()), ("blend", 25, "F5:end1:F4:side:l2|F5:far:F4:side:l2"));
+        assert_eq!((b.0, b.1, b.2.as_str()), ("side", 5, "far"));
+    }
+
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn merged_cap_requires_a_bounded_convex_loop_and_overlapping_edge() {
+        let mut design = json!({"features": [
+            {"id":2,"name":"First","type":"extrude"},
+            {"id":3,"name":"Profile","type":"sketch","plane":{"type":"custom","plane":{"origin":[10,0,0],"x_dir":[1,0,0],"y_dir":[0,1,0]}},
+             "sketch":{"points":[{"pos":[0,0]},{"pos":[10,0]},{"pos":[10,10]},{"pos":[0,10]}],
+             "curves":[{"id":"l1","type":"line","a":0,"b":1},{"id":"l2","type":"line","a":1,"b":2},
+                       {"id":"l3","type":"line","a":2,"b":3},{"id":"l4","type":"line","a":3,"b":0}]}},
+            {"id":4,"name":"Pad","type":"extrude","operation":"join","sketch":3,
+             "profiles":{"type":"curves","loops":[["l1","l2","l3","l4"]]},
+             "extent":{"convention":"total_distance","direction":"positive","distance":"10"}}]});
+        let mut f = Feature::new("boss", "Pad", 0, ""); f.fid = 40;
+        let side = ("side", 4, "l2".into());
+        let sc = vec![((("end", 2, "top".into()), side.clone()), json!([20,5,10]), "edge".into())];
+        let face = json!({"name":"F2:top","plane_normal":[0,0,1],"point":[5,5,10]});
+        let records = vec![json!({"name":"edge","start":[20,0,10],"end":[20,10,10],"mid":[20,5,10],"length":10})];
+        let wanted = HashSet::from([40]);
+        let aliases = merged_face_edges(&design, &[f.clone()], &sc, &[face.clone()], &wanted, &records);
+        assert_eq!(aliases.len(), 1);
+        assert_eq!(aliases[0].0, (("end", 4, "top".into()), side));
+        let bad = vec![json!({"name":"edge","start":[20,10,10],"end":[20,11,10],"mid":[20,10.5,10],"length":1})];
+        assert!(merged_face_edges(&design, &[f.clone()], &sc, &[face.clone()], &wanted, &bad).is_empty());
+        design["features"][2]["profiles"]["loops"] = json!([["l1","l2","l3","l4"],["l1","l2","l3","l4"]]);
+        assert!(merged_face_edges(&design, &[f], &sc, &[face], &wanted, &records).is_empty());
+    }
+
+    #[test]
+    fn merged_side_requires_a_coplanar_face_and_bounded_sweep() {
+        let design = json!({"features": [
+            {"id":3,"name":"Profile","type":"sketch",
+             "plane":{"type":"custom","plane":{"origin":[0,0,10],"x_dir":[1,0,0],"y_dir":[0,1,0]}},
+             "sketch":{"points":[{"pos":[10,0]},{"pos":[30,0]}],"curves":[{"id":"l1","type":"line","a":0,"b":1}]}},
+            {"id":4,"name":"Pad","type":"extrude","operation":"join","sketch":3,
+             "profiles":{"type":"curves","loops":[["l1"]]},
+             "extent":{"convention":"total_distance","direction":"positive","distance":"Pad_D1"}}],
+             "params":[{"name":"Pad_D1","expr":"5"}]});
+        let mut f = Feature::new("boss", "Pad", 0, "");
+        f.fid = 40;
+        let face = json!({"name":"F2:side:l1","plane_normal":[0,-1,0],"point":[10,0,5]});
+        let old = ("side", 2, "l1".to_string());
+        let top = ("end", 4, "top".to_string());
+        let sc: Vec<ScEdge> = vec![
+            ((old.clone(), top.clone()), json!([20,0,15]), "merged".into()),
+            ((old.clone(), top.clone()), json!([40,0,15]), "outside".into()),
+            ((old, top.clone()), json!([20,0,16]), "above".into())];
+        let wanted = HashSet::from([40]);
+        let aliases = merged_face_edges(&design, &[f.clone()], &sc, &[face.clone()], &wanted, &[]);
+        assert_eq!(aliases.len(), 1);
+        assert_eq!(aliases[0].0.0, ("side", 4, "l1".to_string()));
+        assert_eq!(aliases[0].2, "merged");
+        let selected = [(FaceRef { side: true, fid: 40, v: 7 }, FaceRef { side: false, fid: 40, v: 1 })];
+        let found = solve(&selected, &aliases, &HashMap::from([(40, vec![4])]),
+            &HashMap::from([(4, vec!["l1".to_string()])]), None, &HashMap::new(), &[], &aliases);
+        assert_eq!(found[0].0[0].1, "merged");
+        let mut displaced = face.clone();
+        displaced["point"] = json!([10,1,5]);
+        assert!(merged_face_edges(&design, &[f.clone()], &sc, &[displaced], &wanted, &[]).is_empty());
+        let mut unused = design;
+        unused["features"][1]["profiles"]["loops"] = json!([["other"]]);
+        assert!(merged_face_edges(&unused, &[f], &sc, &[face], &wanted, &[]).is_empty());
+    }
+
+    #[test]
+    fn inherited_edges_need_an_older_feature_and_touching_vertices() {
+        let end = FaceRef { side: false, fid: 30, v: 1 };
+        let side = FaceRef { side: true, fid: 30, v: 3 };
+        let old = FaceRef { side: true, fid: 10, v: 4 };
+        let mut f = Feature::new("fillet", "round", 0, "test");
+        f.edges = vec![(end, side), (end, side)];
+        f.edge_ends = vec![(old, FaceRef { v: 5, ..old }), (side, old)];
+        let target = ("end", 3, "bottom".to_string());
+        let sc = vec![
+            ((target.clone(), ("side", 3, "l1".into())), json!([0, 0, 0]), "regular".into()),
+            ((target.clone(), ("side", 1, "l2".into())), json!([1, 0, 0]), "inherited".into()),
+            ((target, ("side", 1, "l3".into())), json!([5, 0, 0]), "unrelated".into()),
+        ];
+        let records = vec![json!({"name":"regular", "start":[0,0,0], "end":[1,0,0]}),
+                           json!({"name":"inherited", "start":[1,0,0], "end":[2,0,0], "length":1}),
+                           json!({"name":"unrelated", "start":[5,0,0], "end":[6,0,0], "length":1})];
+        let selected = vec![(json!([0,0,0]), "regular".into()); 2];
+        let ids = HashMap::from([(30, 3), (10, 1)]);
+        let got = inherited_edge_sets(&f, &ids, &sc, &records, &selected);
+        assert_eq!(got[0].0.iter().map(|x| x.1.as_str()).collect::<Vec<_>>(), vec!["inherited", "regular"]);
+        assert!(inherited_edge_sets(&f, &HashMap::from([(30, 3), (10, 4)]), &sc, &records, &selected).is_empty());
+
+    }
 }

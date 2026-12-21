@@ -28,7 +28,13 @@ pub fn name(b: &[u8], r: &Record) -> Option<String> {
     if n == 0 {
         return None;
     }
-    Some(utf16(&b[(s + 6).min(b.len())..(s + 6 + 2 * n).min(b.len())]))
+    let name = utf16(&b[(s + 6).min(b.len())..(s + 6 + 2 * n).min(b.len())]);
+    // (an external reference's record holds the file it refers to where a feature holds its
+    // name: a path is never a feature's name)
+    if name.contains('\\') || name.contains('/') {
+        return None;
+    }
+    Some(name)
 }
 
 pub fn utf16(b: &[u8]) -> String {
@@ -62,6 +68,21 @@ pub fn cross(a: &V3, b: &V3) -> V3 {
     [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
 }
 
+/// Prefer a named plane when its axes and inverse translation confirm the reference.
+/// Retain the recorded translation as a candidate when the named plane confirms the inverse.
+fn referenced_rotation_frame(raw: Frame, pid: u32, by_id: &ById) -> Got {
+    let Some(named) = by_id.get(&pid).filter(|_| pid != u32::MAX) else { return Got::One(raw) };
+    let distance = |a: &V3, b: &V3| (0..3).map(|i| (a[i] - b[i]).powi(2)).sum::<f64>().sqrt();
+    let tol = 1e-9 * named.1.iter().map(|v| v.abs()).fold(1.0_f64, f64::max);
+    let same_axes = (0..3).all(|i| distance(&raw.0[i], &named.0[i]) <= 1e-9);
+    let inverse = raw.0.map(|row| -dot(&row, &raw.1));
+    if same_axes && distance(&raw.1, &named.1) > tol && distance(&inverse, &named.1) <= tol {
+        Got::Many(vec![*named, raw])
+    } else {
+        Got::One(raw)
+    }
+}
+
 /// The rotation and translation of 12 doubles at `t`.
 pub fn frame_at(b: &[u8], t: usize) -> Frame {
     let v: [f64; 12] = f64s(b, t);
@@ -71,6 +92,9 @@ pub fn frame_at(b: &[u8], t: usize) -> Frame {
 /// (plane feature id, offset after it) of a moCompRefPlane_c object: tag, `02 00`, 41 zero bytes,
 /// [16 x FF, zeros, (2018+) a version stamp], u32 id.
 pub fn plane_record(b: &[u8], off: usize, is_new: bool) -> Option<(u32, usize)> {
+    if off.checked_add(if is_new { 6 } else { 2 })? > b.len() {
+        return None;
+    }
     let mut i = data_start_at(b, off, is_new);
     // the sub-record's class tag: any class number (high bit set; numbers past 255 give 0x81…)
     if i + 4 > b.len() || b[i + 1] & 0x80 == 0 || b[i + 2..i + 4] != [0x02, 0x00] {
@@ -105,15 +129,21 @@ pub fn plane_record(b: &[u8], off: usize, is_new: bool) -> Option<(u32, usize)> 
         if b.get(i..i + 4) == Some(&[0xff; 4][..]) {
             return Some((0xFFFF_FFFF, i + 4));
         }
+        if i + 4 > b.len() {
+            return None;
+        }
         let mut v = u32_at(b, i);
         if (7000..=40000).contains(&v) && v % 1000 == 0 {
             // version stamp
             i += 4;
+            if i + 4 > b.len() {
+                return None;
+            }
             v = u32_at(b, i);
         }
         return Some((v, i + 4));
     }
-    Some((u32_at(b, i), i + 4))
+    (i + 4 <= b.len()).then(|| (u32_at(b, i), i + 4))
 }
 
 pub type ById = HashMap<u32, Frame>;
@@ -121,9 +151,54 @@ pub type ByOff = std::collections::BTreeMap<usize, Frame>;
 
 /// Feature id -> frame of every named plane, and offset -> the same for every plane object (also
 /// unnamed ones). A plane square to the model stores no frame.
+/// The absolute plane stores its model-space origin and normal, followed by
+/// a flag and an inverse rigid transform. Its translation is not the origin.
+/// Accept the origin only when the two representations agree.
+fn absolute_plane_origin(b: &[u8], recs: &[Record], k: usize, t: usize) -> Option<V3> {
+    let s = t.checked_sub(49)?;
+    if t.checked_add(96)? > b.len() {
+        return None;
+    }
+    for r in recs.iter().skip(k + 1) {
+        if r.offset > s {
+            break;
+        }
+        if r.cls.starts_with("pre") {
+            continue;
+        }
+        if r.cls != "moAbsoluteRefPlnData_c" || data_start(b, r) != s {
+            return None;
+        }
+        let v: [f64; 6] = f64s(b, s);
+        let w: [f64; 12] = f64s(b, t);
+        let origin = [v[0], v[1], v[2]];
+        let normal = [v[3], v[4], v[5]];
+        let axes = [[w[0], w[1], w[2]], [w[3], w[4], w[5]], [w[6], w[7], w[8]]];
+        let translation = [w[9], w[10], w[11]];
+        if !matches!(b[s + 48], 0 | 1)
+            || !v.iter().chain(w.iter()).all(|x| x.is_finite() && x.abs() < 100.0)
+            || (dot(&normal, &normal) - 1.0).abs() > 1e-9
+            || (dot(&axes[2], &normal).abs() - 1.0).abs() > 1e-9
+            || axes.iter().any(|a| (dot(a, a) - 1.0).abs() > 1e-9)
+            || [(0, 1), (0, 2), (1, 2)].iter().any(|&(i, j)| dot(&axes[i], &axes[j]).abs() > 1e-9)
+        {
+            return None;
+        }
+        let inverse = axes.map(|a| -dot(&a, &origin));
+        let inverse_transposed = [0, 1, 2].map(|i| -(0..3).map(|j| axes[j][i] * origin[j]).sum::<f64>());
+        let distance = |a: V3, c: V3| (0..3).map(|i| (a[i] - c[i]).powi(2)).sum::<f64>().sqrt();
+        let tol = 1e-9 * origin.iter().fold(1.0_f64, |m, x| m.max(x.abs()));
+        if distance(translation, inverse).min(distance(translation, inverse_transposed)) > tol {
+            return None;
+        }
+        return Some(origin);
+    }
+    None
+}
+
 pub fn plane_frames(b: &[u8], recs: &[Record]) -> (ById, ByOff) {
     let (mut by_id, mut by_off) = (ById::new(), ByOff::new());
-    for r in recs {
+    for (k, r) in recs.iter().enumerate() {
         if r.cls != "moRefPlane_c" {
             continue;
         }
@@ -131,8 +206,11 @@ pub fn plane_frames(b: &[u8], recs: &[Record]) -> (ById, ByOff) {
         let Some(i) = find_in(b, &[0xff, 0xfe, 0xff], s, s + 40) else { continue };
         let end = i + 4 + 2 * *b.get(i + 3).unwrap_or(&0) as usize;
         let ft = match triads(b, end, end + 700).next() {
-            Some(t) => frame_at(b, t),
-            None => (FRONT, [0.0; 3]),
+            Some(t) => {
+                let (axes, translation) = frame_at(b, t);
+                (axes, absolute_plane_origin(b, recs, k, t).unwrap_or(translation))
+            }
+            None => (FRONT, square_plane_origin(b, recs, r.offset).unwrap_or([0.0; 3])),
         };
         by_off.insert(r.offset, ft);
         if let Some(tail) = b.get(end..end + 10) {
@@ -140,6 +218,25 @@ pub fn plane_frames(b: &[u8], recs: &[Record]) -> (ById, ByOff) {
                 by_id.insert(u16_at(tail, 8) as u32, ft);
             }
         }
+    }
+    // Old streams can lose the class number for a plane. Its named record still
+    // carries the seven-zero tail, flag and feature id. Keep numbered records first.
+    let tag = [0xff, 0xfe, 0xff];
+    let mut at = find_in(b, &tag, 0, b.len());
+    while let Some(i) = at {
+        if i + 4 > b.len() { break; }
+        let tail = i + 4 + 2 * b[i + 3] as usize;
+        if tail - i <= 80 {
+            if let Some(bytes) = b.get(tail..tail + 10) {
+                if bytes[..7] == [0; 7] && matches!(bytes[7], 0x40 | 0xc0) {
+                    let id = u16_at(bytes, 8) as u32;
+                    by_id.entry(id).or_insert_with(|| {
+                        triads(b, tail, tail + 700).next().map_or((FRONT, [0.0; 3]), |t| frame_at(b, t))
+                    });
+                }
+            }
+        }
+        at = find_in(b, &tag, i + 3, b.len());
     }
     if by_id.is_empty() {
         by_id = standard_planes_by_name(b);
@@ -189,9 +286,91 @@ pub fn standard_planes_by_name(b: &[u8]) -> ById {
     ids.iter().zip(STANDARD_PLANES).map(|(&p, fr)| (p, (fr, [0.0; 3]))).collect()
 }
 
+/// Where a plane square to the model that stores no rotation lies: an offset plane parallel to
+/// Front keeps its place in the face data written inside its record (origin, then the normal along
+/// z), before the next plane reference. None when there is no such record or it isn't parallel.
+fn square_plane_origin(b: &[u8], recs: &[Record], off: usize) -> Option<V3> {
+    let r = recs
+        .iter()
+        .skip_while(|x| x.offset <= off)
+        .take_while(|x| x.offset < off + 1500 && (x.cls.starts_with("pre") || x.cls == "moFaceRefPlnData_c"))
+        .find(|x| x.cls == "moFaceRefPlnData_c");
+    let Some(r) = r else { return square_plane_by_shape(b, recs, off) };
+    let v: [f64; 6] = f64s(b, data_start(b, r));
+    let (origin, n) = ([v[0], v[1], v[2]], [v[3], v[4], v[5]]);
+    let parallel = n[0].abs() < 1e-9 && n[1].abs() < 1e-9 && (n[2].abs() - 1.0).abs() < 1e-9;
+    (parallel && origin.iter().all(|c| c.is_finite() && c.abs() < 100.0) && origin[2] != 0.0).then_some([0.0, 0.0, origin[2]])
+}
+
+/// `square_plane_origin` by the shape of that data, where the numbering drifts and its class isn't
+/// named: a place off the plane z = 0, then the normal exactly along z, before the next plane.
+fn square_plane_by_shape(b: &[u8], recs: &[Record], off: usize) -> Option<V3> {
+    let next = recs.iter().find(|x| x.offset > off && (x.cls == "moCompRefPlane_c" || x.cls == "moRefPlane_c")).map_or(b.len(), |x| x.offset);
+    let stop = (off + 600).min(next).min(b.len()).checked_sub(48)?;
+    (off..=stop).find_map(|k| {
+        let v: [f64; 6] = f64s(b, k);
+        let place = |c: f64| c == 0.0 || (1e-6..100.0).contains(&c.abs());
+        (v[3] == 0.0 && v[4] == 0.0 && v[5].abs() == 1.0 && v[2] != 0.0 && v[..3].iter().all(|c| place(*c))).then_some([0.0, 0.0, v[2]])
+    })
+}
+
 /// A face-plane record's data at s0: origin, the face's normal, a flag byte, then the sketch's
 /// x, y and z axes. The sketch faces out of the face: its normal is the face's, y = normal x x.
+/// The full face record stores the rotation by columns and the translation in
+/// the inverse frame. The face normal and translation independently confirm it.
+fn recorded_face_frame(b: &[u8], s: usize) -> Option<Frame> {
+    if s.checked_add(145)? > b.len() || !matches!(b[s + 48], 0 | 1) {
+        return None;
+    }
+    let v: [f64; 6] = f64s(b, s);
+    let w: [f64; 12] = f64s(b, s + 49);
+    if !v.iter().chain(w.iter()).all(|c| c.is_finite() && c.abs() < 100.0) {
+        return None;
+    }
+    let origin = [v[0], v[1], v[2]];
+    let normal = [v[3], v[4], v[5]];
+    let axes = [[w[0], w[3], w[6]], [w[1], w[4], w[7]], [w[2], w[5], w[8]]];
+    let translation = [w[9], w[10], w[11]];
+    let distance = |a: V3, c: V3| (0..3).map(|i| (a[i] - c[i]).powi(2)).sum::<f64>().sqrt();
+    if axes.iter().any(|a| (dot(a, a) - 1.0).abs() > 1e-9)
+        || [(0, 1), (0, 2), (1, 2)].iter().any(|&(i, j)| dot(&axes[i], &axes[j]).abs() > 1e-9)
+        || (dot(&cross(&axes[0], &axes[1]), &axes[2]) - 1.0).abs() > 1e-9
+        || distance(axes[2], normal) > 1e-9
+    {
+        return None;
+    }
+    let expected = axes.map(|a| -dot(&a, &origin));
+    let error = distance(expected, translation);
+    let tol = 1e-9 * origin.iter().fold(1.0_f64, |m, c| m.max(c.abs()));
+    (error <= tol).then_some((axes, origin))
+}
+
 pub fn face_frame_at(b: &[u8], s0: usize) -> Option<Got> {
+    let old = face_frame_candidates_at(b, s0);
+    let Some(frame) = recorded_face_frame(b, s0) else { return old };
+    let candidates = match old {
+        Some(Got::One(f)) => vec![f],
+        Some(Got::Many(fs)) => fs,
+        None => Vec::new(),
+    };
+    let same = |a: &Frame, c: &Frame| {
+        (0..3).all(|i| (0..3).all(|j| (a.0[i][j] - c.0[i][j]).abs() < 1e-9)
+            && (a.1[i] - c.1[i]).abs() < 1e-9)
+    };
+    // A sketch can be turned half a turn in its face without changing the
+    // face normal. Retain the recorded frame first for the solid check.
+    let (axes, origin) = frame;
+    let turned = ([axes[0].map(|v| -v), axes[1].map(|v| -v), axes[2]], origin);
+    let mut result = vec![frame];
+    for candidate in candidates.into_iter().chain([turned]) {
+        if !result.iter().any(|previous| same(previous, &candidate)) {
+            result.push(candidate);
+        }
+    }
+    if result.len() == 1 { Some(Got::One(frame)) } else { Some(Got::Many(result)) }
+}
+
+fn face_frame_candidates_at(b: &[u8], s0: usize) -> Option<Got> {
     if s0 + 121 > b.len() {
         return None;
     }
@@ -207,14 +386,52 @@ pub fn face_frame_at(b: &[u8], s0: usize) -> Option<Got> {
     {
         return None;
     }
+    if dot(&x, &normal).abs() >= 1e-6 {
+        // The stored axes can describe a different orientation from the face normal.
+        // Project their directions onto the face to obtain valid sketch candidates.
+        if dot(&x, &z).abs() >= 1e-6 || dot(&y, &z).abs() >= 1e-6 {
+            return None;
+        }
+        let norm = dot(&normal, &normal).sqrt();
+        let n = normal.map(|c| c / norm);
+        let mut frames: Vec<Frame> = Vec::new();
+        for axis in [x, z, y] {
+            let d = dot(&axis, &n);
+            let projected = [axis[0] - d * n[0], axis[1] - d * n[1], axis[2] - d * n[2]];
+            let length = dot(&projected, &projected).sqrt();
+            if length < 0.5 {
+                continue;
+            }
+            let direction = projected.map(|c| c / length);
+            if frames.iter().any(|(frame, _)| dot(&direction, &frame[0]).abs() > 1.0 - 1e-6) {
+                continue;
+            }
+            for sign in [1.0, -1.0] {
+                let u = direction.map(|c| sign * c);
+                frames.push(([u, cross(&n, &u), n], origin));
+            }
+        }
+        // The stored axes can also be columns of the sketch frame. Projecting
+        // the rows does not generally recover the column's x direction.
+        let tx = [x[0], y[0], z[0]];
+        let tz = [x[2], y[2], z[2]];
+        if dot(&tx, &n).abs() < 1e-6 && (dot(&tz, &n).abs() - 1.0).abs() < 1e-6
+            && !frames.iter().any(|(frame, _)| dot(&tx, &frame[0]).abs() > 1.0 - 1e-6)
+        {
+            for sign in [1.0, -1.0] {
+                let u = tx.map(|c| sign * c);
+                frames.push(([u, cross(&n, &u), n], origin));
+            }
+        }
+        return if frames.is_empty() { None } else { Some(Got::Many(frames)) };
+    }
     let n = normal;
     let y2 = cross(&n, &x);
     let first = ([x, y2, n], origin);
     // the record's own axes: where its z points into the part its y is the other way from y2,
     // and some files' sketches are drawn in it: a second candidate, the rebuild check chooses
     if dot(&y, &y2) < 0.0 {
-        // and the first turned half round in its plane (NIST CTC 03's Sketch3 on a side face is
-        // drawn so: x the other way, its normal the face's)
+        // Also try the frame turned half a turn about the face normal.
         let turned = ([x.map(|c| -c), y2.map(|c| -c), n], origin);
         return Some(Got::Many(vec![first, ([x, y, cross(&x, &y)], origin), turned]));
     }
@@ -358,7 +575,7 @@ pub fn plane_from_ref(b: &[u8], recs: &[Record], off: usize, new_class: bool, by
         return (None, "plane reference not read".into());
     };
     if let Some(t) = triads(b, after, after + 200).next() {
-        return (Some(Got::One(frame_at(b, t))), "rotation in the plane reference".into());
+        return (Some(referenced_rotation_frame(frame_at(b, t), pid, by_id)), "rotation in the plane reference".into());
     }
     if pid == 0xFFFF_FFFF {
         if let Some(g) = face_plane(b, recs, after) {
@@ -429,7 +646,7 @@ pub fn plane_inside(b: &[u8], recs: &[Record], s: usize, e: usize, by_id: &ById,
     for (off, new_class) in all {
         let Some((pid, after)) = plane_record(b, off, new_class) else { continue };
         if let Some(t) = triads(b, after, after + 200).next() {
-            return (Some(Got::One(frame_at(b, t))), "rotation in its plane reference".into());
+            return (Some(referenced_rotation_frame(frame_at(b, t), pid, by_id)), "rotation in its plane reference".into());
         }
         if pid == 0xFFFF_FFFF {
             if let Some(g) = face_plane(b, recs, after) {
@@ -460,6 +677,14 @@ pub fn plane_inside(b: &[u8], recs: &[Record], s: usize, e: usize, by_id: &ById,
 
 /// The plane of the sketch whose record is recs[k]: the plane reference written right before it.
 pub fn sketch_plane(b: &[u8], recs: &[Record], k: usize, by_id: &ById, by_off: &ByOff) -> (Option<Got>, String) {
+    // a sketch drawn in an assembly on a plane of another part: its reference names the
+    // component (`moContextUnitComponent_c`) where a plane's id would be, and the plane's frame
+    // follows the component's name and the plane's size, before the sketch
+    if k >= 2 && recs[k - 1].cls == "moContextUnitComponent_c" && recs[k - 2].cls == "moCompRefPlane_c" && recs[k].offset - recs[k - 2].offset < 1500 {
+        if let Some(t) = triads(b, recs[k - 2].offset, recs[k].offset).next() {
+            return (Some(Got::One(frame_at(b, t))), "plane of the part it was drawn on in the assembly".into());
+        }
+    }
     let Some(j) = ref_before(recs, k) else { return (None, "no plane reference before the sketch".into()) };
     let (got, how) = plane_from_ref(b, recs, recs[j].offset, recs[j].new_class, by_id, by_off);
     // the same reader, worded for a sketch
@@ -473,6 +698,200 @@ pub fn sketch_plane(b: &[u8], recs: &[Record], k: usize, by_id: &ById, by_off: &
 #[cfg(test)]
 mod tests {
     #[test]
+    fn complete_face_frame_checks_inverse_translation_and_prefers_columns() {
+        let rows = [[0., 1., 0.], [0., 0., 1.], [1., 0., 0.]];
+        let axes = [[0., 0., 1.], [1., 0., 0.], [0., 1., 0.]];
+        let origin = [0.2, 0.3, 0.4];
+        let shift = [-0.4, -0.2, -0.3];
+        let data = |matrix: [[f64; 3]; 3], normal: [f64; 3], flag: u8, translation: [f64; 3]| {
+            let mut b = Vec::new();
+            for x in origin.into_iter().chain(normal) { b.extend(x.to_le_bytes()); }
+            b.push(flag);
+            for x in matrix.into_iter().flatten().chain(translation) { b.extend(x.to_le_bytes()); }
+            b
+        };
+        let b = data(rows, axes[2], 1, shift);
+        assert_eq!(super::recorded_face_frame(&b, 0), Some((axes, origin)));
+        match super::face_frame_at(&b, 0).unwrap() {
+            super::Got::One(f) => assert_eq!(f, (axes, origin)),
+            super::Got::Many(fs) => assert_eq!(fs[0], (axes, origin)),
+        }
+        for bad in [data(rows, axes[2], 2, shift), data(rows, [0., 0., 1.], 1, shift),
+                    data(rows, axes[2], 1, [0.; 3]), data([[1., 0., 0.]; 3], axes[2], 1, shift)] {
+            assert_eq!(super::recorded_face_frame(&bad, 0), None);
+        }
+        assert_eq!(super::recorded_face_frame(&b[..144], 0), None);
+    }
+
+    #[test]
+    fn absolute_plane_uses_its_recorded_origin() {
+        use crate::archive::Record;
+        let axes = [[0., 1., 0.], [0., 0., 1.], [1., 0., 0.]];
+        let origin = [0.2, 0.3, 0.4];
+        let mut prefix = vec![0, 0x80, 1, 0x80, 0xff, 0xfe, 0xff, 1, b'P', 0];
+        prefix.extend([0; 7]);
+        prefix.push(0x40);
+        prefix.extend(73u16.to_le_bytes());
+        let records = vec![
+            Record { offset: 0, number: 1, cls: "moRefPlane_c".into(), new_class: false },
+            Record { offset: prefix.len(), number: 2, cls: "moAbsoluteRefPlnData_c".into(), new_class: false },
+        ];
+        let data = |normal: [f64; 3], rotation: [[f64; 3]; 3], translation: [f64; 3], flag: u8| {
+            let mut b = prefix.clone();
+            b.extend([2, 0x80]);
+            for x in origin.into_iter().chain(normal) { b.extend(x.to_le_bytes()); }
+            b.push(flag);
+            for x in rotation.into_iter().flatten().chain(translation) { b.extend(x.to_le_bytes()); }
+            b.extend([0; 16]);
+            b
+        };
+        let t = prefix.len() + 2 + 49;
+        for translation in [[-0.3, -0.4, -0.2], [-0.4, -0.2, -0.3]] {
+            let b = data(axes[2], axes, translation, 0);
+            assert_eq!(super::absolute_plane_origin(&b, &records, 0, t), Some(origin));
+            let (ids, offsets) = super::plane_frames(&b, &records);
+            assert_eq!(ids.get(&73), Some(&(axes, origin)));
+            assert_eq!(offsets.get(&0), Some(&(axes, origin)));
+        }
+        for b in [data([0., 0., 1.], axes, [-0.3, -0.4, -0.2], 0),
+                  data(axes[2], axes, [0.; 3], 0),
+                  data(axes[2], [[1., 0., 0.]; 3], [-0.3, -0.4, -0.2], 0),
+                  data(axes[2], axes, [-0.3, -0.4, -0.2], 2)] {
+            assert_eq!(super::absolute_plane_origin(&b, &records, 0, t), None);
+        }
+        let b = data(axes[2], axes, [-0.3, -0.4, -0.2], 0);
+        assert_eq!(super::absolute_plane_origin(&b[..t + 95], &records, 0, t), None);
+        let mut other = records.clone();
+        other[1].cls = "other".into();
+        assert_eq!(super::absolute_plane_origin(&b, &other, 0, t), None);
+    }
+
+    #[test]
+    fn named_plane_confirms_inverse_reference_translation() {
+        use super::{ById, ByOff, Got};
+        use crate::archive::Record;
+
+        let axes = [[0., 1., 0.], [0., 0., 1.], [1., 0., 0.]];
+        let origin = [0.2, 0.3, 0.4];
+        let translation: [f64; 3] = [-0.4, -0.2, -0.3];
+        let named = (axes, origin);
+        let raw = (axes, translation);
+        let mut b = vec![1, 0x80, 2, 0x80, 2, 0];
+        b.extend([0; 41]);
+        b.extend([0xff; 16]);
+        b.extend(18000u32.to_le_bytes());
+        b.extend(73u32.to_le_bytes());
+        for x in axes.into_iter().flatten().chain(translation) { b.extend(x.to_le_bytes()); }
+        b.extend([0; 16]);
+        let ids = ById::from([(73, named)]);
+        let offsets = ByOff::new();
+        let reference = Record { offset: 0, number: 1, cls: "moCompRefPlane_c".into(), new_class: false };
+        let check = |got| match got {
+            Some(Got::Many(frames)) => assert_eq!(frames, vec![named, raw]),
+            _ => panic!("expected corroborated and recorded frames"),
+        };
+        check(super::plane_from_ref(&b, &[reference.clone()], 0, false, &ids, &offsets).0);
+        check(super::plane_inside(&b, &[reference], 0, b.len(), &ids, &offsets).0);
+        let one = |got| match got {
+            Got::One(frame) => assert_eq!(frame, raw),
+            _ => panic!("expected the recorded frame"),
+        };
+        one(super::referenced_rotation_frame(raw, 74, &ids));
+        one(super::referenced_rotation_frame(raw, u32::MAX, &ById::from([(u32::MAX, named)])));
+        one(super::referenced_rotation_frame(raw, 73, &ById::from([(73, (super::FRONT, origin))])));
+        one(super::referenced_rotation_frame(raw, 73, &ById::from([(73, (axes, [0.7, 0.8, 0.9]))])));
+        one(super::referenced_rotation_frame(raw, 73, &ById::from([(73, raw)])));
+    }
+
+    #[test]
+    fn plane_record_rejects_truncated_references() {
+        let mut record = vec![1, 0x80, 2, 0x80, 2, 0];
+        record.extend([0; 41]);
+        let start_ff = record.len();
+        record.extend([0xff; 16]);
+        record.extend(18000u32.to_le_bytes());
+        record.extend(73u32.to_le_bytes());
+        for end in (0..start_ff + 4).chain(start_ff + 16..record.len()) {
+            assert_eq!(super::plane_record(&record[..end], 0, false), None);
+        }
+        assert_eq!(super::plane_record(&record, 0, false), Some((73, record.len())));
+        let mut new_record = vec![0xff, 0xff, 1, 0, 1, 0, b'X'];
+        new_record.extend(&record[2..]);
+        for end in (0..start_ff + 9).chain(start_ff + 21..new_record.len()) {
+            assert_eq!(super::plane_record(&new_record[..end], 0, true), None);
+        }
+        assert_eq!(super::plane_record(&new_record, 0, true), Some((73, new_record.len())));
+    }
+
+    #[test]
+    fn face_frame_accepts_axes_stored_as_columns() {
+        let rows = [[-2.0 / 3.0, 2.0 / 15.0, 11.0 / 15.0],
+                    [2.0 / 3.0, -1.0 / 3.0, 2.0 / 3.0],
+                    [1.0 / 3.0, 14.0 / 15.0, 2.0 / 15.0]];
+        let x = [rows[0][0], rows[1][0], rows[2][0]];
+        let normal = [rows[0][2], rows[1][2], rows[2][2]];
+        let origin = [0.1_f64, 0.2, 0.3];
+        let mut b = Vec::new();
+        for v in origin.into_iter().chain(normal) { b.extend(v.to_le_bytes()); }
+        b.push(1);
+        for v in rows.into_iter().flatten() { b.extend(v.to_le_bytes()); }
+        let super::Got::Many(frames) = super::face_frame_at(&b, 0).unwrap()
+            else { panic!("expected candidate frames") };
+        let near = |a: [f64; 3], c: [f64; 3]| (0..3).all(|i| (a[i] - c[i]).abs() < 1e-9);
+        assert!(frames.iter().any(|(f, _)| near(f[0], x)));
+        assert!(frames.iter().any(|(f, _)| near(f[0], x.map(|v| -v))));
+        assert!(frames.iter().all(|(f, p)| near(f[2], normal) && *p == origin
+            && super::dot(&f[0], &f[2]).abs() < 1e-9));
+    }
+
+    #[test]
+    fn face_frame_projects_stored_axes_onto_the_face() {
+        fn record(normal: [f64; 3], z: [f64; 3]) -> Vec<u8> {
+            let mut b = Vec::new();
+            for c in [0.1, 0.2, 0.3].into_iter().chain(normal) {
+                b.extend(c.to_le_bytes());
+            }
+            b.push(1);
+            for c in [1.0, 0.0, 0.0, 0.0, 1.0, 0.0].into_iter().chain(z) {
+                b.extend(c.to_le_bytes());
+            }
+            b
+        }
+        let z = [0.0, 0.0, 1.0];
+        let super::Got::Many(frames) = super::face_frame_at(&record([-1.0, 0.0, 0.0], z), 0).unwrap()
+            else { panic!("expected candidate frames") };
+        assert_eq!(frames.len(), 4);
+        assert_eq!(frames[0], ([[0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [-1.0, 0.0, 0.0]], [0.1, 0.2, 0.3]));
+        let t = 0.5_f64.sqrt();
+        let super::Got::Many(oblique) = super::face_frame_at(&record([t, t, 0.0], z), 0).unwrap()
+            else { panic!("expected candidate frames") };
+        for (axes, _) in frames.iter().chain(&oblique) {
+            for (a, b) in [(0, 1), (0, 2), (1, 2)] {
+                assert!(super::dot(&axes[a], &axes[b]).abs() < 1e-9);
+            }
+            for a in axes {
+                assert!((super::dot(a, a) - 1.0).abs() < 1e-9);
+            }
+        }
+        assert!(matches!(super::face_frame_at(&record([0.0, 0.0, 1.0], z), 0), Some(super::Got::One(_))));
+        assert!(super::face_frame_at(&record([-1.0, 0.0, 0.0], [0.0, 1.0, 0.0]), 0).is_none());
+        assert!(super::face_frame_at(&record([f64::NAN, 0.0, 0.0], z), 0).is_none());
+    }
+
+    #[test]
+    fn recovers_a_named_plane_when_its_class_was_not_numbered() {
+        let mut b = vec![0xff, 0xfe, 0xff, 1, b'P', 0];
+        b.extend([0u8; 7]);
+        b.push(0x40);
+        b.extend(73u16.to_le_bytes());
+        let axes: [f64; 12] = [0.6, 0.8, 0.0, -0.8, 0.6, 0.0, 0.0, 0.0, 1.0, 0.1, 0.2, 0.3];
+        for x in axes { b.extend(x.to_le_bytes()); }
+        b.push(0);
+        let (ids, _) = super::plane_frames(&b, &[]);
+        assert_eq!(ids.get(&73), Some(&([[0.6, 0.8, 0.0], [-0.8, 0.6, 0.0], [0.0, 0.0, 1.0]], [0.1, 0.2, 0.3])));
+    }
+
+    #[test]
     fn plane_record_flag_then_bare_minus_one() {
         let mut b = vec![0x16, 0x81, 0x83, 0x80, 0x02, 0x00];
         b.extend([0u8; 29]);
@@ -481,5 +900,21 @@ mod tests {
         b.extend([0xffu8; 4]);
         b.extend([0x00, 0x8d]);
         assert_eq!(super::plane_record(&b, 0, false), Some((0xFFFF_FFFF, b.len() - 2)));
+    }
+
+    use super::square_plane_by_shape;
+
+    #[test]
+    fn square_plane_height_by_shape() {
+        let put = |v: [f64; 6]| {
+            let mut b = vec![0u8; 333];
+            v.iter().for_each(|x| b.extend(x.to_le_bytes()));
+            b.extend([0u8; 100]);
+            b
+        };
+        assert_eq!(square_plane_by_shape(&put([0.0, 0.0, 0.054, 0.0, 0.0, 1.0]), &[], 0), Some([0.0, 0.0, 0.054]));
+        // on the plane itself, or not parallel to it
+        assert_eq!(square_plane_by_shape(&put([0.0, 0.0, 0.0, 0.0, 0.0, 1.0]), &[], 0), None);
+        assert_eq!(square_plane_by_shape(&put([0.0, 0.0, 0.054, 0.0, 1.0, 0.0]), &[], 0), None);
     }
 }
