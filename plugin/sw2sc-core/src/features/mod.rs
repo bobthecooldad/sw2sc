@@ -466,6 +466,8 @@ pub struct Feature {
     pub rib: Option<([f64; 3], [f64; 3], [f64; 3], Vec<[f64; 2]>)>,
     /// A sweep's path sketch (its profile sketch is `profile`).
     pub path: Option<String>,
+    /// A helical sweep's recorded pitch in mm and number of turns.
+    pub helix: Option<(f64, f64)>,
     /// A scale's factors (x, y, z).
     pub scale: Option<[f64; 3]>,
     /// A body move's translation (mm).
@@ -479,6 +481,8 @@ pub struct Feature {
     pub edges: Vec<Edge>,
     /// For each edge, the two faces at its ends (they border its faces).
     pub edge_ends: Vec<Edge>,
+    /// Other explicitly grouped readings of the same selection, tried by the shape gate.
+    pub edge_alternatives: Vec<(Vec<Edge>, Vec<Edge>)>,
     /// For each fillet / chamfer edge, the line its two flat faces meet on (point, unit direction;
     /// mm), from the part's face tags.
     pub edge_lines: Vec<Option<[[f64; 3]; 2]>>,

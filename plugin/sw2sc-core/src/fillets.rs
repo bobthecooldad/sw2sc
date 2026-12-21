@@ -540,7 +540,7 @@ fn solve_skipping(
 /// The edge sets the fillet could round in the design `prefix` (everything before it), each with
 /// the assignments that reach it. Smooth edges (an arc running on from a line) are left out.
 pub fn candidates(prefix: &Value, fillet: &Feature, feats: &[Feature], ev: &mut dyn Evaluator, known: Option<&[Amap]>) -> Vec<Solution> {
-    candidates_with(prefix, fillet, feats, ev, known, false)
+    grouped_candidates(prefix, fillet, feats, ev, known, false)
 }
 
 /// Where `candidates` finds none: the edge sets with one of the edges SolidWorks names left out
@@ -550,7 +550,38 @@ pub fn candidates_less_one(prefix: &Value, fillet: &Feature, feats: &[Feature], 
     if fillet.edges.len() < 3 {
         return vec![];
     }
-    candidates_with(prefix, fillet, feats, ev, known, true)
+    grouped_candidates(prefix, fillet, feats, ev, known, true)
+}
+
+fn grouped_candidates(prefix: &Value, fillet: &Feature, feats: &[Feature], ev: &mut dyn Evaluator, known: Option<&[Amap]>, less_one: bool) -> Vec<Solution> {
+    let mut out = candidates_with(prefix, fillet, feats, ev, known, less_one);
+    if !fillet.edge_alternatives.is_empty() {
+        out.truncate(crate::verify::MAX_FILLET_CHOICES);
+    }
+    for (edges, ends) in &fillet.edge_alternatives {
+        let mut alt = fillet.clone();
+        alt.edges = edges.clone();
+        alt.edge_ends = ends.clone();
+        alt.edge_lines.clear();
+        alt.edge_alternatives.clear();
+        if !less_one || alt.edges.len() >= 3 {
+            append_alternatives(&mut out, candidates_with(prefix, &alt, feats, ev, known, less_one));
+        }
+    }
+    out
+}
+
+fn append_alternatives(out: &mut Vec<Solution>, alternatives: Vec<Solution>) {
+    let limit = out.len() + crate::verify::MAX_FILLET_CHOICES;
+    for solution in alternatives {
+        if out.len() >= limit { break; }
+        if !out.iter().any(|previous| previous.0 == solution.0) { out.push(solution); }
+    }
+}
+
+/// Keep the original search allowance and give a grouped reading a bounded fallback.
+pub fn choice_limit(fillet: &Feature) -> usize {
+    crate::verify::MAX_FILLET_CHOICES * if fillet.edge_alternatives.is_empty() { 1 } else { 2 }
 }
 
 /// Whether a straight edge overlaps a positive length of a planar pad side.
@@ -1306,6 +1337,23 @@ mod tests {
 
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn grouped_fallback_follows_original_choices_and_is_bounded() {
+        let choice = |name: String| (vec![(json!([0]), name)], Vec::<Amap>::new());
+        let mut original: Vec<Solution> = (0..10).map(|n| choice(format!("original-{n}"))).collect();
+        let alternatives = std::iter::once(choice("original-0".into()))
+            .chain((0..15).map(|n| choice(format!("grouped-{n}")))).collect();
+        append_alternatives(&mut original, alternatives);
+        assert_eq!(original.len(), 20);
+        assert_eq!(original[9].0[0].1, "original-9");
+        assert_eq!(original[10].0[0].1, "grouped-0");
+        assert_eq!(original[19].0[0].1, "grouped-9");
+        let mut f = Feature::new("fillet", "Round", 0, "");
+        assert_eq!(choice_limit(&f), 10);
+        f.edge_alternatives.push((vec![], vec![]));
+        assert_eq!(choice_limit(&f), 20);
+    }
 
     #[test]
     fn merged_cap_requires_a_bounded_convex_loop_and_overlapping_edge() {

@@ -76,6 +76,34 @@ def test_overclaimed_centre_requires_unique_records_and_available_capacity():
         before = list(sk.arcs)
         _recorded_arc_centres(sk)
         assert sk.arcs == before
+
+
+def test_reciprocal_centres_require_two_unique_segment_records():
+    def make():
+        sk = features.Sketch("synthetic", 0)
+        sk.points = {1: (0.0, -1.0), 2: (0.0, 1.0), 3: (0.0, -2.0),
+                     4: (0.0, 2.0), 5: (-1.0, 0.0), 6: (1.0, 0.0)}
+        sk.arcs = [(1, 2, 5), (3, 4, 6)]
+        sk.centre_of = {5: 1, 6: 1}
+        sk.srec_geom = {("arc", 10): (1, 2, 6), ("arc", 11): (3, 4, 5)}
+        return sk
+
+    sk = make()
+    _recorded_arc_centres(sk)
+    assert sk.arcs == [(1, 2, 6), (3, 4, 5)]
+    for ambiguity in range(3):
+        sk = make()
+        if ambiguity == 0:
+            del sk.srec_geom[("arc", 11)]
+        elif ambiguity == 1:
+            sk.srec_geom[("arc", 12)] = (2, 1, 6)
+        else:
+            sk.points[6] = (1.0, 0.5)
+        before = list(sk.arcs)
+        _recorded_arc_centres(sk)
+        assert sk.arcs == before
+
+
 def test_unrecorded_or_ambiguous_sides_keep_short_sweep():
     sk = sketch()
     _recorded_arc_centres(sk)

@@ -75,6 +75,97 @@ def nested_loop_drops(sk):
             for i in range(len(loops))]
 
 
+def overlapping_circle_drops(sk):
+    """Isolated disks whose boundary crosses a separate straight-line contour.
+
+    A point-in-polygon test alone cannot establish containment for crossing
+    contours. Return alternatives for ordering only, since the sketch does not
+    identify which region was selected.
+    """
+    if (not getattr(sk, "circles", ()) or not getattr(sk, "lines", ())
+            or len(sk.circles) > 4 or len(sk.lines) > 128):
+        return []
+    loops = _loops(sk)
+    if not 2 <= len(loops) <= 4:
+        return []
+    out = []
+    for i, (curves, _poly) in enumerate(loops):
+        if len(curves) != 1 or not curves[0].startswith("c") or not curves[0][1:].isdigit():
+            continue
+        c = int(curves[0][1:]) - 1
+        if not 0 <= c < len(sk.circles):
+            continue
+        center_id, radius = sk.circles[c]
+        center = sk.points.get(center_id)
+        others = [loop for j, (loop, _) in enumerate(loops) if j != i]
+        if center is None or not math.isfinite(radius) or radius <= 0:
+            continue
+        if not all(loop and all(s.startswith("l") and s[1:].isdigit() for s in loop) for loop in others):
+            continue
+        def crosses(line):
+            n = int(line[1:]) - 1
+            if not 0 <= n < len(sk.lines):
+                return False
+            a, b = (sk.points.get(p) for p in sk.lines[n])
+            if a is None or b is None:
+                return False
+            dx, dy = b[0] - a[0], b[1] - a[1]
+            length2 = dx * dx + dy * dy
+            if not length2:
+                return False
+            t = max(0.0, min(1.0, ((center[0] - a[0]) * dx + (center[1] - a[1]) * dy) / length2))
+            nearest = math.hypot(a[0] + t * dx - center[0], a[1] + t * dy - center[1])
+            farthest = max(math.dist(center, a), math.dist(center, b))
+            return nearest < radius - 1e-9 and farthest > radius + 1e-9
+        if any(crosses(line) for loop in others for line in loop):
+            out.append((c, [s for loop in others for s in loop]))
+    return out
+
+
+def supported_circle_drop(sk, frame, edges):
+    """Prefer a crossing disk only when reference edges support its axis and radius."""
+    if not edges:
+        return None
+    (x, y, normal), origin = frame
+    if abs(sum(v * v for v in normal) - 1.0) > 1e-6:
+        return None
+    supported = []
+    for c, drop in overlapping_circle_drops(sk):
+        pid, radius = sk.circles[c]
+        u, v = sk.points[pid]
+        center = [(origin[j] + u * x[j] + v * y[j]) * 1000 for j in range(3)]
+        radius *= 1000
+        for edge in edges:
+            a, b, mid = edge[:3]
+            if not all(math.isfinite(v) for p in (a, b, mid) for v in p):
+                continue
+            if math.dist(a, b) < 0.01:
+                # A closed circular rim has the same start and end. The
+                # midpoint must be antipodal about the sketch's axis, and
+                # the recorded edge length must agree with its circumference.
+                length = edge[3] if len(edge) > 3 else None
+                if (not isinstance(length, (int, float)) or not math.isfinite(length)
+                        or abs(length - 2 * math.pi * radius) > max(0.001, radius * 1e-6)):
+                    continue
+                va = [a[j] - center[j] for j in range(3)]
+                vm = [mid[j] - center[j] for j in range(3)]
+                ha = sum(va[j] * normal[j] for j in range(3))
+                hm = sum(vm[j] * normal[j] for j in range(3))
+                if (abs(ha - hm) >= 0.001
+                        or math.dist([va[j] + vm[j] for j in range(3)],
+                                     [2 * ha * normal[j] for j in range(3)]) >= 0.001):
+                    continue
+            elif math.dist(mid, [(a[j] + b[j]) / 2 for j in range(3)]) < 0.001:
+                continue
+            vectors = [[p[j] - center[j] for j in range(3)] for p in (a, b, mid)]
+            axial = [sum(w[j] * normal[j] for j in range(3)) for w in vectors]
+            radial = [math.sqrt(max(0.0, sum(q * q for q in w) - h * h)) for w, h in zip(vectors, axial)]
+            if max(axial) - min(axial) < 0.001 and max(abs(r - radius) for r in radial) < 0.001:
+                supported.append(drop)
+                break
+    return supported[0] if len(supported) == 1 else None
+
+
 def revolve_closures(sk):
     """Find a unique open profile that closes along a construction axis."""
     if len(sk.lines) + len(sk.arcs) > 128 or profile_loops(sk):

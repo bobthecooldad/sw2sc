@@ -67,6 +67,19 @@ def test_profile_link_requires_the_source_sketch():
     assert audit.profile_links(source, design) == []
 
 
+def test_coil_requires_a_delivered_section_and_source_profile():
+    source = [{"name": "Cut", "kind": "sweepcut", "status": "read", "profile": "Section"}]
+    design = {"metadata": {"io.sw2sc.solidworks": {"feature_tree": source}},
+              "features": [{"id": 1, "name": "Section", "type": "sketch", "sketch": {"curves": []}},
+                           {"id": 2, "name": "Cut", "type": "coil", "sketch": 1, "operation": "cut"}]}
+    assert audit.structure(design)[0] == "partial"
+    design["features"][0]["sketch"]["curves"] = [{"type": "line", "construction": False}]
+    assert audit.structure(design) == ("editable", [])
+    assert audit.profile_links(source, design) == []
+    design["features"][1]["sketch"] = 3
+    assert audit.profile_links(source, design)
+
+
 def test_reads_host_document_and_plain_design(tmp_path):
     design = {"features": []}
     plain, host = tmp_path / "design.json", tmp_path / "design.sc"

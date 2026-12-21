@@ -517,21 +517,7 @@ def _loose_curves(out, ids, sketches):
     return out
 
 
-def sketch_constraints(sk: Sketch, index: dict, curves: list) -> tuple[list, list]:
-    """The sketch's dimensions as SolidCraft driving dimensions, each with a model parameter
-    named after the SolidWorks one. A dimension whose stored value doesn't match a reading of its
-    points or curve is left out (its meaning isn't decoded) and noted in sk.problems_soft."""
-    # Recovered curve records can change between writes of the same sketch.
-    sk._curve_shift_cache = None
-    P = dict(sk.points)
-    order = sk.point_order or list(sk.points)
-    P.setdefault(0, (0.0, 0.0))   # point handle 0 can name the origin directly
-    cindex = {c["id"]: n for n, c in enumerate(curves)}
-    cons, params = [], []
-    sk.dims_skipped = []
-    sk.offsets = []
-    offset_done: set = set()
-    origin = [0, _origin_point(sk)]
+def _prefer_raw_dimension_points(sk: Sketch, P: dict, origin: list) -> bool:
     # Point handles can number raw records, including gaps. Use that numbering
     # to recover unresolved dimensions when independent dimensions agree.
     raw_pairs = set()
@@ -556,7 +542,44 @@ def sketch_constraints(sk: Sketch, index: dict, curves: list) -> tuple[list, lis
             break
         raw_pairs.add(tuple(sorted((h, j))))
         raw_values.append(value)
-    raw_preferred = raw_valid and len(raw_pairs) >= 3 and any(abs(v - raw_values[0]) >= 1e-9 for v in raw_values[1:])
+    different_values = bool(raw_values) and any(abs(v - raw_values[0]) >= 1e-9 for v in raw_values[1:])
+    raw_preferred = raw_valid and len(raw_pairs) >= 3 and different_values
+    if raw_valid and len(raw_pairs) == 2 and different_values:
+        # Two independent distances can corroborate three circle centres
+        # when they share one centre and meet at a right angle.
+        (a, b), (c, d) = raw_pairs
+        shared = set((a, b)).intersection((c, d))
+        if len(shared) == 1:
+            h = next(iter(shared))
+            left = set((a, b, c, d)) - shared
+            if len(left) == 2:
+                i, j = left
+                centres = {centre for centre, _radius in sk.circles}
+                ids = [sk.raw_point_ids[q] for q in (h, i, j)]
+                if all(pid in centres for pid in ids):
+                    o, a, b = (P[pid] for pid in ids)
+                    u, v = (a[0] - o[0], a[1] - o[1]), (b[0] - o[0], b[1] - o[1])
+                    scale = math.hypot(*u) * math.hypot(*v)
+                    raw_preferred = math.isfinite(scale) and scale > 1e-18 and abs(u[0]*v[0] + u[1]*v[1]) < 1e-9 * scale
+    return raw_preferred
+
+
+def sketch_constraints(sk: Sketch, index: dict, curves: list) -> tuple[list, list]:
+    """The sketch's dimensions as SolidCraft driving dimensions, each with a model parameter
+    named after the SolidWorks one. A dimension whose stored value doesn't match a reading of its
+    points or curve is left out (its meaning isn't decoded) and noted in sk.problems_soft."""
+    # Recovered curve records can change between writes of the same sketch.
+    sk._curve_shift_cache = None
+    P = dict(sk.points)
+    order = sk.point_order or list(sk.points)
+    P.setdefault(0, (0.0, 0.0))   # point handle 0 can name the origin directly
+    cindex = {c["id"]: n for n, c in enumerate(curves)}
+    cons, params = [], []
+    sk.dims_skipped = []
+    sk.offsets = []
+    offset_done: set = set()
+    origin = [0, _origin_point(sk)]
+    raw_preferred = _prefer_raw_dimension_points(sk, P, origin)
     origin_horizontal = (sk.origin_external and ("line", 0) not in sk.curve_of and
                          any(pid != 0 and abs(u) < 1e-12 and abs(v) < 1e-12 for pid, (u, v) in P.items()) and
                          any(t == 4 and any(group == [("line", 0)] for group in groups) for t, groups in sk.relations))
@@ -2036,6 +2059,11 @@ def design(name: str, feats: list[Feature], choices: dict, planes: dict | None =
             g = face_sketch(f.name, nid, at, body) if at and body else sketch_feature(sk, nid, bool(constraints))
             if constraints == "dimensions":
                 _retain_sketch_dimensions(g)
+            if (fillets or {}).get("line_region:" + f.name) is not None and not (at and body):
+                from .line_regions import apply_line_regions, line_regions
+                plan = line_regions(sk)
+                if plan:
+                    apply_line_regions(g, sk, plan[0], bool(constraints))
             out.append(g)
             ids[f.name] = nid; sk_of[f.name] = sk
             f.sketch.params = sk.params   # (a copy with an arc turned holds them)
@@ -2058,8 +2086,15 @@ def design(name: str, feats: list[Feature], choices: dict, planes: dict | None =
             # loops the search leaves out (a stray curve reaching past the part); the local is
             # not named `skip`, which would shadow the reporting function for the whole loop
             drop_loops = frozenset((fillets or {}).get("drop:" + f.name) or ())
-            g = extrude_feature(f, nid, ids[f.profile], d, op, profile_loops(sk_of[f.profile], drop_loops,
-                                outer=bool((fillets or {}).get("outer:" + f.name))),
+            profiles = profile_loops(sk_of[f.profile], drop_loops,
+                                     outer=bool((fillets or {}).get("outer:" + f.name)))
+            region = (fillets or {}).get("line_region:" + f.profile)
+            if region is not None:
+                from .line_regions import line_regions
+                plan = line_regions(sk_of[f.profile])
+                if plan and 0 <= region < len(plan[1]):
+                    profiles = [plan[1][region]]
+            g = extrude_feature(f, nid, ids[f.profile], d, op, profiles,
                                 (fillets or {}).get("to:" + f.name))
             to_offset = (fillets or {}).get("tooffset:" + f.name)
             if to_offset is not None and "to" in g["extent"]:
@@ -2308,6 +2343,31 @@ def design(name: str, feats: list[Feature], choices: dict, planes: dict | None =
                             "body_names": [f.name]})
             first = False
         elif f.kind in ("sweep", "sweepcut"):
+            if f.helix:
+                chosen = (fillets or {}).get("helix:" + f.name)
+                if chosen is None:
+                    d = pend_tail(out, nid)
+                    skip(f.name, "a helical sweep: axis direction and hand are picked in the rebuild")
+                    d["pending"] = f.name
+                    return d
+                sign, clockwise = chosen
+                path = sk_of[f.path]
+                axes, origin = path.plane
+                c = path.points[path.circles[0][0]]
+                base = [round(1000 * (origin[k] + c[0] * axes[0][k] + c[1] * axes[1][k]), 9) for k in range(3)]
+                axis = [sign * x for x in axes[2]]
+                loops = profile_loops(sk_of[f.profile])
+                operation = "new_body" if first else ("cut" if f.kind == "sweepcut" else "join")
+                out.append({"id": nid, "name": f.name, "type": "coil", "suppressed": False,
+                            "sketch": ids[f.profile], "profiles": {"type": "curves", "loops": loops} if loops else {"type": "all"},
+                            "base": base, "axis": axis, "pitch": repr(round(f.helix[0], 9)),
+                            "turns": repr(round(f.helix[1], 9)), "clockwise": clockwise, "operation": operation,
+                            **({"body_names": [f.name]} if first else {})})
+                first = False
+                nid += 1
+                if f.name == upto:
+                    break
+                continue
             swap = (fillets or {}).get("swap:" + f.name, False)
             prof, path = (f.path, f.profile) if swap else (f.profile, f.path)
             psk = sk_of[path]

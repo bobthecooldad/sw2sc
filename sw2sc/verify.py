@@ -698,6 +698,13 @@ def rebuild(feats: list, reference: dict, name: str, cli: str | None = None) -> 
         if not ref or not (ref["volume"] or ref["area"]):
             return None
         LAST["ref"] = ref
+        # A coil is a solid. An open reference cannot pass the solid/volume gate.
+        sketches = {f.name: f.sketch for f in feats if f.kind == "sketch" and f.sketch}
+        if not ref["volume"] and any(
+                f.kind in ("sweep", "sweepcut") and getattr(f, "helix", None)
+                and f.path in sketches and sketches[f.path].circles
+                and f.profile in sketches and features.profile_loops(sketches[f.profile]) for f in feats):
+            return None
         extr = [f for f in feats if f.kind in ("boss", "cut")]
         revs = [f for f in feats if f.kind in ("revolve", "revcut")]
         sks = {f.name: f for f in feats if f.kind == "sketch"}
@@ -787,7 +794,8 @@ def _along_edges(sk, plane, edges):
             s = sum((point[i] - a[i]) * direction[i] for i in range(3))
             return s if math.dist(point, [a[i] + s * direction[i] for i in range(3)]) < 0.05 else None
         most = 0.0
-        for start, end, mid in edges:
+        for edge in edges:
+            start, end, mid = edge[:3]
             if math.dist(mid, [(start[i] + end[i]) / 2 for i in range(3)]) > 0.05:
                 continue
             u, v = on(start), on(end)
@@ -798,7 +806,7 @@ def _along_edges(sk, plane, edges):
 
 
 def _reference_edges(cli, ref_path):
-    """Read reference edge records once for ranking ambiguous sketch frames."""
+    """Read reference edge positions and lengths once for ranking sketch alternatives."""
     from . import fillets
     try:
         with open(ref_path, encoding="utf-8") as fh:
@@ -806,7 +814,7 @@ def _reference_edges(cli, ref_path):
         with tempfile.TemporaryDirectory(prefix="sw2sc-edges-") as tmp:
             records = []
             fillets.body_edges(reference, cli, tmp, records=records)
-        return [(r["start"], r["end"], r["mid"]) for r in records
+        return [(r["start"], r["end"], r["mid"], r.get("length")) for r in records
                 if all(isinstance(r.get(k), list) and len(r[k]) == 3 for k in ("start", "end", "mid"))]
     except (OSError, ValueError, KeyError, TypeError):
         return []
@@ -927,7 +935,9 @@ def _search(name, feats, extr, revs, sk_list, options, rev_opts, path, cli, ref,
             w = [(t[i] + u * x[i] + v * y[i]) * 1000 for i in range(3)]
             n_out += any(w[i] < ref["lo"][i] - tol or w[i] > ref["hi"][i] + tol for i in range(3))
         return n_out
-    needs_edges = any(len(f.sketch.planes) > 1 and f.sketch.lines for f in sk_list)
+    from .profile_candidates import overlapping_circle_drops
+    needs_edges = any((len(f.sketch.planes) > 1 and f.sketch.lines)
+                      or overlapping_circle_drops(f.sketch) for f in sk_list)
     edges = _reference_edges(cli, ref_path) if needs_edges else []
     next_sketches = {f.profile for f in feats if f.kind in ('boss', 'cut') and f.end_type == 2}
     needs_planes = any(f.name in next_sketches and len(f.sketch.planes) > 1 for f in sk_list)
@@ -969,7 +979,7 @@ def _search(name, feats, extr, revs, sk_list, options, rev_opts, path, cli, ref,
                     # features in order: each extrude only the ways it changes the solid, each
                     # fillet or chamfer on the edges that fit (one pass, not every combination)
                     reach = [-1]
-                    for d in _sequential(name, feats, dict(choices), planes, constraints, cli, os.path.dirname(path), ref, reach):
+                    for d in _sequential(name, feats, dict(choices), planes, constraints, cli, os.path.dirname(path), ref, reach, edges):
                         with open(path, "w", encoding="utf-8") as fh:
                             json.dump(d, fh)
                         if _judge(cli, path, ref) and same_shape(cli, ref_path, path):
@@ -1256,6 +1266,24 @@ def _prefer_paired_prefix(plain, pair):
     if not valid(pair):
         return False
     return not valid(plain) or geometry_key(plain) != geometry_key(pair)
+
+
+def _profile_plane_alternatives(feats, f, planes):
+    """Other recorded frames for a profile unused by an earlier operation.
+
+    Changing a shared profile after it contributed to the prefix would
+    invalidate that prefix. Such profiles remain in the outer plane search.
+    """
+    if not f.profile:
+        return []
+    at = next((i for i, g in enumerate(feats) if g is f), None)
+    if at is None or any(f.profile in (g.profile, g.path) for g in feats[:at] if g.kind != "sketch"):
+        return []
+    sk = next((g.sketch for g in feats if g.name == f.profile and g.kind == "sketch"), None)
+    if not sk:
+        return []
+    current = (planes or {}).get(f.profile, 0)
+    return [i for i in range(len(sk.planes)) if i != current]
 
 
 def _extrude_order(f, directions):
@@ -1731,7 +1759,7 @@ def _pattern_variants(pats, pattern):
     return [dict(p, skip=omit) for p in pats] + pats if omit else pats
 
 
-def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, progress=None):
+def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, progress=None, ref_edges=None):
     """Complete designs, built feature by feature: an extrude takes each direction that changes
     the solid built so far (a boss adds to it, a cut takes from it; a way that does nothing or
     fails is no way SolidWorks built it), a fillet or chamfer each edge set that fits (both
@@ -1853,6 +1881,19 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
             yield d
             return
         f = order[i]
+        if (f.kind in ("boss", "cut") and not f.from_face and f.thin_mm is None and f.profile
+                and "line_regions_tried:" + f.profile not in picked
+                and not any(k.startswith("line_region:") for k in picked)
+                and sum(g.profile == f.profile for g in feats) == 1 and f.selected_loops is None):
+            from .line_regions import line_regions
+            sk = next((g.sketch for g in feats if g.name == f.profile), None)
+            plan = line_regions(sk) if sk else None
+            if plan:
+                base = dict(picked, **{"line_regions_tried:" + f.profile: True})
+                yield from step(i, choices, base, vol, planes)
+                for n in range(len(plan[1])):
+                    yield from step(i, choices, dict(base, **{"line_region:" + f.profile: n}), vol, planes)
+                return
         if f.kind in ("revolve", "revcut") and f.profile and "revolve_profile:" + f.name not in picked:
             from .profile_candidates import revolve_closures
             sk = next((g.sketch for g in feats if g.name == f.profile), None)
@@ -1862,6 +1903,7 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                 yield from step(i, choices, p2, vol, planes)
         if (f.kind in ("boss", "cut", "revolve", "revcut") and not getattr(f, "thin_mm", None)
                 and f.profile and "profile_lines:" + f.profile not in picked
+                and "line_region:" + f.profile not in picked
                 and not any(g.profile == f.profile and g.selected_loops is not None for g in feats)):
             from .profile_candidates import recoverable_profile_lines
             sk = next((g.sketch for g in feats if g.name == f.profile), None)
@@ -1983,10 +2025,16 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                     and not any(g.profile == f.profile and g.selected_loops is not None for g in feats)):
                 sk_f = next((x for x in feats if x.name == f.profile), None)
                 if sk_f and sk_f.sketch:
-                    from .profile_candidates import nested_loop_drops
+                    from .profile_candidates import nested_loop_drops, supported_circle_drop
                     for ids in _nested_circle_drops(sk_f.sketch) + nested_loop_drops(sk_f.sketch):
                         if ids not in drops:
                             drops.append(ids)
+                    if sk_f.sketch.planes and ref_edges:
+                        k = min((planes or {}).get(sk_f.name, 0), len(sk_f.sketch.planes) - 1)
+                        frame, origin, _source = sk_f.sketch.planes[k]
+                        preferred = supported_circle_drop(sk_f.sketch, (frame, origin), ref_edges)
+                        if preferred is not None:
+                            drops = [preferred] + [d for d in drops if d != preferred]
             sides = ["center", "inside", "outside"] if getattr(f, "thin_mm", None) else [None]
             from .sketchread import _outer_line_loops
             sk_f = next((x for x in feats if x.name == f.profile), None)
@@ -2088,6 +2136,16 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
             if not seen and unchanged is not None:
                 yield from advance(*unchanged)
             if not seen and unchanged is None:
+                # Retry the failing feature's recorded frames before varying
+                # unrelated sketches in the outer plane search.
+                retry = "plane_retry:" + f.name
+                if retry not in picked:
+                    for k in _profile_plane_alternatives(feats, f, planes):
+                        if past_deadline():
+                            return
+                        p2 = dict(picked, **{retry: True})
+                        pl2 = dict(planes or {}, **{f.profile: k})
+                        yield from step(i, choices, p2, vol, pl2)
                 stop(f.name, "every direction or operation of the extrude failed, or was pruned")
             return
         if f.kind in sheet_ops:
@@ -2194,6 +2252,17 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                 yield from advance(choices, p2, res["volume"])
             return
         if f.kind in ("sweep", "sweepcut"):
+            if f.helix:
+                # The circle supplies the axis, while the sweep sketch supplies the section.
+                # Both senses of axial travel and rotation remain subject to the full shape gate.
+                for sign, clockwise in ((-1, False), (-1, True), (1, False), (1, True)):
+                    if past_deadline():
+                        return
+                    p2 = dict(picked, **{"helix:" + f.name: (sign, clockwise)})
+                    _d, res = _prefix(name, feats, choices, planes, constraints, p2, f.name, cli, tmp)
+                    if ok(res, i, planes) and reachable(res, i):
+                        yield from advance(choices, p2, res["volume"])
+                return
             seen = []
             for swap in (False, True):
                 p2 = dict(picked, **{"swap:" + f.name: swap})
@@ -2467,7 +2536,7 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
         if d.pop("pending", None) != f.name:
             return
         flips = [False, True] if f.kind == "chamfer" and (f.chamfer_mm2 is not None or abs(f.chamfer_deg - 45) > 1e-6) else [False]
-        for edges, amaps in fillets.candidates(d, f, feats, cli, tmp, picked.get(""))[:MAX_FILLET_CHOICES]:
+        for edges, amaps in fillets.candidates(d, f, feats, cli, tmp, picked.get(""))[:fillets.choice_limit(f)]:
             for flip in flips:
                 p2 = dict(picked, **{f.name: edges, "": amaps, "flip:" + f.name: flip})
                 _d, r = _prefix(name, feats, choices, planes, constraints, p2, f.name, cli, tmp)
@@ -2491,7 +2560,7 @@ def _with_fillets(name, feats, choices, planes, constraints, cli, tmp, picked):
     known = picked.get("")   # the assignments of SolidWorks faces earlier fillets left open
     # a chamfer whose two sides differ (an angle other than 45, two distances) is tried both ways
     flips = [False, True] if f.kind == "chamfer" and (f.chamfer_mm2 is not None or abs(f.chamfer_deg - 45) > 1e-9) else [False]
-    for edges, amaps in fillets.candidates(d, f, feats, cli, tmp, known)[:MAX_FILLET_CHOICES]:
+    for edges, amaps in fillets.candidates(d, f, feats, cli, tmp, known)[:fillets.choice_limit(f)]:
         for flip in flips:
             yield from _with_fillets(name, feats, choices, planes, constraints, cli, tmp,
                                      dict(picked, **{pending: edges, "": amaps, "flip:" + pending: flip}))
@@ -2502,14 +2571,14 @@ def tree_summary(feats: list | None) -> list[dict]:
     converted."""
     out = []
     for f in feats or []:
-        status = "tbd" if f.kind == "tbd" or f.reason or (f.kind == "sketch" and (not f.sketch.planes or f.sketch.problems)) else "read"
+        status = "tbd" if f.kind == "tbd" or f.reason or (f.kind == "sketch" and (not f.sketch or not f.sketch.planes or f.sketch.problems)) else "read"
         if f.kind == "absorbed":
             status = "kept"   # in the tree, making no solid (an unused sketch, a reference axis …): no blocker
         item = {"name": f.name, "kind": f.kind, "status": status}
         if status in ("tbd", "kept") and f.reason:
             item["why"] = f.reason
         if status == "tbd":
-            item["why"] = f.reason or ("; ".join(f.sketch.problems) if f.kind == "sketch" and f.sketch.problems else
+            item["why"] = f.reason or ("; ".join(f.sketch.problems) if f.kind == "sketch" and f.sketch and f.sketch.problems else
                                        "sketch plane not read" if f.kind == "sketch" else "")
             if f.kind == "tbd":
                 item["solidworks_class"] = f.cls

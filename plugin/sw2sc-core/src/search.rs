@@ -32,6 +32,20 @@ fn can_keep_unchanged_extrude(kind: &str, operation: Option<&str>) -> bool {
     operation == Some("join") || (operation.is_none() && kind == "boss")
 }
 
+/// Recorded frames of a profile not used by any earlier operation. Changing
+/// a shared profile would invalidate the prefix already built from it.
+fn profile_plane_alternatives(feats: &[Feature], f: &Feature, planes: &HashMap<String, usize>) -> Vec<usize> {
+    let Some(profile) = f.profile.as_ref() else { return vec![]; };
+    let Some(at) = feats.iter().position(|g| g.name == f.name) else { return vec![]; };
+    if feats[..at].iter().filter(|g| g.kind != "sketch")
+        .any(|g| g.profile.as_ref() == Some(profile) || g.path.as_ref() == Some(profile)) {
+        return vec![];
+    }
+    let Some(sk) = feats.iter().find(|g| g.name == *profile && g.kind == "sketch").and_then(|g| g.sketch.as_ref()) else { return vec![]; };
+    let current = planes.get(profile).copied().unwrap_or(0);
+    (0..sk.planes.len()).filter(|&i| i != current).collect()
+}
+
 fn extrude_unchanged(before: f64, after: f64, kind: &str, operation: Option<&str>) -> bool {
     // A small cut can matter in a large body. Check cuts at numerical precision.
     let tolerance = if can_keep_unchanged_extrude(kind, operation) { SAME } else { 1e-10 };
@@ -215,6 +229,8 @@ struct Ctx<'a> {
     missed: HashMap<String, usize>,
     /// The edges of the part's own solid (start, end, mm), once looked up.
     ref_edges: Option<Vec<([f64; 3], [f64; 3], [f64; 3])>>,
+    /// Recorded lengths corresponding to the reference edges, in mm.
+    ref_edge_lengths: Vec<Option<f64>>,
     /// Cuts SolidCraft refuses on sheet metal only are tried on a solid copy of the sheet
     /// (`on_solid`): only in a second pass, after the search without them (the copies cost the
     /// search more than they give: the first way that builds on the sheet is the better one).
@@ -578,6 +594,17 @@ fn plane_choices(orders: &[Vec<usize>], guided: bool) -> Box<dyn Iterator<Item =
     }
 }
 
+fn helix_needs_solid_reference(feats: &[Feature], rf: &Eval) -> bool {
+    // A coil is a solid. An open reference cannot pass the solid/volume gate.
+    let sketch = |name: &Option<String>| name.as_ref().and_then(|n| feats.iter()
+        .find(|g| g.kind == "sketch" && g.name == *n)).and_then(|g| g.sketch.as_ref());
+    rf.volume.is_none_or(|v| v == 0.0) && feats.iter().any(|f| {
+        matches!(f.kind.as_str(), "sweep" | "sweepcut") && f.helix.is_some()
+            && sketch(&f.path).is_some_and(|s| !s.circles.is_empty())
+            && sketch(&f.profile).is_some_and(|s| !design::profile_loops(s).is_empty())
+    })
+}
+
 /// The feature tree as a SolidCraft design whose rebuild matches `reference` (a design with the
 /// part's own solid), or None; and how the search went.
 pub fn rebuild(feats: &mut Vec<Feature>, reference: &Value, name: &str, ev: &mut dyn Evaluator) -> (Option<Value>, Outcome) {
@@ -590,6 +617,10 @@ pub fn rebuild(feats: &mut Vec<Feature>, reference: &Value, name: &str, ev: &mut
     let Some(rf) = rf.filter(|r| r.volume.is_some_and(|v| v != 0.0) || r.area.is_some_and(|a| a != 0.0)) else {
         return (None, outcome);
     };
+    if helix_needs_solid_reference(feats, &rf) {
+        outcome.stuck = Some("helical sweep: verification requires a closed reference solid".into());
+        return (None, outcome);
+    }
     if std::env::var_os("SW2SC_TRACE").is_some() {
         eprintln!("trace: reference: volume {:?} area {:?} box {:?}..{:?} com {:?}", rf.volume, rf.area, rf.lo, rf.hi, rf.com);
     }
@@ -609,7 +640,7 @@ pub fn rebuild(feats: &mut Vec<Feature>, reference: &Value, name: &str, ev: &mut
         name: name.into(), feats, planes: HashMap::new(), constraints: true, dimensions_only: false, ev: &mut timed, rf: Some(rf), deadline: until, last_deadline: deadline + budget, out: outcome,
         relax_box: false, box_blocked: false, reach: None, unsupported: HashMap::new(), deepest: 0, fails: HashMap::new(),
         reference: reference.clone(),
-        ref_planes: None, missed: HashMap::new(), ref_edges: None,
+        ref_planes: None, missed: HashMap::new(), ref_edges: None, ref_edge_lengths: Vec::new(),
         solid: false, solid_wanted: false, first_until: deadline - 0.6 * budget, deep_at: deadline - budget, patience: 0.1 * budget,
     };
     // a part with a surface cut discards pieces the box check can't foresee: the relaxed pass
@@ -905,12 +936,32 @@ fn along_whole(sk: &crate::features::Sketch) -> f64 {
         .sum()
 }
 
+/// Read edge coordinates and lengths together so their indices remain aligned.
+fn reference_edge_data(records: &[Value]) -> (Vec<([f64; 3], [f64; 3], [f64; 3])>, Vec<Option<f64>>) {
+    let point = |v: &Value| -> Option<[f64; 3]> {
+        let a = v.as_array()?;
+        if a.len() != 3 { return None; }
+        let p = [a[0].as_f64()?, a[1].as_f64()?, a[2].as_f64()?];
+        p.iter().all(|x| x.is_finite()).then_some(p)
+    };
+    let mut edges = Vec::new();
+    let mut lengths = Vec::new();
+    for e in records {
+        let (Some(a), Some(b), Some(m)) = (point(&e["start"]), point(&e["end"]), point(&e["mid"])) else { continue; };
+        edges.push((a, b, m));
+        lengths.push(e["length"].as_f64().filter(|v| v.is_finite()));
+    }
+    (edges, lengths)
+}
+
 /// The part's own solid's edges (start, end and middle, mm), read once.
 fn load_ref_edges(ctx: &mut Ctx) {
     if ctx.ref_edges.is_none() {
         let reference = ctx.reference.clone();
         let all = ctx.ev.edges(&reference).and_then(|v| v.as_array().cloned()).unwrap_or_default();
-        ctx.ref_edges = Some(all.iter().map(|e| (v3(&e["start"]), v3(&e["end"]), v3(&e["mid"]))).collect());
+        let (edges, lengths) = reference_edge_data(&all);
+        ctx.ref_edge_lengths = lengths;
+        ctx.ref_edges = Some(edges);
     }
 }
 
@@ -1363,6 +1414,90 @@ fn nested_loop_drops(sk: &Sketch) -> Vec<Vec<String>> {
     if loops.iter().flat_map(|(curves, _)| curves).any(|c| !ids.insert(c.clone())) { return vec![]; }
     loops.iter().enumerate().map(|(keep, _)| loops.iter().enumerate()
         .filter(|(i, _)| *i != keep).flat_map(|(_, (curves, _))| curves.iter().cloned()).collect()).collect()
+}
+
+/// Disks crossing separate straight-line contours. Such contours cannot be
+/// classified as nested from a single test point.
+fn overlapping_circle_drops(sk: &Sketch) -> Vec<(usize, Vec<String>)> {
+    if sk.circles.is_empty() || sk.lines.is_empty() || sk.circles.len() > 4 || sk.lines.len() > 128 {
+        return vec![];
+    }
+    let loops = design::loops(sk);
+    if !(2..=4).contains(&loops.len()) { return vec![]; }
+    let mut out = Vec::new();
+    for (i, (curves, _)) in loops.iter().enumerate() {
+        if curves.len() != 1 { continue; }
+        let Some(c) = curves[0].strip_prefix('c').and_then(|s| s.parse::<usize>().ok()).and_then(|n| n.checked_sub(1)) else { continue };
+        let Some(&(pid, radius)) = sk.circles.get(c) else { continue };
+        let Some(&(cx, cy)) = sk.points.get(&pid) else { continue };
+        if !radius.is_finite() || radius <= 0.0 { continue; }
+        let others: Vec<_> = loops.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, (cs, _))| cs).collect();
+        let line_index = |s: &str| s.strip_prefix('l').and_then(|v| v.parse::<usize>().ok()).and_then(|n| n.checked_sub(1));
+        if !others.iter().all(|cs| !cs.is_empty() && cs.iter().all(|s| line_index(s).is_some())) { continue; }
+        let crosses = |s: &str| {
+            let Some(&(a, b)) = line_index(s).and_then(|n| sk.lines.get(n)) else { return false };
+            let (Some(&(ax, ay)), Some(&(bx, by))) = (sk.points.get(&a), sk.points.get(&b)) else { return false };
+            let (dx, dy) = (bx - ax, by - ay);
+            let len2 = dx * dx + dy * dy;
+            if len2 == 0.0 { return false; }
+            let t = (((cx - ax) * dx + (cy - ay) * dy) / len2).clamp(0.0, 1.0);
+            let nearest = (ax + t * dx - cx).hypot(ay + t * dy - cy);
+            let farthest = (ax - cx).hypot(ay - cy).max((bx - cx).hypot(by - cy));
+            nearest < radius - 1e-9 && farthest > radius + 1e-9
+        };
+        if others.iter().any(|cs| cs.iter().any(|s| crosses(s))) {
+            out.push((c, others.iter().flat_map(|cs| cs.iter().cloned()).collect()));
+        }
+    }
+    out
+}
+
+/// Order crossing disks using curved edges on the reference solid. This only
+/// changes the order of alternatives, and requires a unique supported disk.
+fn supported_circle_drop(
+    sk: &Sketch, frame: &crate::features::Frame, edges: &[([f64; 3], [f64; 3], [f64; 3])],
+    lengths: &[Option<f64>],
+) -> Option<Vec<String>> {
+    if edges.is_empty() { return None; }
+    let ([x, y, normal], origin) = frame;
+    if (dot(normal, normal) - 1.0).abs() > 1e-6 { return None; }
+    let mut supported = Vec::new();
+    for (c, drop) in overlapping_circle_drops(sk) {
+        let (pid, radius) = sk.circles[c];
+        let &(u, v) = sk.points.get(&pid)?;
+        let center = [0, 1, 2].map(|j| (origin[j] + u * x[j] + v * y[j]) * 1000.0);
+        let radius = radius * 1000.0;
+        let matched = edges.iter().enumerate().any(|(i, (a, b, mid))| {
+            if ![a, b, mid].iter().all(|p| p.iter().all(|v| v.is_finite())) { return false; }
+            if dist(a, b) < 0.01 {
+                // Closed rims have coincident endpoints. Require an antipodal
+                // midpoint and a length agreeing with the circumference.
+                let Some(length) = lengths.get(i).copied().flatten().filter(|v| v.is_finite()) else { return false; };
+                if (length - 2.0 * std::f64::consts::PI * radius).abs() > 0.001_f64.max(radius * 1e-6) { return false; }
+                let va = [0, 1, 2].map(|j| a[j] - center[j]);
+                let vm = [0, 1, 2].map(|j| mid[j] - center[j]);
+                let ha = dot(&va, normal);
+                let hm = dot(&vm, normal);
+                if (ha - hm).abs() >= 0.001
+                    || dist(&[0, 1, 2].map(|j| va[j] + vm[j]), &[0, 1, 2].map(|j| 2.0 * ha * normal[j])) >= 0.001 {
+                    return false;
+                }
+            } else if dist(mid, &[0, 1, 2].map(|j| (a[j] + b[j]) / 2.0)) < 0.001 { return false; }
+            let mut axial = Vec::new();
+            let mut radial = Vec::new();
+            for p in [a, b, mid] {
+                let w = [0, 1, 2].map(|j| p[j] - center[j]);
+                let h = dot(&w, normal);
+                axial.push(h);
+                radial.push((dot(&w, &w) - h * h).max(0.0).sqrt());
+            }
+            let lo = axial.iter().copied().fold(f64::INFINITY, f64::min);
+            let hi = axial.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            hi - lo < 0.001 && radial.iter().all(|r| (r - radius).abs() < 0.001)
+        });
+        if matched { supported.push(drop); }
+    }
+    if supported.len() == 1 { supported.pop() } else { None }
 }
 
 /// How far (mm) the loops of a sketch reach past the part's box at most (0 inside it).
@@ -1838,7 +1973,7 @@ fn with_fillets(ctx: &mut Ctx, choices: &Choices, picks: &Picks, sink: &mut Sink
     let f = ctx.by_fname(&pending).unwrap().clone();
     let known = picks.known.clone();
     let cands = fillets::candidates(&d, &f, ctx.feats, ctx.ev, known.as_deref().map(|v| v.as_slice()));
-    for (edges, amaps) in cands.into_iter().take(MAX_FILLET_CHOICES) {
+    for (edges, amaps) in cands.into_iter().take(fillets::choice_limit(&f)) {
         if ctx.late() {
             return false;
         }
@@ -3194,6 +3329,27 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
     }
     let f = sh.order[i].clone();
     let rf = ctx.rf.clone();
+    // Exhaust the existing search for this prefix first. A straight-line union
+    // is only an additional, bounded alternative, and still needs the full gate.
+    if matches!(f.kind.as_str(), "boss" | "cut") && !f.from_face && f.thin_mm.is_none() {
+        if let Some(profile) = f.profile.as_deref() {
+            let tried = format!("line_regions_tried:{profile}");
+            if picks.get(&tried).is_none() && !picks.v.keys().any(|k| k.starts_with("line_region:"))
+                && ctx.feats.iter().filter(|g| g.profile.as_deref() == Some(profile)).count() == 1
+                && f.selected_loops.is_none() {
+                if let Some((_, outlines)) = ctx.by_fname(profile).and_then(|g| g.sketch.as_ref()).and_then(crate::line_regions::line_regions) {
+                    let base = picks.with(&tried, json!(true));
+                    if step(ctx, sh, i, choices, &base, vol, sink) { return true; }
+                    for n in 0..outlines.len() {
+                        if ctx.late() { break; }
+                        let p2 = base.with(&format!("line_region:{profile}"), json!(n));
+                        if step(ctx, sh, i, choices, &p2, vol, sink) { return true; }
+                    }
+                    return false;
+                }
+            }
+        }
+    }
     if matches!(f.kind.as_str(), "revolve" | "revcut") && picks.get(&format!("revolve_profile:{}", f.name)).is_none() {
         if let Some(sk) = f.profile.as_deref().and_then(|p| ctx.by_fname(p)).and_then(|g| g.sketch.as_ref()) {
             for (line, axis, curves) in design::revolve_closures(sk) {
@@ -3208,7 +3364,8 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
     if matches!(f.kind.as_str(), "boss" | "cut" | "revolve" | "revcut") && !f.thin_mm.is_some_and(|t| t != 0.0) {
         if let Some(profile) = f.profile.as_deref() {
             let key = format!("profile_lines:{profile}");
-            if picks.get(&key).is_none() && !ctx.feats.iter().any(|g| g.profile.as_deref() == Some(profile) && g.selected_loops.is_some()) {
+            if picks.get(&key).is_none() && picks.get(&format!("line_region:{profile}")).is_none()
+                && !ctx.feats.iter().any(|g| g.profile.as_deref() == Some(profile) && g.selected_loops.is_some()) {
                 let lines = ctx.by_fname(profile).and_then(|g| g.sketch.as_ref()).map(design::recoverable_profile_lines).unwrap_or_default();
                 if !lines.is_empty() {
                     let p2 = picks.with(&key, json!(lines));
@@ -3422,10 +3579,24 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
             if matches!(f.kind.as_str(), "boss" | "cut") && !f.thin_mm.is_some_and(|t| t != 0.0)
                 && f.profile.is_some()
                 && !ctx.feats.iter().any(|g| g.profile == f.profile && g.selected_loops.is_some()) {
+                if ctx.ref_edges.is_none() && ctx.by_fname(f.profile.as_deref().unwrap_or(""))
+                    .and_then(|g| g.sketch.as_ref()).is_some_and(|sk| !overlapping_circle_drops(sk).is_empty()) {
+                    load_ref_edges(ctx);
+                }
                 if let Some(sk) = ctx.by_fname(f.profile.as_deref().unwrap_or("")).and_then(|g| g.sketch.as_ref()) {
                     for ids in nested_circle_drops(sk).into_iter().chain(nested_loop_drops(sk)) {
                         if !drops.iter().any(|d| d.as_ref() == Some(&ids)) {
                             drops.push(Some(ids));
+                        }
+                    }
+                    if !sk.planes.is_empty() {
+                        let k = ctx.planes.get(f.profile.as_deref().unwrap_or("")).copied().unwrap_or(0).min(sk.planes.len() - 1);
+                        if let Some(ids) = supported_circle_drop(sk, &sk.planes[k].0, ctx.ref_edges.as_deref().unwrap_or(&[]), &ctx.ref_edge_lengths) {
+                            if std::env::var_os("SW2SC_TRACE").is_some() {
+                                eprintln!("trace: {}: reference-supported crossing contour first", f.name);
+                            }
+                            drops.retain(|d| d.as_ref() != Some(&ids));
+                            drops.insert(0, Some(ids));
                         }
                     }
                 }
@@ -3745,6 +3916,24 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
             if seen.is_empty() && !open_chain && f.cls != "moHoleWzd_c" {
                 if let Some((c2, p_to, v)) = unchanged {
                     return step(ctx, sh, i + 1, &c2, &p_to, v, sink);
+                }
+            }
+            // A failed cut can be on another recorded parallel frame. Retry
+            // that profile locally before the outer Cartesian plane search.
+            // Never change a profile already used by the prefix.
+            let retry = format!("plane_retry:{}", f.name);
+            if seen.is_empty() && picks.get(&retry).is_none() {
+                if let Some(profile) = f.profile.as_ref() {
+                    let previous = ctx.planes.get(profile).copied();
+                    for k in profile_plane_alternatives(ctx.feats, &f, &ctx.planes) {
+                        if ctx.late() { break; }
+                        ctx.planes.insert(profile.clone(), k);
+                        let p2 = picks.with(&retry, json!(true));
+                        let found = step(ctx, sh, i, choices, &p2, vol, sink);
+                        if let Some(old) = previous { ctx.planes.insert(profile.clone(), old); }
+                        else { ctx.planes.remove(profile); }
+                        if found { return true; }
+                    }
                 }
             }
             false
@@ -4263,6 +4452,15 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
             false
         }
         "sweep" | "sweepcut" => {
+            if f.helix.is_some() {
+                // Opposite hands can share volume, area and bounds. Keep each until the shape gate.
+                for (sign, clockwise) in [(-1, false), (-1, true), (1, false), (1, true)] {
+                    if ctx.late() { return false; }
+                    let p2 = picks.with(&format!("helix:{}", f.name), json!([sign, clockwise]));
+                    if try_pick(ctx, sh, i, choices, p2, &mut Vec::new(), true, sink) { return true; }
+                }
+                return false;
+            }
             let mut seen = Vec::new();
             for swap in [false, true] {
                 let p2 = picks.with(&format!("swap:{}", f.name), json!(swap));
@@ -4978,7 +5176,7 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
             }
             let rf0 = ctx.rf.clone();
             let mut solid_later: Vec<Picks> = Vec::new();
-            for (edges, amaps) in cands.into_iter().take(MAX_FILLET_CHOICES) {
+            for (edges, amaps) in cands.into_iter().take(fillets::choice_limit(&f)) {
                 if ctx.late() {
                     return false;
                 }
@@ -5237,6 +5435,75 @@ mod rebuild_tests {
     }
 
     #[test]
+    fn crossing_disk_requires_unique_curved_reference_support() {
+        let mut sk = Sketch::new("Profile", 0);
+        for (id, p) in [(1, (0.0, 0.0)), (2, (0.015, -0.008)), (3, (0.024, -0.008)),
+                        (4, (0.024, 0.008)), (5, (0.015, 0.008))] {
+            sk.points.insert(id, p);
+        }
+        sk.lines = vec![(2, 3), (3, 4), (4, 5), (5, 2)];
+        sk.circles = vec![(1, 0.020)];
+        let frame = ([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], [0.0; 3]);
+        let arc = ([20.0, 0.0, 7.0], [0.0, 20.0, 7.0], [10.0 * 2.0_f64.sqrt(), 10.0 * 2.0_f64.sqrt(), 7.0]);
+        assert_eq!(overlapping_circle_drops(&sk), vec![(0, vec!["l1".into(), "l2".into(), "l3".into(), "l4".into()])]);
+        assert_eq!(supported_circle_drop(&sk, &frame, &[arc], &[]), Some(vec!["l1".into(), "l2".into(), "l3".into(), "l4".into()]));
+        assert_eq!(supported_circle_drop(&sk, &frame, &[], &[]), None);
+        assert_eq!(supported_circle_drop(&sk, &frame, &[([20.0, 0.0, 7.0], [0.0, 20.0, 7.0], [10.0, 10.0, 7.0])], &[]), None);
+        sk.construction_circles.insert(0);
+        assert!(overlapping_circle_drops(&sk).is_empty());
+    }
+
+    #[test]
+    fn closed_circle_requires_length_and_antipodal_reference_points() {
+        let mut sk = Sketch::new("Profile", 0);
+        for (id, p) in [(1, (0.0, 0.0)), (2, (0.015, -0.008)), (3, (0.024, -0.008)),
+                        (4, (0.024, 0.008)), (5, (0.015, 0.008))] { sk.points.insert(id, p); }
+        sk.lines = vec![(2, 3), (3, 4), (4, 5), (5, 2)];
+        sk.circles = vec![(1, 0.020)];
+        let frame = ([[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]], [0.; 3]);
+        let rim = ([20., 0., 7.], [20., 0., 7.], [-20., 0., 7.]);
+        let length = 40.0 * std::f64::consts::PI;
+        assert!(supported_circle_drop(&sk, &frame, &[rim], &[Some(length)]).is_some());
+        assert!(supported_circle_drop(&sk, &frame, &[rim], &[None]).is_none());
+        assert!(supported_circle_drop(&sk, &frame, &[rim], &[Some(length + 0.1)]).is_none());
+        let asymmetric = (rim.0, rim.1, [0., 20., 7.]);
+        assert!(supported_circle_drop(&sk, &frame, &[asymmetric], &[Some(length)]).is_none());
+        let tilted = (rim.0, rim.1, [-20., 0., 8.]);
+        assert!(supported_circle_drop(&sk, &frame, &[tilted], &[Some(length)]).is_none());
+        let straight = (rim.0, rim.1, rim.0);
+        assert!(supported_circle_drop(&sk, &frame, &[straight], &[Some(length)]).is_none());
+        sk.points.insert(6, (0.001, 0.0));
+        sk.circles.push((6, 0.020));
+        let other = ([21., 0., 7.], [21., 0., 7.], [-19., 0., 7.]);
+        assert!(supported_circle_drop(&sk, &frame, &[rim, other], &[Some(length), Some(length)]).is_none());
+    }
+
+    #[test]
+    fn closed_circle_from_solidcraft_edges() {
+        use crate::cli::CliEvaluator;
+        let Some(mut ev) = CliEvaluator::find() else { return; };
+        let mut sk = Sketch::new("Profile", 0);
+        for (id, p) in [(1, (0.0, 0.0)), (2, (0.015, -0.008)), (3, (0.024, -0.008)),
+                        (4, (0.024, 0.008)), (5, (0.015, 0.008))] { sk.points.insert(id, p); }
+        sk.lines = vec![(2, 3), (3, 4), (4, 5), (5, 2)];
+        sk.circles = vec![(1, 0.020)];
+        let frame = ([[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]], [0.; 3]);
+        let mut reference_sketch = sk.clone();
+        reference_sketch.construction.extend(0..4);
+        reference_sketch.add_plane(&frame, "test", false);
+        let mut profile = Feature::new("sketch", "Profile", 0, "test");
+        profile.sketch = Some(reference_sketch);
+        let mut boss = Feature::new("boss", "Body", 1, "test");
+        boss.profile = Some("Profile".into());
+        boss.depth_mm = Some(10.);
+        let reference = design::design("Reference", &mut [profile, boss], &Choices::new(),
+            &HashMap::new(), false, &Picks::new(), None);
+        let records = ev.edges(&reference).expect("SolidCraft edges");
+        let (edges, lengths) = reference_edge_data(records.as_array().expect("edge array"));
+        assert!(supported_circle_drop(&sk, &frame, &edges, &lengths).is_some());
+    }
+
+    #[test]
     fn prefix_center_is_a_preference_only_with_valid_bounds() {
         let mut f = Feature::new("cut", "feature", 0, "test");
         f.bbox_center_mm = Some([0.0, 1.5, 0.0]);
@@ -5453,7 +5720,7 @@ mod rebuild_tests {
             constraints: false, dimensions_only: false, ev: evidence, rf: None, deadline: Rc::new(std::cell::Cell::new(10.0)),
             last_deadline: 10.0, out: Outcome::default(), relax_box: false, box_blocked: false,
             unsupported: HashMap::new(), reach: None, deepest: 0, fails: HashMap::new(),
-            reference: json!({}), ref_planes: None, missed: HashMap::new(), ref_edges: None,
+            reference: json!({}), ref_planes: None, missed: HashMap::new(), ref_edges: None, ref_edge_lengths: Vec::new(),
             solid: false, solid_wanted: false, first_until: 0.0, deep_at: 0.0, patience: 0.0,
         };
         split_face_tools(&mut ctx, &split, &Choices::new(), &Picks::new())
@@ -5474,6 +5741,33 @@ mod rebuild_tests {
     }
 
     struct EvalAll;
+
+    #[test]
+    fn helical_search_requires_a_solid_reference() {
+        let mut f = Feature::new("sweepcut", "Cut", 0, "");
+        let open = Eval { volume: Some(0.0), area: Some(100.0), ..Default::default() };
+        let solid = Eval { volume: Some(100.0), ..open.clone() };
+        assert!(!helix_needs_solid_reference(&[f.clone()], &open));
+        f.helix = Some((1.2, 2.0));
+        assert!(!helix_needs_solid_reference(&[f.clone()], &open));
+        f.path = Some("Path".into());
+        f.profile = Some("Section".into());
+        assert!(!helix_needs_solid_reference(&[f.clone()], &open));
+        let mut path = Feature::new("sketch", "Path", 1, "");
+        let mut sk = Sketch::new("Path", 0);
+        sk.points.insert(1, (0.0, 0.0));
+        sk.circles.push((1, 0.003));
+        path.sketch = Some(sk.clone());
+        let mut section = Feature::new("sketch", "Section", 2, "");
+        section.sketch = Some(sk);
+        assert!(helix_needs_solid_reference(&[f.clone(), path.clone(), section.clone()], &open));
+        assert!(helix_needs_solid_reference(&[f.clone(), path.clone(), section.clone()], &Eval::default()));
+        let mut unrelated = f.clone();
+        unrelated.kind = "sketch".into();
+        assert!(!helix_needs_solid_reference(&[unrelated, path.clone(), section.clone()], &open));
+        assert!(!helix_needs_solid_reference(&[f, path, section], &solid));
+    }
+
     impl crate::verify::Evaluator for EvalAll {
         fn evaluate(&mut self, _design: &Value) -> Option<crate::verify::Eval> {
             Some(crate::verify::Eval { volume: Some(100.0), area: Some(100.0), ..Default::default() })
@@ -5563,7 +5857,7 @@ mod rebuild_tests {
             constraints: true, dimensions_only: false, ev: evidence, rf, deadline: Rc::new(std::cell::Cell::new(10.0)),
             last_deadline: 10.0, out: Outcome::default(), relax_box: false, box_blocked: false,
             unsupported: HashMap::new(), reach: None, deepest: 0, fails: HashMap::new(),
-            reference, ref_planes: None, missed: HashMap::new(), ref_edges: None,
+            reference, ref_planes: None, missed: HashMap::new(), ref_edges: None, ref_edge_lengths: Vec::new(),
             solid: false, solid_wanted: false, first_until: 0.0, deep_at: 0.0, patience: 0.0,
         };
         ctx.judge(&json!({"id": "candidate"}))
@@ -5739,6 +6033,28 @@ mod named_end_tests;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn profile_retry_never_moves_a_previously_used_sketch() {
+        use super::{profile_plane_alternatives, Feature, HashMap};
+        use crate::features::{Sketch, FRONT};
+        let mut sk = Sketch::new("Profile", 0);
+        sk.add_plane(&(FRONT, [0.0; 3]), "record", false);
+        sk.add_plane(&(FRONT, [0.0, 0.0, 0.01]), "record", false);
+        let mut profile = Feature::new("sketch", "Profile", 0, "");
+        profile.sketch = Some(sk);
+        let mut boss = Feature::new("boss", "Base", 1, "");
+        boss.profile = Some("Other".into());
+        let mut cut = Feature::new("cut", "Cut", 2, "");
+        cut.profile = Some("Profile".into());
+        let mut fs = vec![profile, boss, cut];
+        assert_eq!(profile_plane_alternatives(&fs, &fs[2], &HashMap::new()), vec![1]);
+        fs[1].profile = Some("Profile".into());
+        assert!(profile_plane_alternatives(&fs, &fs[2], &HashMap::new()).is_empty());
+        fs[1].profile = None;
+        fs[1].path = Some("Profile".into());
+        assert!(profile_plane_alternatives(&fs, &fs[2], &HashMap::new()).is_empty());
+    }
+
     #[test]
     fn body_mirror_precedes_feature_guesses() {
         use super::{mirror_targets, Feature};

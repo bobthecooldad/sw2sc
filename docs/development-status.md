@@ -5,6 +5,46 @@ lists open work and [clean-room notes](clean-room.md) describe the format eviden
 Keep detailed local diagnostics in the ignored working log. Describe inputs by their
 record structure and behavior. Avoid file-specific tests, identifiers and expectations.
 
+## 2026-12-21 — Random delivery audit
+
+- A seeded selection of 22 parts and four assemblies was checked in the actual
+  SolidCraft host using a freshly built plugin. Ten parts initially passed the
+  editable-tree, linked-dimension and two-way shape checks. Three matched shape
+  with missing dimensions, two had partial timelines, six delivered imported
+  geometry only, and one was not recognized by the host.
+- The assembly comparison exposed three moved occurrences in one host delivery.
+  The host now uses source-local joint frames when it cannot verify face-driven
+  motion. The checked placements and visibility agree with the saved tree.
+  Component shape checks produced eight Boolean matches and two face matches.
+  Some mate names and joint behavior remain unresolved.
+- A unique stored point-line attachment raised one shape-matched result from
+  four of eight linked dimensions to eight of eight. The final selection had
+  eleven fully verified editable parts, two shape matches with incomplete
+  dimensions, two partial timelines, six imported-only results and one
+  unrecognized input. All ten previously verified parts retained their linked
+  dimensions and passed the two-way shape check. The four assembly graphs,
+  placements and visibility matched. Eight of ten component shape checks had
+  Boolean evidence and two had face-only evidence. Joint behavior remains open.
+- Eight supplied public parts also passed the strict host delivery check. The
+  paired reader/writer scan covered 393 inputs. Both revisions read 361, rejected
+  30 as unreadable and timed out on two. One additional parallel timeout
+  completed on an isolated retry with the same mismatch as before. The final
+  comparison found no lost agreements, one gained agreement and no changed
+  existing mismatches.
+- A separate reciprocal arc-centre check matched the reference shape with eight
+  of thirteen dimensions linked. In the eight-dimension result, a guarded
+  orthogonal circle-centre rule recovered two dimensions before the attachment
+  recovery linked the remaining two. The straight-line region candidate
+  preserves source dimension targets, while the
+  automatic search can still stop before selecting the matching region.
+- The Python reader now uses the same radius-line and adjacent-arc ranking as
+  Rust. The integrated Python suite passed 528 pytest cases with 29 skipped.
+  Unittest ran 317 cases with 29 skipped. Native Python checks of eight supplied
+  parts produced seven two-way Boolean matches and one face-only match. The
+  Rust core passed 289 tests, the
+  plugin passed four regular tests, and its SolidCraft Boolean test passed.
+  The publication privacy scan passed. The WASM build completed successfully.
+
 ## 2026-12-21 — Integrated delivery verification
 
 - Eight supplied public parts passed the strict native and SolidCraft host delivery
@@ -215,9 +255,9 @@ record structure and behavior. Avoid file-specific tests, identifiers and expect
 - Both readers preserve complete ordered radius and centre controls for each
   selected face. Synthetic checks reject incomplete, repeated and non-finite
   records. A public-record comparison agreed on all twelve control pairs.
-- Independent measurements against the saved blend surfaces support the
-  rolling-ball centre interpretation. The rebuilt sharp-edge orientation and
-  variable-fillet geometry remain unverified.
+- A rolling-ball centre interpretation was explored using the saved surfaces.
+  The point interpretation, rebuilt sharp-edge orientation and variable-fillet
+  geometry remain unverified.
 
 ## 2026-12-20 — Priority 1 follow-up
 
@@ -411,3 +451,89 @@ record structure and behavior. Avoid file-specific tests, identifiers and expect
   unreadable inputs and two timeouts. No completed agreement or existing
   mismatch changed. General spline tools and the other open Priority 1
   scopes still require separate verification.
+
+## 2026-12-21 — Additional random host survey
+
+- A further ten distinct parts were selected with a recorded local seed and checked
+  through the freshly built plugin. One delivered an editable tree with a two-way
+  shape match and all four decoded sketch dimensions linked. The other nine
+  delivered imported geometry only. One of those retained a partial source summary.
+- Two inputs had only imported or derived history according to the reader. Four
+  had unresolved source features, including sketch planes, fillets and surface
+  references. Three had readable histories but did not deliver a matching tree
+  within the host search. A separate bounded native probe stopped at a cut in
+  one case and found a volume mismatch in another. A third probe timed out.
+- The survey provides no evidence of a general conversion rate. Full local
+  evidence is retained privately. Further work needs feature-by-feature shape
+  comparisons and independent verification of any proposed recovery rule.
+
+## 2026-12-21 — Profile frames and grouped edge selections
+
+- The two searches can retry a different recorded frame for a profile that has
+  not been used by the preceding solid features. A synthetic SolidCraft comparison
+  verifies the cut. Previously used profiles are left unchanged.
+- Both readers retain a separately recorded group of fillet edges as a bounded
+  fallback when it differs from the original selection. Four public comparisons
+  preserved the prior designs. Three repeated timing comparisons found no
+  systematic slowdown. No additional complete rebuild was demonstrated.
+- The full Python suite passed 533 tests with 29 skipped. Unittest ran 320 with
+  29 skipped. A Windows watchdog now reports a memory-limit breach even when the
+  child exits during termination.
+- The Rust core passed 292 library tests, the plugin passed four tests and its
+  separately run host boolean test. The release WebAssembly build passed.
+  The eight supplied public parts passed the actual SolidCraft host delivery
+  audit with all 47 decoded sketch dimensions linked.
+- Further investigations found a helical sweep whose reference imports as an
+  open shell in SolidCraft and a case in which an earlier overlapping profile
+  changes the later cut. Their full-shape results remain unverified.
+- For crossing circular and straight contours, both searches can try the
+  uniquely reference-supported disk first. The bounded check uses existing
+  sketch geometry and preserves the other candidates. A checked prefix matches
+  its reference, while the complete part remains unverified. Another checked
+  tree needs independent contour selections and a start offset for successive
+  features. Its full reconstruction remains mismatched.
+
+### Helical sweeps and closed circular rims
+
+- Both writers can try a helical sweep when a named path has a single circular
+  section and the saved height, pitch and turn count agree. The search retains
+  bounded direction and handedness alternatives. Synthetic comparisons against
+  independently placed sections passed. The complete source reconstructions
+  remain unverified, including one reference imported as an open shell.
+- Closed reference rims can support the ordering of crossing circular profiles
+  when the endpoints, antipodal midpoint and circumference agree. Missing or
+  ambiguous evidence leaves the existing order in place. The final solid still
+  has to pass the two-way shape comparison.
+
+### Final Priority 1 integration checks
+
+- Pytest passed 545 tests with 29 skipped. Unittest ran 325 tests with 29
+  skipped. The Rust release run passed 299 library tests and 14 integration
+  tests. Four plugin tests and the separately run host Boolean test passed.
+  The release WebAssembly build passed.
+- The actual SolidCraft host verified eight supplied public parts as editable
+  trees, with all 47 decoded sketch dimensions linked.
+- A paired 19-part NIST check against the recorded earlier baseline at a
+  30-second search budget retained one
+  Boolean-verified geometry with 58 of 64 decoded dimensions linked and 18
+  solid-only fallbacks. Seven searches timed out internally on the same inputs
+  in both revisions. No watchdog errors, delivery changes or dimension-identity
+  changes were observed. Longer searches remain unverified.
+- A second ten-part host survey retained the previous outcomes of one fully
+  verified editable tree, one partial tree and eight solid-only deliveries.
+  The linked dimension identities were unchanged. This sample does not
+  establish a general conversion rate.
+- Two assembly host deliveries matched their source structure, including all
+  12 occurrence placements and geometry presence for seven part definitions.
+  Neither source contained decoded mates. Component shapes were not checked
+  by this assembly structure audit.
+- The 393-input reader comparison recorded 346 agreements, 16 differences,
+  30 shared rejections and one timeout. The writer comparison recorded 239
+  matching default designs, 63 inputs with no design on either side, 58
+  differences, 30 shared rejections and three timeouts. Agreement alone does not
+  establish a geometric match. The timed-out inputs remain unverified.
+- A targeted comparison with the previous PR head found all 16 reader
+  differences already present. Of 58 writer differences, 57 were already
+  present and one check timed out at the previous head. The 63 mutually absent
+  designs were also absent in the previous Python writer. No measured prior
+  agreement became a difference.

@@ -41,13 +41,14 @@ def structure(design):
         if status == "tbd":
             missing.append(f"{name}: {f.get('why') or 'unresolved'}")
         elif status == "read" and kind not in ("import", "sheetrule"):
-            target = {"boss": "extrude", "cut": "extrude", "revolve": "revolve", "revcut": "revolve",
-                      "plane": "construction_plane"}.get(kind, kind)
-            if target not in by_name.get(name, set()):
+            targets = {"boss": {"extrude"}, "cut": {"extrude"}, "revolve": {"revolve"}, "revcut": {"revolve"},
+                       "plane": {"construction_plane"}, "sweep": {"sweep", "coil"},
+                       "sweepcut": {"sweep", "coil"}}.get(kind, {kind})
+            if not targets.intersection(by_name.get(name, set())):
                 missing.append(f"{name}: {kind} absent from timeline")
     sketches = {f.get("id"): f for f in features if f.get("type") == "sketch"}
     for f in features:
-        if f.get("type") not in ("extrude", "revolve", "sweep"):
+        if f.get("type") not in ("extrude", "revolve", "sweep", "coil"):
             continue
         sk = sketches.get(f.get("sketch"))
         if not sk or not any(not c.get("construction", False) for c in sk.get("sketch", {}).get("curves", [])):
@@ -110,15 +111,15 @@ def profile_links(source_features, design):
     """Check each delivered solid feature uses the sketch recorded for it in the source."""
     features = [f for f in design.get("features", []) if not f.get("suppressed")]
     sketches = {f.get("id"): f.get("name") for f in features if f.get("type") == "sketch"}
-    targets = {"boss": "extrude", "cut": "extrude", "revolve": "revolve",
-               "revcut": "revolve", "sweep": "sweep"}
+    targets = {"boss": {"extrude"}, "cut": {"extrude"}, "revolve": {"revolve"},
+               "revcut": {"revolve"}, "sweep": {"sweep", "coil"}, "sweepcut": {"sweep", "coil"}}
     missing = []
     for source in source_features:
         kind, name = source.get("kind"), source.get("name")
         if kind not in targets:
             continue
         profile = source.get("profile")
-        matches = [f for f in features if f.get("name") == name and f.get("type") == targets[kind]]
+        matches = [f for f in features if f.get("name") == name and f.get("type") in targets[kind]]
         if not profile or len(matches) != 1 or sketches.get(matches[0].get("sketch")) != profile:
             missing.append(f"{name}: delivered profile does not match the source sketch")
     return missing

@@ -756,7 +756,7 @@ def _merged_face_edges(prefix, feats, sc, faces, wanted, records=None):
     return out
 
 
-def candidates(prefix: dict, fillet, feats: list, cli: str, tmp: str, known: list | None = None) -> list:
+def _candidates(prefix: dict, fillet, feats: list, cli: str, tmp: str, known: list | None = None) -> list:
     """The edge sets the fillet `fillet` could round in the design `prefix` (everything before
     it), each with the assignments of SolidWorks faces that reach it. Smooth edges (an arc running on
     from a line) are no fillet's: they are left out."""
@@ -878,3 +878,26 @@ def _smooth_pairs(design: dict) -> set:
                     if n and abs(t1[0] * t2[1] - t1[1] * t2[0]) <= 1e-6 * n:
                         out.add((f["id"], frozenset((c1, c2))))
     return out
+
+
+def candidates(prefix: dict, fillet, feats: list, cli: str, tmp: str, known: list | None = None) -> list:
+    """Try the original selection and any explicitly grouped alternatives."""
+    from dataclasses import replace
+    from .verify import MAX_FILLET_CHOICES
+    result = _candidates(prefix, fillet, feats, cli, tmp, known)
+    if getattr(fillet, "edge_alternatives", ()):
+        result = result[:MAX_FILLET_CHOICES]
+    for edges, ends in getattr(fillet, "edge_alternatives", ()):
+        alt = replace(fillet, edges=edges, edge_ends=ends, edge_lines=[], edge_alternatives=[])
+        limit = len(result) + MAX_FILLET_CHOICES
+        for choice in _candidates(prefix, alt, feats, cli, tmp, known):
+            if len(result) >= limit:
+                break
+            if not any(choice[0] == old[0] for old in result):
+                result.append(choice)
+    return result
+
+
+def choice_limit(fillet) -> int:
+    from .verify import MAX_FILLET_CHOICES
+    return MAX_FILLET_CHOICES * (2 if getattr(fillet, "edge_alternatives", ()) else 1)

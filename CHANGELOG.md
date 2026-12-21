@@ -6,6 +6,19 @@ Each release has a survey log in `logs/survey-<version>.md`.
 ## [Unreleased]
 
 ### Changed
+- Retain record-backed helical sweep candidates in both writers and rank crossing
+  circular profiles using corroborating reference rims. Complete shape checks
+  remain required for delivery.
+- Align arc-centre ranking across readers using recorded radius lines and
+  adjacent-arc tangencies. Reconcile reciprocal centres using unique segment
+  records and retain independently readable sketches alongside imported solids
+  when verified.
+- Preserve source-local assembly placements when host joint motion cannot be
+  verified. Add a delivery audit for assembly structure and placements.
+- Try bounded straight-line region unions with source dimension targets intact,
+  and recover corroborated orthogonal circle-centre dimensions in both writers.
+- Recover projected lines for point-line dimensions when stored attachments and
+  raw point records identify a unique match.
 - Reject sketches containing splines when selecting a straight pattern path or
   a single or chained split tool, consistently across Python and Rust.
 - Correct elapsed-time accounting in the plugin search and verify delivered

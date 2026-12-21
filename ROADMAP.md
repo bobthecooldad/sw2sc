@@ -19,6 +19,9 @@ required checks.
 
 | Work | Result |
 |---|---|
+| Assembly delivery audit | Compare the delivered component graph, occurrence transforms, visibility and geometry presence with the saved assembly tree. Check component shapes and joint behavior separately. The host uses source-local joint frames when it cannot verify face-driven motion. Reference-plane and other unsupported mates remain open under F-005. |
+| Sketch record recovery | Both readers reconcile reciprocal arc centres when two unique segment records corroborate the exchange. Both writers can retain independently readable straight and circular sketches beside an unchanged imported body. Ambiguous frames and incomplete curves remain TBD. |
+| B-028, F-038 | Two independent saved distances can corroborate raw point numbering for three circle centres at a right angle. A unique stored attachment and raw point record can identify a missing projected line for a point-line dimension. Other missing operands remain open. |
 | [Issue #20](https://github.com/bobthecooldad/sw2sc/issues/20) | The supplied up-to-next case passed the SolidCraft host delivery audit with all 21 decoded sketch dimensions. The search uses elapsed clock seconds when available. Other reported inputs still need their own delivery checks. |
 | Delivery regression audit | Before/after reports compare decoded and linked dimension identities for geometry-verified deliveries. Reports without those identities remain unverified. |
 | F-034 | Explicit whole-body mirrors prefer the body target in both searches. A synthetic SolidCraft boolean comparison verified an asymmetric mirror. Unclassified combines remain TBD until their operation and operands can be identified. |
@@ -68,6 +71,7 @@ required checks.
 | F-032, F-044 | Scoped variable-fillet dimensions to their own feature and added bounded coplanar joined-pad edge candidates from the rebuilt prefix. A synthetic SolidCraft rebuild verified the retained-face case. |
 | F-034 | Both readers resolve checked split-profile references and retain supported face references. The search uses an unambiguous plane on the rebuilt prefix. Explicit open chains of straight sketch lines are written together. General face, surface and other multi-curve tools remain open. |
 | F-034 | Straight, uniformly spaced curve patterns require an explicit profile reference. Both writers retain a sole full-circle sweep path. The synthetic circular sweep rebuilds in SolidCraft. Both readers reject mixed spline tools for straight paths and splits. |
+| F-034 | Both writers try a helical sweep when the named circular section and path records agree with the saved height, pitch and turn count. Synthetic comparisons passed. Full-source matches remain unverified. |
 | F-036, F-047 | Complete face-plane transforms confirm their column axes through the stored normal and inverse translation. Both readers prefer this frame while keeping earlier candidates. |
 | F-032, F-044 | A later joined pad can retain an earlier cap name. Both writers offer a bounded cap alias for a single convex straight profile and a straight rebuilt edge contained in the cap. |
 | B-019 | Both readers correct a drifted feature class when unique, independently introduced classes establish the owners of both types. The checked Thicken operation remains unresolved. |
@@ -86,6 +90,25 @@ host geometry checks. These results cover the verified layouts. Angled or curved
 and unequal two-sided thin walls remain open under F-035.
 The completed scopes above are recorded individually. Broader issues with remaining cases
 stay in the work allocation tables until those cases are verified.
+
+## In verification
+
+Straight-line region unions are available as bounded search alternatives in both
+writers. They retain original dimension targets and require the full-shape gate.
+The existing search can exhaust its budget before reaching them. Automatic host
+delivery for the investigated layout remains unverified.
+
+Both searches can retry another recorded frame for an unused extrude profile.
+The guard preserves profiles already used by the built prefix, and a synthetic
+SolidCraft comparison verifies the recovered cut. Full-part gains remain open.
+Both readers also retain explicitly grouped fillet edge selections as bounded
+fallbacks. The checked public designs remained unchanged, with no complete
+rebuild gained in that comparison. Face-only fillets still need a verified radius.
+
+For a bounded set of crossing circle and straight-line contours, both searches
+can prioritize a unique circular profile supported by reference edges. The
+original alternatives and final shape gate remain in place. A checked prefix
+matches the reference, while the full part still requires further recovery.
 
 ## Allocate work without duplicating it
 
@@ -119,6 +142,11 @@ These tasks normally change `sw2sc/features.py`, the corresponding modules under
 | F-034 | Straight, uniformly spaced one-line paths are done. Three no-spacing, two-instance records have a unique recorded straight path frame. Their seed selections and complete rebuilds remain unverified. Curved paths remain open. | TBD |
 | F-034 | Split tools stored as face/surface references. Checked profile and face-reference layouts are retained. Explicit open straight-line chains are written together and verified synthetically. A unique curved face on a single rebuilt body is supported. Ambiguous face planes, other multi-curve tools and surface references remain unresolved. The full prefix of the checked multi-line example is blocked by an earlier sheet operation. | TBD |
 | F-034 and related classes | Other mirrors/patterns, sweeps, helical threads, combine/cavity, surfaces and sheet metal, in blocker-count order. Sheet metal is a large separate effort, not a quick reader fix. | TBD |
+
+An additional ten-part host survey found unresolved sketch planes, fillets and surface
+references. Three readable trees still fell back after rebuild search. Use the first failed feature
+and a reference-shape comparison to investigate these cases. Imported geometry and source
+histories without editable features remain separate outcomes.
 
 Sketch text is a known limitation rather than a straightforward reader task: SolidWorks stores the
 words, size and placement but not the letter outlines. Do not promise an exact geometric match until

@@ -680,7 +680,25 @@ fn prefer_raw_dimension_points(sk: &Sketch, p: &IndexMap<u32, (f64, f64)>, origi
         pairs.insert((h.min(j), h.max(j)));
         if let Some(first) = first_value { different_value |= (first-d.value).abs() >= 1e-9; } else { first_value = Some(d.value); }
     }
-    pairs.len() >= 3 && different_value
+    if !different_value { return false; }
+    if pairs.len() >= 3 { return true; }
+    // Two independent distances can also establish the record numbering for
+    // three circle centres in a right angle. Require the shared centre and
+    // both independent directions to be present in the actual sketch.
+    if pairs.len() != 2 { return false; }
+    let mut it = pairs.iter();
+    let (&(a, b), &(c, d)) = (it.next().unwrap(), it.next().unwrap());
+    let (shared, left, right) = if a == c { (a, b, d) }
+        else if a == d { (a, b, c) }
+        else if b == c { (b, a, d) }
+        else if b == d { (b, a, c) }
+        else { return false; };
+    let centre = |h: u32| sk.raw_point_ids.get(h as usize).copied().flatten()
+        .filter(|id| sk.circles.iter().any(|(c, _)| c == id)).and_then(|id| p.get(&id).copied());
+    let (Some(o), Some(a), Some(b)) = (centre(shared), centre(left), centre(right)) else { return false; };
+    let (u, v) = ((a.0-o.0, a.1-o.1), (b.0-o.0, b.1-o.1));
+    let scale = u.0.hypot(u.1) * v.0.hypot(v.1);
+    scale.is_finite() && scale > 1e-18 && (u.0*v.0 + u.1*v.1).abs() < 1e-9 * scale
 }
 
 // Diameter dimensions can reference the vertical origin axis, which has no
@@ -3069,6 +3087,11 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                 if pick("dimensions_only").and_then(Value::as_bool) == Some(true) {
                     retain_sketch_dimensions(&mut g);
                 }
+                if pick(&format!("line_region:{}", fm.name)).is_some() {
+                    if let Some((splits, _)) = crate::line_regions::line_regions(&sk) {
+                        crate::line_regions::apply_line_regions(&mut g, &sk, &splits, constraints);
+                    }
+                }
                 // moved in its plane (mm along its x and y), where the origin the file gives for a
                 // sketch on a face puts it off its place (the search reads where from the part)
                 if let Some(s) = shift.as_ref() {
@@ -3117,11 +3140,16 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                     .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
                     .unwrap_or_default();
                 // Through-all and offset end references retain their recorded semantics.
-                let profiles = if pick(&format!("outer:{}", f.name)).and_then(Value::as_bool).unwrap_or(false) {
+                let mut profiles = if pick(&format!("outer:{}", f.name)).and_then(Value::as_bool).unwrap_or(false) {
                     profile_loops_outer_skip(sk, &skip)
                 } else {
                     profile_loops_skip(sk, &skip)
                 };
+                if let Some(n) = pick(&format!("line_region:{prof}")).and_then(Value::as_u64) {
+                    if let Some((_, outlines)) = crate::line_regions::line_regions(sk) {
+                        if let Some(outline) = outlines.get(n as usize) { profiles = vec![outline.clone()]; }
+                    }
+                }
                 let to = pick(&format!("to:{}", f.name));
                 let all = to.is_some_and(|t| t.as_str() == Some("all"));
                 let mut g = extrude_feature(f, nid, ids[&prof], &d, &op, &profiles, to.filter(|_| !all));
@@ -3477,6 +3505,35 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                                 "faces": got, "thickness": repr(f.thin_mm.unwrap_or(0.0))}));
             }
             "sweep" | "sweepcut" => {
+                if let Some((pitch, turns)) = f.helix {
+                    let Some(chosen) = pick(&format!("helix:{}", f.name)).and_then(Value::as_array) else {
+                        return pending(name, feats, planes, choices, constraints, &selected, &face_of, loose_curves(out, &ids, &sk_of), nid, &f.name.clone());
+                    };
+                    let sign = chosen.first().and_then(Value::as_f64).unwrap_or(-1.0);
+                    let clockwise = chosen.get(1).and_then(Value::as_bool).unwrap_or(false);
+                    let path = &sk_of[f.path.as_ref().unwrap()];
+                    let (axes, origin) = path.plane().unwrap();
+                    let c = path.points[&path.circles[0].0];
+                    // The emitted path sketch may have been shifted in its selected plane.
+                    let shift = pick(&format!("shift:{}", f.path.as_ref().unwrap())).and_then(Value::as_array);
+                    let du = shift.and_then(|s| s.first()).and_then(Value::as_f64).unwrap_or(0.0);
+                    let dv = shift.and_then(|s| s.get(1)).and_then(Value::as_f64).unwrap_or(0.0);
+                    let base = [0, 1, 2].map(|k| round(1000.0 * (origin[k] + c.0 * axes[0][k] + c.1 * axes[1][k])
+                        + du * axes[0][k] + dv * axes[1][k], 9));
+                    let axis = axes[2].map(|x| sign * x);
+                    let loops = profile_loops(&sk_of[f.profile.as_ref().unwrap()]);
+                    let profiles = if loops.is_empty() { json!({"type": "all"}) } else { json!({"type": "curves", "loops": loops}) };
+                    let op = if first { "new_body" } else if f.kind == "sweepcut" { "cut" } else { "join" };
+                    let mut g = json!({"id": nid, "name": f.name, "type": "coil", "suppressed": false,
+                        "sketch": ids[f.profile.as_ref().unwrap()], "profiles": profiles, "base": base, "axis": axis,
+                        "pitch": repr(round(pitch, 9)), "turns": repr(round(turns, 9)), "clockwise": clockwise, "operation": op});
+                    if first { g["body_names"] = json!([f.name]); }
+                    out.push(g);
+                    first = false;
+                    nid += 1;
+                    if Some(f.name.as_str()) == upto { break; }
+                    continue;
+                }
                 let swap = pick(&format!("swap:{}", f.name)).and_then(Value::as_bool).unwrap_or(false);
                 let (prof, path) = if swap { (f.path.clone(), f.profile.clone()) } else { (f.profile.clone(), f.path.clone()) };
                 let (prof, path) = (prof.unwrap_or_default(), path.unwrap_or_default());
@@ -4426,6 +4483,80 @@ fn both_ways_depth2(f: &Feature) -> Option<f64> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn helical_sweep_uses_the_path_center_and_section() {
+        use super::{design, Choices, Picks};
+        use crate::features::{Feature, Sketch, FRONT};
+        use serde_json::json;
+        use std::collections::HashMap;
+        let mut base = Sketch::new("BaseProfile", 0);
+        base.add_plane(&(FRONT, [0.004, -0.003, 0.002]), "synthetic", false);
+        base.points.insert(1, (0.0, 0.0));
+        base.circles.push((1, 0.003));
+        let mut path = base.clone();
+        path.name = "Path".into();
+        let mut section = Sketch::new("Section", 0);
+        let frame = ([[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, -1.0, 0.0]], [0.004, -0.003, 0.002]);
+        section.add_plane(&frame, "synthetic", false);
+        section.points.extend([(1, (0.0023, 0.0)), (2, (0.003, -0.0004)), (3, (0.003, 0.0004))]);
+        section.lines.extend([(1, 2), (2, 3), (3, 1)]);
+        let mut a = Feature::new("sketch", "BaseProfile", 0, "");
+        a.sketch = Some(base);
+        let mut boss = Feature::new("boss", "Base", 1, "");
+        boss.profile = Some("BaseProfile".into());
+        boss.depth_mm = Some(5.0);
+        let mut p = Feature::new("sketch", "Path", 2, "");
+        p.sketch = Some(path);
+        let mut s = Feature::new("sketch", "Section", 3, "");
+        s.sketch = Some(section);
+        let mut cut = Feature::new("sweepcut", "Cut", 4, "");
+        cut.profile = Some("Section".into());
+        cut.path = Some("Path".into());
+        cut.helix = Some((1.2, 2.0));
+        let mut fs = vec![a, boss, p, s, cut];
+        let picks = Picks::new().with("helix:Cut", json!([1, false]));
+        let d = design("Test", &mut fs, &Choices::new(), &HashMap::new(), false, &picks, Some("Cut"));
+        let coil = d["features"].as_array().unwrap().last().unwrap();
+        assert_eq!(coil["type"], "coil");
+        assert_eq!(coil["base"], json!([4.0, -3.0, 2.0]));
+        assert_eq!(coil["axis"], json!([0.0, 0.0, 1.0]));
+        assert_eq!(coil["operation"], "cut");
+        assert_eq!(coil["pitch"], "1.2");
+        assert_eq!(coil["turns"], "2.0");
+    }
+
+    #[test]
+    fn helical_sweep_uses_the_selected_path_frame_and_shift() {
+        use super::{design, Choices, Picks};
+        use crate::features::{Feature, Sketch, FRONT};
+        use serde_json::json;
+        use std::collections::HashMap;
+        let mut path = Sketch::new("Path", 0);
+        path.add_plane(&(FRONT, [0.0; 3]), "first", false);
+        let frame = ([[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, -1.0, 0.0]], [0.01, 0.02, 0.03]);
+        path.add_plane(&frame, "second", false);
+        path.points.insert(1, (0.001, 0.002));
+        path.circles.push((1, 0.003));
+        let mut p = Feature::new("sketch", "Path", 0, "");
+        p.sketch = Some(path);
+        let mut section = Sketch::new("Section", 0);
+        section.add_plane(&frame, "section", false);
+        section.points.insert(1, (0.0, 0.0));
+        section.circles.push((1, 0.0004));
+        let mut s = Feature::new("sketch", "Section", 1, "");
+        s.sketch = Some(section);
+        let mut sweep = Feature::new("sweep", "Sweep", 2, "");
+        sweep.path = Some("Path".into());
+        sweep.profile = Some("Section".into());
+        sweep.helix = Some((1.2, 2.0));
+        let mut fs = vec![p, s, sweep];
+        let picks = Picks::new().with("helix:Sweep", json!([1, false])).with("shift:Path", json!([1.5, -0.5]));
+        let planes = HashMap::from([("Path".into(), 1)]);
+        let d = design("Test", &mut fs, &Choices::new(), &planes, false, &picks, Some("Sweep"));
+        let coil = d["features"].as_array().unwrap().last().unwrap();
+        assert_eq!(coil["base"], json!([12.5, 20.0, 31.5]));
+        assert_eq!(coil["axis"], json!([0.0, -1.0, 0.0]));
+    }
     use super::*;
 
     #[test]
@@ -4819,6 +4950,27 @@ mod tests {
         assert!(are_arc_endpoints(&sk, 31, 22));
         assert!(are_arc_endpoints(&sk, 22, 15));
         assert!(!are_arc_endpoints(&sk, 15, 23));
+    }
+
+    #[test]
+    fn two_circle_centre_distances_require_independent_corroboration() {
+        let mut sk = Sketch::new("S", 0);
+        sk.points.extend([(1, (0.0, 0.0)), (2, (0.02, 0.0)), (3, (0.02, 0.01))]);
+        sk.raw_point_ids = vec![Some(2), Some(1), None, Some(3)];
+        sk.circles = vec![(1, 0.001), (2, 0.001), (3, 0.001)];
+        sk.dims = [("A", 0.02, 0, 1), ("B", 0.01, 0, 3)].into_iter()
+            .map(|(name, value, a, b)| crate::features::Dim { name: name.into(), cls: "sgPntPntDist".into(), value,
+                handles: vec![Handle { cls: "sgPointHandle".into(), id: a }, Handle { cls: "sgPointHandle".into(), id: b }] }).collect();
+        assert!(prefer_raw_dimension_points(&sk, &sk.points, &[0]));
+        sk.circles.pop();
+        assert!(!prefer_raw_dimension_points(&sk, &sk.points, &[0]));
+        sk.circles.push((3, 0.001));
+        sk.points.insert(3, (0.01, 0.01));
+        sk.dims[1].value = 0.0002_f64.sqrt();
+        assert!(!prefer_raw_dimension_points(&sk, &sk.points, &[0]));
+        sk.points.insert(3, (0.02, 0.01));
+        sk.dims[1].value = 0.012;
+        assert!(!prefer_raw_dimension_points(&sk, &sk.points, &[0]));
     }
 
     #[test]

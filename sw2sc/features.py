@@ -43,6 +43,55 @@ CHAMFER = "Chamfer_c"
 SHEET_FLAT = {"moSheetMetal_c", "moFlatPattern_c", "moTemplateFlatPattern_c", "moUiBend_c"}
 
 
+def _helix_dimensions(b, start, end, kw):
+    """Read a helix between its circle and profile sketches.
+
+    Its height, pitch and turns must be uniquely named parameters and agree.
+    An incomplete helix is distinct from the absence of a helix.
+    """
+    if b"moHelix_c" not in b:
+        return False, None
+    hits = []
+    for _kind, name, typ in _kw_features(kw):
+        if typ != "Helix/Spiral":
+            continue
+        encoded = name.encode("utf-16le")
+        if not 0 < len(encoded) // 2 <= 255:
+            continue
+        key = b"\xff\xfe\xff" + bytes([len(encoded) // 2]) + encoded
+        p = b.find(key, start, end)
+        while p >= 0:
+            if p >= start + 2 and b[p-1] & 0x80:
+                hits.append(p + len(key))
+            p = b.find(key, p + len(key), end)
+    if not hits:
+        return False, None
+    if len(hits) != 1:
+        return True, None
+    # A parameter value must be wholly inside this feature interval.
+    params = b[hits[0]:end]
+    values = []
+    for name in ("D3", "D4", "D5"):
+        key = b"\xff\xfe\xff" + bytes([len(name)]) + name.encode("utf-16le")
+        pos = b.find(key, hits[0], end)
+        if pos < 0 or b.find(key, pos + len(key), end) >= 0:
+            return True, None
+        values.append(_param_value(params, pos - hits[0]))
+    height, pitch, turns = values
+    if (any(v is None or not math.isfinite(v) or v <= 0 for v in values)
+            or turns > 1000 or abs(height - pitch * turns) > max(1e-10, height * 1e-8)):
+        return True, None
+    return True, (pitch * 1000, turns)
+
+
+def _helix_circle(sk):
+    """A helix axis requires a single nonconstruction circle in the path sketch."""
+    return (len(sk.circles) == 1 and 0 not in sk.construction_circles
+            and sk.circles[0][0] in sk.points and math.isfinite(sk.circles[0][1]) and sk.circles[0][1] > 0
+            and all(i in sk.construction for i in range(len(sk.lines)))
+            and not (sk.arcs or sk.splines or sk.ellipses or sk.conics or sk.spatial_lines))
+
+
 def _is_flat_pattern_sketch(previous):
     """A flat-pattern record owns the sketches that follow it until the next feature."""
     last = next((f for f in reversed(previous) if f.cls != SKETCH), None)
@@ -103,8 +152,8 @@ def _variable_edge_refs(b, recs, start, end, own, fids, count):
 def _variable_radius_points(b, start, end, radii):
     """Read the repeated model-space point accompanying each named radius.
 
-    These points are rolling-ball centers, not the selected edge endpoints.
-    Keep their record coordinates in metres.
+    Their geometric interpretation and association with rebuilt edges remain
+    unverified. Keep their recorded coordinates in metres.
     """
     out = []
     end = min(end, len(b))
@@ -420,6 +469,7 @@ class Feature:
     bends_unread: bool = False  # a sheet conversion's bend references were incomplete
     dome_mm: float | None = None  # a dome's height
     path: str | None = None       # a sweep's path sketch (its profile sketch is `profile`)
+    helix: tuple | None = None    # a helical sweep's pitch (mm) and turns
     scale: tuple | None = None    # a scale's factors (x, y, z)
     translate: tuple | None = None  # a body move's translation (mm)
     rotation: tuple | None = None   # a body move's rotation rows (9 values)
@@ -428,6 +478,7 @@ class Feature:
     sheets: list = field(default_factory=list, repr=False, compare=False)  # a surface cut's: (sheet STEP, a point on it mm) per patch
     edges: list = field(default_factory=list)  # a fillet's edges: (face, face), face = (side|end, feature id, entity|0/1)
     edge_ends: list = field(default_factory=list)  # for each edge, the two faces at its ends (they border its faces)
+    edge_alternatives: list = field(default_factory=list)  # other explicitly grouped selections
     edge_lines: list = field(default_factory=list)  # for each edge, the line its two flat faces meet on (mm), from the face tags
     round_axes: list = field(default_factory=list)  # a fillet's (chamfer's) own faces in the part's solid, where all are cylinders (cones): [point, axis, radius], mm
     draft_deg: float | None = None   # a draft's angle
@@ -1017,6 +1068,14 @@ def read(sw) -> list[Feature] | None:
             groups = _edge_refs(b, recs, k, end, fids, _fid(b, r), r.offset)
             f.edges = [g[:2] for g in groups]
             f.edge_ends = [g[2:] for g in groups]
+            explicit = (_edge_refs(b, recs, k, end, fids, _fid(b, r), r.offset, explicit=True)
+                        if b.find(_GROUP_HEAD, r.offset, end) >= 0 else [])
+            if explicit and explicit != groups:
+                edges, ends = [g[:2] for g in explicit], [g[2:] for g in explicit]
+                if not groups:
+                    f.edges, f.edge_ends = edges, ends
+                else:
+                    f.edge_alternatives.append((edges, ends))
             if f.kind == "chamfer":
                 # a chamfer: D1 its distance; D2 its angle (an angle parameter, radians) or a
                 # second distance
@@ -1144,6 +1203,12 @@ def read(sw) -> list[Feature] | None:
                 closed = lambda x: bool(profile_loops(x.sketch))  # noqa: E731
                 prof, path = (a, c) if closed(a) and not closed(c) else (c, a)
                 f.profile, f.path = prof.name, path.name
+                has_helix, helix = _helix_dimensions(b, path.offset, prof.offset, kw) if path.offset < prof.offset else (False, None)
+                if has_helix:
+                    if helix and _helix_circle(path.sketch):
+                        f.helix = helix
+                    else:
+                        f.kind, f.reason = "tbd", "helix dimensions or circular path not read"
                 prof.sketch.used = path.sketch.used = True
             else:
                 f.kind, f.reason = "tbd", "sweep's profile and path not found"

@@ -15,6 +15,9 @@ use crate::step::{part_to_step, VERSION};
 use crate::swfile::SwFile;
 use crate::verify::{fully_decoded, mismatch_signature, same, same_volume, Evaluator};
 
+#[path = "standalone.rs"]
+mod standalone;
+
 pub const FORMAT: &str = "solidcraft/28";
 pub const METADATA_KEY: &str = "io.sw2sc.solidworks";
 
@@ -162,6 +165,52 @@ pub fn convert_part(sw: &SwFile, name: &str, file_name: &str, ev: &mut dyn Evalu
 /// How far (a fraction of the volume) recognising sheet metal may change the solid.
 const RECOGNISE_TOL: f64 = 0.01;
 
+/// Preserve readable sketch geometry when no saved solid can be decoded.
+/// Without a reference solid this is always a partial, unverified delivery.
+fn sketches_without_solid(name: &str, file_name: &str, mut feats: Vec<Feature>) -> Option<(Value, Report)> {
+    if !feats.iter().all(|f| ["sketch", "absorbed"].contains(&f.kind.as_str())) {
+        return None;
+    }
+    let mut written = Vec::new();
+    for f in &mut feats {
+        let Some(sk) = f.sketch.as_mut().filter(|_| f.kind == "sketch") else { continue };
+        let has_curves = !sk.lines.is_empty() || !sk.arcs.is_empty() || !sk.circles.is_empty()
+            || !sk.ellipses.is_empty() || !sk.conics.is_empty() || !sk.splines.is_empty()
+            || !sk.spatial_lines.is_empty();
+        if sk.plane().is_none() || !has_curves { continue; }
+        written.push(crate::design::sketch_feature(sk, written.len() as i64 + 1, true));
+    }
+    if written.is_empty() { return None; }
+    let built = crate::design::design_tail(name, &feats, written.clone(), written.len() as i64 + 1);
+    let features = renumbered_features(&built, 3);
+    let mut summary = tree_summary(&feats);
+    for s in &mut summary {
+        if s["kind"] == "sketch" && !written.iter().any(|g| g["name"] == s["name"]) {
+            s["status"] = json!("tbd");
+            s["why"] = json!("no readable sketch curves or plane");
+        }
+    }
+    let design = json!({
+        "format": built["format"], "name": name, "units": "mm", "params": built["params"],
+        "metadata": {METADATA_KEY: {"converter": format!("sw2sc {} (plugin)", VERSION.trim()), "feature_tree": summary}},
+        "components": [{"id": 1, "name": name, "parent": 0, "metadata": {METADATA_KEY: {"file": file_name}}}],
+        "occurrences": [{"id": 2, "component": 1, "parent": 0, "name": format!("{name}:1"), "transform": identity(), "grounded": true}],
+        "next_id": 3 + features.len(), "features": features
+    });
+    let mut rep = Report::default();
+    rep.summary = format!("{name}: readable sketches only; no saved solid was decoded or checked");
+    rep.item("degraded", "Sketches without a reference solid", name,
+             "Only decoded sketch geometry was delivered. Its completeness and shape could not be checked against a saved solid.", "sketches_unverified");
+    for s in &summary {
+        if s["status"] == "tbd" {
+            rep.item("dropped", "Features not converted yet", s["name"].as_str().unwrap_or(""),
+                     s["why"].as_str().unwrap_or("unresolved"), "feature_tbd");
+        }
+    }
+    rep.details = json!({"feature_tree": summary, "shape_check": "unverified: no saved solid decoded"});
+    Some((design, rep))
+}
+
 /// Adds SolidCraft's "recognise sheet metal" for each body, with the part's own sheet metal rule
 /// (its thickness, bend radius and K-factor, so the flat pattern comes out as SolidWorks'); a
 /// body SolidCraft can't take as sheet metal (two thicknesses, …) is left as it is, and so is
@@ -219,6 +268,9 @@ fn convert_shape(sw: &SwFile, name: &str, file_name: &str, ev: &mut dyn Evaluato
         rep.item("degraded", "Faces left out of the solid", name, &format!("{left_out} faces left out; the body will be open"), "faces_left_out");
     }
     let Some(step) = step else {
+        if let Some(result) = read(sw).and_then(|feats| sketches_without_solid(name, file_name, feats)) {
+            return Ok(result);
+        }
         return Err(warnings.first().cloned().unwrap_or_else(|| "no geometry in the part".into()));
     };
     let base = json!({
@@ -238,6 +290,33 @@ fn convert_shape(sw: &SwFile, name: &str, file_name: &str, ev: &mut dyn Evaluato
         }
     };
     let mut design = base;
+    if standalone::applies(&feats) {
+        let mut summary = tree_summary(&feats);
+        let (candidate, count) = standalone::append(&feats, &design, &mut summary);
+        let checked = if count == 0 { true } else {
+            let reference = ev.evaluate(&design);
+            let proposed = ev.evaluate(&candidate);
+            same(proposed.as_ref(), reference.as_ref()) && same_volume(proposed.as_ref(), reference.as_ref())
+                && ev.shape_matches(&design, &candidate)
+        };
+        if checked {
+            design = candidate;
+        } else {
+            standalone::reject(&mut summary);
+        }
+        design["metadata"][METADATA_KEY]["feature_tree"] = json!(summary);
+        for s in &summary {
+            if s["status"] == "tbd" {
+                rep.item("dropped", "Features not converted yet", s["name"].as_str().unwrap_or(""), s["why"].as_str().unwrap_or(""), "feature_tbd");
+            } else if s["status"] == "kept" {
+                rep.item("info", "Kept in the tree, making no solid", s["name"].as_str().unwrap_or(""), s["why"].as_str().unwrap_or(""), "feature_kept");
+            }
+        }
+        rep.details = json!({"feature_tree": summary, "sketch_dimensions": sketch_dimension_coverage(&feats, &design)});
+        rep.summary = format!("{name}: its imported solid, with {} independent sketches", if checked { count } else { 0 });
+        rep.item("info", "No editable solid feature history", name, "the solid was imported or derived from another part file", "no_history");
+        return Ok((design, rep));
+    }
     let summary = tree_summary(&feats);
     design["metadata"][METADATA_KEY]["feature_tree"] = json!(summary);
     for s in &summary {
@@ -388,6 +467,37 @@ mod report_tests {
         assert_eq!(renamed_edge("F26:bottom@F64.1|F26:side:l2@F64.1", &remap), "F29:bottom@F67.1|F29:side:l2@F67.1");
         assert_eq!(renamed_edge("F50/face83|F50:end0#[F26:top]", &remap), "F53/face83|F53:end0#[F29:top]");
         assert_eq!(renamed_edge("F7:top", &remap), "F7:top");
+    }
+}
+
+#[cfg(test)]
+mod sketch_only_tests {
+    use super::*;
+    use crate::features::{Sketch, FRONT};
+
+    #[test]
+    fn a_sketch_without_a_saved_solid_is_delivered_as_unverified() {
+        let mut sketch = Sketch::new("Path", 0);
+        sketch.add_plane(&(FRONT, [0.0; 3]), "sketch frame", false);
+        sketch.spatial_lines.push((7, [0.0; 3], [0.001, 0.002, 0.003]));
+        sketch.problems.push("remaining curves unresolved".into());
+        let mut feature = Feature::new("sketch", "Path", 0, "");
+        feature.sketch = Some(sketch);
+        let (design, report) = sketches_without_solid("Part", "part.sldprt", vec![feature]).unwrap();
+        assert_eq!(design["features"][0]["type"], "sketch");
+        assert_eq!(design["features"][0]["component"], 1);
+        assert_eq!(design["features"][0]["sketch"]["wires"][0]["pts"][1], json!([1.0, 2.0, 3.0]));
+        assert_eq!(design["metadata"][METADATA_KEY]["feature_tree"][0]["status"], "tbd");
+        assert!(!report.tree);
+        assert_eq!(report.details["shape_check"], "unverified: no saved solid decoded");
+    }
+
+    #[test]
+    fn a_missing_solid_cannot_hide_a_solid_feature_or_an_empty_sketch() {
+        assert!(sketches_without_solid("Part", "part.sldprt", vec![Feature::new("boss", "Boss", 0, "")]).is_none());
+        let mut feature = Feature::new("sketch", "Sketch", 0, "");
+        feature.sketch = Some(Sketch::new("Sketch", 0));
+        assert!(sketches_without_solid("Part", "part.sldprt", vec![feature]).is_none());
     }
 }
 

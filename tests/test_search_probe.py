@@ -9,7 +9,7 @@ def test_guided_search_advances_to_the_next_frame_without_changing_deadline(monk
     features = [SimpleNamespace(name="Sketch", kind="sketch", sketch=sketch)]
     seen = []
 
-    def sequential(name, feats, choices, planes, constraints, cli, tmp, ref, reach):
+    def sequential(name, feats, choices, planes, constraints, cli, tmp, ref, reach, ref_edges=None):
         seen.append((planes["Sketch"], dict(choices), verify._deadline[0]))
         if planes["Sketch"] == 1:
             yield {"features": []}

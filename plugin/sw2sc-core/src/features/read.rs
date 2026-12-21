@@ -820,7 +820,7 @@ fn variable_radius_points(b: &[u8], start: usize, end: usize, radii: &[(String, 
 /// then the two at its ends). See the Python for how many and how they are told apart. With
 /// `grouped`, else from the groups each edge is written in (`edge_groups`).
 #[allow(clippy::too_many_arguments)]
-fn edge_refs(b: &[u8], recs: &[Record], k: Option<usize>, end: usize, fids: &HashSet<u32>, own: u32, s0: usize, grouped: bool) -> Vec<[FaceRef; 4]> {
+fn edge_refs(b: &[u8], recs: &[Record], k: Option<usize>, end: usize, fids: &HashSet<u32>, own: u32, s0: usize, grouped: bool, explicit: bool) -> Vec<[FaceRef; 4]> {
 
     let mut raw: Vec<RawRef> = Vec::new();
     let mut i = s0;
@@ -895,6 +895,10 @@ fn edge_refs(b: &[u8], recs: &[Record], k: Option<usize>, end: usize, fids: &Has
     if grouped && (refs.is_empty() || refs.len() % 4 != 0) {
         // else the groups each edge is written in
         refs = edge_groups(b, &raw, s0, end);
+    }
+    if grouped && explicit {
+        let groups = edge_groups(b, &raw, s0, end);
+        if !groups.is_empty() { refs = groups; }
     }
     if refs.is_empty() || refs.len() % 4 != 0 {
         return vec![];
@@ -1377,6 +1381,48 @@ fn standalone_import_index(feats: &[Feature]) -> Option<usize> {
 
 }
 
+/// The outer option distinguishes an absent helix from incomplete dimensions.
+fn helix_dimensions(b: &[u8], start: usize, end: usize, kw: &str) -> Option<Option<(f64, f64)>> {
+    if find_in(b, b"moHelix_c", 0, b.len()).is_none() { return None; }
+    let mut hits = Vec::new();
+    for (_, name, typ) in kw_features(kw) {
+        if typ.as_deref() != Some("Helix/Spiral") { continue; }
+        let encoded: Vec<u16> = name.encode_utf16().collect();
+        if encoded.is_empty() || encoded.len() > 255 { continue; }
+        let mut key = vec![0xff, 0xfe, 0xff, encoded.len() as u8];
+        for c in encoded { key.extend_from_slice(&c.to_le_bytes()); }
+        let mut from = start;
+        while let Some(p) = find_in(b, &key, from, end) {
+            if p >= start + 2 && b[p-1] & 0x80 != 0 { hits.push(p + key.len()); }
+            from = p + key.len();
+        }
+    }
+    if hits.is_empty() { return None; }
+    if hits.len() != 1 { return Some(None); }
+    let mut vals = Vec::new();
+    for digit in [b'3', b'4', b'5'] {
+        let key = [0xff, 0xfe, 0xff, 2, b'D', 0, digit, 0];
+        let Some(pos) = find_in(b, &key, hits[0], end) else { return Some(None); };
+        if find_in(b, &key, pos + key.len(), end).is_some() { return Some(None); }
+        let Some(v) = b.get(..end).and_then(|bounded| param_value(bounded, pos))
+            .filter(|v| v.is_finite() && *v > 0.0) else { return Some(None); };
+        vals.push(v);
+    }
+    let (height, pitch, turns) = (vals[0], vals[1], vals[2]);
+    if turns > 1000.0 || (height - pitch * turns).abs() > 1e-10_f64.max(height * 1e-8) {
+        return Some(None);
+    }
+    Some(Some((pitch * 1000.0, turns)))
+}
+
+fn helix_circle(sk: &Sketch) -> bool {
+    sk.circles.len() == 1 && !sk.construction_circles.contains(&0)
+        && sk.points.contains_key(&sk.circles[0].0) && sk.circles[0].1.is_finite() && sk.circles[0].1 > 0.0
+        && (0..sk.lines.len()).all(|i| sk.construction.contains(&i))
+        && sk.arcs.is_empty() && sk.splines.is_empty() && sk.ellipses.is_empty()
+        && sk.conics.is_empty() && sk.spatial_lines.is_empty()
+}
+
 /// The part's features in order, or None when the stream can't be numbered.
 pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
     let stream = feature_stream(sw)?;
@@ -1800,7 +1846,7 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
                 if let Some(c) = at.filter(|&a| out[a].kind == "sheetconvert" && !out[a].bends_unread) {
                     // (not from the groups a fillet's edges may be written in: one not read
                     // leaves the bends to be found from the faces)
-                    let groups = edge_refs(b, &recs, k, end, &fids, fid(b, r), r.offset, false);
+                    let groups = edge_refs(b, &recs, k, end, &fids, fid(b, r), r.offset, false, false);
                     if let [g] = groups[..] {
                         out[c].edges.push((g[0], g[1]));
                         out[c].edge_ends.push((g[2], g[3]));
@@ -2013,9 +2059,18 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
                 let d = kw_feature_own(&kw, nm).and_then(|i| kw_dims(&i).into_iter().find(|d| d.0 == "D1")).map(|d| unescape(&d.1));
                 rad = d.and_then(|t| kw_length(Some(t.trim().trim_start_matches('R')), b, r.offset, end, &mut unit)).map(|mm| mm / 1000.0);
             }
-            let groups = edge_refs(b, &recs, k, end, &fids, fid(b, r), r.offset, true);
+            let groups = edge_refs(b, &recs, k, end, &fids, fid(b, r), r.offset, true, false);
             f.edges = groups.iter().map(|g| (g[0], g[1])).collect();
             f.edge_ends = groups.iter().map(|g| (g[2], g[3])).collect();
+            let explicit = if find_in(b, &GROUP_HEAD, r.offset, end).is_some() {
+                edge_refs(b, &recs, k, end, &fids, fid(b, r), r.offset, true, true)
+            } else { Vec::new() };
+            if !explicit.is_empty() && explicit != groups {
+                let edges = explicit.iter().map(|g| (g[0], g[1])).collect();
+                let ends = explicit.iter().map(|g| (g[2], g[3])).collect();
+                if groups.is_empty() { f.edges = edges; f.edge_ends = ends; }
+                else { f.edge_alternatives.push((edges, ends)); }
+            }
             if f.kind == "chamfer" {
                 rad = find_in(b, &d1, r.offset, end).and_then(|j| param_value(b, j));
                 let j2 = find_in(b, &d2n, r.offset, end);
@@ -2201,6 +2256,16 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
                 let (prof, path) = if closed(a) && !closed(c) { (a, c) } else { (c, a) };
                 f.profile = Some(out[prof].name.clone());
                 f.path = Some(out[path].name.clone());
+                if out[path].offset < out[prof].offset {
+                    if let Some(helix) = helix_dimensions(b, out[path].offset, out[prof].offset, &kw) {
+                        if helix.is_some() && helix_circle(out[path].sketch.as_ref().unwrap()) {
+                            f.helix = helix;
+                        } else {
+                            f.kind = "tbd".into();
+                            f.reason = "helix dimensions or circular path not read".into();
+                        }
+                    }
+                }
                 out[prof].sketch.as_mut().unwrap().used = true;
                 out[path].sketch.as_mut().unwrap().used = true;
             } else {
@@ -4457,6 +4522,45 @@ fn body_move(b: &[u8], s: usize, e: usize) -> Option<([f64; 9], [f64; 3])> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn helical_dimensions_require_named_consistent_parameters() {
+        fn text(s: &str) -> Vec<u8> {
+            let u: Vec<u16> = s.encode_utf16().collect();
+            let mut b = vec![0xff, 0xfe, 0xff, u.len() as u8];
+            for c in u { b.extend_from_slice(&c.to_le_bytes()); }
+            b
+        }
+        fn record(height: f64, pitch: f64, turns: f64) -> Vec<u8> {
+            let mut b = b"moHelix_c".to_vec();
+            b.extend_from_slice(&[1, 0x80]);
+            b.extend(text("Spiral"));
+            for (name, value) in [("D3", height), ("D4", pitch), ("D5", turns)] {
+                b.extend(text(name));
+                b.extend([0; 8]);
+                b.extend([0xff; 4]);
+                b.extend([0; 6]);
+                b.extend(value.to_le_bytes());
+            }
+            b
+        }
+        let kw = r#"<Feature id="1" Name="Spiral" Type="Helix/Spiral"></Feature>"#;
+        let b = record(0.0024, 0.0012, 2.0);
+        assert_eq!(helix_dimensions(&b, 0, b.len(), kw), Some(Some((1.2, 2.0))));
+        assert_eq!(helix_dimensions(&b, 0, b.len(), ""), None);
+        // Values outside the feature interval must not be read from the backing stream.
+        let d5 = [0xff, 0xfe, 0xff, 2, b'D', 0, b'5', 0];
+        let key_end = b.windows(d5.len()).position(|w| w == d5).unwrap() + d5.len();
+        for end in [b.len() - 1, key_end] {
+            assert_eq!(helix_dimensions(&b, 0, end, kw), Some(None));
+        }
+        for b in [record(0.003, 0.0012, 2.0), record(0.0024, 0.0, 2.0),
+                  record(0.0024, 0.0012, f64::NAN)] {
+            assert_eq!(helix_dimensions(&b, 0, b.len(), kw), Some(None));
+        }
+        let mut duplicate = b.clone();
+        duplicate.extend(text("D4"));
+        assert_eq!(helix_dimensions(&duplicate, 0, duplicate.len(), kw), Some(None));
+    }
+    #[test]
     fn combine_with_unknown_operation_remains_tbd() {
         use super::*;
         let cls = b"moCombineBodies_c";
@@ -4629,8 +4733,8 @@ mod tests {
             for w in [0x8001u16, 0, 0x8002, 0] { refs.extend(w.to_le_bytes()); }
             for w in [id, 0, v, 0] { refs.extend(w.to_le_bytes()); }
         }
-        assert!(edge_refs(&refs, &[], None, refs.len(), &HashSet::new(), 999, 0, true).is_empty());
-        assert_eq!(edge_refs(&refs, &[], None, refs.len(), &HashSet::from([id]), 999, 0, true).len(), 1);
+        assert!(edge_refs(&refs, &[], None, refs.len(), &HashSet::new(), 999, 0, true, false).is_empty());
+        assert_eq!(edge_refs(&refs, &[], None, refs.len(), &HashSet::from([id]), 999, 0, true, false).len(), 1);
 
         let mut bad_prefix = data.clone();
         bad_prefix[head.len()] = 1;
@@ -4642,6 +4746,30 @@ mod tests {
             assert!(recover(bad, vec![], kw).is_empty());
         }
         assert!(recover(&data, vec![], r#"<Feature id="1" Name="Plain" Type="Other"/>"#).is_empty());
+    }
+
+    #[test]
+    fn explicit_edge_groups_remain_an_alternative_to_an_ungrouped_run() {
+        use super::*;
+        let reference = |id: u32, v: u32| {
+            let mut b = Vec::new();
+            for w in [0x8001u16, 0, 0x8002, 0] { b.extend(w.to_le_bytes()); }
+            for w in [id, 0, v, 0] { b.extend(w.to_le_bytes()); }
+            b
+        };
+        let mut b = Vec::new();
+        for id in 1..=4 { b.extend(reference(id, id)); }
+        b.extend(GROUP_HEAD);
+        b.extend([0; 24]);
+        for id in 5..=8 { b.extend(reference(id, id)); }
+        let ids: HashSet<u32> = (1..=8).collect();
+        let recs = [Record { offset: 0, number: 1, cls: "Fillet_c".into(), new_class: false }];
+        let original = edge_refs(&b, &recs, Some(0), b.len(), &ids, 999, 0, true, false);
+        let grouped = edge_refs(&b, &recs, Some(0), b.len(), &ids, 999, 0, true, true);
+        assert_eq!(original.len(), 2);
+        assert_eq!(grouped.len(), 1);
+        assert_eq!(grouped[0].map(|r| r.fid), [5, 6, 7, 8]);
+        assert!(edge_refs(&b[..b.len()-24], &[], None, b.len()-24, &ids, 999, 0, true, true).iter().all(|g| g[0].fid != 5));
     }
 
     #[test]

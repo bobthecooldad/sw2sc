@@ -52,6 +52,10 @@ pub struct Eval {
 pub trait Evaluator {
     /// The design's numbers, or None when it couldn't be evaluated at all.
     fn evaluate(&mut self, design: &Value) -> Option<Eval>;
+    /// Whether evaluating a design also solves its assembly joints and reports the resulting
+    /// placements. A host may stage the unsolved placements instead.
+    fn verifies_joint_motion(&self) -> bool { false }
+
     /// `model.edges` on the design: the edges with their names and mid points.
     fn edges(&mut self, design: &Value) -> Option<Value>;
     /// `model.faces` on the design.

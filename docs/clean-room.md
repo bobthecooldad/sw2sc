@@ -156,6 +156,10 @@ Record each new finding here.
   group: its supposed first reference begins inside the 8-byte header itself. Reading four sequential
   references with gaps of at most 72 bytes retains the later edges. This was checked directly
   against the public file streams.
+  In a 120-part public sample, 16 selections had a different reading from these groups than from
+  the flat reference run. The readers retain both interpretations when they differ. The rebuild
+  tries the original selection first and bounds the extra grouped candidates. The final shape
+  comparison still determines whether a candidate is accepted.
 - **Extrude end type, mid-plane only (F-035):** `moEndSpec_c` stores its type as a u32 sixteen bytes
   into the object (after the class declaration for its first object, or after its class token later).
   The record starts `00 00 01 00` in the checked mid-plane cases, followed by 12 zero bytes and
@@ -494,6 +498,21 @@ curves can be written using its existing circle reference. The synthetic
 SolidCraft check verifies the swept volume at several section orientations.
 The existing search still selects the profile and path.
 
+### Helical sweep records
+
+Two independently inspected source files contain three helix records between a
+circle path sketch and a section sketch. In each record the uniquely named D3,
+D4 and D5 values satisfy height = pitch × turns. The reader requires finite,
+positive values, a consistent height, one nonconstruction circle and an
+unambiguous record in the sketch interval. Incomplete records remain unresolved.
+
+The writer uses the selected path plane and circle centre to place a coil with
+the recorded section. The rebuild search tries both axial directions and both
+hands. The ordinary full-shape gate remains in force. An open reference cannot
+match a solid coil, so the helical search stops when the reference has no volume.
+Synthetic triangular sections have been checked against independently specified
+SolidCraft coils. A full real-source helical match remains unverified.
+
 ### Two-instance curve-pattern evidence
 
 Some no-spacing, two-instance records contain a length, model-space start
@@ -506,11 +525,11 @@ unverified, so this layout is still pending.
 
 Some variable-fillet records list an own face id followed by the two selected
 face references for each edge. The readers retain complete ordered pairs of
-named radius controls and model-space centres when the face ids, counts and
-names agree. Independent measurements of the saved blend surfaces support
-the centres as rolling-ball centres. The centres lie away from the original sharp
-edges. Their orientation and association with independently rebuilt edges
-require verification. The checked interior radii also differ from a linear
+named radius controls and model-space points when the face ids, counts and
+names agree. A rolling-ball centre interpretation has been explored, but the
+available source and truncated-prefix checks do not establish it. The point
+interpretation, orientation and association with rebuilt edges require
+verification. The checked interior radii also differ from a linear
 two-point transition, and the source transition law remains unverified.
 The variable fillet remains pending.
 
@@ -863,3 +882,46 @@ can try the axes of their shared orthonormal sketch frame after the existing wor
 axes. Missing or conflicting source frames leave the previous search unchanged.
 A synthetic oblique pattern was compared with independently placed cuts in
 SolidCraft. The public inputs have not established a new full-part match.
+
+### Reciprocal arc centres and straight-line regions
+
+Some arc handles select each other's centres while the segment records identify
+the opposite pairing. Both readers require unique endpoint-pair records, valid
+equal endpoint radii and a reciprocal exchange between counted centres. The
+existing sweep candidates remain available. Both readers rank candidate centres
+using radius lines and tangencies to adjacent arcs before applying the same tie
+breaks. A full shape comparison is required before a rebuilt solid is delivered.
+
+For straight sketches with recorded endpoints on other lines, the writers can
+enumerate a bounded set of single-boundary region unions. The original lines
+remain as construction geometry for dimension references. Split segments reuse
+recorded points and retain point-on-line constraints. Overlaps, unrecorded
+crossings, disconnected graphs and mixed curves are excluded. The selected
+region and later feature choices still require a full shape match.
+
+### Orthogonal circle-centre dimensions
+
+Two distinct saved point distances can corroborate raw point numbering when
+they share one of three actual circle centres and their measured directions
+are perpendicular. Each saved value must agree with the corresponding points.
+Other two-pair arrangements remain subject to the existing recovery rules.
+
+### Point-line attachment records
+
+When a point-line dimension names an unread projected line, both readers can
+recover it from the dimension's stored attachment. The raw point record must
+identify an anchor, the saved distance must agree with exactly one attachment,
+and alternative point numberings must not explain the same distance with a
+different point. The recovered line uses the stored endpoints. Existing line
+indices and construction status are preserved. Missing or ambiguous records
+leave the dimension unresolved.
+
+### Crossing contour ordering
+
+A crossing disk may be tried before the other sketch regions when the
+reference edges support its position and radius. A closed rim requires
+coincident endpoints, an antipodal midpoint in the sketch-normal plane,
+and a recorded length matching the circumference. The edge interface does
+not identify the curve type, so this evidence only orders existing
+alternatives. Ambiguous contours remain unordered and the complete solid
+still has to pass the shape comparison.
