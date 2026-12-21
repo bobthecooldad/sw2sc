@@ -5,6 +5,107 @@ lists open work and [clean-room notes](clean-room.md) describe the format eviden
 Keep detailed local diagnostics in the ignored working log. Describe inputs by their
 record structure and behavior. Avoid file-specific tests, identifiers and expectations.
 
+## 2026-12-21 — Integrated delivery verification
+
+- Eight supplied public parts passed the strict native and SolidCraft host delivery
+  audits, with all 47 decoded sketch dimensions linked. The PR baseline passed seven.
+  The supplied up-to-next regression case retained 21 of 21 dimensions.
+- The checked assembly's delivered document, including its two placements, matched
+  the previous host output. It still had no editable joints.
+- A 19-part reference comparison at a 30-second search budget retained one geometry
+  match with 58 of 64 dimensions and 18 imported-only results. The comparison found
+  no lost verified deliveries. The bounded results do not establish full conversion.
+- Python now mirrors the Rust reader's guarded equal-circle and exchanged-centre
+  recovery. Two previously disagreeing comparisons now agree. Both versions still
+  failed to find a full rebuild for those cases within the separate 30-second search.
+- Across 393 public inputs, feature agreement rose from 341 to 344 and default
+  design agreement from 298 to 301. No previously agreeing comparison was lost.
+  The candidate completed 361 inputs, rejected 30 and timed out on two. Six
+  existing design mismatches changed and remain unresolved. Parity alone does
+  not establish a geometry match.
+- The Python suite passed 508 tests with 29 skipped. Unittest ran 311 tests with
+  29 skipped. The Rust release suite passed 295 tests, and the separately run
+  host boolean test passed. The WASM build passed with the existing configurable
+  fuel and memory warnings during plugin validation.
+
+## 2026-12-21 — Regression evidence
+
+- The delivery comparison now checks the identities of decoded and linked sketch
+  dimensions for every geometry-verified result. Equal status labels can no
+  longer hide a lost dimension. Reports without dimension identities remain
+  unverified until both revisions are audited again.
+
+## 2026-12-20 — Delivery regression checks
+
+- The host clock returns whole Unix seconds. Search uses elapsed seconds when the
+  clock is available and an evaluation-count fallback when permission is absent.
+  Host calls are checked before and after execution. A single synchronous host
+  call requires host-side interruption support if it stalls.
+- Both searches prefer the recorded symmetric span for equal, opposing blind
+  extrusion depths. The other candidates remain available.
+- Capture each revision's `compare_delivered.py --jsonl report.jsonl` output and
+  pass the two reports to `compare_delivery_regressions.py baseline.jsonl
+  candidate.jsonl`. A lost editable delivery, lost geometry, missing result or
+  unverified result makes the comparison fail. A successful plugin smoke test
+  alone does not establish an editable delivery.
+
+## 2026-12-20 — Delivered geometry and sketch boundaries
+
+- The delivered-tree audit checks source profile links and linked sketch dimensions.
+  It requires two-way volume differences to mark an editable delivery verified.
+  Face-only evidence is reported separately. The host stages temporary two-way
+  boolean cuts for solids and uses face measurements for open shells.
+- Both searches try keeping dimensional constraints when geometric relations prevent
+  a matching rebuild. Import reports list decoded dimensions that do not drive the
+  delivered sketches. Radius constraints driven by diameter parameters count as linked.
+- Both converters recheck the placed design before returning its feature tree.
+- The delivered-tree audit now checks that source features and their profile sketches
+  are present in the output timeline. It compares the delivered shape with the saved
+  solid and reports imported-only results separately. Reader and writer parity alone
+  cannot establish a successful conversion.
+- Both readers continue a sketch across embedded bitmap annotations. The bitmap stays
+  in the source tree as an annotation and does not consume the sketch's next feature.
+- Both searches try bounded alternatives for conflicting straight-side construction
+  flags, nested contours and unique axis-closed revolution profiles. The original
+  readings remain available and every accepted candidate still requires shape evidence.
+- Both writers represent a spindle torus with a rational surface. A sampled surface
+  can distort the saved-solid reference enough to reject a correct rebuild. Synthetic
+  tests check the rational surface after rotation and translation.
+- The plugin declares file selection for both parts and assemblies. Assembly placements
+  and editable mates need separate verification in the delivered document.
+
+## 2026-12-20 — Sketch and face recovery
+
+- Both writers bind a corroborated external-origin coincidence to the fixed origin.
+  They remove unused circle-radius records while retaining points referenced by curves
+  and constraints. Synthetic tests cover retained points and ambiguous origins.
+- Both readers decode checked cubic spline records using chord-length interpolation
+  and explicit knots. The writers share endpoints with adjacent curves and remove
+  unused interpolation samples from the sketch. Unsupported layouts remain reported.
+- Both searches try individual disks in concentric-only sketches without saved contour
+  selections. Existing candidates remain available for mixed and ambiguous profiles.
+- Both verifiers compare plane normals and cylinder and torus axes in either
+  orientation. Direction comparisons use a dimensionless tolerance and check that
+  the vectors are nearly unit length. Cone axes and face positions remain significant.
+- Both readers retain explicitly named extrusion end faces and recorded feature box
+  centers. Search prefers matching source faces and uses the center to order planes
+  and directions for the first one-way blind extrusion. Other candidates remain
+  available.
+- Both searches also try bounded pairs of parallel start and end planes from the
+  rebuilt prefix for a named extrusion end. The shape check remains authoritative.
+- A recorded prefix box can extend past the final box while later features can
+  trim it. Both searches require a corroborated first extrusion and matching
+  prefix center before allowing this intermediate candidate.
+- Both searches prefer a directly recorded sketch face for an extrusion with a
+  named end when the first blind extrusion corroborates the sketch plane.
+  Inferred offset frames remain available as alternatives.
+- Both assembly readers use saved topology and component placement to recover
+  unambiguous planar and concentric cylindrical mates. Face and circular-edge
+  references are checked against the component geometry before creating joints.
+  External paths must identify a unique placed component. A renamed component is
+  accepted only when its saved headers and history corroborate the old and current
+  paths. Unsupported or ambiguous references remain in the report.
+
 ## 2026-12-20 — Shape verification integration
 
 - Integrated the directed-difference and volume checks from PR #18 and

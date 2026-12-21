@@ -181,7 +181,7 @@ PATTERNS = {"moLPattern_c": "linear", "moCirPattern_c": "circular", "moCurvePatt
 
 def _straight_pattern_line(sk: Sketch):
     """The sole nonconstruction line of a straight pattern path."""
-    if sk.dropped or sk.spatial_lines or sk.ellipses or sk.conics:
+    if sk.dropped or sk.spatial_lines or sk.ellipses or sk.conics or sk.splines:
         return None
     curves = split_curve_ids(sk)
     if len(curves) != 1 or not curves[0].startswith("l"):
@@ -319,7 +319,9 @@ class Sketch:
     region: list = field(default_factory=list)        # (kind, curve id) the file's region names
     chain: list = field(default_factory=list)         # the point ids a chain record names, in order
     arcs: list = field(default_factory=list)          # (start id, end id, centre id)
+    splines: list = field(default_factory=list)       # ordered interpolating point ids
     circles: list = field(default_factory=list)       # (centre id, radius m)
+    circle_markers: set = field(default_factory=set)  # point records used to describe whole-circle radii
     ellipses: list = field(default_factory=list)      # (centre id, major-axis endpoint id, minor radius m)
     conics: list = field(default_factory=list)        # (start id, end id, apex id, rho)
     handle_shift: int = 0                             # offset in point-handle numbering
@@ -342,7 +344,7 @@ class Sketch:
     choice: int = 0                                   # which candidate plane the design uses
 
     def ensure_implicit_origin(self) -> None:
-        uses_origin = any(0 in line for line in self.lines) or any(0 in arc for arc in self.arcs) or any(c == 0 for c, _ in self.circles)
+        uses_origin = any(0 in line for line in self.lines) or any(0 in arc for arc in self.arcs) or any(c == 0 for c, _ in self.circles) or any(0 in s for s in self.splines)
         if uses_origin and 0 not in self.points:
             if not self.point_order:
                 self.point_order = list(self.points)
@@ -382,11 +384,13 @@ class Feature:
     split_chain: bool = False  # an explicitly referenced open sketch chain is the split tool
     reason: str = ""
     frame: tuple | None = None   # a plane feature's placement
+    bbox_center_mm: tuple | None = None  # recorded feature bounding-box center in model millimetres
     through_all: bool = False    # an extrude with no distance in the file
     mid_plane: bool = False      # end type 6: the depth is the total distance about the sketch plane
     end_type: int | None = None  # moEndSpec_c type, when read
     end_plane: tuple | None = None  # named reference plane frame
     end_point: tuple | None = None  # sketch feature id and local point id
+    end_face: tuple | None = None  # face kind, feature id and entity number
     both_ways: bool = False      # opposing depth echoes with no end spec or a blind end spec
     depth_sides_mm: list = field(default_factory=list)  # a both-ways extrude's sides: [(name, sign, mm)]
     angle_deg: float = 360.0     # a revolve's angle
@@ -441,6 +445,26 @@ def _data_start(b: bytes, r: archive.Record) -> int:
     return r.offset + (6 + struct.unpack_from("<H", b, r.offset + 4)[0] if r.new_class else 2)
 
 
+def _bbox_center_mm(b, records, offsets, start, end):
+    """Read a feature's recorded bounding-box center in model millimetres."""
+    from bisect import bisect_left
+    result = None
+    for i in range(bisect_left(offsets, start), bisect_left(offsets, end)):
+        r = records[i]
+        if r.cls != "moBBoxCenterData_c":
+            continue
+        p = _data_start(b, r)
+        if p + 28 > min(end, len(b)) or struct.unpack_from("<I", b, p)[0] != 1:
+            return None
+        center = tuple(x * 1000. for x in struct.unpack_from("<3d", b, p + 4))
+        if not all(math.isfinite(x) for x in center):
+            return None
+        if result is not None and any(abs(a - c) > 1e-6 for a, c in zip(result, center)):
+            return None
+        result = center
+    return result
+
+
 def _split_profile(b: bytes, recs: list, k: int, end: int, features: list) -> tuple[bool, str | None]:
     """Resolve an explicitly recorded split profile within the feature's own records.
 
@@ -485,7 +509,7 @@ def split_curve_ids(sk: Sketch) -> list[str]:
 
 
 def _single_split_curve(sk: Sketch) -> bool:
-    return (len(split_curve_ids(sk)) == 1 and not sk.spatial_lines and not sk.ellipses and not sk.conics
+    return (len(split_curve_ids(sk)) == 1 and not sk.spatial_lines and not sk.ellipses and not sk.conics and not sk.splines
             and not sk.dropped and not sk.region and not sk.chain)
 
 
@@ -495,7 +519,7 @@ def split_curve_chain(sk: Sketch) -> list[str]:
     The tool must include every nonconstruction curve. Ambiguous endpoints, branches,
     closed loops, missing geometry and crossings are left unresolved.
     """
-    if (sk.dropped or sk.region or sk.chain or sk.spatial_lines or sk.ellipses or sk.conics
+    if (sk.dropped or sk.region or sk.chain or sk.spatial_lines or sk.ellipses or sk.conics or sk.splines
             or any(i not in sk.construction_arcs and i not in sk.arc_construction for i in range(len(sk.arcs)))
             or any(i not in sk.construction_circles for i in range(len(sk.circles)))):
         return []
@@ -810,7 +834,11 @@ def read(sw) -> list[Feature] | None:
             import sys
             sys.stderr.write(f"{sw.name}: read() stopped after {len(out)} features (max {len(named)}) to prevent infinite loop\n")
             break
-        end = named[n + 1][1].offset if n + 1 < len(named) else len(b)
+        if r.cls == SKETCH:
+            # A bitmap can precede the sketch's own curve records.
+            end = next((x[1].offset for x in named[n + 1:] if x[1].cls != "moSketchBitmap_c"), len(b))
+        else:
+            end = named[n + 1][1].offset if n + 1 < len(named) else len(b)
         # a Hole Wizard's 3D placement sketch found by name (KeyWords lists it as a sketch)
         hole_3d = r.cls == SKETCH and k is None and bool(re.match(r"3D", nm)) and bool(out) and out[-1].cls == HOLE
         if k is None and r.cls not in (FILLET, CHAMFER):
@@ -1102,11 +1130,10 @@ def read(sw) -> list[Feature] | None:
             f = Feature("absorbed", nm, r.offset, r.cls,
                         reason=f"{r.cls}: references kept to the assembly the part was edited in, no solid")
         elif r.cls == "moCombineBodies_c":
-            # the converter joins each boss into the body as it goes, so a combine that adds the
-            # bodies is already done; KeyWords doesn't say which kind it is, and the rebuild's
-            # comparison with the part's own solid is what shows a subtracting one
-            f = Feature("absorbed", nm, r.offset, r.cls,
-                        reason="combine of bodies: the converter joins bodies as it goes")
+            # The record does not yet establish the operation and the body roles.
+            # Joining every boss would silently lose subtraction or intersection.
+            f = Feature("tbd", nm, r.offset, r.cls,
+                        reason="combine operation and target/tool bodies not read")
         elif r.cls in ("moSweep_c", "moSweepCut_c"):
             # a sweep: a profile and a path, the two sketches before it (the profile the one with
             # a closed loop; the search tries them the other way round too)
@@ -1286,7 +1313,7 @@ def read(sw) -> list[Feature] | None:
                 f = Feature("sketch", nm, r.offset, r.cls, sketch=sk)
         else:
             f = Feature("tbd", nm, r.offset, r.cls, reason=f"{r.cls} not converted yet")
-        if r.cls != SKETCH and last_sketch and not last_sketch.sketch.used:
+        if r.cls not in (SKETCH, "moSketchBitmap_c") and last_sketch and not last_sketch.sketch.used:
             # every feature is preceded by the plane of the sketch it uses (in files before 2015
             # this is the sketch's real plane; the one before the sketch says Front regardless)
             last_sketch.sketch.used = True
@@ -1298,17 +1325,19 @@ def read(sw) -> list[Feature] | None:
                     last_sketch.sketch.add_plane(pl, "plane of the feature using it: " + how,
                                                  first=old_file)
         if f.kind in ("boss", "cut") and f.end_type in (3, 4, 5):
-            from .endrefs import read_end_reference
+            from .endrefs import read_end_face, read_end_reference
             f.end_plane, f.end_point = read_end_reference(b, recs, k, end, by_id)
+            f.end_face = read_end_face(b, recs, k, end, out)
             if f.end_type in (3, 4):
                 f.through_all, f.depth_mm = False, None
+        f.bbox_center_mm = _bbox_center_mm(b, recs, rec_offsets, r.offset, end)
         f.fid = _fid(b, r)
         out.append(f)
     _shared_sketches(out)
     # the first sketch with no plane reference at all: the three standard planes, for the
     # rebuild check to choose between (a part's first sketch is nearly always on one)
     first = next((f for f in out if f.kind == "sketch"), None)
-    if first and not first.sketch.planes and (first.sketch.lines or first.sketch.arcs or first.sketch.circles):
+    if first and not first.sketch.planes and _sketch_curves(first.sketch):
         for fr in STANDARD_PLANES:
             first.sketch.add_plane((fr, (0.0, 0.0, 0.0)), "no plane reference: a standard plane tried")
     for f in out:
@@ -1721,7 +1750,7 @@ def _place_holes(feats: list) -> list:
 
 
 def _sketch_curves(sk) -> bool:
-    return bool(sk.lines or sk.arcs or sk.circles or sk.ellipses or sk.conics)
+    return bool(sk.lines or sk.arcs or sk.circles or sk.ellipses or sk.conics or sk.splines)
 
 
 def _mark_unread_sketches(out: list) -> None:

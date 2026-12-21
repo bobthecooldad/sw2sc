@@ -128,3 +128,44 @@ fn up_to_next_projects_parallel_faces_in_both_directions() {
         vec![("negative", 15.), ("positive", 20.)]
     );
 }
+
+#[test]
+fn selected_face_uses_its_first_surface_and_checks_the_source() {
+    fn record(offset: usize, cls: &str) -> Record {
+        Record { offset, number: offset as i64, cls: cls.into(), new_class: false }
+    }
+    let mut bytes = vec![0u8; 256];
+    let signature = [0x12, 0x81, 0x34, 0x82, 2, 0];
+    bytes[4..10].copy_from_slice(&signature);
+    bytes[112..118].copy_from_slice(&signature);
+    bytes[123..127].copy_from_slice(&9u32.to_le_bytes());
+    bytes[127..131].copy_from_slice(&9u32.to_le_bytes());
+    bytes[192..194].copy_from_slice(&[0x27, 0x01]);
+    bytes[194..198].copy_from_slice(&42u32.to_le_bytes());
+    bytes[202..206].copy_from_slice(&6u32.to_le_bytes());
+    bytes[206..210].copy_from_slice(&u32::MAX.to_le_bytes());
+    let mut records = vec![
+        record(2, "moSingleFaceRef_w"),
+        record(100, "moEndSpec_c"),
+        record(114, "pre43"),
+        record(184, "moFaceRef_c"),
+        record(186, "moFromSktEnt3IntSurfIdRep_c"),
+        record(190, "moFR_c"),
+        record(214, "moEndFace3IntSurfIdRep_c"),
+        record(218, "moFR_c"),
+    ];
+    let mut source = Feature::new("cut", "source", 0, "test");
+    source.fid = 42;
+    let face = endrefs::read_end_face(&bytes, &records, 0, 256, &[source.clone()]).unwrap();
+    assert!(face.side && face.fid == 42 && face.v == 6);
+    assert!(endrefs::read_end_face(&bytes, &records, 0, 256, &[]).is_none());
+    assert!(endrefs::read_end_face(&bytes, &records, 0, 190, &[source.clone()]).is_none());
+    records[4].cls = "moEndFace3IntSurfIdRep_c".into();
+    assert!(endrefs::read_end_face(&bytes, &records, 0, 256, &[source.clone()]).is_none());
+    bytes[202..206].copy_from_slice(&1u32.to_le_bytes());
+    bytes[206..210].copy_from_slice(&0u32.to_le_bytes());
+    let face = endrefs::read_end_face(&bytes, &records, 0, 256, &[source.clone()]).unwrap();
+    assert!(!face.side && face.fid == 42 && face.v == 1);
+    bytes[127] = 8;
+    assert!(endrefs::read_end_face(&bytes, &records, 0, 256, &[source]).is_none());
+}

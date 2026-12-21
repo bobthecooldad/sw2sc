@@ -25,6 +25,11 @@ Another converter's code, whatever its licence, is read only once its authors sa
 ## How the formats were learned
 Record each new finding here.
 
+- Equal-circle relations can corroborate a unique alternative centre when only one
+  of the two radii can be recovered from the sketch's recorded points. A complete
+  permutation of centres can also be recovered from independently dimensioned
+  radii. Both readers retain the original interpretation when the evidence is ambiguous.
+
 - **Pre-2015 files:** a standard compound file. Streams ending `__ZLB` hold a 16-byte GUID,
   u32 raw size, u32 packed size, then zlib data.
 - **2015+ files:** a run of records. Each has a per-file 4-byte tag, `14 00 06 00 08 00`, u32 type,
@@ -815,3 +820,46 @@ A complete named record can still establish the identity of an untyped extrusion
 Both readers retain it as a TBD when the fixed prefix and bounded nonzero
 ID agree. Later face references can use that ID. The TBD prevents a full
 feature-tree match from being claimed until the operation is resolved.
+
+### Overclaimed arc centres
+
+A point can be a valid centre for a circle and still be assigned to too many
+arcs. In checked records, a unique segment with the same endpoint IDs named a
+different equidistant centre with unused recorded capacity. The corresponding
+saved cylindrical faces supported that centre. Both readers use this correction
+only when the segment and arc endpoint pair are unique and the recorded counts
+can accommodate all proposed changes. Mixed ellipse or conic sketches remain
+unchanged because their contribution to the count is not established.
+
+An arc's endpoint pair can describe either sweep. Adjacent straight sides and
+the recorded segment centre provide a preferred sweep when their directions
+agree. The other sweep remains a bounded rebuild candidate, and final shape
+verification is required.
+### Whole-body mirrors and combines
+
+The whole-body mirror class identifies a body target. Both searches try that
+target before feature subsets and retain the other candidates. A synthetic
+asymmetric solid verified the resulting mirror with two-way shape differences.
+
+Combine records contain body-chooser data and topology references in the checked
+layouts. The operation and the roles of the referenced bodies have not been
+established. The readers retain the combine as unresolved. Joining earlier
+features can otherwise hide a subtraction or intersection and omit the source
+operation from the editable timeline.
+### Point distances to a recorded origin axis
+
+A point-to-line dimension can name a line with no decoded segment. Both writers
+can use an explicit horizontal or vertical relation and a point-on-line relation
+to an external sketch origin when every dimension on that line agrees under one
+complete raw-point numbering. At least two distinct distances are required.
+Conflicting relations, competing point mappings and missing records leave the
+dimensions unresolved. A checked sketch retained its original points when three
+additional dimensions were linked in SolidCraft. Its full part remains incomplete.
+
+### Pattern directions from source sketches
+
+When a pattern has explicit source features and no decoded path, both searches
+can try the axes of their shared orthonormal sketch frame after the existing world
+axes. Missing or conflicting source frames leave the previous search unchanged.
+A synthetic oblique pattern was compared with independently placed cuts in
+SolidCraft. The public inputs have not established a new full-part match.

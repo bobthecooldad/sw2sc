@@ -6,6 +6,13 @@ Each release has a survey log in `logs/survey-<version>.md`.
 ## [Unreleased]
 
 ### Changed
+- Correct elapsed-time accounting in the plugin search and verify delivered
+  feature trees, geometry and linked dimension identities in regression reports.
+- Reconcile corroborated arc centres and sketch frames, retain alternative
+  sweeps, and recover independently supported point-to-axis dimensions.
+- Align Python and Rust recovery of uniquely exchanged or equal-radius circle centres.
+- Prefer explicitly identified whole-body mirror targets and source-sketch
+  directions for patterns. Unclassified combines remain unresolved.
 - Mirror the tighter Boolean shape and volume checks in Python. Direct shape
   checks also reject inconsistent volumes. Face inspection remains approximate.
 - Preserve a complete, explicitly referenced open chain of straight sketch lines

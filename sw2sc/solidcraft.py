@@ -421,7 +421,8 @@ def convert(path: str, search_dir: str | None = None, with_geometry: bool = True
                         rep.stats["component_patterns"] = len(patterns)
                         for name, why in left:
                             rep.warn(f"{name}: component pattern kept as placements ({why})")
-                        count, skipped = assembly_mates.add_joints(saved_mates, design, ev)
+                        model_paths = {cid: tree.models[mid].file_path for mid, cid in comp_of.items() if mid in tree.models}
+                        count, skipped = assembly_mates.add_joints(saved_mates, design, ev, part_files, model_paths)
                         rep.stats["assembly_joints"] = count
                         for name, why in skipped:
                             rep.warn(f"{name}: mate not converted ({why})")
@@ -495,7 +496,7 @@ def _feature_tree(design: dict, path: str, name: str, rep: Report) -> dict:
             a, b_ = os.path.join(tmp, "a.solidcraft"), os.path.join(tmp, "b.solidcraft")
             json.dump(built, open(a, "w", encoding="utf-8"))
             json.dump(nat, open(b_, "w", encoding="utf-8"))
-            if verify.same(verify.evaluate(cli, b_), verify.evaluate(cli, a)):
+            if verify.same(verify.evaluate(cli, b_), verify.evaluate(cli, a)) and verify.same_shape(cli, a, b_):
                 built = nat
                 rep.stats["sketch_offsets"] = "native SolidCraft offsets"
     cid = design["components"][0]["id"] if design.get("components") else None
@@ -509,10 +510,14 @@ def _feature_tree(design: dict, path: str, name: str, rep: Report) -> dict:
         a, b_ = os.path.join(tmp, "a.solidcraft"), os.path.join(tmp, "b.solidcraft")
         json.dump(design, open(a, "w", encoding="utf-8"))
         json.dump(final, open(b_, "w", encoding="utf-8"))
-        if not verify.same(verify.evaluate(cli, b_), verify.evaluate(cli, a)):
+        if not verify.same(verify.evaluate(cli, b_), verify.evaluate(cli, a)) or not verify.same_shape(cli, a, b_):
             rep.stats["feature_tree"] = "read; kept the imported solid (the rebuilt design didn't match)"
             return design
-    rep.stats["feature_tree"] = f"rebuilt from its {len(feats_out)} features (matches the solid)"
+    coverage = verify.sketch_dimension_coverage(feats, final)
+    rep.stats["sketch_dimensions"] = coverage
+    if coverage["missing"]:
+        rep.warn(f"{name}: {len(coverage['missing'])} decoded sketch dimensions do not drive constraints in the delivered tree")
+    rep.stats["feature_tree"] = f"rebuilt from its {len(feats_out)} features (shape checked)"
     # the part's colours, which the imported solid carried in its STEP styles (F-014)
     from . import colours
     try:

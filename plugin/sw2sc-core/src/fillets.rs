@@ -673,12 +673,23 @@ fn rank_by_edge_ends(mut solutions: Vec<Solution>, fillet: &Feature, design_id: 
     drop(wanted);
     solutions.sort_by_cached_key(|s| {
         let mut count = 0;
+        // A face already bound by the solver identifies the actual curve, not
+        // just its feature. Score one consistent assignment at a time.
+        let mut exact = vec![0; s.1.len()];
         if s.0.len() == fillet.edges.len() {
             for ((main, ends), (_, name)) in fillet.edges.iter().zip(&fillet.edge_ends).zip(&s.0) {
-                if [ends.0, ends.1].iter().all(|r| r.fid == main.0.fid || r.fid == main.1.fid) { continue; }
                 let Some((own, a, b)) = scores.get(name.as_str()) else { continue };
-                if supports(ends.0, *main, own, a) && supports(ends.1, *main, own, b) ||
-                    supports(ends.0, *main, own, b) && supports(ends.1, *main, own, a) { count += 1; }
+                for (i, map) in s.1.iter().enumerate() {
+                    let matches = |r: FaceRef, at: &HashSet<ScFace>| {
+                        r != main.0 && r != main.1 && map.get(&r)
+                            .is_some_and(|f| f != &own.0 && f != &own.1 && at.contains(f))
+                    };
+                    exact[i] += (matches(ends.0, a) as usize + matches(ends.1, b) as usize)
+                        .max(matches(ends.0, b) as usize + matches(ends.1, a) as usize);
+                }
+                if ![ends.0, ends.1].iter().all(|r| r.fid == main.0.fid || r.fid == main.1.fid) &&
+                    (supports(ends.0, *main, own, a) && supports(ends.1, *main, own, b) ||
+                     supports(ends.0, *main, own, b) && supports(ends.1, *main, own, a)) { count += 1; }
             }
         }
         // Several source edges can collapse to one rebuilt edge after a face
@@ -687,7 +698,7 @@ fn rank_by_edge_ends(mut solutions: Vec<Solution>, fillet: &Feature, design_id: 
         let distinct = if s.0.len() == fillet.edges.len() {
             s.0.iter().map(|(_, n)| n.as_str()).collect::<HashSet<_>>().len()
         } else { 0 };
-        std::cmp::Reverse((distinct, count))
+        std::cmp::Reverse((distinct, exact.into_iter().max().unwrap_or(0), count))
     });
     solutions
 }
@@ -1118,6 +1129,43 @@ fn smooth_pairs(design: &Value) -> HashSet<(i64, (String, String))> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn mapped_endpoint_faces_distinguish_sides_of_the_same_feature() {
+        use super::{rank_by_edge_ends, Amap, ScEdge, Solution};
+        use crate::features::{FaceRef, Feature};
+        let side = |fid, v| FaceRef { side: true, fid, v };
+        let end = |fid, v| FaceRef { side: false, fid, v };
+        let mut f = Feature::new("fillet", "Round", 0, "");
+        f.edges = vec![(side(10, 1), end(10, 1))];
+        f.edge_ends = vec![(side(20, 1), side(30, 1))];
+        let base = (("side", 2, "l1".into()), ("end", 2, "top".into()));
+        let side1 = (("side", 4, "l1".into()), ("end", 2, "top".into()));
+        let side2 = (("side", 4, "l2".into()), ("end", 2, "top".into()));
+        let side3 = (("side", 6, "l1".into()), ("end", 2, "top".into()));
+        let edges: Vec<ScEdge> = vec![
+            (base.clone(), json!([5,0,0]), "other".into()),
+            (base, json!([25,0,0]), "matching".into()),
+            (side2, json!([0,1,0]), "other_start".into()),
+            (side3.clone(), json!([10,1,0]), "other_end".into()),
+            (side1, json!([20,1,0]), "matching_end".into()),
+            (side3, json!([30,1,0]), "matching_start".into()),
+        ];
+        let records = vec![
+            json!({"name":"other","start":[0,0,0],"end":[10,0,0]}),
+            json!({"name":"matching","start":[30,0,0],"end":[20,0,0]}),
+            json!({"name":"other_start","start":[0,0,0],"end":[0,2,0]}),
+            json!({"name":"other_end","start":[10,0,0],"end":[10,2,0]}),
+            json!({"name":"matching_end","start":[20,0,0],"end":[20,2,0]}),
+            json!({"name":"matching_start","start":[30,0,0],"end":[30,2,0]}),
+        ];
+        let map = Amap::from([(side(20, 1), ("side", 4, "l1".into())),
+                              (side(30, 1), ("side", 6, "l1".into()))]);
+        let sols: Vec<Solution> = ["other", "matching"].into_iter()
+            .map(|n| (vec![(json!([0,0,0]), n.to_string())], vec![map.clone()])).collect();
+        let ranked = rank_by_edge_ends(sols, &f, &HashMap::from([(10, vec![2]), (20, vec![4]), (30, vec![6])]), &edges, &records);
+        assert_eq!(ranked.iter().map(|s| s.0[0].1.as_str()).collect::<Vec<_>>(), ["matching", "other"]);
+    }
+
     #[test]
     fn endpoint_faces_rank_split_edges_without_removing_alternatives() {
         use super::{rank_by_edge_ends, ScEdge, Solution};

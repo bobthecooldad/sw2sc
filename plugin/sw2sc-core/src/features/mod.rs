@@ -12,6 +12,7 @@ pub mod endrefs;
 pub mod planes;
 pub mod read;
 pub mod sketch;
+pub mod splines;
 mod sources;
 pub mod spatial;
 
@@ -232,8 +233,12 @@ pub struct Sketch {
     pub chain: Vec<u32>,
     /// (start id, end id, centre id)
     pub arcs: Vec<(u32, u32, u32)>,
+    /// Ordered point ids of interpolating cubic spline handles.
+    pub splines: Vec<Vec<u32>>,
     /// (centre id, radius m)
     pub circles: Vec<(u32, f64)>,
+    /// Point records used to describe the radius of a whole circle.
+    pub circle_markers: HashSet<u32>,
     /// Whole ellipses: (centre id, id of the end of the major axis, minor radius m).
     pub ellipses: Vec<(u32, u32, f64)>,
     /// Conic pieces (a part of an ellipse): (start id, end id, apex id, rho), as SolidCraft keeps
@@ -314,7 +319,8 @@ impl Sketch {
     pub fn ensure_implicit_origin(&mut self) {
         let uses_origin = self.lines.iter().any(|&(a, b)| a == 0 || b == 0)
             || self.arcs.iter().any(|&(a, b, c)| a == 0 || b == 0 || c == 0)
-            || self.circles.iter().any(|&(c, _)| c == 0);
+            || self.circles.iter().any(|&(c, _)| c == 0)
+            || self.splines.iter().any(|s| s.contains(&0));
         if uses_origin && !self.points.contains_key(&0) {
             if self.point_order.is_empty() {
                 self.point_order.extend(self.points.keys().copied());
@@ -389,15 +395,18 @@ pub struct Feature {
     pub reason: String,
     /// A plane feature's placement.
     pub frame: Option<Frame>,
+    /// Recorded feature bounding-box center in model millimetres, when present.
+    pub bbox_center_mm: Option<V3>,
     /// An extrude with no distance in the file.
     pub through_all: bool,
     /// End type 6: the depth is the total distance about the sketch plane.
     pub mid_plane: bool,
     /// moEndSpec_c type, when read.
     pub end_type: Option<i32>,
-    /// Named plane or sketch point used by an extrude end reference.
+    /// Named plane, sketch point or body face used by an extrude end reference.
     pub end_plane: Option<Frame>,
     pub end_point: Option<(u32, u32)>,
+    pub end_face: Option<FaceRef>,
     /// Two length parameters whose signed depth echoes oppose and no end spec: the extrude
     /// reaches its per-side depths each way about the plane.
     pub both_ways: bool,

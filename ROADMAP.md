@@ -19,6 +19,27 @@ required checks.
 
 | Work | Result |
 |---|---|
+| [Issue #20](https://github.com/bobthecooldad/sw2sc/issues/20) | The supplied up-to-next case passed the SolidCraft host delivery audit with all 21 decoded sketch dimensions. The search uses elapsed clock seconds when available. Other reported inputs still need their own delivery checks. |
+| Delivery regression audit | Before/after reports compare decoded and linked dimension identities for geometry-verified deliveries. Reports without those identities remain unverified. |
+| F-034 | Explicit whole-body mirrors prefer the body target in both searches. A synthetic SolidCraft boolean comparison verified an asymmetric mirror. Unclassified combines remain TBD until their operation and operands can be identified. |
+| B-028, F-038 | A missing axis with explicit direction and origin incidence can be resolved when multiple distances uniquely corroborate the raw point numbering. Three additional dimensions were linked in one checked sketch without moving its points. The full part remains incomplete. |
+| B-020, F-038 | Python and Rust now both recover uniquely exchanged circle centres and equal-radius circle pairs. Two previously disagreeing reader and writer comparisons agree after aligning the guarded recovery steps. Ambiguous alternatives retain their original readings. |
+| Delivered-tree audit | The audit checks the delivered timeline, source profile links and linked sketch dimensions. It requires two-way volume differences for verified results. Imported-only, incomplete and face-only results remain unverified. |
+| Sketch dimension retention | Both searches try preserving dimensional constraints when geometric relations prevent a matching rebuild. Import reports identify decoded dimensions missing from the delivered tree. |
+| Final placement check | Both converters check the placed design against the saved solid. The host reports when it can compare only face measurements. |
+| Embedded sketch images | Both readers retain the sketch's records across embedded bitmap annotations and preserve the next feature's association. |
+| Conflicting profile flags | Both searches try bounded closed straight profiles and nested contour selections. The final shape check remains required. |
+| Axis-closed revolutions | Both searches can close a unique open profile along a recorded construction axis. Ambiguous paths remain unresolved. |
+| Spindle torus reference geometry | Both writers use an exact rational surface for tori that cross the axis. The saved solid remains the verification reference. |
+| Sketch origin and circle records | Both writers attach corroborated external-origin coincidences to the fixed sketch origin. Unreferenced circle-radius records are omitted while points used by curves or constraints are retained. |
+| Cubic sketch splines | Both readers reconstruct checked interpolation-point records as explicit cubic splines. Shared endpoints are retained and unsupported record layouts remain reported. |
+| Concentric sketch profiles | Both searches try isolated disks from concentric circles when the file has no saved contour selection. Mixed or ambiguous profiles retain the existing search. |
+| Named extrusion ends | Both searches try bounded start and end offsets from parallel faces of the rebuilt prefix. Explicitly referenced source faces are preferred and the final shape must pass verification. |
+| Temporary bounding-box overshoot | Both searches allow a corroborated prefix box to extend past the final box when a later feature may trim it. Final shape verification remains required. |
+| Recorded sketch frames | Both searches prefer a directly recorded sketch face for a named extrusion end when the first blind extrusion corroborates the plane. Alternative frames remain available. |
+| Arc records and sketch orientation | Both readers reconcile uniquely matched arc centres with segment records. Both searches retain complementary arc sweeps and half-turned face frames as candidates, subject to the final shape check. |
+| Face comparison | Both verifiers compare plane normals and cylinder and torus axes in either orientation, using a dimensionless tolerance. Cone axes and face positions remain significant. |
+| Legacy assembly mates | Both readers recover unambiguous planar and concentric cylindrical mates from saved topology and uniquely verified component paths. Ambiguous and unsupported references remain in the report. |
 | Shape verification | Both converters apply the tighter directed-difference and volume checks from [PR #18](https://github.com/bobthecooldad/sw2sc/pull/18). Face-only inspection remains approximate and needs further evidence. |
 | [Issue #5](https://github.com/bobthecooldad/sw2sc/issues/5) | Point, plane and offset end references rebuild in the checked point, plane and offset layouts. |
 | [Issue #6](https://github.com/bobthecooldad/sw2sc/issues/6) and [#12](https://github.com/bobthecooldad/sw2sc/issues/12) | Opposing blind depths rebuild in the checked unequal and equal cases. |
@@ -153,6 +174,15 @@ full dimension census to choose shared record/reference fixes; do not substitute
 4. Work in small verified batches. Python and Rust change together.
 5. A local model may summarize sanitized reports or review a bounded diff, but it is not format
    evidence and never decides parity or acceptance.
+
+## Delivery regression coverage
+
+- Compare strict delivered-tree and two-way shape results across revisions.
+  Preserve separate counts for complete editable trees, incomplete dimensions,
+  imported solids and unverified checks.
+- Exercise host clock units and cancellation, symmetric blind depths and
+  up-to-next end references. A single blocked host evaluation still requires
+  interruption support from the host.
 
 ## Gate for every task
 

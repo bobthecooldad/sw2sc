@@ -269,7 +269,16 @@ def _face_frame_at(b: bytes, s0: int):
     candidates = old if isinstance(old, list) else [old]
     same = lambda a, c: all(math.dist(x, y) < 1e-9 for x, y in zip(a[0], c[0])) and \
         math.dist(a[1], c[1]) < 1e-9  # noqa: E731
-    return [frame] + [c for c in candidates if not same(c, frame)] if any(not same(c, frame) for c in candidates) else frame
+    # The face frame and the sketch can differ by a half-turn about the
+    # same normal. Retain the recorded frame first and let the solid check
+    # distinguish the two in-plane orientations.
+    (x, y, n), origin = frame
+    turned = ((tuple(-v for v in x), tuple(-v for v in y), n), origin)
+    result = [frame]
+    for candidate in [*candidates, turned]:
+        if not any(same(candidate, previous) for previous in result):
+            result.append(candidate)
+    return result if len(result) > 1 else frame
 
 
 def _face_frame_candidates_at(b: bytes, s0: int):

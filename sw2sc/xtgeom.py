@@ -42,6 +42,21 @@ class GeomError(Exception):
     pass
 
 
+def torus_surface(center, axis, x_axis, major, minor):
+    """Exact rational surface for a torus whose tube reaches the axis."""
+    axis = unit(axis)
+    x = unit(sub(x_axis, mul(axis, dot(x_axis, axis))))
+    y = cross(axis, x)
+    if norm(axis) < 0.5 or norm(x) < 0.5 or not math.isfinite(major) or not math.isfinite(minor) or minor <= 0:
+        raise GeomError("invalid torus frame or radii")
+    circle = [(1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1), (0, -1), (1, -1), (1, 0)]
+    weights = [1.0 if i % 2 == 0 else math.sqrt(0.5) for i in range(9)]
+    knots = [0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 4]
+    grid = [[add(center, add(mul(add(mul(x, cu), mul(y, su)), major + minor * cv), mul(axis, minor * sv)))
+             for cv, sv in circle] for cu, su in circle]
+    return nurbs.Surface(2, 2, knots, knots, grid, [[a * b for b in weights] for a in weights])
+
+
 # --- neutral B-rep ------------------------------------------------------------------------
 @dataclass(eq=False)
 class Vertex:
@@ -604,7 +619,8 @@ class Converter:
             return ("sphere", f["centre"], unit(f["axis"]), unit(f["x_axis"]), f["radius"]), False, False
         if t == "TORUS":
             if f["major_radius"] <= f["minor_radius"]:
-                return self._sampled(idx, loops), False, True
+                return ("bspline", torus_surface(f["centre"], f["axis"], f["x_axis"],
+                                                f["major_radius"], f["minor_radius"])), False, False
             return ("torus", f["centre"], unit(f["axis"]), unit(f["x_axis"]),
                     f["major_radius"], f["minor_radius"]), False, False
         if t == "B_SURFACE":

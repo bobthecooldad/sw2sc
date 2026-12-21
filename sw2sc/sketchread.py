@@ -8,6 +8,7 @@ import html
 import math
 import re
 import struct
+from collections import Counter
 
 from . import archive
 from .features import BOSS, CUT, FILLET, HOLE, SKETCH, Sketch, TOL, _data_start, is_feature_class
@@ -307,6 +308,8 @@ def _read_sketch(b: bytes, tags: dict, sk: Sketch, s: int, e: int, learned: dict
                 sk.__dict__.update(sk2.__dict__)
                 trial = trial2
             break
+    from . import splines
+    splines.read(b, tags, sk, s, e)
     if learned is not None:
         learned.update(trial)
 
@@ -524,6 +527,7 @@ def _read_sketch_once(b: bytes, tags: dict, sk: Sketch, s: int, e: int, learned:
                 sk.arcs.append((ps[0], ps[1], c))
                 sk.curve_of[("arc", cid)] = f"a{len(sk.arcs)}"
             else:
+                sk.circle_markers.add(ps[0])
                 sk.circles.append((c, d(c, ps[0])))
                 sk.curve_of[("arc", cid)] = f"c{len(sk.circles)}"
         else:
@@ -629,8 +633,36 @@ def _read_sketch_once(b: bytes, tags: dict, sk: Sketch, s: int, e: int, learned:
     _recover_axis_operands(b, sk, s, e)
     _centres_from_relations(sk)
     _symmetric_points(sk)
+    _equal_circles(sk)
+    _recover_pattern_circles(sk, curves)
+    _recorded_arc_centres(sk)
     sk.ensure_implicit_origin()
     return tags, listed
+
+
+def _exchanged_centres(sk: Sketch, radii: list[float], ids: list[int]) -> None:
+    """Resolve a complete permutation of circle centres at recorded radii.
+
+    Every undimensioned circle must have one independent centre/radius match.
+    Reusing a centre or leaving any circle ambiguous preserves the original reading.
+    """
+    p = sk.points
+    off = [i for i, (c, r) in enumerate(sk.circles) if c in p and
+           not any(abs(r - value) <= 1e-9 for value in radii)]
+    if len(off) < 2:
+        return
+    changes = []
+    for i in off:
+        c, r = sk.circles[i]
+        through = [q for q in ids if q != c and abs(math.dist(p[q], p[c]) - r) <= 1e-9]
+        hits = [(sk.circles[k][0], value) for k in off for value in radii
+                if any(sk.circles[k][0] != t and
+                       abs(math.dist(p[sk.circles[k][0]], p[t]) - value) <= 1e-9 for t in through)]
+        if len(hits) != 1 or any(old[0] == hits[0][0] for _index, old in changes):
+            return
+        changes.append((i, hits[0]))
+    for i, circle in changes:
+        sk.circles[i] = circle
 
 
 def _dimensioned_circles(sk: Sketch) -> None:
@@ -643,6 +675,7 @@ def _dimensioned_circles(sk: Sketch) -> None:
         return
     P = sk.points
     d = lambda a, c: math.hypot(P[a][0] - P[c][0], P[a][1] - P[c][1])  # noqa: E731
+    _exchanged_centres(sk, radii, sorted(P))
     for n, (c, r) in enumerate(sk.circles):
         if any(abs(r - R) <= 1e-9 for R in radii):
             continue
@@ -743,6 +776,187 @@ def _centres_from_relations(sk: Sketch) -> None:
         sk.curve_of[("arc", cid)] = f"c{len(sk.circles)}"
 
 
+def _equal_circles(sk: Sketch) -> None:
+    """Resolve an unequal reading of two circles tied by a recorded equality.
+
+    Exactly one circle must have a unique alternative centre at the other radius.
+    Coincident point records at the same position count as one candidate.
+    """
+    eps = 1e-9
+    p = dict(sk.points)
+    pairs = []
+    for kind, groups in sk.relations:
+        if kind != 14:
+            continue
+        arcs = [sk.curve_of.get(("arc", h), "") for g in groups for k, h in g if k == "arc"]
+        arcs = [int(cid[1:]) - 1 for cid in arcs if cid.startswith("c") and cid[1:].isdigit()]
+        if len(arcs) == 2 and arcs[0] != arcs[1]:
+            pairs.append(arcs)
+    on_line = {q for line in sk.lines for q in line}
+    for a, b in pairs:
+        (ca, ra), (cb, rb) = sk.circles[a], sk.circles[b]
+        if abs(ra - rb) < eps or ca not in p or cb not in p:
+            continue
+        centres = {c for c, _r in sk.circles} | {c for _a, _b, c in sk.arcs}
+
+        def moved(c, radius, target):
+            through = [q for q in p if q != c and abs(math.dist(p[q], p[c]) - radius) < eps]
+            hits = {q for t in through for q in p if q != t and q not in centres
+                    and abs(math.dist(p[q], p[t]) - target) < eps}
+            hits = sorted(hits, key=lambda q: (q in on_line, q))
+            return hits[0] if hits and all(math.dist(p[q], p[hits[0]]) < eps for q in hits) else None
+
+        na, nb = moved(ca, ra, rb), moved(cb, rb, ra)
+        if na is not None and nb is None:
+            sk.circles[a] = (na, rb)
+        elif na is None and nb is not None:
+            sk.circles[b] = (nb, ra)
+
+
+def _recover_pattern_circles(sk: Sketch, curves: dict) -> None:
+    """Recover a circle's misplaced centre from independently recorded rigid copies.
+
+    Relation 57 links corresponding curves in a pattern. Two other linked circles must
+    establish the same rigid motion from their recorded circumference points and centres.
+    The moved source must also pass through the target's own recorded point. Ambiguous or
+    incomplete evidence leaves the original reading unchanged.
+    """
+    eps = 1e-9
+    circles = {}
+    for (kind, hid), cid in sk.curve_of.items():
+        if kind != 'arc' or not cid.startswith('c') or not cid[1:].isdigit():
+            continue
+        i = int(cid[1:]) - 1
+        markers = list(dict.fromkeys(curves.get(('sgArcHandle', hid), ())))
+        if (not 0 <= i < len(sk.circles) or len(markers) != 1 or markers[0] not in sk.points
+                or sk.circles[i][0] not in sk.points):
+            continue
+        centre, radius = sk.circles[i]
+        p, m = sk.points[centre], sk.points[markers[0]]
+        if (not all(math.isfinite(v) for v in (*p, *m, radius)) or radius <= eps
+                or abs(math.dist(p, m) - radius) > eps):
+            continue
+        circles[hid] = (i, p, m, radius)
+    links = set()
+    for kind, groups in sk.relations:
+        if kind != 57:
+            continue
+        for group in groups:
+            arcs = [h for k, h in group if k == 'arc']
+            if len(arcs) == 2 and arcs[0] != arcs[1] and all(h in circles for h in arcs):
+                a, b = arcs
+                links.update(((a, b), (b, a)))
+    if not 3 <= len(links) <= 192:
+        return
+    links = sorted(links)
+    proposals = {}
+    for src, dst in links:
+        si, sp, sm, sr = circles[src]
+        di, _dp, dm, dr = circles[dst]
+        if abs(sr - dr) <= eps:
+            continue
+        witnesses = [(a, b) for a, b in links if len({src, dst, a, b}) == 4
+                     and abs(circles[a][3] - sr) <= eps and abs(circles[b][3] - sr) <= eps]
+        for n, (a, b) in enumerate(witnesses):
+            for c, d in witnesses[n + 1:]:
+                if len({src, dst, a, b, c, d}) != 6:
+                    continue
+                am, bm, cm, dm2 = (circles[h][2] for h in (a, b, c, d))
+                length = math.dist(am, cm)
+                if length <= eps or abs(length - math.dist(bm, dm2)) > eps:
+                    continue
+                ux, uy = cm[0] - am[0], cm[1] - am[1]
+                vx, vy = dm2[0] - bm[0], dm2[1] - bm[1]
+                co, sn = (ux*vx + uy*vy) / length**2, (ux*vy - uy*vx) / length**2
+
+                def move(p):
+                    x, y = p[0] - am[0], p[1] - am[1]
+                    return bm[0] + co*x - sn*y, bm[1] + sn*x + co*y
+
+                if (math.dist(move(circles[a][1]), circles[b][1]) > eps
+                        or math.dist(move(circles[c][1]), circles[d][1]) > eps
+                        or math.dist(move(sm), dm) > eps):
+                    continue
+                centre = move(sp)
+                if abs(math.dist(centre, dm) - sr) <= eps:
+                    proposals.setdefault(di, []).append((centre, sr))
+    for i, options in sorted(proposals.items()):
+        centre, radius = options[0]
+        if any(math.dist(centre, p) > eps or abs(radius - r) > eps for p, r in options[1:]):
+            continue
+        pid = max(20_000_000, max(sk.points, default=0) + 1)
+        sk.points[pid] = centre
+        sk.circles[i] = (pid, radius)
+
+
+def _recorded_arc_centres(sk: Sketch) -> None:
+    """Use an unambiguous segment centre when the chosen centre exceeds its count.
+
+    Segment and handle identifiers can be in different numbering spaces. Match the
+    endpoints themselves and require the segment's centre to be a counted point.
+    """
+    P = sk.points
+    for n, (a, b, centre) in enumerate(sk.arcs):
+        if centre not in P or sk.centre_of.get(centre) != 0:
+            continue
+        if any(count > 0 and q in P and math.dist(P[q], P[centre]) < TOL
+               for q, count in sk.centre_of.items()):
+            continue
+        candidates = set()
+        for (kind, _handle), geom in sk.srec_geom.items():
+            if kind != "arc" or len(geom) != 3:
+                continue
+            x, y, q = geom
+            if {x, y} != {a, b} or q not in P or not 0 < sk.centre_of.get(q, 0) < 1000:
+                continue
+            radius = math.dist(P[q], P[a])
+            if radius > TOL and abs(radius - math.dist(P[q], P[b])) <= 1e-6 * radius:
+                candidates.add(q)
+        if len(candidates) == 1:
+            sk.arcs[n] = (a, b, candidates.pop())
+            sk.alt_centres.pop(n, None)
+
+    # A point can be a valid centre for another curve yet be selected for too
+    # many curves. Require a unique arc and segment for the endpoint pair, and
+    # enough unused recorded capacity for every proposed reassignment.
+    # The point count's treatment of ellipse-derived curves is not established.
+    if sk.ellipses or sk.conics:
+        return
+    uses = Counter(c for _a, _b, c in sk.arcs)
+    uses.update(c for c, _r in sk.circles)
+    pairs = Counter(frozenset((a, b)) for a, b, _c in sk.arcs)
+    records = {}
+    for (kind, _handle), geom in sk.srec_geom.items():
+        if kind == "arc" and len(geom) == 3:
+            a, b, c = geom
+            records.setdefault(frozenset((a, b)), []).append(c)
+    proposals = []
+    for n, (a, b, centre) in enumerate(sk.arcs):
+        count = sk.centre_of.get(centre, 0)
+        pair = frozenset((a, b))
+        qs = records.get(pair, [])
+        if not 0 < count < 1000 or uses[centre] <= count or pairs[pair] != 1 or len(qs) != 1:
+            continue
+        q = qs[0]
+        capacity = sk.centre_of.get(q, 0)
+        if q == centre or not 0 < capacity < 1000 or any(p not in P for p in (a, b, centre, q)):
+            continue
+        radius = math.dist(P[q], P[a])
+        if (math.dist(P[centre], P[q]) <= TOL or radius <= TOL
+                or abs(radius - math.dist(P[q], P[b])) > 1e-6 * radius):
+            continue
+        proposals.append((n, centre, q))
+    outgoing = Counter(c for _n, c, _q in proposals)
+    incoming = Counter(q for _n, _c, q in proposals)
+    for n, centre, q in proposals:
+        if (outgoing[centre] > uses[centre] - sk.centre_of[centre]
+                or incoming[q] > sk.centre_of[q] - uses[q]):
+            continue
+        a, b, _c = sk.arcs[n]
+        sk.arcs[n] = (a, b, q)
+        sk.alt_centres.pop(n, None)
+
+
 def _tangent_centres(sk: Sketch) -> None:
     """An arc whose centre, as read, leaves every line meeting it at a corner, where another point
     of the sketch is as far from both its ends and makes every one of those lines tangent: that
@@ -817,6 +1031,8 @@ def select_sketch_loops(sk: Sketch, loops: list | None) -> Sketch:
             contour_points.update(sk.lines[index])
         elif cid.startswith("a") and 0 <= index < len(sk.arcs):
             contour_points.update(sk.arcs[index])
+        elif cid.startswith("s") and 0 <= index < len(sk.splines):
+            contour_points.update(sk.splines[index])
         elif cid.startswith("c") and 0 <= index < len(sk.circles):
             contour_points.add(sk.circles[index][0])
     for _name, cls, value, handles in sk.dims:
@@ -889,12 +1105,16 @@ def select_sketch_loops(sk: Sketch, loops: list | None) -> Sketch:
     arc_old = [n for n in range(len(sk.arcs)) if f"a{n + 1}" in keep]
     circle_old = [n for n in range(len(sk.circles)) if f"c{n + 1}" in keep]
     out.arcs = [sk.arcs[n] for n in arc_old]
+    out._sweep_flips = {new for new, old in enumerate(arc_old) if old in getattr(sk, "_sweep_flips", ())}
     out.circles = [sk.circles[n] for n in circle_old]
+    spline_old = [n for n in range(len(sk.splines)) if f"s{n + 1}" in keep]
+    out.splines = [sk.splines[n] for n in spline_old]
     out.construction_arcs = {new for new, old in enumerate(arc_old) if f"a{old + 1}" in added_curve_references}
     out.construction_circles = {new for new, old in enumerate(circle_old) if f"c{old + 1}" in added_curve_references}
     renumbered = {f"l{old + 1}": f"l{new + 1}" for old, new in new_lines.items()}
     renumbered.update({f"a{old + 1}": f"a{new + 1}" for new, old in enumerate(arc_old)})
     renumbered.update({f"c{old + 1}": f"c{new + 1}" for new, old in enumerate(circle_old)})
+    renumbered.update({f"s{old + 1}": f"s{new + 1}" for new, old in enumerate(spline_old)})
     out.curve_of = {key: renumbered[value] for key, value in sk.curve_of.items() if value in keep and value in renumbered}
     allowed = set(out.curve_of)
 
@@ -915,6 +1135,7 @@ def select_sketch_loops(sk: Sketch, loops: list | None) -> Sketch:
     for a, b, centre in out.arcs:
         used.update((a, b, centre))
     used.update(centre for centre, _r in out.circles)
+    used.update(pid for spline in out.splines for pid in spline)
     for _name, _cls, _value, handles in out.dims:
         for kind, hid in handles:
             if kind == "sgPointHandle":
@@ -1344,6 +1565,40 @@ def with_centres(sk: Sketch, flips) -> Sketch:
             a, c, _ctr = s2.arcs[n]
             s2.arcs[n] = (a, c, pid)
     return s2
+
+
+def with_sweeps(sk: Sketch, flips) -> Sketch:
+    """Select complementary sweeps for the indicated arcs during rebuild search."""
+    if not flips:
+        return sk
+    s2 = copy.copy(sk)
+    s2._sweep_flips = {n for n in flips if 0 <= n < len(sk.arcs)}
+    return s2
+
+
+def unsettled_arcs(sk: Sketch) -> list[int]:
+    """Arcs whose sweep is not settled by a tangent line at an endpoint."""
+    P = sk.points
+    key = lambda pid: (round(P[pid][0], 9), round(P[pid][1], 9))  # noqa: E731
+    out = []
+    for n, (a, c, ctr) in enumerate(sk.arcs):
+        if n in sk.construction_arcs or n in sk.arc_construction or key(a) == key(c):
+            continue
+        cx, cy = P[ctr]
+        tangent = False
+        for e in (a, c):
+            for l1, l2 in sk.lines:
+                if key(e) not in (key(l1), key(l2)):
+                    continue
+                o = l2 if key(e) == key(l1) else l1
+                dx, dy = P[e][0] - P[o][0], P[e][1] - P[o][1]
+                rx, ry = P[e][0] - cx, P[e][1] - cy
+                length = math.hypot(dx, dy) * math.hypot(rx, ry)
+                if length and abs(dx * rx + dy * ry) <= 1e-6 * length:
+                    tangent = True
+        if not tangent:
+            out.append(n)
+    return out
 
 
 def _entities(b: bytes, s: int, e: int) -> list:
@@ -2989,6 +3244,25 @@ def _depth(b: bytes, recs: list, k: int, end: int) -> float | None:
     return None
 
 
+def _raw_end_specs(b, start, end):
+    """Find the repeated-enum end-spec layout at a serialized class tag."""
+    prefix = b'\x00\x00\x01\x00' + bytes(12)
+    pos = start
+    out = []
+    while True:
+        p = b.find(prefix, pos, end)
+        if p < 0 or p + 32 > end:
+            break
+        pos = p + 1
+        if p < start + 2:
+            continue
+        tag = struct.unpack_from('<H', b, p - 2)[0]
+        value, echo, zero = struct.unpack_from('<III', b, p + 16)
+        if tag & 0x8000 and tag != 0xffff and value in (1, 2) and echo == value - 1 and zero == 0 and b[p+28:p+32] == b'\x01\x00\x00\x01':
+            out.append((tag, value))
+    return out
+
+
 def _end_type(b: bytes, recs: list, k: int, end: int) -> int | None:
     """An extrude's `moEndSpec_c` type: the u32 sixteen bytes into the object. The fixed object
     prefix and small enum reject drifted records that only carry the estimated class tag."""
@@ -3002,6 +3276,24 @@ def _end_type(b: bytes, recs: list, k: int, end: int) -> int | None:
             continue
         value = struct.unpack_from("<I", b, s + 16)[0]
         if value < 16:
+            return value
+    # A shifted archive class number can hide a reused end-spec object. Accept
+    # the fixed layout only when another independently named extrusion uses the
+    # same tag and layout. Each candidate is confined to its feature record.
+    from .features import BOSS, CUT, SKETCH, _name, is_feature_class
+    extrudes = (BOSS, CUT, 'moCut_c', 'moBoss_c')
+    if recs[k].cls not in extrudes:
+        return None
+    mine = _raw_end_specs(b, recs[k].offset, end)
+    if len(mine) != 1:
+        return None
+    tag, value = mine[0]
+    for j, r in enumerate(recs):
+        if j == k or r.cls not in extrudes or not _name(b, r):
+            continue
+        stop = next((q.offset for q in recs[j+1:] if is_feature_class(q.cls) and _name(b, q)), len(b))
+        other = _raw_end_specs(b, r.offset, stop)
+        if len(other) == 1 and other[0][0] == tag:
             return value
     return None
 
@@ -3100,7 +3392,16 @@ def _recover_radius_dimensions(b: bytes, tags: dict, sk: Sketch, kw: str, shown:
 
 
 # --- sketch geometry (shared with the design writer) -----------------------------------------
-def _arc_ends(sk: Sketch, a: int, c: int, ctr: int) -> tuple[int, int]:
+def _arc_ends(sk: Sketch, a: int, c: int, ctr: int, index: int | None = None) -> tuple[int, int]:
+    ends = _preferred_arc_ends(sk, a, c, ctr)
+    if index is None:
+        matches = [n for n, (x, y, q) in enumerate(sk.arcs) if q == ctr and
+                   ((x == a and y == c) or (x == c and y == a))]
+        index = matches[0] if len(matches) == 1 else None
+    return ends[::-1] if index is not None and index in getattr(sk, "_sweep_flips", ()) else ends
+
+
+def _preferred_arc_ends(sk: Sketch, a: int, c: int, ctr: int) -> tuple[int, int]:
     """(start, end) so that the arc runs anticlockwise from start to end as drawn."""
     P = sk.points
     key = lambda pid: (round(P[pid][0], 9), round(P[pid][1], 9))
@@ -3119,7 +3420,35 @@ def _arc_ends(sk: Sketch, a: int, c: int, ctr: int) -> tuple[int, int]:
             return (e, other_end) if ccw_leaves else (other_end, e)
     (ax, ay), (bx, by) = P[a], P[c]
     sweep = (math.atan2(by - cy, bx - cx) - math.atan2(ay - cy, ax - cx)) % (2 * math.pi)
-    return (c, a) if sweep > math.pi + 1e-12 else (a, c)
+    short = (c, a) if sweep > math.pi + 1e-12 else (a, c)
+    # Prefer the far-side sweep when two recorded parallel sides extend away
+    # from the centre. Both sweeps can close the profile, so the rebuild
+    # search also tries the complementary sweep.
+    if not any(kind == "arc" and len(g) == 3 and g[2] == ctr and {g[0], g[1]} == {a, c}
+               for (kind, _), g in sk.srec_geom.items()):
+        return short
+    sides = []
+    for e in (a, c):
+        incident = []
+        for n, (l1, l2) in enumerate(sk.lines):
+            if n in sk.construction:
+                continue
+            if key(e) == key(l1):
+                incident.append(l2)
+            elif key(e) == key(l2):
+                incident.append(l1)
+        if len(incident) != 1:
+            return short
+        dx, dy = P[incident[0]][0] - P[e][0], P[incident[0]][1] - P[e][1]
+        length = math.hypot(dx, dy)
+        rx, ry = P[e][0] - cx, P[e][1] - cy
+        radius = math.hypot(rx, ry)
+        if length < TOL or radius < TOL or dx * rx + dy * ry <= 1e-6 * length * radius:
+            return short
+        sides.append((dx / length, dy / length))
+    if math.hypot(sides[0][0] - sides[1][0], sides[0][1] - sides[1][1]) <= 1e-6:
+        return short[1], short[0]
+    return short
 
 
 def _loops(sk: Sketch) -> list[tuple[list[str], list[tuple[float, float]]]]:
@@ -3135,7 +3464,7 @@ def _loops(sk: Sketch) -> list[tuple[list[str], list[tuple[float, float]]]]:
             continue
         cx, cy = P[ctr]
         r = math.hypot(P[a][0] - cx, P[a][1] - cy)
-        a2, c2 = _arc_ends(sk, a, c, ctr)      # anticlockwise from start to end, as the design writes it
+        a2, c2 = _arc_ends(sk, a, c, ctr, n)   # anticlockwise from start to end, as the design writes it
         t0 = math.atan2(P[a2][1] - cy, P[a2][0] - cx); t1 = math.atan2(P[c2][1] - cy, P[c2][0] - cx)
         if t1 <= t0:
             t1 += 2 * math.pi
@@ -3158,6 +3487,9 @@ def _loops(sk: Sketch) -> list[tuple[list[str], list[tuple[float, float]]]]:
                          (k0 * pa[1] + k1 * px[1] + k2 * pc[1]) / total))
         edges.append((f"n{n + 1}", a, c, poly))
     loops = []
+    for n, fit in enumerate(sk.splines):
+        if len(fit) >= 4 and all(pid in P for pid in fit):
+            edges.append((f"s{n + 1}", fit[0], fit[-1], [P[pid] for pid in fit]))
     for n, (ctr, r) in enumerate(sk.circles):
         if n in sk.construction_circles:  # construction circles bound no profile either
             continue
@@ -3235,7 +3567,7 @@ def _outer_line_loops(sk: Sketch):
     exterior face of each component. The caller tries this as an alternative
     profile and checks the resulting solid.
     """
-    if sk.arcs or sk.circles or len(sk.lines) > 128:
+    if sk.arcs or sk.circles or getattr(sk, "splines", ()) or len(sk.lines) > 128:
         return None
     points, edges, adjacent = {}, {}, {}
     for i, (a, b) in enumerate(sk.lines):

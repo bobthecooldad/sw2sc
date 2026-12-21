@@ -3,7 +3,7 @@ import struct
 import unittest
 
 from sw2sc import archive
-from sw2sc.endrefs import curved_face_points, read_end_reference, target_spans
+from sw2sc.endrefs import curved_face_points, read_end_face, read_end_reference, target_spans
 from sw2sc.features import Feature, Sketch
 
 
@@ -21,6 +21,29 @@ def sketch_feature(name, fid, axes, origin, points=None):
 
 
 class EndReferenceTests(unittest.TestCase):
+    def test_selected_face_uses_first_surface_and_checks_source(self):
+        records = [archive.Record(offset, offset, cls, False) for offset, cls in (
+            (2, "moSingleFaceRef_w"), (100, "moEndSpec_c"), (114, "pre43"),
+            (184, "moFaceRef_c"), (186, "moFromSktEnt3IntSurfIdRep_c"), (190, "moFR_c"),
+            (214, "moEndFace3IntSurfIdRep_c"), (218, "moFR_c"))]
+        b = bytearray(256)
+        signature = bytes([0x12, 0x81, 0x34, 0x82, 2, 0])
+        b[4:10] = b[112:118] = signature
+        struct.pack_into("<II", b, 123, 9, 9)
+        b[192:194] = bytes([0x27, 0x01])
+        struct.pack_into("<I", b, 194, 42)
+        struct.pack_into("<II", b, 202, 6, 0xffffffff)
+        source = Feature("cut", "source", 0, "test", fid=42)
+        self.assertEqual(read_end_face(b, records, 0, 256, [source]), ("side", 42, 6))
+        self.assertIsNone(read_end_face(b, records, 0, 256, []))
+        self.assertIsNone(read_end_face(b, records, 0, 190, [source]))
+        records[4].cls = "moEndFace3IntSurfIdRep_c"
+        self.assertIsNone(read_end_face(b, records, 0, 256, [source]))
+        struct.pack_into("<II", b, 202, 1, 0)
+        self.assertEqual(read_end_face(b, records, 0, 256, [source]), ("end", 42, 1))
+        b[127] = 8
+        self.assertIsNone(read_end_face(b, records, 0, 256, [source]))
+
     def test_surface_offset_is_written_as_an_editable_offset(self):
         from sw2sc import design
         sk = Sketch("S", 0)

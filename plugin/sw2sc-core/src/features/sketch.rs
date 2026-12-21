@@ -109,6 +109,7 @@ pub fn read_sketch(b: &[u8], base: &Tags, sk: &mut Sketch, s: usize, e: usize, l
             break;
         }
     }
+    super::splines::read(b, base, sk, s, e);
     if let Some(l) = learned {
         l.extend(trial);
     }
@@ -524,6 +525,8 @@ fn read_sketch_once(
     centres_from_relations(sk);
     symmetric_points(sk);
     equal_circles(sk);
+    recover_pattern_circles(sk, &curves);
+    recorded_arc_centres(sk);
     let used: HashSet<u32> = sk
         .lines
         .iter()
@@ -1271,6 +1274,201 @@ fn dedup(ps: &[u32]) -> Vec<u32> {
     out
 }
 
+/// Reconcile handle geometry with a uniquely matching segment record. Handle and segment
+/// identifiers need not use the same numbering, so compare the endpoint identifiers.
+fn recorded_arc_centres(sk: &mut Sketch) {
+    let p = &sk.points;
+    let d = |a: u32, b: u32| (p[&a].0 - p[&b].0).hypot(p[&a].1 - p[&b].1);
+    for (index, (a, b, centre)) in sk.arcs.iter_mut().enumerate() {
+        if !p.contains_key(centre) || sk.centre_of.get(centre) != Some(&0) ||
+            sk.centre_of.iter().any(|(q, n)| *n > 0 && p.contains_key(q) && d(*q, *centre) < TOL) {
+            continue;
+        }
+        let mut candidates = HashSet::new();
+        for ((kind, _), &(x, y, q)) in &sk.srec_geom {
+            let Some(q) = q else { continue };
+            if kind != "arc" || !((x == *a && y == *b) || (x == *b && y == *a)) ||
+                !p.contains_key(&q) || !sk.centre_of.get(&q).is_some_and(|n| *n > 0 && *n < 1000) {
+                continue;
+            }
+            let r = d(q, *a);
+            if r > TOL && (r - d(q, *b)).abs() <= 1e-6 * r {
+                candidates.insert(q);
+            }
+        }
+        if candidates.len() == 1 {
+            *centre = *candidates.iter().next().unwrap();
+            sk.alt_centres.shift_remove(&index);
+        }
+    }
+
+    // A counted centre can already belong to another curve. Reassign only
+    // uniquely paired segments when all proposals fit the recorded capacities.
+    // How ellipse-derived curves contribute to the point count is unverified.
+    if !sk.ellipses.is_empty() || !sk.conics.is_empty() {
+        return;
+    }
+    let pair = |a: u32, b: u32| (a.min(b), a.max(b));
+    let mut uses = HashMap::<u32, usize>::new();
+    let mut pairs = HashMap::<(u32, u32), usize>::new();
+    for &(a, b, c) in &sk.arcs {
+        *uses.entry(c).or_default() += 1;
+        *pairs.entry(pair(a, b)).or_default() += 1;
+    }
+    for &(c, _) in &sk.circles {
+        *uses.entry(c).or_default() += 1;
+    }
+    let mut records = HashMap::<(u32, u32), Vec<u32>>::new();
+    for ((kind, _), &(a, b, c)) in &sk.srec_geom {
+        if kind == "arc" {
+            if let Some(c) = c {
+                records.entry(pair(a, b)).or_default().push(c);
+            }
+        }
+    }
+    let mut proposals = Vec::new();
+    for (index, &(a, b, centre)) in sk.arcs.iter().enumerate() {
+        let count = sk.centre_of.get(&centre).copied().unwrap_or(0) as usize;
+        let key = pair(a, b);
+        let Some(qs) = records.get(&key) else { continue };
+        if count == 0 || count >= 1000 || uses.get(&centre).copied().unwrap_or(0) <= count ||
+            pairs.get(&key) != Some(&1) || qs.len() != 1 {
+            continue;
+        }
+        let q = qs[0];
+        let capacity = sk.centre_of.get(&q).copied().unwrap_or(0);
+        if q == centre || capacity == 0 || capacity >= 1000 ||
+            [a, b, centre, q].iter().any(|id| !p.contains_key(id)) {
+            continue;
+        }
+        let radius = d(q, a);
+        if d(centre, q) <= TOL || radius <= TOL || (radius - d(q, b)).abs() > 1e-6 * radius {
+            continue;
+        }
+        proposals.push((index, centre, q));
+    }
+    let mut outgoing = HashMap::<u32, usize>::new();
+    let mut incoming = HashMap::<u32, usize>::new();
+    for &(_, c, q) in &proposals {
+        *outgoing.entry(c).or_default() += 1;
+        *incoming.entry(q).or_default() += 1;
+    }
+    for (index, c, q) in proposals {
+        let excess = uses[&c] - sk.centre_of[&c] as usize;
+        let spare = (sk.centre_of[&q] as usize).saturating_sub(uses.get(&q).copied().unwrap_or(0));
+        if outgoing[&c] > excess || incoming[&q] > spare {
+            continue;
+        }
+        sk.arcs[index].2 = q;
+        sk.alt_centres.shift_remove(&index);
+    }
+}
+
+#[cfg(test)]
+mod recorded_arc_tests {
+    use super::*;
+
+    fn sketch() -> Sketch {
+        let mut sk = Sketch::new("synthetic", 0);
+        sk.points.extend([(1, (3.0, -4.0)), (2, (3.0, 4.0)), (3, (3.0, 0.0)),
+            (4, (0.0, 0.0)), (5, (9.0, -4.0)), (6, (9.0, 4.0)), (7, (6.0, 0.0))]);
+        sk.arcs.push((1, 2, 3));
+        sk.lines.extend([(1, 5), (2, 6)]);
+        sk.centre_of.extend([(3, 0), (4, 1), (7, 1)]);
+        sk.srec_geom.insert(("arc".into(), 42), (2, 1, Some(4)));
+        sk
+    }
+
+    fn sweep(sk: &Sketch) -> f64 {
+        let (a, b, c) = sk.arcs[0];
+        let (x, y) = crate::design::arc_ends(sk, a, b, c);
+        let p = &sk.points;
+        let angle = |q: u32| (p[&q].1 - p[&c].1).atan2(p[&q].0 - p[&c].0);
+        (angle(y) - angle(x)).rem_euclid(2.0 * std::f64::consts::PI)
+    }
+
+    #[test]
+    fn unique_record_and_parallel_sides() {
+        let mut sk = sketch();
+        recorded_arc_centres(&mut sk);
+        assert_eq!(sk.arcs[0], (1, 2, 4));
+        assert!(sweep(&sk) > std::f64::consts::PI);
+        sk.long_arcs.insert(0);
+        assert!(sweep(&sk) < std::f64::consts::PI);
+        sk.long_arcs.clear();
+        sk.srec_geom.clear();
+        assert!(sweep(&sk) < std::f64::consts::PI);
+        sk.srec_geom.insert(("arc".into(), 42), (2, 1, Some(4)));
+        sk.construction.insert(0);
+        assert!(sweep(&sk) < std::f64::consts::PI);
+        sk.construction.clear();
+        sk.lines.push((1, 6));
+        assert!(sweep(&sk) < std::f64::consts::PI);
+    }
+
+    #[test]
+    fn ambiguous_record_centres_are_preserved() {
+        let mut sk = sketch();
+        sk.srec_geom.insert(("arc".into(), 43), (1, 2, Some(7)));
+        recorded_arc_centres(&mut sk);
+        assert_eq!(sk.arcs[0], (1, 2, 3));
+        sk.srec_geom.clear();
+        sk.srec_geom.insert(("arc".into(), 42), (1, 5, Some(4)));
+        recorded_arc_centres(&mut sk);
+        assert_eq!(sk.arcs[0], (1, 2, 3));
+    }
+
+    #[test]
+    fn overclaimed_centre_uses_unique_record_with_spare_capacity() {
+        let mut sk = sketch();
+        sk.centre_of.insert(3, 1);
+        sk.circles.push((3, 0.001));
+        sk.alt_centres.insert(0, (9.0, 0.0));
+        recorded_arc_centres(&mut sk);
+        assert_eq!(sk.arcs, [(1, 2, 4)]);
+        assert_eq!(sk.circles, [(3, 0.001)]);
+        assert!(sk.alt_centres.is_empty());
+    }
+
+    #[test]
+    fn overclaimed_centre_requires_unique_record_and_capacity() {
+        for ambiguity in 0..7 {
+            let mut sk = sketch();
+            sk.centre_of.insert(3, 1);
+            sk.circles.push((3, 0.001));
+            match ambiguity {
+                0 => { sk.srec_geom.insert(("arc".into(), 43), (1, 2, Some(7))); }
+                1 => sk.arcs.push((1, 2, 3)),
+                2 => sk.circles.push((4, 0.001)),
+                3 => { sk.srec_geom.insert(("arc".into(), 42), (1, 5, Some(4))); }
+                4 => { sk.points.insert(4, (0.0, 1.0)); }
+                5 => sk.ellipses.push((7, 5, 0.001)),
+                _ => sk.conics.push((1, 2, 5, 0.5)),
+            }
+            let before = sk.arcs.clone();
+            recorded_arc_centres(&mut sk);
+            assert_eq!(sk.arcs, before);
+        }
+    }
+
+    #[test]
+    fn sweep_indices_survive_profile_selection() {
+        let mut sk = sketch();
+        recorded_arc_centres(&mut sk);
+        sk.arcs.push((1, 2, 7));
+        let before = [crate::design::arc_ends_at(&sk, 0), crate::design::arc_ends_at(&sk, 1)];
+        sk.long_arcs.insert(0);
+        assert_eq!(crate::design::arc_ends_at(&sk, 0), (before[0].1, before[0].0));
+        assert_eq!(crate::design::arc_ends_at(&sk, 1), before[1]);
+        let dropped = select_sketch_loops(&sk, &[vec!["a2".into()]]);
+        assert!(dropped.long_arcs.is_empty());
+        sk.long_arcs = [1].into_iter().collect();
+        let kept = select_sketch_loops(&sk, &[vec!["a2".into()]]);
+        assert_eq!(kept.long_arcs, [0].into_iter().collect());
+        assert_eq!(crate::design::arc_ends_at(&kept, 0), (before[1].1, before[1].0));
+    }
+}
+
 /// A circle or arc whose centre, as chosen, the file says is no curve's centre (`centre_of` 0):
 /// the nearest point that is one and has no curve yet (an arc's as far from both its ends), where
 /// there is any. Seen: a circle's point and its centre are mostly numbered one after the other,
@@ -1475,6 +1673,7 @@ fn place_curves(sk: &mut Sketch, curves: &IndexMap<(String, u16), Vec<u32>>, pla
                 sk.arcs.push((ps[0], ps[1], c));
                 sk.curve_of.insert(("arc".into(), *cid), format!("a{}", sk.arcs.len()));
             } else {
+                sk.circle_markers.insert(ps[0]);
                 sk.circles.push((c, d(c, ps[0])));
                 sk.curve_of.insert(("arc".into(), *cid), format!("c{}", sk.circles.len()));
             }
@@ -1605,6 +1804,89 @@ fn symmetric_points(sk: &mut Sketch) {
             sk.points.insert(fix, to);
         }
     }
+}
+
+/// A circle's incorrectly selected centre can make it appear much larger than its
+/// pattern copies. Two other linked circles establish a rigid motion from their
+/// recorded circumference points and centres. The moved source must also pass
+/// through the target's own circumference point. Ambiguity leaves it unchanged.
+fn recover_pattern_circles(sk: &mut Sketch, curves: &IndexMap<(String, u16), Vec<u32>>) {
+    const EPS: f64 = 1e-9;
+    type Point = (f64, f64);
+    #[derive(Clone, Copy)]
+    struct Circle { index: usize, centre: Point, marker: Point, radius: f64 }
+    let mut circles = HashMap::<u32, Circle>::new();
+    for ((kind, hid), cid) in &sk.curve_of {
+        if kind != "arc" { continue }
+        let Some(i) = cid.strip_prefix('c').and_then(|n| n.parse::<usize>().ok()).and_then(|n| n.checked_sub(1)) else { continue };
+        let Some(&(centre, radius)) = sk.circles.get(i) else { continue };
+        let Some(markers) = curves.get(&(ARC.into(), *hid)) else { continue };
+        let markers = dedup(markers);
+        if markers.len() != 1 { continue }
+        let (Some(&p), Some(&m)) = (sk.points.get(&centre), sk.points.get(&markers[0])) else { continue };
+        if ![p.0, p.1, m.0, m.1, radius].iter().all(|v| v.is_finite())
+            || radius <= EPS || (hypot(p, m) - radius).abs() > EPS { continue }
+        circles.insert(*hid as u32, Circle { index: i, centre: p, marker: m, radius });
+    }
+    let mut links = HashSet::new();
+    for r in sk.relations.iter().filter(|r| r.kind == 57) {
+        for g in &r.groups {
+            let arcs: Vec<u32> = g.iter().filter(|h| h.cls == "arc").map(|h| h.id).collect();
+            if arcs.len() == 2 && arcs[0] != arcs[1] && arcs.iter().all(|h| circles.contains_key(h)) {
+                links.insert((arcs[0], arcs[1]));
+                links.insert((arcs[1], arcs[0]));
+            }
+        }
+    }
+    if !(3..=192).contains(&links.len()) { return }
+    let mut links: Vec<_> = links.into_iter().collect();
+    links.sort_unstable();
+    let mut proposals: HashMap<usize, Vec<(Point, f64)>> = HashMap::new();
+    for &(src, dst) in &links {
+        let (source, dest) = (circles[&src], circles[&dst]);
+        if (source.radius - dest.radius).abs() <= EPS { continue }
+        let witnesses: Vec<_> = links.iter().copied().filter(|&(a, b)| {
+            a != b && a != src && a != dst && b != src && b != dst
+                && (circles[&a].radius - source.radius).abs() <= EPS
+                && (circles[&b].radius - source.radius).abs() <= EPS
+        }).collect();
+        for (n, &(a, b)) in witnesses.iter().enumerate() {
+            for &(c, d) in &witnesses[n + 1..] {
+                if a == c || a == d || b == c || b == d { continue }
+                let (a, b, c, d) = (circles[&a], circles[&b], circles[&c], circles[&d]);
+                let length = hypot(a.marker, c.marker);
+                if length <= EPS || (length - hypot(b.marker, d.marker)).abs() > EPS { continue }
+                let (ux, uy) = (c.marker.0 - a.marker.0, c.marker.1 - a.marker.1);
+                let (vx, vy) = (d.marker.0 - b.marker.0, d.marker.1 - b.marker.1);
+                let (co, sn) = ((ux*vx + uy*vy) / length.powi(2), (ux*vy - uy*vx) / length.powi(2));
+                let move_point = |p: Point| {
+                    let (x, y) = (p.0 - a.marker.0, p.1 - a.marker.1);
+                    (b.marker.0 + co*x - sn*y, b.marker.1 + sn*x + co*y)
+                };
+                if hypot(move_point(a.centre), b.centre) > EPS || hypot(move_point(c.centre), d.centre) > EPS
+                    || hypot(move_point(source.marker), dest.marker) > EPS { continue }
+                let centre = move_point(source.centre);
+                if (hypot(centre, dest.marker) - source.radius).abs() <= EPS {
+                    proposals.entry(dest.index).or_default().push((centre, source.radius));
+                }
+            }
+        }
+    }
+    let mut proposals: Vec<_> = proposals.into_iter().collect();
+    proposals.sort_by_key(|(i, _)| *i);
+    for (i, options) in proposals {
+        let (centre, radius) = options[0];
+        if options.iter().skip(1).any(|(p, r)| hypot(centre, *p) > EPS || (radius - r).abs() > EPS) { continue }
+        let pid = sk.points.keys().copied().max().unwrap_or(0).saturating_add(1).max(20_000_000);
+        if sk.points.contains_key(&pid) { continue }
+        sk.points.insert(pid, centre);
+        sk.circles[i] = (pid, radius);
+    }
+}
+
+#[cfg(test)]
+mod pattern_circle_tests {
+    include!("pattern_circle_tests.rs");
 }
 
 fn centres_from_relations(sk: &mut Sketch) {
@@ -2079,6 +2361,10 @@ pub fn select_sketch_loops(sk: &Sketch, loops: &[Vec<String>]) -> Sketch {
             if let Some(arc) = cid[1..].parse::<usize>().ok().and_then(|n| sk.arcs.get(n.saturating_sub(1))) {
                 contour_points.extend([arc.0, arc.1, arc.2]);
             }
+        } else if cid.starts_with('s') {
+            if let Some(spline) = cid[1..].parse::<usize>().ok().and_then(|n| sk.splines.get(n.saturating_sub(1))) {
+                contour_points.extend(spline);
+            }
         } else if cid.starts_with('c') {
             if let Some(circle) = cid[1..].parse::<usize>().ok().and_then(|n| sk.circles.get(n.saturating_sub(1))) {
                 contour_points.insert(circle.0);
@@ -2197,7 +2483,11 @@ pub fn select_sketch_loops(sk: &Sketch, loops: &[Vec<String>]) -> Sketch {
     let arc_old: Vec<usize> = (0..sk.arcs.len()).filter(|n| keep.contains(&format!("a{}", n + 1))).collect();
     let circle_old: Vec<usize> = (0..sk.circles.len()).filter(|n| keep.contains(&format!("c{}", n + 1))).collect();
     out.arcs = arc_old.iter().map(|&n| sk.arcs[n]).collect();
+    out.long_arcs = arc_old.iter().enumerate().filter_map(|(new, old)|
+        sk.long_arcs.contains(old).then_some(new)).collect();
     out.circles = circle_old.iter().map(|&n| sk.circles[n]).collect();
+    let spline_old: Vec<usize> = (0..sk.splines.len()).filter(|n| keep.contains(&format!("s{}", n + 1))).collect();
+    out.splines = spline_old.iter().map(|&n| sk.splines[n].clone()).collect();
     out.construction_arcs = (0..arc_old.len()).filter(|&new| added_curve_references.contains(&format!("a{}", arc_old[new] + 1))).collect();
     out.construction_circles = (0..circle_old.len()).filter(|&new| added_curve_references.contains(&format!("c{}", circle_old[new] + 1))).collect();
     // (the arcs the segment records call construction, renumbered with the arcs kept)
@@ -2219,6 +2509,9 @@ pub fn select_sketch_loops(sk: &Sketch, loops: &[Vec<String>]) -> Sketch {
             new += 1;
             renumbered.insert(format!("c{}", old + 1), format!("c{new}"));
         }
+    }
+    for (new, old) in spline_old.iter().enumerate() {
+        renumbered.insert(format!("s{}", old + 1), format!("s{}", new + 1));
     }
     out.curve_of = sk.curve_of.iter().filter_map(|(key, value)| renumbered.get(value).map(|v| (key.clone(), v.clone()))).collect();
     let allowed: HashSet<(String, u16)> = out.curve_of.keys().cloned().collect();
@@ -2251,7 +2544,8 @@ pub fn select_sketch_loops(sk: &Sketch, loops: &[Vec<String>]) -> Sketch {
         used.extend([a, b, centre]);
     }
     used.extend(out.circles.iter().map(|c| c.0));
-    let mut keep_point = |used: &mut HashSet<u32>, hid: u32| {
+    used.extend(out.splines.iter().flatten().copied());
+    let keep_point = |used: &mut HashSet<u32>, hid: u32| {
         if hid == 0 {
             used.insert(0);
         } else {
@@ -3203,14 +3497,14 @@ pub fn handle_tags_file(b: &[u8], tags: &Tags, recs: &[crate::archive::Record]) 
 }
 
 /// A sketch record: a point (id, x, y, located) or a curve (id, first end, last end, flag, tail).
-enum Ent {
+pub(super) enum Ent {
     P(u32, f64, f64, bool),
     S(u32, u16, u16, u16, [u16; 6]),
 }
 
 /// A sketch's point and curve records in order (see the Python `_entities`).
 /// Ported from cadkit-kernel crates/ck-sldprt/src/sketch.rs `entities`, MIT OR Apache-2.0.
-fn entities(b: &[u8], s: usize, e: usize) -> Vec<Ent> {
+pub(super) fn entities(b: &[u8], s: usize, e: usize) -> Vec<Ent> {
     let e = e.min(b.len());
     let mut heads = Vec::new();
     let mut i = s.max(4);

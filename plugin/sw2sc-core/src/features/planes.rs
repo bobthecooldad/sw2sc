@@ -348,7 +348,7 @@ fn recorded_face_frame(b: &[u8], s: usize) -> Option<Frame> {
 pub fn face_frame_at(b: &[u8], s0: usize) -> Option<Got> {
     let old = face_frame_candidates_at(b, s0);
     let Some(frame) = recorded_face_frame(b, s0) else { return old };
-    let mut candidates = match old {
+    let candidates = match old {
         Some(Got::One(f)) => vec![f],
         Some(Got::Many(fs)) => fs,
         None => Vec::new(),
@@ -357,13 +357,17 @@ pub fn face_frame_at(b: &[u8], s0: usize) -> Option<Got> {
         (0..3).all(|i| (0..3).all(|j| (a.0[i][j] - c.0[i][j]).abs() < 1e-9)
             && (a.1[i] - c.1[i]).abs() < 1e-9)
     };
-    candidates.retain(|f| !same(f, &frame));
-    if candidates.is_empty() {
-        Some(Got::One(frame))
-    } else {
-        candidates.insert(0, frame);
-        Some(Got::Many(candidates))
+    // A sketch can be turned half a turn in its face without changing the
+    // face normal. Retain the recorded frame first for the solid check.
+    let (axes, origin) = frame;
+    let turned = ([axes[0].map(|v| -v), axes[1].map(|v| -v), axes[2]], origin);
+    let mut result = vec![frame];
+    for candidate in candidates.into_iter().chain([turned]) {
+        if !result.iter().any(|previous| same(previous, &candidate)) {
+            result.push(candidate);
+        }
     }
+    if result.len() == 1 { Some(Got::One(frame)) } else { Some(Got::Many(result)) }
 }
 
 fn face_frame_candidates_at(b: &[u8], s0: usize) -> Option<Got> {

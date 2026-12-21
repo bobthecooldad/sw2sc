@@ -575,7 +575,23 @@ def _rank_by_edge_ends(solutions, fillet, design_id, edges, records):
         # faces merge. Prefer the complete distinct selection when available;
         # a collapsed selection remains a fallback for genuinely merged edges.
         distinct = len({name for _mid, name in picks}) if len(picks) == len(fillet.edges) else 0
-        return -distinct, -score(s)
+        exact = []
+        if len(picks) == len(fillet.edges):
+            for mapping in s[1]:
+                total = 0
+                for main, ends, (_mid, name) in zip(fillet.edges, fillet.edge_ends, picks):
+                    if name not in scores:
+                        continue
+                    own, a, b = scores[name]
+
+                    def matches(ref, at):
+                        face = mapping.get(ref)
+                        return ref not in main and face is not None and face not in own and face in at
+
+                    total += max(int(matches(ends[0], a)) + int(matches(ends[1], b)),
+                                 int(matches(ends[0], b)) + int(matches(ends[1], a)))
+                exact.append(total)
+        return -distinct, -max(exact, default=0), -score(s)
 
     return sorted(solutions, key=rank)
 

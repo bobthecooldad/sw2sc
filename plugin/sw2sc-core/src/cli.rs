@@ -214,6 +214,9 @@ impl CliEvaluator {
             command.arg("--in").arg(path);
         }
         let out = command.output().ok()?;
+        // Failed scripts may still print partial measurements. Plain evaluations
+        // retain their timeline errors for the rebuild search to diagnose.
+        if script.is_some() && !out.status.success() { return None; }
         serde_json::from_slice(&out.stdout).ok()
     }
 
@@ -304,6 +307,11 @@ impl Evaluator for CliEvaluator {
         let tool_path = self.write(tool);
         let target_eval = self.eval_raw(&target_path, None)?;
         let tool_eval = self.eval_raw(&tool_path, None)?;
+        let valid = |d: &Value| {
+            let e = eval_from(d);
+            e.errors.is_empty() && e.volume.is_some_and(|v| v.is_finite() && v > 0.0)
+        };
+        if !valid(&target_eval) || !valid(&tool_eval) { return None; }
         let names = |d: &Value| {
             d["bodies"].as_array().map_or(vec![], |bodies| bodies.iter().filter_map(|b| b["name"].as_str().filter(|n| !n.is_empty()).map(String::from)).collect::<Vec<_>>())
         };

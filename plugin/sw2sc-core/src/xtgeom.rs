@@ -1110,7 +1110,10 @@ impl<'a> Converter<'a> {
                             return Ok((SurfSpec::Revolution(Box::new(CurveSpec::Circle(oc, cn, x, r)), c, a), Some(flip), false));
                         }
                     }
-                    (self.sampled(idx, loops)?, Some(false), true)
+                    // STEP's toroidal surface cannot represent a spindle torus. A rational
+                    // tensor product of two circles represents it exactly, including the
+                    // part of the profile that crosses the axis.
+                    (SurfSpec::BSpline(torus_surface(n.v("centre"), n.v("axis"), n.v("x_axis"), n.r("major_radius"), n.r("minor_radius"))?), Some(false), false)
                 } else {
                     (SurfSpec::Torus(n.v("centre"), unit(n.v("axis")), unit(n.v("x_axis")), n.r("major_radius"), n.r("minor_radius")), Some(false), false)
                 }
@@ -2399,11 +2402,50 @@ fn at_ext(f: &SurfFn, du: (f64, f64), dv: (f64, f64), u: f64, v: f64) -> V {
     add(q, add(mul(su, u - uc), mul(sv, v - vc)))
 }
 
+fn torus_surface(center: V, axis: V, x_axis: V, major: f64, minor: f64) -> Result<Surface, GeomError> {
+    let axis = unit(axis);
+    let x = unit(sub(x_axis, mul(axis, dot(x_axis, axis))));
+    let y = cross(axis, x);
+    if norm(axis) < 0.5 || norm(x) < 0.5 || !major.is_finite() || !minor.is_finite() || minor <= 0.0 {
+        return gerr("invalid torus frame or radii");
+    }
+    // Quadratic rational quarter circles, joined at their tangent points.
+    let circle = [(1.0, 0.0), (1.0, 1.0), (0.0, 1.0), (-1.0, 1.0), (-1.0, 0.0),
+                  (-1.0, -1.0), (0.0, -1.0), (1.0, -1.0), (1.0, 0.0)];
+    let weights: Vec<f64> = (0..9).map(|i| if i % 2 == 0 { 1.0 } else { 0.5_f64.sqrt() }).collect();
+    let knots = vec![0., 0., 0., 1., 1., 2., 2., 3., 3., 4., 4., 4.];
+    let grid: Vec<Vec<V>> = circle.iter().map(|&(cu, su)| circle.iter().map(|&(cv, sv)| {
+        add(center, add(mul(add(mul(x, cu), mul(y, su)), major + minor * cv), mul(axis, minor * sv)))
+    }).collect()).collect();
+    let w = weights.iter().map(|u| weights.iter().map(|v| u * v).collect()).collect();
+    Ok(Surface::new(2, 2, knots.clone(), knots, grid, Some(w))?)
+}
+
 fn sample_surface(f: &SurfFn, du: (f64, f64), dv: (f64, f64), nu: usize, nv: usize) -> Result<Surface, GeomError> {
     let grid: Vec<Vec<V>> = (0..nu)
         .map(|i| (0..nv).map(|j| f.at(du.0 + (du.1 - du.0) * i as f64 / (nu - 1) as f64, dv.0 + (dv.1 - dv.0) * j as f64 / (nv - 1) as f64)).collect())
         .collect();
     Ok(nurbs::interpolate_grid(&grid, 3)?)
+}
+
+#[cfg(test)]
+mod torus_surface_tests {
+    use super::*;
+
+    #[test]
+    fn spindle_surface_is_exact_after_rotation_and_translation() {
+        let (center, axis, x) = ([2., -3., 4.], [0., 1., 0.], [1., 0., 0.]);
+        for major in [0.5, 1.0] {
+            let s = torus_surface(center, axis, x, major, 1.0).unwrap();
+            for (u, v) in [(0., 0.), (0.37, 1.24), (1.1, 2.7), (3.9, 3.2), (4., 4.)] {
+                let p = sub(s.at(u, v), center);
+                let h = dot(p, axis);
+                let r = (dot(p, p) - h * h).max(0.0).sqrt();
+                let residual = |r: f64| (r - major).powi(2) + h * h - 1.0;
+                assert!(residual(r).abs().min(residual(-r).abs()) < 1e-12);
+            }
+        }
+    }
 }
 
 fn surface_normal_near(s: &Surface, p: V, n: usize) -> Option<V> {

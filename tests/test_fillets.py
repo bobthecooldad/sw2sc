@@ -16,6 +16,28 @@ def box_edges():
 
 
 class SolverTests(unittest.TestCase):
+    def test_mapped_endpoint_faces_distinguish_sides_of_the_same_feature(self):
+        from types import SimpleNamespace
+        side = lambda fid, v: ("side", fid, v)
+        end = lambda fid, v: ("end", fid, v)
+        f = SimpleNamespace(edges=[(side(10, 1), end(10, 1))],
+                            edge_ends=[(side(20, 1), side(30, 1))])
+        base = (("side", 2, "l1"), ("end", 2, "top"))
+        side1 = (("side", 4, "l1"), ("end", 2, "top"))
+        side2 = (("side", 4, "l2"), ("end", 2, "top"))
+        side3 = (("side", 6, "l1"), ("end", 2, "top"))
+        edges = [(base, [5, 0, 0], "other"), (base, [25, 0, 0], "matching"),
+                 (side2, [0, 1, 0], "other_start"), (side3, [10, 1, 0], "other_end"),
+                 (side1, [20, 1, 0], "matching_end"), (side3, [30, 1, 0], "matching_start")]
+        records = [{"name": n, "start": a, "end": b} for n, a, b in (
+            ("other", [0, 0, 0], [10, 0, 0]), ("matching", [30, 0, 0], [20, 0, 0]),
+            ("other_start", [0, 0, 0], [0, 2, 0]), ("other_end", [10, 0, 0], [10, 2, 0]),
+            ("matching_end", [20, 0, 0], [20, 2, 0]), ("matching_start", [30, 0, 0], [30, 2, 0]))]
+        mapping = {side(20, 1): ("side", 4, "l1"), side(30, 1): ("side", 6, "l1")}
+        solutions = [([([0, 0, 0], n)], [mapping]) for n in ("other", "matching")]
+        ranked = fillets._rank_by_edge_ends(solutions, f, {10: 2, 20: 4, 30: 6}, edges, records)
+        self.assertEqual([s[0][0][1] for s in ranked], ["matching", "other"])
+
     def test_distinct_edges_precede_a_collapsed_endpoint_match(self):
         from types import SimpleNamespace
         side = lambda fid, v: ("side", fid, v)

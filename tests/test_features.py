@@ -409,6 +409,14 @@ class SavedSketchGeometryTests(unittest.TestCase):
         self.assertEqual([p["name"] for p in sk.params], ["S_D8"])
         self.assertEqual(written["sketch"]["constraints"][0]["type"], "point_line_distance")
 
+    def test_parallel_lines_can_drive_a_point_line_distance(self):
+        sk = sketch({1: (10, 5), 2: (20, 5), 3: (10, 0), 4: (20, 0)}, lines=[(1, 2), (3, 4)])
+        sk.curve_of = {("line", 1): "l1", ("line", 2): "l2"}
+        sk.dims = [("D1", "sgPntLineDist", 0.005, [("sgLineHandle", 1), ("sgLineHandle", 2)])]
+        written = features.sketch_feature(sk, 1)
+        self.assertTrue(any(c.get("type") == "point_line_distance" and c.get("param") == "S_D1"
+                            for c in written["sketch"]["constraints"]))
+
     def test_point_line_distance_can_use_generic_point_distance_class(self):
         sk = sketch({1: (0, 0), 2: (5, 0), 3: (5, 4)}, lines=[(2, 3)])
         sk.curve_of = {("line", 2): "l1"}
@@ -493,6 +501,34 @@ class SavedSketchGeometryTests(unittest.TestCase):
         self.assertEqual([p["expr"] for p in sk.params], ["4.0", "S_D4 / 2"])
         self.assertEqual(written["sketch"]["constraints"][0]["value"], 2.0)
         sk.relations = []
+        features.sketch_feature(sk, 1)
+        self.assertEqual(sk.params, [])
+
+    def test_vertical_origin_diameter_requires_corroborating_raw_points(self):
+        sk = sketch({1: (0, 0), 2: (0, 40), 3: (10, 0), 4: (-20, 30)}, lines=[(1, 2), (3, 4)])
+        sk.srec_geom = {("line", 2): (3, 4)}
+        sk.raw_point_ids = [1, 3, 4]
+        sk.origin_external = True
+        sk.diameter_names = {"D1", "D2"}
+        sk.dims = [(name, "sgPntLineDist", value, [("sgPointHandle", h), ("sgLineHandle", 1)])
+                   for name, h, value in [("D1", 1, 0.020), ("D2", 2, 0.040)]]
+        written = features.sketch_feature(sk, 1)
+        cons = written["sketch"]["constraints"]
+        self.assertEqual([(c["type"], c["value"]) for c in cons], [("distance_x", 10.0), ("distance_x", 20.0)])
+        self.assertEqual([sk.params[i]["expr"] for i in (1, 3)], ["S_D1 / 2", "S_D2 / 2"])
+        sk.dims[1] = ("D2", "sgPntLineDist", 0.041, sk.dims[1][3])
+        features.sketch_feature(sk, 1)
+        self.assertEqual(sk.params, [])
+        sk.dims[1] = ("D2", "sgPntLineDist", 0.040, sk.dims[1][3])
+        sk.srec_geom[("line", 1)] = (1, 2)
+        features.sketch_feature(sk, 1)
+        self.assertEqual(sk.params, [])
+        del sk.srec_geom[("line", 1)]
+        sk.origin_external = False
+        features.sketch_feature(sk, 1)
+        self.assertEqual(sk.params, [])
+        sk.origin_external = True
+        sk.dims.pop()
         features.sketch_feature(sk, 1)
         self.assertEqual(sk.params, [])
 
@@ -850,6 +886,23 @@ def test_mo_boss_c_is_a_boss_not_a_tbd():
     # set the profile it then couldn't find, because this stream holds no sketch record
     assert feats[0].depth_mm == 13.5
     assert feats[0].reason == "the sketch it uses wasn't found"
+
+
+def test_combine_with_unknown_operation_remains_tbd():
+    import struct
+    from types import SimpleNamespace
+    from sw2sc import verify
+
+    cls, name = b"moCombineBodies_c", "Combine"
+    stream = (struct.pack("<I", 100) + b"\x00\x00\xff\xff" + struct.pack("<HH", 1, len(cls)) + cls +
+              b"\x00\x81\xff\xfe\xff" + bytes([len(name)]) + name.encode("utf-16le") +
+              bytes(8) + struct.pack("<H", 37))
+    sw = SimpleNamespace(streams={features.STREAM: stream}, xml=lambda _name: None)
+    result = features.read(sw)
+    assert len(result) == 1
+    assert result[0].kind == "tbd"
+    assert result[0].reason == "combine operation and target/tool bodies not read"
+    assert not verify.fully_decoded(result)
 
 
 def test_sheet_cut_thickness_record_is_not_a_thin_extrude():

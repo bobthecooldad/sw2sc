@@ -5,7 +5,7 @@
 //! solid SolidWorks saved (read from the part's Parasolid body); otherwise the part keeps that
 //! solid, and the report says which features are still TBD.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use serde_json::{json, Value};
 
@@ -13,10 +13,38 @@ use crate::features::{read, Feature};
 use crate::search::{rebuild, Outcome};
 use crate::step::{part_to_step, VERSION};
 use crate::swfile::SwFile;
-use crate::verify::{fully_decoded, mismatch_signature, same, Evaluator};
+use crate::verify::{fully_decoded, mismatch_signature, same, same_volume, Evaluator};
 
 pub const FORMAT: &str = "solidcraft/28";
 pub const METADATA_KEY: &str = "io.sw2sc.solidworks";
+
+/// Count decoded dimensions actually linked to model parameters in the delivered sketches.
+fn sketch_dimension_coverage(feats: &[Feature], design: &Value) -> Value {
+    let params: HashMap<&str, &Value> = design["params"].as_array().into_iter().flatten()
+        .filter(|p| p["model"] == true).filter_map(|p| Some((p["name"].as_str()?, p))).collect();
+    let features = design["features"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let mut expected = BTreeSet::new();
+    let mut retained = BTreeSet::new();
+    for f in feats.iter().filter(|f| f.kind == "sketch") {
+        let Some(sk) = &f.sketch else { continue };
+        let linked: HashSet<&str> = features.iter()
+            .filter(|g| g["type"] == "sketch" && g["name"] == f.name && g["suppressed"] != true)
+            .filter_map(|g| g["sketch"]["constraints"].as_array()).flatten()
+            .filter_map(|c| c["param"].as_str()).collect();
+        for dim in &sk.dims {
+            if dim.name.is_empty() { continue; }
+            let name = crate::design::param_name(&f.name, &dim.name);
+            let radial_expr = format!("{name} / 2");
+            let drives = params.contains_key(name.as_str()) && (linked.contains(name.as_str()) || params.iter().any(|(alias, p)| {
+                linked.contains(*alias) && p["expr"].as_str() == Some(radial_expr.as_str())
+            }));
+            if drives { retained.insert(name.clone()); }
+            expected.insert(name);
+        }
+    }
+    let missing: Vec<_> = expected.difference(&retained).collect();
+    json!({"decoded": expected.len(), "retained": retained.len(), "missing": missing})
+}
 
 /// What happened to the part, for the import report.
 #[derive(Debug, Default)]
@@ -266,7 +294,8 @@ fn convert_shape(sw: &SwFile, name: &str, file_name: &str, ev: &mut dyn Evaluato
     // the final design, components and all, must still match the imported solid
     let a = ev.evaluate(&design);
     let b = ev.evaluate(&final_design);
-    if !same(b.as_ref(), a.as_ref()) {
+    if !same(b.as_ref(), a.as_ref()) || !same_volume(b.as_ref(), a.as_ref())
+        || !ev.shape_matches(&design, &final_design) {
         if std::env::var_os("SW2SC_TRACE").is_some() {
             eprintln!("trace: placed in its component: {:?}, the solid {:?}", b.as_ref().map(|e| (e.volume, e.area, e.com, &e.errors)), a.as_ref().map(|e| (e.volume, e.area, e.com)));
         }
@@ -276,7 +305,18 @@ fn convert_shape(sw: &SwFile, name: &str, file_name: &str, ev: &mut dyn Evaluato
     }
     rep.tree = true;
     let n = feats_out.len();
-    rep.summary = format!("{name}: rebuilt from its {n} features (matches the solid SolidWorks saved)");
+    let coverage = sketch_dimension_coverage(&feats, &final_design);
+    let missing = coverage["missing"].as_array().map_or(0, Vec::len);
+    rep.details["sketch_dimensions"] = coverage;
+    if let Some(note) = ev.shape_check_note() {
+        rep.details["shape_check"] = json!(note);
+        rep.item("info", "Shape comparison", name, note, "shape_comparison");
+    }
+    rep.summary = format!("{name}: rebuilt from its {n} features (shape checked)");
+    if missing > 0 {
+        rep.item("degraded", "Sketch dimensions not retained", name,
+            &format!("{missing} decoded sketch dimensions do not drive constraints in the delivered tree."), "dimensions_incomplete");
+    }
     // the part's colours, which the imported solid carried in its STEP styles (F-014)
     let bodies: Vec<String> = feats_out
         .iter()
@@ -354,6 +394,29 @@ mod report_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn coverage_requires_a_linked_model_dimension() {
+        let mut sketch = crate::features::Sketch::new("Profile", 0);
+        for name in ["D1", "D2"] {
+            sketch.dims.push(crate::features::Dim { name: name.into(), cls: "distance".into(), value: 0.01, handles: vec![] });
+        }
+        let mut feature = Feature::new("sketch", "Profile", 0, "sketch");
+        feature.sketch = Some(sketch);
+        let mut design = json!({"params": [{"name": "Profile_D1", "model": true}, {"name": "Profile_D2", "model": true}],
+            "features": [{"name": "Profile", "type": "sketch", "sketch": {"constraints": [{"param": "Profile_D1"}]}}]});
+        assert_eq!(sketch_dimension_coverage(&[feature], &design),
+            json!({"decoded": 2, "retained": 1, "missing": ["Profile_D2"]}));
+        design["params"].as_array_mut().unwrap().push(json!({"name": "radial", "model": true, "expr": "Profile_D2 / 2"}));
+        design["features"][0]["sketch"]["constraints"].as_array_mut().unwrap().push(json!({"param": "radial"}));
+        let mut feature = Feature::new("sketch", "Profile", 0, "sketch");
+        let mut sketch = crate::features::Sketch::new("Profile", 0);
+        for name in ["D1", "D2"] {
+            sketch.dims.push(crate::features::Dim { name: name.into(), cls: "distance".into(), value: 0.01, handles: vec![] });
+        }
+        feature.sketch = Some(sketch);
+        assert_eq!(sketch_dimension_coverage(&[feature], &design), json!({"decoded": 2, "retained": 2, "missing": []}));
+    }
 
     #[test]
     fn report_fits_host_limits_and_keeps_full_details() {

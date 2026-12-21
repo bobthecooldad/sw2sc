@@ -4,11 +4,78 @@
 use std::collections::HashMap;
 
 use super::planes::{data_start, dot, plane_record, ById};
-use super::{Feature, Frame};
+use super::{FaceRef, Feature, Frame};
 use crate::archive::Record;
 
 fn u32_at(b: &[u8], p: usize) -> Option<u32> {
     Some(u32::from_le_bytes(b.get(p..p + 4)?.try_into().ok()?))
+}
+
+/// Read the first surface in an explicitly selected face. The following
+/// surfaces describe its boundary and must not be mistaken for the pick.
+/// A reused wrapper is accepted only when its payload matches the structure of
+/// a declared single-face wrapper in this stream.
+pub fn read_end_face(
+    b: &[u8],
+    records: &[Record],
+    k: usize,
+    end: usize,
+    features: &[Feature],
+) -> Option<FaceRef> {
+    let start = (k + 1..records.len()).find(|&i| {
+        records[i].offset < end && records[i].cls == "moEndSpec_c"
+    })?;
+    let limit = (start + 1..records.len())
+        .find(|&i| records[i].offset >= end || matches!(records[i].cls.as_str(), "moEndSpec_c" | "moFromEndSpec_c"))
+        .unwrap_or(records.len());
+    let inside = &records[start + 1..limit];
+    let face_index = inside.iter().position(|r| r.cls == "moFaceRef_c")?;
+    let face = &inside[face_index];
+
+    let declared = records.iter().find(|r| r.cls == "moSingleFaceRef_w")?;
+    let p = data_start(b, declared);
+    let signature = b.get(p..p + 6)?;
+    let wrapper = inside[..face_index].iter().find_map(|r| {
+        let p = if r.cls == "moSingleFaceRef_w" {
+            data_start(b, r)
+        } else if r.cls.starts_with("pre") {
+            r.offset.checked_sub(2)?
+        } else {
+            return None;
+        };
+        let id = u32_at(b, p + 11)?;
+        (p + 72 == face.offset
+            && b.get(p..p + 6) == Some(signature)
+            && b.get(p + 4..p + 6) == Some(&[2, 0])
+            && b.get(p + 6..p + 11) == Some(&[0; 5])
+            && id != 0 && u32_at(b, p + 15) == Some(id))
+            .then_some(p)
+    })?;
+    let _ = wrapper;
+    let rep = inside.get(face_index + 1)?;
+    let side = match rep.cls.as_str() {
+        "moFromSktEntSurfIdRep_c" | "moFromSktEnt3IntSurfIdRep_c" => true,
+        "moEndFaceSurfIdRep_c" | "moEndFace3IntSurfIdRep_c" => false,
+        _ => return None,
+    };
+    let fr = inside.get(face_index + 2)?;
+    if fr.cls != "moFR_c" || fr.offset != data_start(b, rep) + 2 {
+        return None;
+    }
+    let p = data_start(b, fr);
+    if b.get(p..p + 2) != Some(&[0x27, 0x01]) {
+        return None;
+    }
+    let fid = u32_at(b, p + 2)?;
+    let v = u32_at(b, p + 10)?;
+    let tail = u32_at(b, p + 14)?;
+    if fid == 0 || fid >= 65536 || v >= 65536
+        || (!side && (v > 1 || !(tail < 16 || tail == 100_000)))
+        || features.iter().filter(|f| f.fid == fid && matches!(f.kind.as_str(), "boss" | "cut")).count() != 1
+    {
+        return None;
+    }
+    Some(FaceRef { side, fid, v })
 }
 
 pub fn read_end_reference(

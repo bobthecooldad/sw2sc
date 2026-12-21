@@ -590,6 +590,31 @@ fn face_ref_at(b: &[u8], end: usize, from: usize) -> Option<RawRef> {
     Some((u16_at(g(1), 0), u32_at(g(3), 0), u32_at(g(4), 0), u32_at(g(5), 0), at))
 }
 
+/// A feature's recorded bounding-box center, in model millimetres.
+/// Conflicting or incomplete records are left unresolved.
+fn bbox_center_mm(b: &[u8], records: &[Record], start: usize, end: usize) -> Option<V3> {
+    let mut result: Option<V3> = None;
+    let first = records.partition_point(|r| r.offset < start);
+    for r in records[first..].iter().take_while(|r| r.offset < end) {
+        if r.cls != "moBBoxCenterData_c" {
+            continue;
+        }
+        let p = data_start(b, r);
+        if p + 28 > end.min(b.len()) || u32_at(b, p) != 1 {
+            return None;
+        }
+        let center = std::array::from_fn(|i| f64_at(b, p + 4 + 8 * i) * 1000.0);
+        if !center.iter().all(|x| x.is_finite()) {
+            return None;
+        }
+        if result.is_some_and(|old| (0..3).any(|i| (old[i] - center[i]).abs() > 1e-6)) {
+            return None;
+        }
+        result = Some(center);
+    }
+    result
+}
+
 /// A planar draft may name one neutral end and side faces of an earlier
 /// extrude. Each face wrapper starts with its selected face, followed by
 /// adjacent-face references. The rebuilt prefix checks the candidate faces.
@@ -1112,6 +1137,40 @@ fn depth_sides(b: &[u8], recs: &[Record], k: usize, end: usize) -> Vec<(String, 
 
 /// An extrude's `moEndSpec_c` type: the u32 sixteen bytes into the object. The fixed object
 /// prefix and small enum reject drifted records that only carry the estimated class tag.
+fn raw_end_specs(b: &[u8], start: usize, end: usize) -> Vec<(u16, u32)> {
+    let end = end.min(b.len());
+    let mut out = Vec::new();
+    if start >= end || end - start < 34 { return out }
+    for p in start + 2..=end - 32 {
+        if b[p..p+4] != [0, 0, 1, 0] || b[p+4..p+16] != [0; 12]
+            || b[p+24..p+28] != [0; 4] || b[p+28..p+32] != [1, 0, 0, 1] { continue }
+        let tag = u16_at(b, p-2);
+        let (value, previous) = (u32_at(b, p+16), u32_at(b, p+20));
+        if tag & 0x8000 != 0 && tag != 0xffff && matches!(value, 1 | 2) && previous == value - 1 {
+            out.push((tag, value));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod raw_end_spec_tests {
+    use super::*;
+
+    #[test]
+    fn requires_complete_tagged_layout_and_matching_previous_value() {
+        let mut b = vec![0x12, 0x80, 0, 0, 1, 0];
+        b.extend([0; 12]);
+        b.extend(2u32.to_le_bytes());
+        b.extend(1u32.to_le_bytes());
+        b.extend([0, 0, 0, 0, 1, 0, 0, 1]);
+        assert_eq!(raw_end_specs(&b, 0, b.len()), vec![(0x8012, 2)]);
+        assert!(raw_end_specs(&b, 0, b.len()-1).is_empty());
+        b[22] = 0;
+        assert!(raw_end_specs(&b, 0, b.len()).is_empty());
+    }
+}
+
 fn end_type(b: &[u8], recs: &[Record], k: usize, end: usize) -> Option<u32> {
     for r in &recs[k + 1..] {
         if r.offset >= end {
@@ -1128,6 +1187,20 @@ fn end_type(b: &[u8], recs: &[Record], k: usize, end: usize) -> Option<u32> {
         if value < 16 {
             return Some(value);
         }
+    }
+    // A shifted class number can hide a reused end-spec object. Require the
+    // fixed layout and tag in a second, separately named extrusion as well.
+    let extrude = |c: &str| matches!(c, BOSS | CUT | "moCut_c" | "moBoss_c");
+    if !extrude(&recs[k].cls) { return None }
+    let mine = raw_end_specs(b, recs[k].offset, end);
+    if mine.len() != 1 { return None }
+    let (tag, value) = mine[0];
+    for (j, r) in recs.iter().enumerate() {
+        if j == k || !extrude(&r.cls) || planes::name(b, r).is_none() { continue }
+        let stop = recs[j+1..].iter().find(|q| is_feature_class(&q.cls) && planes::name(b, q).is_some())
+            .map_or(b.len(), |q| q.offset);
+        let other = raw_end_specs(b, r.offset, stop);
+        if other.len() == 1 && other[0].0 == tag { return Some(value) }
     }
     None
 }
@@ -1259,7 +1332,7 @@ fn kw_feature_types(kw: &str) -> HashMap<String, String> {
 }
 
 fn no_curves(sk: &Sketch) -> bool {
-    sk.lines.is_empty() && sk.arcs.is_empty() && sk.circles.is_empty() && sk.ellipses.is_empty() && sk.conics.is_empty()
+    sk.lines.is_empty() && sk.arcs.is_empty() && sk.circles.is_empty() && sk.ellipses.is_empty() && sk.conics.is_empty() && sk.splines.is_empty()
 }
 
 /// A sketch whose curves the feature stream doesn't hold (its record has a chain of points at
@@ -1380,7 +1453,12 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
     let rec_offsets: Vec<usize> = recs.iter().map(|x| x.offset).collect();
     for n in 0..named.len() {
         let (k0, ref r, ref nm) = named[n];
-        let end = if n + 1 < named.len() { named[n + 1].1.offset } else { b.len() };
+        // A bitmap is embedded in its sketch's records. It can precede the
+        // sketch's actual sgSketch and curve handles in the stream.
+        let end = if r.cls == SKETCH {
+            named.iter().skip(n + 1).find(|(_, x, _)| x.cls != "moSketchBitmap_c")
+                .map_or(b.len(), |(_, x, _)| x.offset)
+        } else if n + 1 < named.len() { named[n + 1].1.offset } else { b.len() };
         let mut k = k0;
         if k.is_none() && r.cls != FILLET && r.cls != CHAMFER {
             // found by name: the records nearby stand in for it
@@ -2108,8 +2186,10 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
                 f.reason = "solid made sheet metal with no sheet metal settings read".into();
             }
         } else if cls == "moCombineBodies_c" {
-            f = Feature::new("absorbed", nm, r.offset, cls);
-            f.reason = "combine of bodies: the converter joins bodies as it goes".into();
+            // The operation and body roles are not yet resolved. Joining bosses
+            // as they are read would silently lose subtraction or intersection.
+            f = Feature::new("tbd", nm, r.offset, cls);
+            f.reason = "combine operation and target/tool bodies not read".into();
         } else if cls == "moSweep_c" || cls == "moSweepCut_c" {
             // a sweep: a profile and a path, the two sketches before it (the profile the one
             // with a closed loop; the search tries them the other way round too)
@@ -2401,7 +2481,7 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
             f = Feature::new("tbd", nm, r.offset, cls);
             f.reason = format!("{cls} not converted yet");
         }
-        if cls != SKETCH {
+        if cls != SKETCH && cls != "moSketchBitmap_c" {
             if let Some(li) = last_sketch {
                 if !out[li].sketch.as_ref().unwrap().used {
                     // every feature is preceded by the plane of the sketch it uses
@@ -2420,12 +2500,14 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
         if (f.kind == "boss" || f.kind == "cut") && matches!(f.end_type, Some(3..=5)) {
             if let Some(k) = k {
                 (f.end_plane, f.end_point) = super::endrefs::read_end_reference(b, &recs, k, end, &by_id);
+                f.end_face = super::endrefs::read_end_face(b, &recs, k, end, &out);
             }
             if matches!(f.end_type, Some(3 | 4)) {
                 f.through_all = false;
                 f.depth_mm = None;
             }
         }
+        f.bbox_center_mm = bbox_center_mm(b, &recs, r.offset, end);
         f.fid = fid(b, r);
         // Spatial placement sketches do not replace the last planar profile.
         let is_sketch = cls == SKETCH && f.kind == "sketch";
@@ -2439,7 +2521,7 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
     // rebuild check to choose between (see the Python)
     if let Some(first) = out.iter_mut().find(|f| f.kind == "sketch") {
         let sk = first.sketch.as_mut().unwrap();
-        if sk.planes.is_empty() && !(sk.lines.is_empty() && sk.arcs.is_empty() && sk.circles.is_empty()) {
+        if sk.planes.is_empty() && !(sk.lines.is_empty() && sk.arcs.is_empty() && sk.circles.is_empty() && sk.splines.is_empty()) {
             for fr in STANDARD_PLANES {
                 sk.add_plane(&(fr, [0.0, 0.0, 0.0]), "no plane reference: a standard plane tried", false);
             }
@@ -2990,7 +3072,7 @@ fn edge_extrudes_as_tabs(out: &mut Vec<Feature>) {
         }
         let sk = out[pi].sketch.as_ref().unwrap();
         let lines: Vec<(u32, u32)> = sk.lines.iter().enumerate().filter(|(n, _)| !sk.construction.contains(n)).map(|(_, l)| *l).collect();
-        if lines.len() != 4 || sk.arcs.len() > sk.arc_construction.len() || !sk.circles.is_empty() || !sk.ellipses.is_empty() {
+        if lines.len() != 4 || sk.arcs.len() > sk.arc_construction.len() || !sk.circles.is_empty() || !sk.ellipses.is_empty() || !sk.splines.is_empty() {
             continue;
         }
         let Some(pts) = lines.iter().flat_map(|(a, b)| [sk.points.get(a), sk.points.get(b)]).collect::<Option<Vec<_>>>() else { continue };
@@ -3890,7 +3972,7 @@ fn slot_holes(out: &mut [Feature]) {
             }
         }
         let (mut lines, helpers): (Vec<usize>, Vec<usize>) = drawn.iter().partition(|&&n| meets[&sk.lines[n].0] == 1 && meets[&sk.lines[n].1] == 1);
-        if !sk.arcs.is_empty() || !sk.circles.is_empty() {
+        if !sk.arcs.is_empty() || !sk.circles.is_empty() || !sk.splines.is_empty() {
             continue;
         }
         let r = w / 2000.0;
@@ -4119,7 +4201,7 @@ fn place_holes(mut out: Vec<Feature>) -> Vec<Feature> {
     for f in out.iter_mut() {
         if f.kind == "sketch" && shaped.contains(&f.name) {
             let sk = f.sketch.as_ref().unwrap();
-            if !sk.points.is_empty() && sk.lines.is_empty() && sk.arcs.is_empty() && sk.circles.is_empty() && sk.ellipses.is_empty() && sk.conics.is_empty() {
+            if !sk.points.is_empty() && sk.lines.is_empty() && sk.arcs.is_empty() && sk.circles.is_empty() && sk.ellipses.is_empty() && sk.conics.is_empty() && sk.splines.is_empty() {
                 f.kind = "tbd".into();
                 f.reason = "sketch curves not read".into();
             }
@@ -4374,6 +4456,51 @@ fn body_move(b: &[u8], s: usize, e: usize) -> Option<([f64; 9], [f64; 3])> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn combine_with_unknown_operation_remains_tbd() {
+        use super::*;
+        let cls = b"moCombineBodies_c";
+        let name = "Combine";
+        let mut stream = 100u32.to_le_bytes().to_vec();
+        stream.extend([0, 0, 0xff, 0xff]);
+        stream.extend(1u16.to_le_bytes());
+        stream.extend((cls.len() as u16).to_le_bytes());
+        stream.extend(cls);
+        stream.extend([0, 0x81, 0xff, 0xfe, 0xff, name.len() as u8]);
+        for c in name.encode_utf16() { stream.extend(c.to_le_bytes()); }
+        stream.extend([0; 8]);
+        stream.extend(37u16.to_le_bytes());
+        let sw = SwFile {
+            name: "test".into(), container: "v2015", warnings: vec![],
+            streams: std::collections::BTreeMap::from([(STREAM.into(), stream)]),
+        };
+        let feats = read(&sw).expect("a feature");
+        assert_eq!(feats.len(), 1);
+        assert_eq!(feats[0].kind, "tbd");
+        assert_eq!(feats[0].reason, "combine operation and target/tool bodies not read");
+        assert!(!crate::verify::fully_decoded(&feats));
+    }
+
+    #[test]
+    fn recorded_bbox_center_is_bounded_and_unambiguous() {
+        use super::*;
+        let mut b = vec![0u8; 80];
+        for start in [2usize, 42] {
+            b[start..start + 4].copy_from_slice(&1u32.to_le_bytes());
+            for (i, v) in [0.01_f64, -0.02, 0.0].iter().enumerate() {
+                b[start + 4 + i * 8..start + 12 + i * 8].copy_from_slice(&v.to_le_bytes());
+            }
+        }
+        let rs: Vec<Record> = [0, 40].into_iter().map(|offset| Record {
+            offset, number: offset as i64, cls: "moBBoxCenterData_c".into(), new_class: false
+        }).collect();
+        assert_eq!(bbox_center_mm(&b, &rs, 0, 80), Some([10.0, -20.0, 0.0]));
+        assert!(bbox_center_mm(&b, &rs, 0, 20).is_none());
+        b[46..54].copy_from_slice(&0.04_f64.to_le_bytes());
+        assert!(bbox_center_mm(&b, &rs, 0, 80).is_none());
+        b[2..6].copy_from_slice(&0u32.to_le_bytes());
+        assert!(bbox_center_mm(&b, &rs, 0, 40).is_none());
+    }
     #[test]
     fn split_face_uses_the_first_named_face() {
         use super::*;

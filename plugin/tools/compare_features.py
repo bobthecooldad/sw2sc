@@ -1,4 +1,7 @@
-"""Compare the Rust port's feature reading with the Python reader's on every sample part."""
+"""Compare reader output. Agreement does not verify editable delivery or geometry.
+
+Use compare_delivered.py to check the actual converted timeline and reference solid.
+"""
 import json
 import math
 import os
@@ -151,7 +154,8 @@ def main():
             bad += 1
             if bad <= 12:
                 print("DIFF", os.path.basename(p), d[:500])
-    print("files", len(files), "differ", bad, "both unreadable", unreadable)
+    print("files", len(files), "differ", bad, "both unreadable", unreadable,
+          "(reader parity only, geometry unverified)")
     return int(bad != 0)
 
 

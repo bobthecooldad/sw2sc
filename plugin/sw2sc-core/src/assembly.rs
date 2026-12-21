@@ -556,6 +556,165 @@ fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
+/// Flat faces identified by the same feature, save stamp and local index as a mate.
+/// The tag is checked on the face itself, after the transmit stream has been parsed.
+fn saved_planes(sw: &SwFile, keys: &HashSet<crate::mates::FaceKey>, expired: &dyn Fn() -> bool) -> (HashMap<crate::mates::FaceKey, Vec<([f64; 3], [f64; 3])>>, HashSet<crate::mates::FaceKey>) {
+    use crate::parasolid::F;
+    let mut out: HashMap<_, Vec<_>> = HashMap::new();
+    let (mut seen, mut ambiguous) = (HashSet::new(), HashSet::new());
+    let prefixes: HashSet<[u8; 8]> = keys.iter().map(|k| {
+        let mut b = [0; 8];
+        b[..4].copy_from_slice(&k.feature.to_be_bytes());
+        b[4..].copy_from_slice(&k.stamp.to_be_bytes());
+        b
+    }).collect();
+    for (_, bytes) in crate::step::parasolid_sources(sw) {
+        if expired() { return (HashMap::new(), HashSet::new()); }
+        if !bytes.windows(8).any(|b| prefixes.contains(b)) { continue; }
+        let Ok(part) = crate::parasolid::read(&bytes) else { continue };
+        let mut names = HashMap::new();
+        for face in part.of_type("FACE") {
+            if expired() { return (HashMap::new(), HashSet::new()); }
+            let mut face_keys = HashSet::new();
+            let surf = part.get(face.p("surface")).filter(|s| s.name == "PLANE");
+            let (mut a, mut hops) = (face.p("attributes_groups"), 0);
+            while hops < 64 {
+                let Some(attr) = part.get(a).filter(|n| n.name == "ATTRIBUTE") else { break };
+                hops += 1;
+                let definition = attr.p("definition");
+                let name = names.entry(definition).or_insert_with(|| {
+                    let Some(id) = part.get(definition).and_then(|d| part.get(d.p("identifier"))) else { return String::new() };
+                    match id.get("string") {
+                        Some(F::List(v)) => v.iter().map(F::ch).collect(),
+                        Some(F::Char(c)) => c.to_string(),
+                        _ => String::new(),
+                    }
+                });
+                if name == "FACE_ID_2001" {
+                    let vals: Vec<i64> = attr.get("fields").map_or(&[][..], F::list).iter()
+                        .filter_map(|p| part.get(p.ptr()).filter(|n| n.name == "INT_VALUES"))
+                        .flat_map(|n| n.get("values").map_or(&[][..], F::list).iter().map(F::int)).collect();
+                    if vals.len() >= 5 && (0..=u32::MAX as i64).contains(&vals[1]) && (0..=u32::MAX as i64).contains(&vals[2]) && (0..=u32::MAX as i64).contains(&vals[4]) {
+                        let key = crate::mates::FaceKey { feature: vals[1] as u32, stamp: vals[2] as u32, local: vals[4] as u32 };
+                        if keys.contains(&key) && face_keys.insert(key) {
+                            if !seen.insert(key) { ambiguous.insert(key); }
+                            let values = out.entry(key).or_default();
+                            if let Some(surf) = surf {
+                                let (p, n) = (surf.v("pvec").map(|v| v * 1000.0), surf.v("normal"));
+                                if p.iter().chain(n.iter()).all(|v| v.is_finite()) && (dot(n, n) - 1.0).abs() < 1e-6 {
+                                    let n = if face.c("sense") == '-' { n.map(|v| -v) } else { n };
+                                    values.push((p, n));
+                                }
+                            }
+                        }
+                    }
+                }
+                a = attr.p("next");
+            }
+        }
+    }
+    (out, ambiguous)
+}
+
+type Round = ([f64; 3], [f64; 3], f64);
+type FaceKey = crate::mates::FaceKey;
+
+#[derive(Default)]
+struct SavedRounds {
+    cylinders: HashMap<FaceKey, Vec<Round>>,
+    circles: HashMap<[FaceKey; 2], Vec<Round>>,
+}
+
+fn coaxial(a: Round, b: Round) -> bool {
+    let (p, d, r) = a;
+    let (q, e, s) = b;
+    let w = [0, 1, 2].map(|i| q[i] - p[i]);
+    let along = dot(w, d);
+    dot(d, e).abs() > 1.0 - 1e-6 && (r - s).abs() < 1e-3
+        && (dot(w, w) - along * along).max(0.0).sqrt() < 1e-3
+}
+
+/// Read cylinders and full circular edges only where the saved face tags identify them.
+/// A circular curve must bound a planar face and a coaxial cylinder of the same radius.
+fn saved_rounds(sw: &SwFile, keys: &HashSet<FaceKey>, circles: &HashSet<[FaceKey; 2]>, expired: &dyn Fn() -> bool) -> SavedRounds {
+    use crate::parasolid::F;
+    let mut out = SavedRounds::default();
+    let prefixes: HashSet<[u8; 8]> = keys.iter().map(|k| {
+        let mut b = [0; 8];
+        b[..4].copy_from_slice(&k.feature.to_be_bytes());
+        b[4..].copy_from_slice(&k.stamp.to_be_bytes());
+        b
+    }).collect();
+    for (_, bytes) in crate::step::parasolid_sources(sw) {
+        if expired() { return SavedRounds::default(); }
+        if !bytes.windows(8).any(|b| prefixes.contains(b)) { continue; }
+        let Ok(part) = crate::parasolid::read(&bytes) else { continue };
+        let mut tagged: HashMap<i64, Vec<FaceKey>> = HashMap::new();
+        let mut names = HashMap::new();
+        for face in part.of_type("FACE") {
+            if expired() { return SavedRounds::default(); }
+            let mut a = face.p("attributes_groups");
+            for _ in 0..64 {
+                let Some(attr) = part.get(a).filter(|n| n.name == "ATTRIBUTE") else { break };
+                let definition = attr.p("definition");
+                let name = names.entry(definition).or_insert_with(|| {
+                    let Some(id) = part.get(definition).and_then(|d| part.get(d.p("identifier"))) else { return String::new() };
+                    match id.get("string") {
+                        Some(F::List(v)) => v.iter().map(F::ch).collect(),
+                        Some(F::Char(c)) => c.to_string(),
+                        _ => String::new(),
+                    }
+                });
+                if name == "FACE_ID_2001" {
+                    let vals: Vec<i64> = attr.get("fields").map_or(&[][..], F::list).iter()
+                        .filter_map(|p| part.get(p.ptr()).filter(|n| n.name == "INT_VALUES"))
+                        .flat_map(|n| n.get("values").map_or(&[][..], F::list).iter().map(F::int)).collect();
+                    if vals.len() >= 5 && [vals[1], vals[2], vals[4]].iter().all(|&v| (0..=u32::MAX as i64).contains(&v)) {
+                        let key = FaceKey { feature: vals[1] as u32, stamp: vals[2] as u32, local: vals[4] as u32 };
+                        if keys.contains(&key) {
+                            tagged.entry(face.index).or_default().push(key);
+                            if let Some(surf) = part.get(face.p("surface")).filter(|s| s.name == "CYLINDER") {
+                                if let Some(round) = round_surface(surf.v("pvec"), surf.v("axis"), surf.r("radius")) {
+                                    out.cylinders.entry(key).or_default().push(round);
+                                }
+                            }
+                        }
+                    }
+                }
+                a = attr.p("next");
+            }
+        }
+        if circles.is_empty() { continue; }
+        for edge in part.of_type("EDGE") {
+            if expired() { return SavedRounds::default(); }
+            let Some(curve) = part.get(edge.p("curve")).filter(|c| c.name == "CIRCLE") else { continue };
+            let Some(fin) = part.get(edge.p("fin")) else { continue };
+            let Some(other) = part.get(fin.p("other")) else { continue };
+            // A single-edge loop establishes that the curve is a complete circle.
+            if fin.p("forward") != fin.index || other.p("forward") != other.index { continue; }
+            let (Some(l), Some(r)) = (part.get(fin.p("loop")), part.get(other.p("loop"))) else { continue };
+            let (Some(left), Some(right)) = (tagged.get(&l.p("face")), tagged.get(&r.p("face"))) else { continue };
+            let (Some(lf), Some(rf)) = (part.get(l.p("face")), part.get(r.p("face"))) else { continue };
+            let (Some(ls), Some(rs)) = (part.get(lf.p("surface")), part.get(rf.p("surface"))) else { continue };
+            let cy = if ls.name == "PLANE" && rs.name == "CYLINDER" { rs }
+                else if rs.name == "PLANE" && ls.name == "CYLINDER" { ls } else { continue };
+            let Some(circle) = round_surface(curve.v("centre"), curve.v("normal"), curve.r("radius")) else { continue };
+            let Some(cylinder) = round_surface(cy.v("pvec"), cy.v("axis"), cy.r("radius")) else { continue };
+            if !coaxial(circle, cylinder) { continue; }
+            for &a in left { for &b in right {
+                let pair = if a < b { [a, b] } else { [b, a] };
+                if circles.contains(&pair) { out.circles.entry(pair).or_default().push(circle); }
+            }}
+        }
+    }
+    out
+}
+
+fn round_surface(p: [f64; 3], d: [f64; 3], r: f64) -> Option<Round> {
+    (p.iter().chain(d.iter()).all(|v| v.is_finite()) && (dot(d, d) - 1.0).abs() < 1e-6 && r.is_finite() && r > 1e-7)
+        .then_some((p.map(|v| v * 1000.0), d, r * 1000.0))
+}
+
 /// Where SolidCraft puts a joint on a planar face (`face_center`): the centre of the area its
 /// outer boundary encloses, holes not taken off (`model.faces`' centroid takes them off). Found
 /// from the face's edges (`model.edges`: start, middle and end, a curved one taken as the arc of
@@ -880,16 +1039,168 @@ fn compose(outer: &Value, inner: &Value) -> Value {
     Value::Array(cols)
 }
 
+fn unique_legacy_pair(aa: &[Entity], bb: &[Entity]) -> Option<(Entity, Entity)> {
+    // Placement cannot identify which of several distinct faces the reference meant.
+    if aa.len() != 1 || bb.len() != 1 { return None; }
+    let mut pairs = aa.iter().flat_map(|x| bb.iter().filter_map(move |y| {
+        (dot(x.dir, y.dir).abs() > 1.0 - 1e-6 && crate::mates::offset(x, y).abs() < 1e-3)
+            .then(|| (x.clone(), y.clone()))
+    }));
+    let first = pairs.next()?;
+    pairs.next().is_none().then_some(first)
+}
+
+fn legacy_owner_issue(keys: &[FaceKey], owners: &HashMap<FaceKey, String>,
+                      placed: &HashMap<String, Vec<i64>>) -> Option<&'static str> {
+    if keys.iter().any(|k| owners.get(k).is_some_and(|p| placed.get(p).map_or(true, |v| v.len() != 1))) {
+        Some("the saved external part is absent or has multiple placements")
+    } else if keys.iter().any(|k| !owners.contains_key(k)) {
+        Some("the saved external part reference could not be resolved safely")
+    } else { None }
+}
+
+/// Recover planes from older face references using the part's own face tags. Only top-level
+/// occurrences with a unique source identity are considered. A coincident pair must also be
+/// unique in the saved assembly placement.
+fn recover_legacy_planes(sw: &SwFile, mates: &mut [crate::mates::Mate], occs: &[Value], open: &mut dyn FnMut(&str) -> Option<SwFile>, expired: &dyn Fn() -> bool) {
+    let keys: HashSet<_> = mates.iter().filter(|m| m.legacy_planes.len() == 2).flat_map(|m| m.legacy_planes.iter().copied()).collect();
+    let circles: HashSet<_> = mates.iter().filter_map(|m| m.legacy_circle_cylinder.map(|(p, _)| { let mut p = p; p.sort(); p })).collect();
+    let round_keys: HashSet<_> = mates.iter().filter_map(|m| m.legacy_circle_cylinder).flat_map(|(p, c)| [p[0], p[1], c]).collect();
+    if keys.is_empty() && circles.is_empty() { return; }
+    let Some(tree) = tree(sw) else { return };
+    let Some(root) = tree.models.get(&tree.root) else { return };
+    let mut placed: HashMap<String, Vec<i64>> = HashMap::new();
+    for inst in &root.instances {
+        let Some(model) = tree.models.get(&inst.model).filter(|m| m.doc_type == "PART") else { continue };
+        let Some(path) = crate::mates::saved_path(&model.file) else { continue };
+        let name = format!("{}:{}", inst.name, inst.number);
+        for occ in occs.iter().filter(|o| o["parent"] == 0 && o["name"] == name) {
+            if let Some(id) = occ["id"].as_i64() { placed.entry(path.clone()).or_default().push(id); }
+        }
+    }
+    let needed: HashSet<_> = mates.iter().flat_map(|m| m.legacy_owners.values())
+        .filter(|path| !placed.contains_key(*path)).cloned().collect();
+    if !needed.is_empty() {
+        let (mut aliases, mut complete, mut cache) = (HashMap::<String, Vec<i64>>::new(), true, HashMap::new());
+        for inst in &root.instances {
+            if expired() { complete = false; break; }
+            let Some(model) = tree.models.get(&inst.model).filter(|m| m.doc_type == "PART") else { continue };
+            let name = format!("{}:{}", inst.name, inst.number);
+            let occ: Vec<_> = occs.iter().filter(|o| o["parent"] == 0 && o["name"] == name).collect();
+            if occ.is_empty() { continue; }
+            let Some(current) = crate::mates::saved_path(&model.file) else { complete = false; continue };
+            let old = cache.entry(&inst.model).or_insert_with(|| {
+                let Some(part) = open(&model.file) else { complete = false; return None };
+                crate::mates::provenance_alias(&part, &current)
+            });
+            if let Some(old) = old.as_ref().filter(|p| needed.contains(*p)) {
+                aliases.entry(old.clone()).or_default().extend(occ.iter().filter_map(|o| o["id"].as_i64()));
+            }
+        }
+        if complete && !expired() {
+            for (old, ids) in aliases {
+                placed.entry(old).or_insert(ids);
+            }
+        }
+    }
+    for m in mates.iter_mut() {
+        m.legacy_owner_error = None;
+        let mut refs = m.legacy_planes.clone();
+        if let Some((pair, cylinder)) = m.legacy_circle_cylinder { refs.extend([pair[0], pair[1], cylinder]); }
+        if refs.is_empty() { continue; }
+        m.legacy_owner_error = legacy_owner_issue(&refs, &m.legacy_owners, &placed).map(str::to_owned);
+    }
+    let mut candidates: HashMap<crate::mates::FaceKey, Vec<Entity>> = HashMap::new();
+    let mut cylinders: HashMap<FaceKey, Vec<Entity>> = HashMap::new();
+    let mut circular_edges: HashMap<[FaceKey; 2], Vec<Entity>> = HashMap::new();
+    let mut owners: HashMap<crate::mates::FaceKey, i64> = HashMap::new();
+    let mut ambiguous = HashSet::new();
+    let mut by_model: HashMap<&str, (HashMap<FaceKey, Vec<([f64; 3], [f64; 3])>>, HashSet<FaceKey>, SavedRounds)> = HashMap::new();
+    for inst in &root.instances {
+        if expired() { return; }
+        let Some(model) = tree.models.get(&inst.model).filter(|m| m.doc_type == "PART") else { continue };
+        let name = format!("{}:{}", inst.name, inst.number);
+        let found: Vec<_> = occs.iter().filter(|o| o["parent"] == 0 && o["name"] == name).collect();
+        if found.len() != 1 { continue; }
+        let occ = found[0];
+        let oid = occ["id"].as_i64().unwrap_or(-1);
+        let (planes, collisions, rounds) = by_model.entry(&inst.model).or_insert_with(|| open(&model.file).map_or_else(
+            || (HashMap::new(), HashSet::new(), SavedRounds::default()), |part| {
+                let all_keys = keys.union(&round_keys).copied().collect();
+                let (p, collisions) = saved_planes(&part, &all_keys, expired);
+                let r = if round_keys.is_empty() || expired() { SavedRounds::default() } else { saved_rounds(&part, &round_keys, &circles, expired) };
+                (p, collisions, r)
+            }));
+        if expired() { return; }
+        ambiguous.extend(collisions.iter().copied());
+        let component = format!("{}-{}@{}", inst.name, inst.number, root.name);
+        for (&key, values) in planes.iter() {
+            if owners.insert(key, oid).is_some_and(|prev| prev != oid) { ambiguous.insert(key); }
+            for &(p, n) in values {
+                let t = &occ["transform"];
+                let point = to_world(t, p, true);
+                let dir = to_world(t, n, false);
+                let e = Entity { kind: "plane", component: Some(component.clone()),
+                    face: Some(format!("feature:{},face:{}", key.feature, key.local)), point, dir, radius: None };
+                candidates.entry(key).or_default().push(e);
+            }
+        }
+        let round_entity = |key: FaceKey, (p, d, r): Round| Entity {
+            kind: "cylinder", component: Some(component.clone()), face: Some(format!("feature:{},face:{}", key.feature, key.local)),
+            point: to_world(&occ["transform"], p, true), dir: to_world(&occ["transform"], d, false), radius: Some(r),
+        };
+        for (&key, values) in &rounds.cylinders {
+            if owners.insert(key, oid).is_some_and(|prev| prev != oid) { ambiguous.insert(key); }
+            cylinders.entry(key).or_default().extend(values.iter().map(|&r| round_entity(key, r)));
+        }
+        for (&pair, values) in &rounds.circles {
+            for key in pair {
+                if owners.insert(key, oid).is_some_and(|prev| prev != oid) { ambiguous.insert(key); }
+            }
+            circular_edges.entry(pair).or_default().extend(values.iter().map(|&r| round_entity(pair[0], r)));
+        }
+    }
+    if expired() { return; }
+    let owner_matches = |m: &crate::mates::Mate, key: &FaceKey| {
+        m.legacy_owners.get(key).and_then(|p| placed.get(p)).and_then(|v| v.first())
+            .is_some_and(|id| owners.get(key) == Some(id))
+    };
+    for m in mates.iter_mut().filter(|m| m.entities.is_empty() && m.legacy_owner_error.is_none() && m.legacy_planes.len() == 2) {
+        let (a, b) = (m.legacy_planes[0], m.legacy_planes[1]);
+        if !owner_matches(m, &a) || !owner_matches(m, &b) { continue; }
+        if ambiguous.contains(&a) || ambiguous.contains(&b) || owners.get(&a) == owners.get(&b) { continue; }
+        let (Some(aa), Some(bb)) = (candidates.get(&a), candidates.get(&b)) else { continue };
+        if let Some((x, y)) = unique_legacy_pair(aa, bb) {
+            m.entities = vec![x, y];
+        }
+    }
+    for m in mates.iter_mut().filter(|m| m.entities.is_empty() && m.legacy_owner_error.is_none()) {
+        let Some((mut pair, key)) = m.legacy_circle_cylinder else { continue };
+        if !owner_matches(m, &pair[0]) || !owner_matches(m, &pair[1]) || !owner_matches(m, &key) { continue; }
+        pair.sort();
+        if pair.iter().any(|k| ambiguous.contains(k)) || ambiguous.contains(&key)
+            || owners.get(&pair[0]) != owners.get(&pair[1]) || owners.get(&pair[0]) == owners.get(&key) { continue; }
+        let (Some(a), Some(b)) = (circular_edges.get(&pair), cylinders.get(&key)) else { continue };
+        let mut matching = a.iter().flat_map(|x| b.iter().filter_map(move |y| {
+            let ra = (x.point, x.dir, x.radius?); let rb = (y.point, y.dir, y.radius?);
+            coaxial(ra, rb).then(|| (x.clone(), y.clone()))
+        }));
+        if a.len() != 1 || b.len() != 1 { continue; }
+        if let Some(pair) = matching.next() { if matching.next().is_none() { m.entities = vec![pair.0, pair.1]; } }
+    }
+}
+
 /// Adds the assembly's own mates as SolidCraft joints, each side on the face its geometry
 /// names (in the part's frame); the values a mate keeps (a distance, an angle) become
 /// parameters named after it (`Distance1_D1`). Returns how many were taken and the mates left
 /// out, with why.
-pub fn add_joints(sw: &SwFile, design: &mut Value, ev: &mut dyn crate::verify::Evaluator) -> (usize, Vec<(String, String)>) {
-    let mates = crate::mates::read(sw);
+pub fn add_joints(sw: &SwFile, design: &mut Value, ev: &mut dyn crate::verify::Evaluator, open: &mut dyn FnMut(&str) -> Option<SwFile>) -> (usize, Vec<(String, String)>) {
+    let mut mates = crate::mates::read(sw);
     // (the searches for joints that move parts stop here: what they haven't checked then is left
     // out, or kept on frames)
     let t_end = ev.now() + JOINT_CHECK_SECONDS;
     let occs = design["occurrences"].as_array().cloned().unwrap_or_default();
+    recover_legacy_planes(sw, &mut mates, &occs, open, &|| ev.now() >= t_end);
     let feats = design["features"].as_array().cloned().unwrap_or_default();
     let mut next = design["next_id"].as_i64().unwrap_or(1);
     let mut faces_of: HashMap<i64, Vec<Value>> = HashMap::new();
@@ -900,6 +1211,10 @@ pub fn add_joints(sw: &SwFile, design: &mut Value, ev: &mut dyn crate::verify::E
     // the top-level placements each joint holds (a subassembly moves as a whole)
     let mut jtops: Vec<[i64; 2]> = Vec::new();
     for m in &mates {
+        if let Some(why) = m.legacy_owner_error.as_ref().filter(|_| m.entities.is_empty()) {
+            skipped.push((m.name.clone(), why.clone()));
+            continue;
+        }
         let kind = m.kind.as_str();
         // a mate with one side read: for coincident and parallel planes and concentric axes the
         // other side lies in the same plane or on the same axis (parallel: any plane that way), on
@@ -1045,6 +1360,7 @@ pub fn add_joints(sw: &SwFile, design: &mut Value, ev: &mut dyn crate::verify::E
         let (constraint, jkind, n) = match (kind, ents.first().map(|e| e.kind)) {
             _ if axis_on_plane => (if kind == "Distance" { "distance" } else { "" }, "line_on_plane", 4),
             ("Coincident", Some("plane")) => ("", "planar", 3),
+            ("Coincident", Some("cylinder")) => ("concentric", "cylindrical", 2),
             ("Distance", Some("plane")) => ("distance", "planar", 3),
             ("Parallel", Some("plane")) => ("parallel", "parallel", 4),
             ("Concentric", Some("cylinder")) => ("concentric", "cylindrical", 2),
@@ -1073,6 +1389,9 @@ pub fn add_joints(sw: &SwFile, design: &mut Value, ev: &mut dyn crate::verify::E
                         "Tangent" => b0.radius.is_some_and(|r| (off - r).abs() < 1e-3),
                         _ => true,
                     }
+            }
+            "Coincident" if a0.kind == "cylinder" && b0.kind == "cylinder" => {
+                a0.radius.zip(b0.radius).is_some_and(|(r, s)| coaxial((a0.point, a0.dir, r), (b0.point, b0.dir, s)))
             }
             "Coincident" => par && crate::mates::offset(a0, b0).abs() < 1e-3,
             "Concentric" => {
@@ -1859,8 +2178,45 @@ pub fn add_patterns(sw: &SwFile, design: &mut Value, ev: &mut dyn crate::verify:
 
 #[cfg(test)]
 mod tests {
-    use super::{lookup_paths, outer_centre, parse_tree, placement, saved_path_ends, split_missing};
+    use super::{coaxial, legacy_owner_issue, lookup_paths, outer_centre, parse_tree, placement, saved_path_ends, split_missing, unique_legacy_pair};
+
+    #[test]
+    fn legacy_owner_does_not_bind_an_unplaced_part_to_its_copy() {
+        use crate::mates::FaceKey;
+        use std::collections::HashMap;
+        let key = FaceKey { feature: 1, stamp: 10, local: 0 };
+        let owners = HashMap::from([(key, r"c:\source.sldprt".to_string())]);
+        let mut placed = HashMap::from([(r"c:\copy.sldprt".to_string(), vec![1])]);
+        assert!(legacy_owner_issue(&[key], &owners, &placed).unwrap().contains("absent"));
+        placed.insert(r"c:\source.sldprt".to_string(), vec![2]);
+        assert!(legacy_owner_issue(&[key], &owners, &placed).is_none());
+        placed.insert(r"c:\source.sldprt".to_string(), vec![2, 3]);
+        assert!(legacy_owner_issue(&[key], &owners, &placed).unwrap().contains("multiple"));
+        assert!(legacy_owner_issue(&[key], &HashMap::new(), &placed).unwrap().contains("resolved"));
+    }
+    use crate::mates::Entity;
     use serde_json::json;
+
+    #[test]
+    fn legacy_planes_require_one_pair_in_the_saved_placement() {
+        let plane = |z, dir| Entity { kind: "plane", component: None, face: None, point: [0.0, 0.0, z], dir, radius: None };
+        let a = plane(2.0, [0.0, 0.0, 1.0]);
+        let b = plane(2.0, [0.0, 0.0, -1.0]);
+        let off = plane(3.0, [0.0, 0.0, 1.0]);
+        assert!(unique_legacy_pair(&[a.clone()], &[b.clone()]).is_some());
+        assert!(unique_legacy_pair(&[a.clone(), off.clone()], &[b.clone()]).is_none());
+        assert!(unique_legacy_pair(&[a.clone(), a], &[b.clone()]).is_none());
+        assert!(unique_legacy_pair(&[off], &[b]).is_none());
+    }
+
+    #[test]
+    fn circular_edges_require_equal_radius_and_coaxial_cylinders() {
+        let a = ([1.0, 2.0, 3.0], [0.0, 0.0, 1.0], 4.0);
+        assert!(coaxial(a, ([1.0, 2.0, 12.0], [0.0, 0.0, -1.0], 4.0)));
+        assert!(!coaxial(a, ([1.1, 2.0, 12.0], [0.0, 0.0, 1.0], 4.0)));
+        assert!(!coaxial(a, ([1.0, 2.0, 12.0], [0.0, 0.0, 1.0], 4.1)));
+        assert!(!coaxial(a, ([1.0, 2.0, 12.0], [0.0, 1.0, 0.0], 4.0)));
+    }
 
     #[test]
     fn assembly_root_uses_document_order() {
