@@ -654,7 +654,8 @@ SolidWorks 2018 parts; no outside code or documentation was used. One of those p
 the rib layout below rests on one record.
 
 - A `moRib_c` record holds the id of its sketch as a u32 163 bytes after the end of its name. Where
-  no earlier sketch has that id, the reader uses the sketch before the rib, as for an extrude.
+  no earlier sketch has that id, the reader takes the sketch before the rib only if the middle of the
+  rib's thickness (below) lies on that sketch's contour. Otherwise the rib is left unread.
 - Its thickness is the dimension parameter D1.
 - 31 bytes from the start of a length parameter's value are six doubles: the dimension's two ends in
   model space (metres). For 55 of the 60 extrusions of the parts with a D1, the distance between them

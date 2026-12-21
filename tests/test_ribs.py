@@ -76,6 +76,10 @@ class ReadTests(unittest.TestCase):
     def test_the_sketch_before_it_where_the_record_names_none(self):
         f, _prof = rib(across(-0.003, 0.003), named=99, last=True)
         self.assertEqual((f.kind, f.profile), ("rib", "Sketch3"))
+        # off its contour, or with no ends to tell by: not taken on trust
+        for ends in ((0.01, 0.01, -0.003, 0.01, 0.01, 0.003), across(-0.003, 0.004)):
+            f, _prof = rib(ends, named=99, last=True)
+            self.assertEqual((f.kind, f.reason), ("tbd", ribs.UNNAMED))
 
     def test_ends_that_do_not_measure_the_thickness_are_not_used(self):
         f, _prof = rib(across(-0.003, 0.004))

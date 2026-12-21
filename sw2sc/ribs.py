@@ -13,6 +13,7 @@ _D1 = b"\xff\xfe\xff\x02D\x001\x00"
 _ENDS = 31           # from the thickness to the dimension's two ends
 _PROFILE = 163       # from the end of the feature's name to its sketch's id
 TOL = 1e-4           # mm
+UNNAMED = "rib: the sketch its record names isn't read, and its thickness isn't on the one before it"
 
 
 def read_wall(b: bytes, start: int, end: int):
@@ -74,17 +75,18 @@ def open_chain(sk) -> list[str] | None:
 
 
 def _on_curve(sk, u: float, v: float) -> bool:
-    """Whether a point of the sketch plane (m) lies on one of its lines, arcs or splines' points."""
-    for a, c in sk.lines:
-        if a in sk.points and c in sk.points:
+    """Whether a point of the sketch plane (m) lies on one of its drawn lines or arcs' circles."""
+    from .design import _construction_arc
+    for n, (a, c) in enumerate(sk.lines):
+        if n not in sk.construction and a in sk.points and c in sk.points:
             p, q = sk.points[a], sk.points[c]
             d = (q[0] - p[0], q[1] - p[1])
             ll = d[0] * d[0] + d[1] * d[1]
             k = max(0.0, min(1.0, ((u - p[0]) * d[0] + (v - p[1]) * d[1]) / ll)) if ll else 0.0
             if math.dist((u, v), (p[0] + k * d[0], p[1] + k * d[1])) * 1000 < TOL:
                 return True
-    for a, _c, m in sk.arcs:
-        if a in sk.points and m in sk.points and \
+    for n, (a, _c, m) in enumerate(sk.arcs):
+        if not _construction_arc(sk, n) and a in sk.points and m in sk.points and \
                 abs(math.dist((u, v), sk.points[m]) - math.dist(sk.points[a], sk.points[m])) * 1000 < TOL:
             return True
     return False
@@ -130,6 +132,8 @@ def settle(f, sk) -> str | None:
     scores = [score(p) for p in sk.planes]
     if not any(scores):
         return "rib: its thickness doesn't fit its sketch's plane"
+    if f.rib_unnamed and max(scores) < 2:
+        return UNNAMED
     sk.planes = [p for _s, p in sorted(zip(scores, sk.planes), key=lambda sp: -sp[0])]
     return None
 
@@ -147,12 +151,15 @@ def read_rib(f, b: bytes, start: int, end: int, dims: list, feats: list, last) -
         why = "rib: its thickness isn't read"
     elif prof is None or open_chain(prof.sketch) is None:
         why = "rib: its sketch isn't one open chain of curves"
+    elif len(named) != 1 and not wall[1]:
+        why = UNNAMED
     if why:
         f.kind, f.reason = "tbd", why
         return
     prof.sketch.used = True
     f.profile, f.thin_mm = prof.name, wall[0]
     f.rib = {"sides": wall[1]} if wall[1] else {}
+    f.rib_unnamed = len(named) != 1
 
 
 def finish(feats: list) -> None:

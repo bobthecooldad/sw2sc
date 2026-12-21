@@ -474,6 +474,8 @@ pub struct Feature {
     pub dome_mm: Option<f64>,
     /// The two ends of a rib's thickness in the model (mm).
     pub rib: Option<[[f64; 3]; 2]>,
+    /// A rib whose record names no sketch read: the one before it, to be confirmed.
+    pub rib_unnamed: bool,
     /// A sweep's path sketch (its profile sketch is `profile`).
     pub path: Option<String>,
     /// A helical sweep's recorded pitch in mm and number of turns.

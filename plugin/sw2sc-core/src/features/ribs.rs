@@ -18,6 +18,7 @@ const ENDS: usize = 31;
 const PROFILE: usize = 163;
 /// mm
 const TOL: f64 = 1e-4;
+const UNNAMED: &str = "rib: the sketch its record names isn't read, and its thickness isn't on the one before it";
 
 type V3 = [f64; 3];
 
@@ -86,16 +87,16 @@ pub fn open_chain(sk: &Sketch) -> Option<Vec<String>> {
     Some(out)
 }
 
-/// Whether a point of the sketch plane (m) lies on one of its lines or arcs' circles.
+/// Whether a point of the sketch plane (m) lies on one of its drawn lines or arcs' circles.
 fn on_curve(sk: &Sketch, u: f64, v: f64) -> bool {
-    let line = sk.lines.iter().any(|(a, c)| {
+    let line = sk.lines.iter().enumerate().filter(|(n, _)| !sk.construction.contains(n)).any(|(_, (a, c))| {
         let (Some(p), Some(q)) = (sk.points.get(a), sk.points.get(c)) else { return false };
         let d = (q.0 - p.0, q.1 - p.1);
         let ll = d.0 * d.0 + d.1 * d.1;
         let k = if ll != 0.0 { (((u - p.0) * d.0 + (v - p.1) * d.1) / ll).clamp(0.0, 1.0) } else { 0.0 };
         dist(&[u, v], &[p.0 + k * d.0, p.1 + k * d.1]) * 1000.0 < TOL
     });
-    line || sk.arcs.iter().any(|(a, _c, m)| {
+    line || sk.arcs.iter().enumerate().filter(|(n, _)| !sk.arc_construction.contains(n) && !sk.construction_arcs.contains(n)).any(|(_, (a, _c, m))| {
         let (Some(p), Some(m)) = (sk.points.get(a), sk.points.get(m)) else { return false };
         (dist(&[u, v], &[m.0, m.1]) - dist(&[p.0, p.1], &[m.0, m.1])).abs() * 1000.0 < TOL
     })
@@ -124,7 +125,7 @@ pub fn wall_side(sides: &[V3; 2], thickness: f64, plane: &Frame) -> Option<Wall>
 
 /// Puts the sketch planes the rib's dimension fits first; the reason where none does, or where
 /// the wall isn't one the design can hold.
-fn settle(sides: &[V3; 2], thickness: f64, sk: &mut Sketch) -> Option<&'static str> {
+fn settle(sides: &[V3; 2], thickness: f64, unnamed: bool, sk: &mut Sketch) -> Option<&'static str> {
     let mid: V3 = [0, 1, 2].map(|k| (sides[0][k] + sides[1][k]) / 2000.0);
     let score = |plane: &Frame, sk: &Sketch| {
         let Some(how) = wall_side(sides, thickness, plane) else { return 0 };
@@ -140,6 +141,9 @@ fn settle(sides: &[V3; 2], thickness: f64, sk: &mut Sketch) -> Option<&'static s
     let mut scored: Vec<(i32, (Frame, String))> = sk.planes.iter().map(|p| (score(&p.0, sk), p.clone())).collect();
     if scored.iter().all(|(s, _)| *s == 0) {
         return Some("rib: its thickness doesn't fit its sketch's plane");
+    }
+    if unnamed && scored.iter().all(|(s, _)| *s < 2) {
+        return Some(UNNAMED);
     }
     scored.sort_by_key(|(s, _)| -s);
     sk.planes = scored.into_iter().map(|(_, p)| p).collect();
@@ -158,11 +162,13 @@ pub fn read_rib(f: &mut Feature, b: &[u8], start: usize, end: usize, dims: &[Str
         _ if dims.iter().any(|k| k != "D1") => "rib: a dimension besides its thickness (a draft) isn't decoded",
         (None, _) => "rib: its thickness isn't read",
         (_, None) => "rib: its sketch isn't one open chain of curves",
+        (Some((_, None)), _) if named.len() != 1 => UNNAMED,
         (Some((t, sides)), Some(i)) => {
             feats[i].sketch.as_mut().unwrap().used = true;
             f.profile = Some(feats[i].name.clone());
             f.thin_mm = Some(*t);
             f.rib = *sides;
+            f.rib_unnamed = named.len() != 1;
             return;
         }
     };
@@ -174,9 +180,9 @@ pub fn read_rib(f: &mut Feature, b: &[u8], start: usize, end: usize, dims: &[Str
 pub fn finish(feats: &mut [Feature]) {
     for i in (0..feats.len()).filter(|&i| feats[i].kind == "rib").collect::<Vec<_>>() {
         let (Some(sides), Some(t)) = (feats[i].rib, feats[i].thin_mm) else { continue };
-        let profile = feats[i].profile.clone();
+        let (profile, unnamed) = (feats[i].profile.clone(), feats[i].rib_unnamed);
         let Some(sk) = feats.iter_mut().find(|g| g.kind == "sketch" && Some(&g.name) == profile.as_ref()).and_then(|g| g.sketch.as_mut()) else { continue };
-        if let Some(why) = settle(&sides, t, sk) {
+        if let Some(why) = settle(&sides, t, unnamed, sk) {
             feats[i].kind = "tbd".into();
             feats[i].reason = why.into();
         }
@@ -221,11 +227,15 @@ mod tests {
     }
 
     fn rib(planes: &[Frame], ends: [f64; 6], dims: &[&str]) -> (Feature, Vec<Feature>) {
-        let b = record(7, 0.006, ends);
+        rib_naming(7, planes, ends, dims)
+    }
+
+    fn rib_naming(id: u32, planes: &[Frame], ends: [f64; 6], dims: &[&str]) -> (Feature, Vec<Feature>) {
+        let b = record(id, 0.006, ends);
         let mut feats = vec![sketch(planes)];
         let mut f = Feature::new("rib", "Rib1", 0, "moRib_c");
         let dims: Vec<String> = dims.iter().map(|d| d.to_string()).collect();
-        read_rib(&mut f, &b, 0, b.len(), &dims, &mut feats, None);
+        read_rib(&mut f, &b, 0, b.len(), &dims, &mut feats, Some(0));
         feats.push(f.clone());
         finish(&mut feats);
         (feats.pop().unwrap(), feats)
@@ -247,6 +257,15 @@ mod tests {
         let turned: Frame = ([[-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, -1.0]], [0.0; 3]);
         let (_f, feats) = rib(&[turned, FRONT], [0.02, 0.02, -0.003, 0.02, 0.02, 0.003], &["D1"]);
         assert_eq!(feats[0].sketch.as_ref().unwrap().planes[0].0, FRONT);
+    }
+
+    #[test]
+    fn a_rib_naming_no_sketch_read_takes_the_one_before_only_where_its_thickness_lies_on_it() {
+        for (ends, kind) in [([0.02, 0.02, -0.003, 0.02, 0.02, 0.003], "rib"),
+                             ([0.01, 0.01, -0.003, 0.01, 0.01, 0.003], "tbd"),
+                             ([0.02, 0.02, -0.003, 0.02, 0.02, 0.004], "tbd")] {
+            assert_eq!(rib_naming(99, &[FRONT], ends, &["D1"]).0.kind, kind);
+        }
     }
 
     #[test]
