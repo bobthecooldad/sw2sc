@@ -321,7 +321,7 @@ class Converter:
                 dense = pts
                 # a closed chart too: an edge on a few of its points would bulge between them
                 while len(dense) < 33:
-                    c = nurbs.interpolate(dense, 3)
+                    c = _interp(dense)
                     lo, hi = c.domain
                     k = 2 * (len(dense) - 1)
                     dense = [c(lo + (hi - lo) * i / k) for i in range(k + 1)]
@@ -375,7 +375,7 @@ class Converter:
             if moved <= SNAP_TOL:
                 break
             try:
-                c2 = nurbs.interpolate(q, 3)
+                c2 = _interp(q)
             except (ValueError, ZeroDivisionError):
                 break
             lo, hi = c2.domain
@@ -468,7 +468,11 @@ class Converter:
         def within(u, v):
             return (u if round_u else min(max(u, u0), u1)), (v if round_v else min(max(v, v0), v1))
 
+        slopes = getattr(fn, "slopes", None)
+
         def tangents(u, v):
+            if slopes:
+                return slopes(u, v)[1:]
             (ua, va), (ub, vb) = within(u - hu, v - hv), within(u + hu, v + hv)
             return (mul(sub(fn(ub, v), fn(ua, v)), 1.0 / (ub - ua)),
                     mul(sub(fn(u, vb), fn(u, va)), 1.0 / (vb - va)))
@@ -477,15 +481,16 @@ class Converter:
             """The surface, continued along its border tangents outside its patch (a fillet
             may run a little past the patch its support is stored on)."""
             uc, vc = within(u, v)
-            q = fn(uc, vc)
+            if slopes:
+                q, su, sv = slopes(uc, vc)
+            else:
+                q, (su, sv) = fn(uc, vc), tangents(uc, vc)
             if uc == u and vc == v:
-                return q, None
-            su, sv = tangents(uc, vc)
+                return q, (su, sv)
             return add(q, add(mul(su, u - uc), mul(sv, v - vc))), (su, sv)
         lim_u, lim_v = 0.5 * (u1 - u0), 0.5 * (v1 - v0)
         for _ in range(30):  # Gauss-Newton on the tangent plane
-            q, t = ext(u, v)
-            su, sv = t if t else tangents(u, v)
+            q, (su, sv) = ext(u, v)
             r = sub(p, q)
             a, b, c = dot(su, su), dot(su, sv), dot(sv, sv)
             det = a * c - b * b
@@ -497,8 +502,7 @@ class Converter:
             v = min(max(v + dv, v0 - lim_v), v1 + lim_v)
             if abs(du) < (u1 - u0) * 1e-13 and abs(dv) < (v1 - v0) * 1e-13:
                 break
-        q, t = ext(u, v)
-        su, sv = t if t else tangents(u, v)
+        q, (su, sv) = ext(u, v)
         return q, unit(cross(su, sv))
 
     def blend_radius(self, n: Node) -> float:
@@ -932,7 +936,7 @@ class Converter:
         params = [_project_param(spine, q)[0] for q in bpts]
         n_seg = len(spine) - 1
         closed = math.dist(spine[0], spine[-1]) < 1e-9
-        lo, hi = min(params), max(params)
+        lo, hi = face_lo, face_hi = min(params), max(params)
         if closed and (hi - lo > 0.9 * n_seg or _runs_round(spine, loops)):
             lo, hi = 0.0, float(n_seg)
             whole = True
@@ -944,14 +948,20 @@ class Converter:
             raise GeomError("face covers no spine")
         s0, s1 = snode.f["surface"]
         d0, d1 = self.blend_targets(snode)
-        rows_n, cols_n = 49, 25
+        # a row per radius along the face (at least 49)
+        on = [_at(spine, lo + (hi - lo) * i / 64) for i in range(65)]
+        span = sum(math.dist(p, q) for p, q in zip(on, on[1:]))
+        rows_n, cols_n = min(max(math.ceil(span / r) + 1, 49), 601), 25
         rows = []
         for i in range(rows_n):
             c = _at(spine, lo + (hi - lo) * i / (rows_n - 1))
             c = self.solve_two(c, s0, d0, s1, d1, 12)
             f0, _ = self.foot(s0, c)
             f1, _ = self.foot(s1, c)
-            if abs(math.dist(f0, c) - r) > 1e-4 * r or abs(math.dist(f1, c) - r) > 1e-4 * r:
+            # (past the face's ends, where the surface is only extended, the supports may be
+            # extended too, and the blend there is only overlap)
+            on_face = face_lo <= lo + (hi - lo) * i / (rows_n - 1) <= face_hi
+            if on_face and (abs(math.dist(f0, c) - r) > 1e-3 * r or abs(math.dist(f1, c) - r) > 1e-3 * r):
                 raise GeomError("supports are not at the blend radius from the spine")
             a, b = unit(sub(f0, c)), unit(sub(f1, c))
             ang = math.acos(max(-1.0, min(1.0, dot(a, b))))
@@ -988,7 +998,7 @@ class Converter:
                          for k in range(cols_n)])
         if not whole:
             rows = _extend_rows(rows, 0.02)
-        return nurbs.interpolate_grid(rows, 3)
+        return nurbs.interpolate_grid(rows, 3, ring=whole and _meets(rows))
 
     def _blend_surface_fit(self, snode: Node, loops: list) -> nurbs.Surface:
         f = snode.f
@@ -1341,6 +1351,19 @@ def _drop_near(q):
                                                or i == len(q) - 2 and math.dist(p, q[-1]) <= eps)]
 
 
+def _meets(rows) -> bool:
+    """Whether the last row of a ring is its first, point for point."""
+    return all(math.dist(a, b) < 1e-9 for a, b in zip(rows[0], rows[-1]))
+
+
+def _interp(q) -> nurbs.Curve:
+    """Cubic B-spline through points; round a smooth loop it has no ends (interpolate_ring)."""
+    r = [q[0]] + [b for a, b in zip(q, q[1:]) if math.dist(a, b) > 1e-12]
+    if len(r) > 8 and math.dist(r[0], r[-1]) < 1e-9 and dot(unit(sub(r[1], r[0])), unit(sub(r[-1], r[-2]))) > 0.9:
+        return nurbs.interpolate_ring(r[:-1] + [r[0]])
+    return nurbs.interpolate(q, 3)
+
+
 def _fit_between(pts, start, end) -> nurbs.Curve:
     """B-spline through the part of a polyline (in curve direction) from start to end."""
     if start is None or end is None:
@@ -1369,4 +1392,4 @@ def _fit_between(pts, start, end) -> nurbs.Curve:
     if len(q) == 2:
         mid = add(q[0], mul(sub(q[1], q[0]), 0.5))
         q = [q[0], mid, q[1]]
-    return nurbs.interpolate(q, 3)
+    return _interp(q)

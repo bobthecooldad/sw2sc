@@ -1327,7 +1327,7 @@ impl<'a> Converter<'a> {
                 let grid: Vec<Vec<V>> = (0..nu)
                     .map(|i| (0..nv).map(|j| at_ext(&f, du, dv, eu.0 + (eu.1 - eu.0) * i as f64 / (nu - 1) as f64, ev.0 + (ev.1 - ev.0) * j as f64 / (nv - 1) as f64)).collect())
                     .collect();
-                return Ok(SurfSpec::BSpline(nurbs::interpolate_grid(&grid, 3)?));
+                return Ok(SurfSpec::BSpline(nurbs::interpolate_grid(&grid, 3, false)?));
             }
         }
         Ok(SurfSpec::BSpline(sample_surface(&f, du, dv, 24, 24)?))
@@ -2117,7 +2117,9 @@ impl<'a> Converter<'a> {
         if !whole {
             rows = extend_rows(rows, 0.02);
         }
-        Ok(nurbs::interpolate_grid(&rows, 3)?)
+        // (a ring whose last row is its first, point for point, has no ends)
+        let ring = whole && rows[0].iter().zip(&rows[rows.len() - 1]).all(|(a, b)| dist(*a, *b) < 1e-9);
+        Ok(nurbs::interpolate_grid(&rows, 3, ring)?)
     }
 
     fn blend_surface_fit(&mut self, sn: &Node, loops: &[Loop]) -> Result<Surface, GeomError> {
@@ -2202,7 +2204,7 @@ impl<'a> Converter<'a> {
             );
         }
         let rows = extend_rows(rows, 0.04);
-        Ok(nurbs::interpolate_grid(&rows, 3)?)
+        Ok(nurbs::interpolate_grid(&rows, 3, false)?)
     }
 
     /// Orientation of a fitted surface: match the outward normal of a tangent neighbour.
@@ -2368,8 +2370,17 @@ fn shell_size(sh: &Shell) -> f64 {
     dist(lo, hi)
 }
 
+/// Cubic B-spline through points; round a smooth loop it has no ends (interpolate_ring).
 fn interp(pts: &[V]) -> Result<Curve, GeomError> {
-    Ok(nurbs::interpolate(&pts.iter().map(|p| p.to_vec()).collect::<Vec<_>>(), 3, None, true)?)
+    let mut r = vec![pts[0]];
+    r.extend(pts.windows(2).filter(|w| dist(w[0], w[1]) > 1e-12).map(|w| w[1]));
+    let n = r.len();
+    let as_points = |q: &[V]| q.iter().map(|p| p.to_vec()).collect::<Vec<_>>();
+    if n > 8 && dist(r[0], r[n - 1]) < 1e-9 && dot(unit(sub(r[1], r[0])), unit(sub(r[n - 1], r[n - 2]))) > 0.9 {
+        r[n - 1] = r[0];
+        return Ok(nurbs::interpolate_ring(&as_points(&r), 3)?);
+    }
+    Ok(nurbs::interpolate(&as_points(pts), 3, None, true)?)
 }
 
 /// A clamped B-spline closed onto p: its end control points put there, where both ends lie
@@ -2430,7 +2441,7 @@ fn sample_surface(f: &SurfFn, du: (f64, f64), dv: (f64, f64), nu: usize, nv: usi
     let grid: Vec<Vec<V>> = (0..nu)
         .map(|i| (0..nv).map(|j| f.at(du.0 + (du.1 - du.0) * i as f64 / (nu - 1) as f64, dv.0 + (dv.1 - dv.0) * j as f64 / (nv - 1) as f64)).collect())
         .collect();
-    Ok(nurbs::interpolate_grid(&grid, 3)?)
+    Ok(nurbs::interpolate_grid(&grid, 3, false)?)
 }
 
 #[cfg(test)]
@@ -2947,5 +2958,49 @@ mod tests {
         assert_eq!(loops_round(&[meridian.clone()], o, z, None), 0);
         assert_eq!(loops_round(&[meridian], o, z, centre), 1);
         assert_eq!(loops_round(&[small], o, z, centre), 0);
+    }
+
+    #[test]
+    fn a_ring_is_seen_wherever_its_vertex_is() {
+        // nine samples of a closed edge leave an eighth of the ring unseen
+        let spine: Vec<V> = (0..=64).map(|i| 2.0 * PI * (i % 64) as f64 / 64.0).map(|t| [12.0 * t.cos(), 12.0 * t.sin(), 0.0]).collect();
+        let (o, z) = ([0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+        for start in [0.0f64, 0.3, PI / 8.0, 3.0] {
+            assert!(runs_round(&spine, &[ring(o, z, [start.cos(), start.sin(), 0.0], 10.0)]), "vertex at {start}");
+        }
+        for at in [[12.0, 0.0, 0.0], [0.0, -12.0, 0.0]] {
+            assert!(!runs_round(&spine, &[ring(at, z, [1.0, 0.0, 0.0], 1.0)]), "loop at {at:?}");
+        }
+    }
+
+    #[test]
+    fn a_foot_beside_a_periodic_surfaces_seam_goes_round_it() {
+        // a tube: uniform cubic round it, linear along it
+        let n = 24;
+        let g: Vec<Vec<V>> = (0..n + 3).map(|i| 2.0 * PI * (i % n) as f64 / n as f64).map(|t| vec![[t.cos(), t.sin(), 0.0], [t.cos(), t.sin(), 1.0]]).collect();
+        let mut s = Surface::new(3, 1, (0..n + 7).map(|i| i as f64 - 3.0).collect(), vec![0.0, 0.0, 1.0, 1.0], g, None).unwrap();
+        s.periodic = [true, false];
+        let s = s.clamped().unwrap();
+        let (du, dv) = s.domain();
+        let q = s.at(0.0, 0.5);
+        let seam = q[1].atan2(q[0]);
+        let part = Partition { modeller: String::new(), schema: String::new(), nodes: Default::default(), order: vec![], warnings: vec![] };
+        let mut c = Converter::new(&part);
+        c.surf_eval.insert(5, (Rc::new(SurfFn::B(s)), (Some(du), Some(dv))));
+        for d in [-0.05f64, -1e-3, 0.0, 1e-3, 0.05] {
+            let t = seam + d;
+            let (_, _, q, _) = c.foot_uv(5, [1.2 * t.cos(), 1.2 * t.sin(), 0.5]).unwrap();
+            assert!((q[1].atan2(q[0]) - t).abs() < 2e-4, "{d} beside the seam: {}", q[1].atan2(q[0]) - t);
+        }
+    }
+
+    #[test]
+    fn a_loop_with_a_corner_at_its_start_keeps_it() {
+        let mut p: Vec<V> = (0..8).map(|i| [i as f64 / 8.0, 0.0, 0.0]).collect();
+        p.extend((0..9).map(|i| [1.0 - i as f64 / 8.0, i as f64 / 8.0, 0.0]));
+        p.extend((1..9).map(|i| [0.0, 1.0 - i as f64 / 8.0, 0.0]));
+        let c = interp(&p).unwrap();
+        let k = c.pts.len();
+        assert!(c.pts[1][1].abs() < 0.02 && c.pts[k - 2][0].abs() < 0.02);
     }
 }

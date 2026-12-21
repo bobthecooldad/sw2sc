@@ -537,3 +537,19 @@ record structure and behavior. Avoid file-specific tests, identifiers and expect
   present and one check timed out at the previous head. The 63 mutually absent
   designs were also absent in the previous Python writer. No measured prior
   agreement became a difference.
+
+## 2026-12-21 — Saved solid: closed fillets and the two writers
+
+- One of the 11 public NIST parts opened in SolidCraft 0.68.0 as loose surfaces from
+  both writers, with 4 of its 488 faces refused. All four are fillets round a closed edge
+  that were built with a slice missing. It now opens as a closed solid from both, and the two
+  volumes differ by less than 0.0001 mm³ in 47.1 million.
+- The volume is the converter's own result. No independent figure for the part was available
+  to check it against; what was checked is that every edge lies on the faces it bounds,
+  within 0.0009 mm.
+- Where the two writers disagreed on fillet faces, the Rust one was right. On one part the
+  Python edges lay up to 0.25 mm off the fillets they bound, against 0.0005 mm in Rust. Python
+  now moves its edges onto their surfaces the same way, and the solids agree on all 11 parts.
+- SolidCraft's check still lists failed tests on three of the 11 solids: edges up to 0.0009 mm off
+  a fillet whose supports change curvature abruptly, two edges with a very tight bend, and four
+  surfaces whose control points double back. The last two were there before. All 11 open as closed solids.

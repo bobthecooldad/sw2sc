@@ -64,6 +64,16 @@ def basis(span: int, u: float, p: int, U: list[float]) -> list[float]:
     return N
 
 
+def basis_slopes(span: int, u: float, p: int, U: list[float]) -> list[float]:
+    """First derivatives of basis(span, u, p, U)."""
+    low = basis(span, u, p - 1, U)   # the degree p - 1 functions from span - p + 1 on
+    q = []
+    for r in range(p):
+        den = U[span + r + 1] - U[span + r + 1 - p]
+        q.append(p * low[r] / den if den else 0.0)
+    return [(q[r - 1] if r else 0.0) - (q[r] if r < p else 0.0) for r in range(p + 1)]
+
+
 class Curve:
     """B-spline curve with homogeneous control points (dim = 2 or 3, plus weights)."""
 
@@ -206,13 +216,45 @@ class Surface:
         s.periodic = self.periodic
         return s
 
-    def __call__(self, u: float, v: float) -> tuple:
+    def _within(self, u: float, v: float) -> tuple[float, float]:
         if self.periodic[0] or self.periodic[1]:
             (u0, u1), (v0, v1) = self.domain
             if self.periodic[0] and not u0 <= u <= u1:
                 u = u0 + (u - u0) % (u1 - u0)
             if self.periodic[1] and not v0 <= v <= v1:
                 v = v0 + (v - v0) % (v1 - v0)
+        return u, v
+
+    def slopes(self, u: float, v: float) -> tuple[tuple, tuple, tuple]:
+        """The point at u, v and the surface's derivatives along u and v there."""
+        u, v = self._within(u, v)
+        su = find_span(len(self.G) - 1, self.pu, u, self.U)
+        sv = find_span(len(self.G[0]) - 1, self.pv, v, self.V)
+        Nu, Nv = basis(su, u, self.pu, self.U), basis(sv, v, self.pv, self.V)
+        Du, Dv = basis_slopes(su, u, self.pu, self.U), basis_slopes(sv, v, self.pv, self.V)
+        A, Au, Av = [0.0] * 4, [0.0] * 4, [0.0] * 4   # homogeneous
+        for a in range(self.pu + 1):
+            i = su - self.pu + a
+            row, wrow = self.G[i], self.W[i] if self.W else None
+            P, D = [0.0] * 4, [0.0] * 4
+            for b in range(self.pv + 1):
+                j = sv - self.pv + b
+                w = wrow[j] if wrow else 1.0
+                x, y, z = row[j]
+                n, d = Nv[b] * w, Dv[b] * w
+                P[0] += n * x; P[1] += n * y; P[2] += n * z; P[3] += n  # noqa: E702
+                D[0] += d * x; D[1] += d * y; D[2] += d * z; D[3] += d  # noqa: E702
+            for k in range(4):
+                A[k] += Nu[a] * P[k]
+                Au[k] += Du[a] * P[k]
+                Av[k] += Nu[a] * D[k]
+        w = A[3] or 1.0
+        q = (A[0] / w, A[1] / w, A[2] / w)
+        return (q, tuple((Au[k] - Au[3] * q[k]) / w for k in range(3)),
+                tuple((Av[k] - Av[3] * q[k]) / w for k in range(3)))
+
+    def __call__(self, u: float, v: float) -> tuple:
+        u, v = self._within(u, v)
         nu, nv = len(self.G) - 1, len(self.G[0]) - 1
         su = find_span(nu, self.pu, u, self.U)
         sv = find_span(nv, self.pv, v, self.V)
@@ -270,8 +312,9 @@ def chord_params(pts: list[tuple]) -> list[float]:
 
 
 def interpolate(pts: list[tuple], degree: int = 3, params: list[float] | None = None,
-                dedupe: bool = True) -> Curve:
-    """Curve through all points (clamped, averaged knots)."""
+                dedupe: bool = True, at_points: bool = False) -> Curve:
+    """Curve through all points (clamped, averaged knots; at_points: a cubic's knots are at its
+    points, so that it can be cut at one without leaving a sliver of a span beside the cut)."""
     q = [pts[0]]
     for x in pts[1:]:
         if not dedupe or math.dist(x, q[-1]) > 1e-12:
@@ -283,7 +326,7 @@ def interpolate(pts: list[tuple], degree: int = 3, params: list[float] | None = 
     t = params if params and len(params) == n else chord_params(q)
     U = [0.0] * (p + 1)
     for j in range(1, n - p):
-        U.append(sum(t[j:j + p]) / p)
+        U.append(t[j + 1] if at_points and p == 3 else sum(t[j:j + p]) / p)
     U += [1.0] * (p + 1)
     if p == 1:
         return Curve(1, U, q)
@@ -298,8 +341,27 @@ def interpolate(pts: list[tuple], degree: int = 3, params: list[float] | None = 
     return Curve(p, U, [tuple(x) for x in X])
 
 
-def interpolate_grid(grid: list[list[tuple]], degree: int = 3) -> Surface:
-    """Surface through a rows x cols grid of points (rows -> u, cols -> v)."""
+RING_LAP = 12  # points a ring is carried on past its seam at each end before it is fitted
+
+
+def interpolate_ring(pts: list[tuple], degree: int = 3) -> Curve:
+    """Curve through a smooth closed run of points (the last one is the first). It is fitted some
+    points past the seam at both ends and cut back there, so that it runs through the seam as it
+    does anywhere else; a curve that ends at the seam is a guess in the spans beside it."""
+    lap = min(RING_LAP, len(pts) - 1)
+    q = pts[-1 - lap:-1] + pts + pts[1:1 + lap]
+    t = chord_params(q)
+    c = interpolate(q, degree, t, dedupe=False, at_points=True).sub(t[lap], t[-1 - lap])
+    c.P[-1] = c.P[0]
+    return c
+
+
+def interpolate_grid(grid: list[list[tuple]], degree: int = 3, ring: bool = False) -> Surface:
+    """Surface through a rows x cols grid of points (rows -> u, cols -> v). ring: the last row is
+    the first one again, and the surface runs smoothly through it (see interpolate_ring)."""
+    lap = min(RING_LAP, len(grid) - 1) if ring else 0
+    if ring:
+        grid = grid[-1 - lap:-1] + grid + grid[1:1 + lap]
     rows, cols = len(grid), len(grid[0])
     tu = [sum(x) / cols for x in zip(*[chord_params([grid[i][j] for i in range(rows)]) for j in range(cols)])]
     tv = [sum(x) / rows for x in zip(*[chord_params(grid[i]) for i in range(rows)])]
@@ -314,8 +376,12 @@ def interpolate_grid(grid: list[list[tuple]], degree: int = 3) -> Surface:
     # interpolate along v for each row, then along u for each control column
     rows_c = [interpolate(grid[i], degree, tv, dedupe=False) for i in range(rows)]
     V = rows_c[0].U
-    cols_c = [interpolate([rows_c[i].P[j] for i in range(rows)], degree, tu, dedupe=False)
+    cols_c = [interpolate([rows_c[i].P[j] for i in range(rows)], degree, tu, dedupe=False, at_points=ring)
               for j in range(len(V) - rows_c[0].p - 1)]
+    if ring:
+        cols_c = [c.sub(tu[lap], tu[-1 - lap]) for c in cols_c]
+        for c in cols_c:
+            c.P[-1] = c.P[0]
     U = cols_c[0].U
     G = [[cols_c[j].P[i] for j in range(len(cols_c))] for i in range(len(cols_c[0].P))]
     return Surface(cols_c[0].p, rows_c[0].p, U, V, G)

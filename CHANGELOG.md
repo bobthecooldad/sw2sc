@@ -6,6 +6,12 @@ Each release has a survey log in `logs/survey-<version>.md`.
 ## [Unreleased]
 
 ### Changed
+- Built the saved solid's full-ring fillets whole in both writers. A ring's coverage was
+  judged from nine samples of each edge, so a fillet round a closed edge could lose a slice
+  and the part then opened as loose surfaces. Closed curves and rings are now fitted through
+  their seam, and points are projected round a periodic surface's seam.
+- Aligned the Python writer's edges and fillets with the Rust ones: edges are moved onto both
+  their surfaces, and a fillet gets a cross-section per radius of its length.
 - Retain record-backed helical sweep candidates in both writers and rank crossing
   circular profiles using corroborating reference rims. Complete shape checks
   remain required for delivery.
