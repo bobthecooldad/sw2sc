@@ -139,5 +139,29 @@ class ClosedEdges(unittest.TestCase):
         self.assertLess(worst, 1e-6)
 
 
+class TouchingSurfaces(unittest.TestCase):
+    """Two unit-ish cylinders along z that meet along a line at x = 1 at a small angle."""
+
+    def converter(self, angle):
+        def cylinder(i, centre):
+            return parasolid.Node(51, "CYLINDER", i, {"pvec": centre, "axis": (0.0, 0.0, 1.0),
+                                                      "x_axis": (1.0, 0.0, 0.0), "radius": 0.01})
+        # the second turned about the shared line
+        c = (0.01 - 0.01 * math.cos(angle), -0.01 * math.sin(angle), 0.0)
+        return xtgeom.Converter(parasolid.Partition("", "", {1: cylinder(1, (0.0, 0.0, 0.0)), 2: cylinder(2, c)}, []))
+
+    def test_a_point_of_a_grazing_line_stays_there(self):
+        # 2e-10 m off one surface, which is as near as files store it
+        q = (0.01 + 2e-10, 0.0, 0.003)
+        b = self.converter(0.0005)
+        self.assertGreater(math.dist(b.solve_two((0.01, 2e-6, 0.003), 1, 0.0, 2, 0.0, 12), (0.01, 2e-6, 0.003)), 1e-6)
+        for q in (q, (0.01, 2e-6, 0.003)):
+            self.assertLess(math.dist(b.meeting_point(q, 1, 2), q), 1e-9)
+
+    def test_a_point_beside_a_crossing_line_goes_onto_it(self):
+        b = self.converter(0.5)
+        self.assertLess(math.dist(b.meeting_point((0.0101, 1e-4, 0.003), 1, 2), (0.01, 0.0, 0.003)), 1e-9)
+
+
 if __name__ == "__main__":
     unittest.main()

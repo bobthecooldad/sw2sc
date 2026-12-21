@@ -39,6 +39,7 @@ def is_null(x) -> bool:
 
 
 SNAP_TOL = 1e-8  # metres: how near its curve a fitted edge's samples must lie
+TOUCHING = 200.0  # a point moving this many times its distance from two surfaces: they touch there
 
 
 class GeomError(Exception):
@@ -341,10 +342,22 @@ class Converter:
         bb = n0 if (n0 is not None and n0.name == "BLEND_BOUND") else (
             n1 if (n1 is not None and n1.name == "BLEND_BOUND") else None)
         if bb is None:
-            return self.solve_two(q, s0, 0.0, s1, 0.0, 12)
+            return self.meeting_point(q, s0, s1)
         blend = self.p.get(bb.f["blend"])
         c = self.spine_point(blend.index, q)
         return min((self.foot(si, c)[0] for si in blend.f["surface"]), key=lambda x: math.dist(x, q))
+
+    def meeting_point(self, q, s0: int, s1: int):
+        """The point nearest q that lies on both surfaces. Where they all but touch along their
+        meeting line (a fillet running out), the least error in either surface sends that point
+        far along them: a q that would move hundreds of times its distance from them is as good a
+        point of the line as can be told, and only goes onto the surfaces."""
+        p = self.solve_two(q, s0, 0.0, s1, 0.0, 12)
+        if math.dist(p, q) > SNAP_TOL:
+            a, b = self.foot(s0, q)[0], self.foot(s1, q)[0]
+            if math.dist(p, q) > TOUCHING * max(math.dist(a, q), math.dist(b, q)):
+                return mul(add(a, b), 0.5)
+        return p
 
     def snap_to(self, n: Node, c, start, end):
         """An edge fitted through an intersection's chart can stray from the surfaces between the

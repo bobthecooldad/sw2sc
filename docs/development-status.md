@@ -547,9 +547,13 @@ record structure and behavior. Avoid file-specific tests, identifiers and expect
 - The volume is the converter's own result. No independent figure for the part was available
   to check it against; what was checked is that every edge lies on the faces it bounds,
   within 0.0009 mm.
-- Where the two writers disagreed on fillet faces, the Rust one was right. On one part the
-  Python edges lay up to 0.25 mm off the fillets they bound, against 0.0005 mm in Rust. Python
-  now moves its edges onto their surfaces the same way, and the solids agree on all 11 parts.
-- SolidCraft's check still lists failed tests on three of the 11 solids: edges up to 0.0009 mm off
-  a fillet whose supports change curvature abruptly, two edges with a very tight bend, and four
-  surfaces whose control points double back. The last two were there before. All 11 open as closed solids.
+- Where the two writers disagreed on fillet faces, on one part the Python edges lay up to
+  0.25 mm off the fillets they bound, against 0.0005 mm in Rust. Python now moves its edges onto
+  their surfaces the same way. On another part the two solids have the same volume, and the
+  0.02 mm between them comes from the meshes they are measured by.
+- Comparing the two solids by surface found a 0.3 mm hook at the end of two fillet edges, in both
+  writers, where two surfaces graze each other. It is fixed in both, and that part now passes
+  SolidCraft's check with no failed test (it had several before).
+- All 11 open as closed solids from both writers. SolidCraft's check still lists failed tests on
+  two: edges up to 0.0009 mm off a fillet whose supports change curvature abruptly, and four
+  surfaces whose control points double back, which were there before.

@@ -73,6 +73,8 @@ static NEXT_ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize:
 /// How far a sample of an approximated intersection edge may lie off the curve (Parasolid
 /// works in metres: 1e-8 is 0.00001 mm, what a STEP reader takes as on the surface).
 const SNAP_TOL: f64 = 1e-8;
+/// A point moving this many times its distance from two surfaces: they touch there.
+const TOUCHING: f64 = 200.0;
 
 /// Surfaces whose closest point is computed exactly.
 const ANALYTIC: [&str; 5] = ["PLANE", "CYLINDER", "CONE", "SPHERE", "TORUS"];
@@ -570,7 +572,22 @@ impl<'a> Converter<'a> {
             }
             return cands.into_iter().min_by(|a, b| dist(*a, q).total_cmp(&dist(*b, q))).ok_or(GeomError("no supports".into()));
         }
-        self.solve_two(q, s0, 0.0, s1, 0.0, 12)
+        self.meeting_point(q, s0, s1)
+    }
+
+    /// The point nearest q that lies on both surfaces. Where they all but touch along their
+    /// meeting line (a fillet running out), the least error in either surface sends that point far
+    /// along them: a q that would move hundreds of times its distance from them is as good a
+    /// point of the line as can be told, and only goes onto the surfaces.
+    fn meeting_point(&mut self, q: V, s0: i64, s1: i64) -> Result<V, GeomError> {
+        let p = self.solve_two(q, s0, 0.0, s1, 0.0, 12)?;
+        if dist(p, q) > SNAP_TOL {
+            let (a, b) = (self.foot(s0, q, 0)?.0, self.foot(s1, q, 0)?.0);
+            if dist(p, q) > TOUCHING * dist(a, q).max(dist(b, q)) {
+                return Ok(mul(add(a, b), 0.5));
+            }
+        }
+        Ok(p)
     }
 
     /// The point of `on` nearest q.
@@ -578,7 +595,7 @@ impl<'a> Converter<'a> {
         let was = std::mem::replace(&mut self.careful, true);
         let out = match on {
             On::Intersection(n) => self.on_intersection(n, q),
-            On::Surfaces(s0, s1) => self.solve_two(q, s0, 0.0, s1, 0.0, 12),
+            On::Surfaces(s0, s1) => self.meeting_point(q, s0, s1),
         };
         self.careful = was;
         out
@@ -3002,5 +3019,25 @@ mod tests {
         let c = interp(&p).unwrap();
         let k = c.pts.len();
         assert!(c.pts[1][1].abs() < 0.02 && c.pts[k - 2][0].abs() < 0.02);
+    }
+
+    #[test]
+    fn a_point_of_a_grazing_line_stays_there() {
+        // two cylinders along z that meet along the line x = 0.01, y = 0 at a small angle or a large one
+        let meet = |angle: f64, q: V| {
+            let cylinder = |index: i64, c: V| {
+                let f = [("pvec", F::V3(c)), ("axis", F::V3([0.0, 0.0, 1.0])), ("x_axis", F::V3([1.0, 0.0, 0.0])), ("radius", F::Real(0.01))];
+                (index, Node { ty: 51, name: "CYLINDER".into(), index, f: f.into_iter().map(|(k, v)| (k.to_string(), v)).collect() })
+            };
+            let nodes = [cylinder(1, [0.0; 3]), cylinder(2, [0.01 - 0.01 * angle.cos(), -0.01 * angle.sin(), 0.0])];
+            let part = Partition { modeller: String::new(), schema: String::new(), nodes: nodes.into_iter().collect(), order: vec![1, 2], warnings: vec![] };
+            let mut c = Converter::new(&part);
+            (c.meeting_point(q, 1, 2).unwrap(), c.solve_two(q, 1, 0.0, 2, 0.0, 12).unwrap())
+        };
+        let q = [0.01, 2e-6, 0.003];
+        let (kept, solved) = meet(0.0005, q);
+        assert!(dist(kept, q) < 1e-9 && dist(solved, q) > 1e-6, "{kept:?} {solved:?}");
+        // where they cross, a point goes onto the line
+        assert!(dist(meet(0.5, [0.0101, 1e-4, 0.003]).0, [0.01, 0.0, 0.003]) < 1e-9);
     }
 }
