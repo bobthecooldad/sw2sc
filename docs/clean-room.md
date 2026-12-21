@@ -579,6 +579,17 @@ SolidWorks 2018 parts, checked against the hole walls tagged in each saved solid
   of state 5, are not known. The rebuild search tries these points first and keeps the
   earlier candidates.
 
+A plane reference can record a sketch's plane as a rotation and a translation. In four
+extrude and revolve sketches of two of those parts the translation is not zero, and saved
+faces lie on the plane only when the translation is taken along the plane's axes. Where
+the points tell the two apart, in three of the four, they fit the rotation's columns as
+axes and never its rows. A point `p` then has sketch coordinates `p R + t`, with `p` a
+row. No public hole sketch has such a reference, so for holes this is inferred from the
+other sketches. It is tried first only for a hole's placement sketch.
+
+The cosmetic thread of a tapped hole carries the hole's named sizes too, so those sizes
+do not tell a thread's record from a hole's. KeyWords does.
+
 ### Inherited edges and sketch-frame searches
 
 A cut can name an edge through its own end and side even when the rebuilt edge

@@ -29,6 +29,13 @@ record structure and behavior. Avoid file-specific tests, identifiers and expect
   saved solid as a whole, so its base frame needs work before its holes can be judged.
   In two holes the extra walls lie on an axis another feature has already cut.
 - These are measurements of the holes alone, not of finished parts.
+- Later the same day: a placement plane recorded as a rotation and a translation is read
+  in its own axes first, and a hole numbered as a cosmetic thread is a hole where KeyWords
+  lists it so. The walls still agree for 49 of 54. Four public NIST parts from the 2017
+  MTC assembly were added to the check: all six round holes with a placement sketch
+  match. Its two Hole Wizard slots are still written as round holes, and four of its
+  holes and slots have no placement sketch read. One of those parts crashed the plugin,
+  which is fixed.
 
 ## 2026-12-21 — Random delivery audit
 
