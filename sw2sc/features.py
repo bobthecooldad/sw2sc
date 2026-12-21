@@ -491,7 +491,7 @@ class Feature:
     pattern: dict = field(default_factory=dict)  # a pattern's kind, counts, spacings (mm) or angle (deg)
     sources: list = field(default_factory=list)  # features copied by a mirror or pattern
     rib: dict = field(default_factory=dict)  # a rib's "sides": the two ends of its thickness in the model (mm)
-    rib_unnamed: bool = False    # a rib whose record names no sketch read: the one before it, to be confirmed
+    rib_unnamed: bool = False    # a rib whose record names no sketch read: it takes the one before it
     thin_mm: float | None = None  # a thin extrude's wall thickness
     alt_thin_mm: float | None = None  # alternative sheet thickness from a body rule
     k_factor: float | None = None  # sheet-metal bend K-factor

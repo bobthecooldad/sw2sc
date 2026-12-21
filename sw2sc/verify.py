@@ -2408,22 +2408,26 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
             return
         if f.kind == "rib":
             # which way the wall fills, and whether the ends run on to the body; which side of its
-            # sketch it lies on only where its record doesn't say
-            seen = []
-            tries = [(flip, extend, side) for side in ((0,) if f.rib else (0, 1, -1))
-                     for extend in (True, False) for flip in (False, True)]
-            for how in tries:
-                p2 = dict(picked, **{"rib:" + f.name: how})
-                d, res = _prefix(name, feats, choices, planes, constraints, p2, f.name, cli, tmp)
-                if not any(g["name"] == f.name for g in d["features"]) or not ok(res, i, planes) or not reachable(res, i):
+            # sketch it lies on only where its record doesn't say, or doesn't fit the plane tried
+            seen, built = [], False
+            for side in (None, 0, 1, -1):
+                if (side is None and not f.rib) or (side is not None and f.rib and built):
                     continue
-                if vol is not None and res["volume"] <= vol * (1 + 1e-9):
-                    continue         # a rib that adds nothing isn't one
-                key = geometry_key(res)
-                if key in seen:
-                    continue
-                seen.append(key)
-                yield from advance(choices, p2, res["volume"])
+                for extend, flip in ((True, False), (True, True), (False, False), (False, True)):
+                    p2 = dict(picked, **{"rib:" + f.name: (flip, extend, side)})
+                    d, res = _prefix(name, feats, choices, planes, constraints, p2, f.name, cli, tmp)
+                    if not any(g["name"] == f.name for g in d["features"]):
+                        break
+                    built = True
+                    if not ok(res, i, planes) or not reachable(res, i):
+                        continue
+                    if vol is not None and res["volume"] <= vol * (1 + 1e-9):
+                        continue         # a rib that adds nothing isn't one
+                    key = geometry_key(res)
+                    if key in seen:
+                        continue
+                    seen.append(key)
+                    yield from advance(choices, p2, res["volume"])
             return
         if f.kind == "dome":
             # on a flat face that is a whole disc (its area that of the circle through its edge)

@@ -4744,13 +4744,20 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
         }
         "rib" => {
             // which way the wall fills, and whether the ends run on to the body; which side of its
-            // sketch it lies on only where its record doesn't say
+            // sketch it lies on only where its record doesn't say, or doesn't fit the plane tried
             let mut seen = Vec::new();
-            let sides: &[i32] = if f.rib.is_some() { &[0] } else { &[0, 1, -1] };
-            for &side in sides {
+            let mut built = false;
+            for side in [None, Some(0), Some(1), Some(-1)] {
+                if (side.is_none() && f.rib.is_none()) || (side.is_some() && f.rib.is_some() && built) {
+                    continue;
+                }
                 for (flip, extend) in [(false, true), (true, true), (false, false), (true, false)] {
                     let p2 = picks.with(&format!("rib:{}", f.name), json!([flip, extend, side]));
-                    let (_d, r) = ctx.prefix(choices, &p2, &f.name);
+                    let (d, r) = ctx.prefix(choices, &p2, &f.name);
+                    if !d["features"].as_array().is_some_and(|a| a.iter().any(|g| g["name"] == json!(f.name))) {
+                        break;
+                    }
+                    built = true;
                     // (a rib that adds nothing isn't one)
                     if r.as_ref().and_then(|e| e.volume).zip(vol).is_some_and(|(now, before)| now <= before * (1.0 + 1e-9)) {
                         continue;

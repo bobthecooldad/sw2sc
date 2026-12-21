@@ -3700,21 +3700,22 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                 let got = pick(&format!("rib:{}", f.name)).and_then(Value::as_array).cloned();
                 let flip = got.as_ref().and_then(|g| g.first()).and_then(Value::as_bool).unwrap_or(false);
                 let extend = got.as_ref().and_then(|g| g.get(1)).and_then(Value::as_bool).unwrap_or(true);
-                let tried = got.as_ref().and_then(|g| g.get(2)).and_then(Value::as_i64).unwrap_or(0) as i32;
+                let tried = got.as_ref().and_then(|g| g.get(2)).and_then(Value::as_i64).map(|s| s as i32);
                 let prof = f.profile.clone().unwrap_or_default();
                 let sk = &sk_of[&prof];
                 let how = match (&f.rib, sk.plane()) {
-                    (Some(sides), Some(plane)) => ribs::wall_side(sides, f.thin_mm.unwrap_or(0.0), &plane),
-                    _ => Some(ribs::Wall::Across(tried)),
+                    (Some(sides), Some(plane)) if tried.is_none() => ribs::wall_side(sides, f.thin_mm.unwrap_or(0.0), &plane, sk),
+                    _ => Some(ribs::Wall::Across(tried.unwrap_or(0))),
                 };
                 let Some(how) = how else {
                     return pending(name, feats, planes, choices, constraints, &selected, &face_of, loose_curves(out, &ids, &sk_of), nid, &feats[fi].name.clone());
                 };
-                let chain = ribs::open_chain(sk).unwrap_or_default();
+                let mut chain = ribs::open_chain(sk).unwrap_or_default();
                 let (pname, mut sid) = (param_name(&f.name, "D1"), ids[&prof]);
-                if let ribs::Wall::Across(side @ (1 | -1)) = how {
-                    // SolidCraft's wall is always midway: its sketch stands half the thickness off
-                    // (a copy of it where another feature uses the sketch too)
+                if let ribs::Wall::Across(side @ (1 | -1)) | ribs::Wall::Along(side @ (1 | -1)) = how {
+                    // SolidCraft's wall is always midway: its sketch stands half the thickness off,
+                    // or its contour does within the sketch (a copy of it where another feature
+                    // uses the sketch too)
                     let mut n = out.iter().position(|g| g["id"] == json!(sid)).unwrap();
                     if feats.iter().enumerate().any(|(k, g)| k != fi && (g.profile.as_ref() == Some(&prof) || g.path.as_ref() == Some(&prof))) {
                         let mut copy = out[n].clone();
@@ -3724,12 +3725,20 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                         (n, sid) = (out.len() - 1, nid);
                         nid += 1;
                     }
-                    let base = out[n]["plane"].clone();
-                    out[n]["plane"] = json!({"type": "offset", "base": base, "distance": format!("{}{pname} / 2", if side < 0 { "-" } else { "" })});
+                    if matches!(how, ribs::Wall::Along(_)) {
+                        let half = f.thin_mm.unwrap_or(0.0) / 2.0;
+                        let Some(set_over) = ribs::write_beside(&mut out[n]["sketch"], &chain, side, half, &format!("{pname}_half"), &format!("r{nid}_")) else {
+                            return pending(name, feats, planes, choices, constraints, &selected, &face_of, loose_curves(out, &ids, &sk_of), nid, &feats[fi].name.clone());
+                        };
+                        chain = set_over;
+                    } else {
+                        let base = out[n]["plane"].clone();
+                        out[n]["plane"] = json!({"type": "offset", "base": base, "distance": format!("{}{pname} / 2", if side < 0 { "-" } else { "" })});
+                    }
                 }
                 let mut g = json!({"id": nid, "name": f.name, "type": "rib", "sketch": sid, "suppressed": false,
                     "curves": chain, "thickness": pname, "whole_curves": true});
-                if how == ribs::Wall::Along {
+                if matches!(how, ribs::Wall::Along(_)) {
                     g["normal"] = json!(true);
                 }
                 if flip {
@@ -4495,6 +4504,13 @@ pub fn design_tail(name: &str, feats: &[Feature], mut out: Vec<Value>, nid: i64)
     }
     for f in feats.iter().filter(|f| f.kind == "rib" && written.contains(&f.name)) {
         params.push(json!({"name": param_name(&f.name, "D1"), "expr": repr(round(f.thin_mm.unwrap_or(0.0), 9)), "model": true, "unit": "mm"}));
+    }
+    for f in feats.iter().filter(|f| f.kind == "rib") {
+        let half = format!("{}_half", param_name(&f.name, "D1"));
+        let used = |g: &Value| g["sketch"].get("constraints").and_then(Value::as_array).is_some_and(|cons| cons.iter().any(|c| c["param"] == json!(half)));
+        if out.iter().any(used) {
+            params.push(json!({"name": half, "expr": format!("{} / 2", param_name(&f.name, "D1")), "model": true, "unit": "mm"}));
+        }
     }
     for f in feats.iter().filter(|f| f.kind == "chamfer" && written.contains(&f.name)) {
         if let Some(d2) = f.chamfer_mm2 {

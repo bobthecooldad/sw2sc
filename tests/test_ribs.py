@@ -12,11 +12,11 @@ FRONT = (((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)), (0.0, 0.0, 0.0), "
 TURNED = (((-1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, -1.0)), (0.0, 0.0, 0.0), "test")
 
 
-def record(sketch, t, ends):
+def record(sketch, t, ends, gap=23):
     """A made-up rib record: its name, sketch id, and D1 with its two ends (m)."""
     return (b"\xff\xfe\xff\x04" + "Rib1".encode("utf-16le") + bytes(163) + struct.pack("<I", sketch) + bytes(40) +
             b"\xff\xfe\xff\x02D\x001\x00" + bytes(7) + b"\x40\xff\xff\xff\xff" + bytes(4) + b"\xff\xfe\xff\x00\x00\x00" +
-            struct.pack("<d", t) + bytes(23) + struct.pack("<6d", *ends) + bytes(20))
+            struct.pack("<d", t) + bytes(gap) + struct.pack("<6d", *ends) + bytes(20))
 
 
 def sketch(name, fid, points, lines, planes=(FRONT,)):
@@ -34,8 +34,8 @@ def profile(planes=(FRONT,)):
     return sketch("Sketch3", 7, [(0.0, 0.04), (0.04, 0.0), (0.04, -0.01)], [(2, 3), (1, 2)], planes)
 
 
-def rib(ends, planes=(FRONT,), dims=("D1",), last=None, t=0.006, named=7):
-    b = record(named, t, ends)
+def rib(ends, planes=(FRONT,), dims=("D1",), last=None, t=0.006, named=7, gap=23):
+    b = record(named, t, ends, gap)
     prof, f = profile(planes), Feature("rib", "Rib1", 0, "moRib_c")
     ribs.read_rib(f, b, 0, len(b), [(d, "") for d in dims], [prof], prof if last else None)
     ribs.finish([prof, f])
@@ -52,7 +52,7 @@ class ReadTests(unittest.TestCase):
             f, prof = rib(across(lo, hi))
             self.assertEqual((f.kind, f.profile), ("rib", "Sketch3"))
             self.assertAlmostEqual(f.thin_mm, 6.0)
-            self.assertEqual(ribs.wall_side(f.rib["sides"], f.thin_mm, FRONT), ("across", side))
+            self.assertEqual(ribs.wall_side(f.rib["sides"], f.thin_mm, FRONT, prof.sketch), ("across", side))
             self.assertTrue(prof.sketch.used)
 
     def test_the_plane_its_thickness_fits_goes_first(self):
@@ -61,14 +61,19 @@ class ReadTests(unittest.TestCase):
 
     def test_a_wall_along_the_sketch_normal(self):
         d = 0.003 / 2 ** 0.5
-        f, _prof = rib((0.02 - d, 0.02 - d, 0, 0.02 + d, 0.02 + d, 0))
-        self.assertEqual(ribs.wall_side(f.rib["sides"], f.thin_mm, FRONT), ("along", 0))
+        for a, c, side in ((-d, d, 0), (0, 2 * d, -1), (0, -2 * d, 1), (2 * d, 0, -1)):
+            f, prof = rib((0.02 + a, 0.02 + a, 0, 0.02 + c, 0.02 + c, 0))
+            self.assertEqual(ribs.wall_side(f.rib["sides"], f.thin_mm, FRONT, prof.sketch), ("along", side))
+
+    def test_the_ends_in_files_saved_by_2016_or_earlier(self):
+        f, _prof = rib(across(-0.003, 0.003), gap=21)
+        self.assertEqual(f.rib["sides"], [[20.0, 20.0, -3.0], [20.0, 20.0, 3.0]])
 
     def test_what_it_cannot_write_says_why(self):
         for args, kw, why in ((across(-0.003, 0.003), {"dims": ("D1", "D2")}, "draft"),
                               (across(0.01, 0.016), {}, "plane"),
                               (across(-0.003, 0.003), {"named": 99}, "open chain"),
-                              ((0.02, 0.02, 0, 0.026, 0.02, 0), {}, "plane")):
+                              ((0.03, 0.02, 0, 0.036, 0.02, 0), {}, "plane")):
             f, _prof = rib(args, **kw)
             self.assertEqual(f.kind, "tbd")
             self.assertIn(why, f.reason)
@@ -76,10 +81,11 @@ class ReadTests(unittest.TestCase):
     def test_the_sketch_before_it_where_the_record_names_none(self):
         f, _prof = rib(across(-0.003, 0.003), named=99, last=True)
         self.assertEqual((f.kind, f.profile), ("rib", "Sketch3"))
-        # off its contour, or with no ends to tell by: not taken on trust
-        for ends in ((0.01, 0.01, -0.003, 0.01, 0.01, 0.003), across(-0.003, 0.004)):
+        self.assertTrue(f.rib_unnamed)
+        # its thickness off the contour, then off the plane too
+        for ends, kind in (((0.01, 0.01, -0.003, 0.01, 0.01, 0.003), "rib"), (across(0.01, 0.016), "tbd")):
             f, _prof = rib(ends, named=99, last=True)
-            self.assertEqual((f.kind, f.reason), ("tbd", ribs.UNNAMED))
+            self.assertEqual(f.kind, kind)
 
     def test_ends_that_do_not_measure_the_thickness_are_not_used(self):
         f, _prof = rib(across(-0.003, 0.004))
@@ -111,7 +117,7 @@ class WriteTests(unittest.TestCase):
     choices = {"Boss1": ("symmetric", "new_body")}
 
     def write(self, feats, flip=False):
-        return features.design("part", feats, self.choices, {}, True, {"rib:Rib1": (flip, True, 0)})
+        return features.design("part", feats, self.choices, {}, True, {"rib:Rib1": (flip, True, None)})
 
     def test_the_rib_uses_its_own_sketch_and_a_thickness_parameter(self):
         d = self.write(bracket(-3.0, 3.0))
@@ -150,6 +156,33 @@ class WriteTests(unittest.TestCase):
                     walls = sorted(round(f["point"][1], 6) for f in faces if f.get("plane_normal")
                                    and abs(f["plane_normal"][1]) > 0.999 and abs(f["point"][1]) < 29)
                     self.assertEqual(walls, [lo * t / 6, hi * t / 6])
+
+    @unittest.skipUnless(verify.find_cli(), "needs the SolidCraft command line tool")
+    def test_a_wall_beside_its_line_within_the_sketch_plane(self):
+        # an upright wall on the 10 mm base (y = 0 to 60 in the sketch, z = 0 up), beside x = 20
+        cli = verify.find_cli()
+        for far in (26.0, 14.0):
+            feats = bracket(0, 0)
+            top = (((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)), (0.0, 0.0, 0.02), "test")
+            feats[2] = sketch("Sketch3", 7, [(0.02, -0.01), (0.02, 0.01)], [(1, 2)], (top,))
+            feats[3].rib = {"sides": [[20.0, 0.0, 20.0], [far, 0.0, 20.0]]}
+            for t in (6.0, 10.0):
+                with self.subTest(far=far, t=t), tempfile.TemporaryDirectory() as tmp:
+                    built = 0
+                    for flip in (False, True):
+                        d = features.design("part", feats, self.choices, {}, True, {"rib:Rib1": (flip, False, None)})
+                        next(p for p in d["params"] if p["name"] == "Rib1_D1")["expr"] = repr(t)
+                        path = os.path.join(tmp, "a.solidcraft")
+                        with open(path, "w", encoding="utf-8") as fh:
+                            json.dump(d, fh)
+                        r = verify.evaluate(cli, path)
+                        if not r or r["errors"]:
+                            continue
+                        built += 1
+                        walls = sorted(round(f["point"][0], 6) for f in verify._body_faces(cli, d, tmp)
+                                       if f.get("plane_normal") and abs(f["plane_normal"][0]) > 0.999 and 1 < f["point"][0] < 59)
+                        self.assertEqual(walls, sorted((20.0, 20.0 + (t if far > 20 else -t))))
+                    self.assertTrue(built)
 
 
 if __name__ == "__main__":
