@@ -1140,10 +1140,11 @@ def read(sw) -> list[Feature] | None:
                 mm = _kw_length(d1.strip().lstrip("R"), b, r.offset, end, unit) if d1 is not None else None
                 rad = mm / 1000 if mm is not None else None
             tagged, alt_tagged = [], []
-            groups = _edge_refs(b, recs, k, end, fids, _fid(b, r), r.offset, tagged=tagged)
+            groups = _edge_refs(b, recs, k, end, fids, _fid(b, r), r.offset, tagged=tagged, own_faces_first=f.kind == "fillet")
             f.edges = [g[:2] for g in groups]
             f.edge_ends = [g[2:] for g in groups]
-            explicit = (_edge_refs(b, recs, k, end, fids, _fid(b, r), r.offset, explicit=True, tagged=alt_tagged)
+            explicit = (_edge_refs(b, recs, k, end, fids, _fid(b, r), r.offset, explicit=True, tagged=alt_tagged,
+                                   own_faces_first=f.kind == "fillet")
                         if b.find(_GROUP_HEAD, r.offset, end) >= 0 else [])
             if explicit and explicit != groups:
                 edges, ends = [g[:2] for g in explicit], [g[2:] for g in explicit]
@@ -1545,7 +1546,8 @@ def read(sw) -> list[Feature] | None:
             f.kind = "tbd"
         elif f.kind == "hole" and getattr(f, "points3d", None):
             f.kind, f.reason = "tbd", "3D-placed hole: its axis is only in the saved solid, not decoded from the record yet"
-    return out
+    from .extrudeends import annotate
+    return annotate(sw, out)
 
 
 def _final_planes(sw, feats) -> None:

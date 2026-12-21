@@ -54,3 +54,16 @@ def test_the_edges_end_at_the_first_one_repeated():
 
 def test_edges_listed_without_faces_are_read_as_before():
     assert read(EDGES) == WANT
+
+
+def test_fewer_edges_than_the_reading_before_are_not_the_whole_selection():
+    faces = GAP.join(face(n, a, b) for n, (a, b) in enumerate(CORNERS, 1))
+    numbered = b"".join(ref(OWN, FILLET, n) for n in (1, 2, 3))      # so three edges are expected
+    assert len(read(numbered + GAP + faces + GAP + edge(3, 4, 7) + GAP + edge(3, 4, 7))) == 3
+    assert read(numbered + GAP + faces + GAP + EDGES) == WANT
+
+
+def test_a_chamfers_references_are_read_as_before():
+    faces = GAP.join(face(n, a, b) for n, (a, b) in enumerate(CORNERS, 1))
+    assert read(faces + GAP + EDGES, own_faces_first=False) != WANT
+    assert read(EDGES, own_faces_first=False) == WANT

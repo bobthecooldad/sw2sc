@@ -978,13 +978,15 @@ fn variable_radius_points(b: &[u8], start: usize, end: usize, radii: &[(String, 
 /// `grouped`, else from the groups each edge is written in (`edge_groups`).
 #[allow(clippy::too_many_arguments)]
 fn edge_refs(b: &[u8], recs: &[Record], k: Option<usize>, end: usize, fids: &HashSet<u32>, own: u32, s0: usize, grouped: bool, explicit: bool) -> Vec<[FaceRef; 4]> {
-    edge_refs_tagged(b, recs, k, end, fids, own, s0, grouped, explicit).0
+    edge_refs_tagged(b, recs, k, end, fids, own, s0, grouped, explicit, true).0
 }
 
 /// `edge_refs`, with the references as read where the stream doesn't name the end-face class, for
 /// `resolve_end_faces` to tell the end faces apart by what the whole file says of each class tag.
+/// `own_faces_first`: look past a list of the fillet's own faces (`selected_edges`); a chamfer has
+/// not been seen to list its faces that way.
 #[allow(clippy::too_many_arguments)]
-fn edge_refs_tagged(b: &[u8], recs: &[Record], k: Option<usize>, end: usize, fids: &HashSet<u32>, own: u32, s0: usize, grouped: bool, explicit: bool) -> (Vec<[FaceRef; 4]>, Vec<RawRef>) {
+fn edge_refs_tagged(b: &[u8], recs: &[Record], k: Option<usize>, end: usize, fids: &HashSet<u32>, own: u32, s0: usize, grouped: bool, explicit: bool, own_faces_first: bool) -> (Vec<[FaceRef; 4]>, Vec<RawRef>) {
     let (mut raw, mut every): (Vec<RawRef>, Vec<RawRef>) = Default::default();
     let mut i = s0;
     while let Some(m) = face_ref_at(b, end, i) {
@@ -1060,7 +1062,12 @@ fn edge_refs_tagged(b: &[u8], recs: &[Record], k: Option<usize>, end: usize, fid
         // else the groups each edge is written in
         refs = edge_groups(b, &raw, s0, end);
     }
-    let selected = if grouped { selected_edges(b, &every, &refs) } else { vec![] };
+    let mut selected = if grouped && own_faces_first { selected_edges(b, &every, &refs) } else { vec![] };
+    if refs.len() % 4 == 0 && selected.len() < refs.len() {
+        // (never fewer edges than the reading it replaces: a list that breaks off early isn't the
+        // whole selection)
+        selected.clear();
+    }
     if grouped && explicit {
         let groups = edge_groups(b, &raw, s0, end);
         if !groups.is_empty() { refs = groups; }
@@ -2284,11 +2291,11 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
                 let d = kw_feature_own(&kw, nm).and_then(|i| kw_dims(&i).into_iter().find(|d| d.0 == "D1")).map(|d| unescape(&d.1));
                 rad = d.and_then(|t| kw_length(Some(t.trim().trim_start_matches('R')), b, r.offset, end, &mut unit)).map(|mm| mm / 1000.0);
             }
-            let (groups, mut tagged) = edge_refs_tagged(b, &recs, k, end, &fids, fid(b, r), r.offset, true, false);
+            let (groups, mut tagged) = edge_refs_tagged(b, &recs, k, end, &fids, fid(b, r), r.offset, true, false, f.kind == "fillet");
             f.edges = groups.iter().map(|g| (g[0], g[1])).collect();
             f.edge_ends = groups.iter().map(|g| (g[2], g[3])).collect();
             let (explicit, alt_tagged) = if find_in(b, &GROUP_HEAD, r.offset, end).is_some() {
-                edge_refs_tagged(b, &recs, k, end, &fids, fid(b, r), r.offset, true, true)
+                edge_refs_tagged(b, &recs, k, end, &fids, fid(b, r), r.offset, true, true, f.kind == "fillet")
             } else { Default::default() };
             if !explicit.is_empty() && explicit != groups {
                 let edges = explicit.iter().map(|g| (g[0], g[1])).collect();
@@ -5192,6 +5199,13 @@ mod tests {
         assert_eq!(read(&data, true), want); // so no other selection is offered
         assert_eq!(read(&[&faces[..], &edges, &edge(3, 4, 7), &edge(8, 9, 8)].concat(), false), want);
         assert_eq!(read(&edges, false), want); // listed without faces: as before
+        // fewer edges than faces: not the whole selection, so the reading before stays
+        let numbered: Vec<u8> = (1..4).flat_map(|n| reference(0x8098, FILLET, n, 0)).collect();
+        let short = [&numbered[..], &faces, &edge(3, 4, 7), &edge(3, 4, 7)].concat();
+        assert_eq!(read(&short, false).len(), 3);
+        let chamfer = |b: &[u8]| edge_refs_tagged(b, &[], None, b.len(), &ids, FILLET, 0, true, false, false).0;
+        assert_ne!(chamfer(&data), want); // a chamfer's references are read as before
+        assert_eq!(chamfer(&edges), want);
     }
 
     #[test]

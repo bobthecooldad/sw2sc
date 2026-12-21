@@ -45,7 +45,10 @@ Each release has a survey log in `logs/survey-<version>.md`.
 - Try first the fillet and chamfer edges that the finished part no longer has, in
   both converters.
 - Read a fillet's selected edges past the list of its own faces, whose borders were
-  taken for edges, in both converters.
+  taken for edges, in both converters. A list with fewer edges than that reading is not
+  used, and chamfers are read as before.
+- Give the Python reader's own callers the end points and direction of an extrusion,
+  which only the converter got.
 - Give up a partial rebuild that already holds less material than the part when only
   cuts are left, so a wrong earlier choice is corrected sooner, in both converters.
 - Tell end faces from sketch sides and earlier rounds in fillet and chamfer
