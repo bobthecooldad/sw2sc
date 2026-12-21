@@ -272,6 +272,7 @@ pub fn sketch_feature(sk: &mut Sketch, fid: i64, constraints: bool) -> Value {
     let mut pts: Vec<Value> = vec![json!({"fixed": true, "id": "origin", "pos": [0.0, 0.0]})];
     let mut index: IndexMap<u32, usize> = IndexMap::new();
     let points = sk.points.clone();
+    let fixed_points = sk.fixed_points.clone();
     let origin_pid = sk.origin_point();
     let origin_alias = external_origin_alias(sk);
     let pt = |pid: u32, pts: &mut Vec<Value>, index: &mut IndexMap<u32, usize>| -> usize {
@@ -287,7 +288,7 @@ pub fn sketch_feature(sk: &mut Sketch, fid: i64, constraints: bool) -> Value {
         }
         let i = pts.len();
         index.insert(pid, i);
-        pts.push(json!({"fixed": false, "id": format!("p{pid}"), "pos": [u * 1000.0, v * 1000.0]}));
+        pts.push(json!({"fixed": fixed_points.contains(&pid), "id": format!("p{pid}"), "pos": [u * 1000.0, v * 1000.0]}));
         i
     };
     let mut curves: Vec<Value> = Vec::new();
@@ -349,9 +350,48 @@ pub fn sketch_feature(sk: &mut Sketch, fid: i64, constraints: bool) -> Value {
             json!({"id": format!("w{}", *id as u32 + 1), "space": "component", "pts": points, "fit": points})
         }).collect();
         result["sketch"]["wires"] = json!(wires);
+        result["sketch"]["counters"]["w"] = json!(sk.spatial_lines.iter().map(|l| l.0).max().unwrap() as usize + 1);
+    }
+    if !sk.spatial_points.is_empty() {
+        if result["sketch"].get("wires").is_none() { result["sketch"]["wires"] = json!([]); }
+        let wires = result["sketch"]["wires"].as_array_mut().unwrap();
+        for (pid, p) in &sk.spatial_points {
+            let points = [p.map(|v| v * 1000.0)];
+            wires.push(json!({"id": format!("q{}", pid + 1), "space": "component", "pts": points, "fit": points}));
+        }
+        result["sketch"]["counters"]["q"] = json!(sk.spatial_points.iter().map(|p| p.0).max().unwrap() + 1);
+    }
+    if !sk.spatial_points.is_empty() || !sk.spatial_dims.is_empty() {
+        result["sketch"]["view"] = json!({"three_d": true});
+    }
+    if !sk.spatial_dims.is_empty() {
+        // held on the points themselves; a run to a model plane keeps the side it is on
+        use crate::features::spatial::Hold;
+        let wire = |(hold, i): (Hold, usize)| match hold {
+            Hold::Start => json!({"wire": format!("w{}", i + 1), "index": 0}),
+            Hold::End => json!({"wire": format!("w{}", i + 1), "index": 1}),
+            _ => json!({"wire": format!("q{}", i + 1), "index": 0}),
+        };
+        let mut held = Vec::new();
+        for (nm, value, [a, b]) in &sk.spatial_dims {
+            let mut con = if matches!(b.0, Hold::Plane | Hold::Behind) {
+                json!({"type": "plane_distance", "p": wire(*a), "plane": (["yz", "xz", "xy"][b.1])})
+            } else {
+                json!({"type": "distance", "a": wire(*a), "b": wire(*b)})
+            };
+            if b.0 == Hold::Behind { con["reversed"] = json!(true); }
+            let mm = crate::pyfmt::round(value * 1000.0, 9);
+            let pname = param_name(&sk.name, nm);
+            con["id"] = json!(format!("k{}", k + held.len() + 1));
+            con["param"] = json!(pname);
+            con["value"] = json!(mm);
+            held.push(con);
+            sk.params.push(json!({"name": pname, "expr": crate::pyfmt::repr(mm), "model": true, "unit": "mm"}));
+        }
+        result["sketch"]["counters"]["k"] = json!(k + held.len());
+        result["sketch"]["wire_constraints"] = json!(held);
     }
     result
-
 }
 
 fn curve_key(kind: &str, h: u32) -> (String, u16) {

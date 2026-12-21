@@ -19,7 +19,9 @@ fn feature(f: &Feature) -> Value {
         json!({
             "name": s.name, "offset": s.offset, "end": s.end,
             "points": s.points.iter().map(|(k, v)| json!([k, v.0, v.1])).collect::<Vec<_>>(),
-            "lines": s.lines, "spatial_lines": s.spatial_lines, "construction": s.construction.iter().collect::<Vec<_>>(), "arc_construction": s.arc_construction.iter().collect::<Vec<_>>(),
+            "lines": s.lines, "spatial_lines": s.spatial_lines, "spatial_points": s.spatial_points, 
+            "spatial_dims": s.spatial_dims.iter().map(|(n, v, ops)| json!([n, v, ops.iter().map(|(h, i)| json!([format!("{h:?}").to_lowercase(), i])).collect::<Vec<_>>()])).collect::<Vec<_>>(),
+            "fixed_points": s.fixed_points, "construction": s.construction.iter().collect::<Vec<_>>(), "arc_construction": s.arc_construction.iter().collect::<Vec<_>>(),
 
             "alt_centres": s.alt_centres.iter().map(|(k, v)| json!([k, v.0, v.1])).collect::<Vec<_>>(),
             "dropped": s.dropped, "point_flags": s.point_flags.iter().map(|(k, v)| json!([k, v])).collect::<Vec<_>>(),

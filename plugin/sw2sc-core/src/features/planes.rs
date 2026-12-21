@@ -19,6 +19,12 @@ pub fn data_start_at(b: &[u8], off: usize, new_class: bool) -> usize {
 
 /// The name of a feature record: its node tag, then `FF FE FF`, u8 length, UTF-16.
 pub fn name(b: &[u8], r: &Record) -> Option<String> {
+    name_listed(b, r, &Default::default())
+}
+
+/// `listed`: the names KeyWords gives its Hole Wizard holes, which a size such as 3/8 puts a
+/// slash in.
+pub fn name_listed(b: &[u8], r: &Record, listed: &std::collections::HashSet<String>) -> Option<String> {
     let s = data_start(b, r);
     // (the node tag's high byte is 0x81 and up where class numbers run past 255)
     if b.get(s + 1).map_or(true, |x| x & 0x80 == 0) || b.get(s + 2..s + 5) != Some(&[0xff, 0xfe, 0xff][..]) {
@@ -31,7 +37,7 @@ pub fn name(b: &[u8], r: &Record) -> Option<String> {
     let name = utf16(&b[(s + 6).min(b.len())..(s + 6 + 2 * n).min(b.len())]);
     // (an external reference's record holds the file it refers to where a feature holds its
     // name: a path is never a feature's name)
-    if name.contains('\\') || name.contains('/') {
+    if (name.contains('\\') || name.contains('/')) && !listed.contains(&name) {
         return None;
     }
     Some(name)
