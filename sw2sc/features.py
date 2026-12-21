@@ -106,6 +106,24 @@ def _has_thin_extrude_record(recs, index, end, previous):
                takewhile(lambda r: r.offset < end, recs[index + 1:]))
 
 
+def _apply_end_faces(edge_tags, blends) -> None:
+    """Tell end faces from sides in every fillet and chamfer by the whole file's class tags."""
+    from .sketchread import resolve_end_faces
+    parts = [refs for _f, tagged, alt in edge_tags for refs in (tagged, alt)]
+    named = resolve_end_faces(parts, blends)
+    for n, (f, tagged, alt) in enumerate(edge_tags):
+        def groups(refs, ends):
+            faces = [("end" if t in ends else "side", fd, v) for t, fd, v, _n in refs]
+            return [tuple(faces[i:i + 2]) for i in range(0, len(faces), 4)], \
+                   [tuple(faces[i + 2:i + 4]) for i in range(0, len(faces), 4)]
+        if tagged:
+            f.edges, f.edge_ends = groups(tagged, named[2 * n])
+        if alt and f.edge_alternatives:
+            f.edge_alternatives = [groups(alt, named[2 * n + 1])]
+            if f.edge_alternatives[0] == (f.edges, f.edge_ends):
+                f.edge_alternatives = []
+
+
 def _variable_edge_refs(b, recs, start, end, own, fids, count):
     """Variable fillets list an own face then two selected faces per edge.
 
@@ -890,6 +908,7 @@ def read(sw) -> list[Feature] | None:
     roles_3d: dict = {}  # what the 3D sketches' handle tags name, learned the same way
     local = None         # the local bodies (an import's own), read when an import needs them
     out: list[Feature] = []
+    edge_tags: list = []   # each fillet and chamfer with its face references as read
     last_sketch = None
     unit: list = [None]  # the unit KeyWords shows lengths in (as mm), once a value has shown it
     fids = {_fid(b, r) for _k, r, _nm in named}
@@ -1084,17 +1103,19 @@ def read(sw) -> list[Feature] | None:
                 d1 = next((v for n, v in sheetread.own_dims(kw, nm) if n == "D1"), None)
                 mm = _kw_length(d1.strip().lstrip("R"), b, r.offset, end, unit) if d1 is not None else None
                 rad = mm / 1000 if mm is not None else None
-            groups = _edge_refs(b, recs, k, end, fids, _fid(b, r), r.offset)
+            tagged, alt_tagged = [], []
+            groups = _edge_refs(b, recs, k, end, fids, _fid(b, r), r.offset, tagged=tagged)
             f.edges = [g[:2] for g in groups]
             f.edge_ends = [g[2:] for g in groups]
-            explicit = (_edge_refs(b, recs, k, end, fids, _fid(b, r), r.offset, explicit=True)
+            explicit = (_edge_refs(b, recs, k, end, fids, _fid(b, r), r.offset, explicit=True, tagged=alt_tagged)
                         if b.find(_GROUP_HEAD, r.offset, end) >= 0 else [])
             if explicit and explicit != groups:
                 edges, ends = [g[:2] for g in explicit], [g[2:] for g in explicit]
                 if not groups:
-                    f.edges, f.edge_ends = edges, ends
+                    f.edges, f.edge_ends, tagged = edges, ends, alt_tagged
                 else:
                     f.edge_alternatives.append((edges, ends))
+            edge_tags.append((f, tagged, alt_tagged))
             if f.kind == "chamfer":
                 # a chamfer: D1 its distance; D2 its angle (an angle parameter, radians) or a
                 # second distance
@@ -1445,6 +1466,7 @@ def read(sw) -> list[Feature] | None:
                 origin = tuple(sum(offset[j] * axes[j][k] for j in range(3)) for k in range(3))
                 sk.add_plane((axes, origin), how + ", its offset in the plane's axes")
     sheetread.finalize(out)
+    _apply_end_faces(edge_tags, {f.fid for f in out if f.kind in ("fillet", "chamfer") or f.cls == "VarFillet_c"})
     from .patternread import read_pattern_records
     read_pattern_records(b, recs, out)
     out = _place_holes(out)
