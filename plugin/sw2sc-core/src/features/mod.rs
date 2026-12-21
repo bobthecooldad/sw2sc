@@ -171,7 +171,7 @@ pub type Edge = (FaceRef, FaceRef);
 
 /// The sole nonconstruction line of a straight pattern path.
 pub fn straight_pattern_line(sk: &Sketch) -> Option<((f64, f64), (f64, f64))> {
-    if !sk.dropped.is_empty() || !sk.spatial_lines.is_empty() || !sk.ellipses.is_empty() || !sk.conics.is_empty() {
+    if !sk.dropped.is_empty() || !sk.spatial_lines.is_empty() || !sk.ellipses.is_empty() || !sk.conics.is_empty() || !sk.splines.is_empty() {
         return None;
     }
     let curves = split_curve_ids(sk);
@@ -561,7 +561,7 @@ pub fn split_curve_ids(sk: &Sketch) -> Vec<String> {
 }
 
 pub fn single_split_curve(sk: &Sketch) -> bool {
-    split_curve_ids(sk).len() == 1 && sk.spatial_lines.is_empty() && sk.ellipses.is_empty() && sk.conics.is_empty()
+    split_curve_ids(sk).len() == 1 && sk.spatial_lines.is_empty() && sk.ellipses.is_empty() && sk.conics.is_empty() && sk.splines.is_empty()
         && sk.dropped.is_empty() && sk.region.is_empty() && sk.chain.is_empty()
 }
 
@@ -569,7 +569,7 @@ pub fn single_split_curve(sk: &Sketch) -> bool {
 /// Ambiguous endpoints, branches, closed loops and missing geometry remain unresolved.
 pub fn split_curve_chain(sk: &Sketch) -> Vec<String> {
     const EPS: f64 = 1e-9;
-    if !sk.dropped.is_empty() || !sk.region.is_empty() || !sk.chain.is_empty() || !sk.spatial_lines.is_empty() || !sk.ellipses.is_empty() || !sk.conics.is_empty()
+    if !sk.dropped.is_empty() || !sk.region.is_empty() || !sk.chain.is_empty() || !sk.spatial_lines.is_empty() || !sk.ellipses.is_empty() || !sk.conics.is_empty() || !sk.splines.is_empty()
         || (0..sk.arcs.len()).any(|i| !sk.construction_arcs.contains(&i) && !sk.arc_construction.contains(&i))
         || (0..sk.circles.len()).any(|i| !sk.construction_circles.contains(&i)) {
         return vec![];
@@ -648,6 +648,18 @@ mod split_chain_tests {
         s.points.extend(points.iter().enumerate().map(|(i, &p)| (i as u32 + 1, p)));
         s.lines.extend_from_slice(lines);
         s
+    }
+
+    #[test]
+    fn rejects_unlisted_splines_in_straight_tools() {
+        let mut s = sketch(&[(0., 0.), (1., 0.), (1., 1.)], &[(1, 2)]);
+        assert!(super::straight_pattern_line(&s).is_some());
+        assert!(super::single_split_curve(&s));
+        s.splines.push(vec![1, 2, 3]);
+        assert!(super::straight_pattern_line(&s).is_none());
+        assert!(!super::single_split_curve(&s));
+        s.lines.push((2, 3));
+        assert!(split_curve_chain(&s).is_empty());
     }
 
     #[test]

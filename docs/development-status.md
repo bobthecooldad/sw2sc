@@ -394,3 +394,20 @@ record structure and behavior. Avoid file-specific tests, identifiers and expect
   11 completed non-matches. Seven pairs timed out on both revisions at
   150 seconds. No completed pair gained or lost a match. The candidate ran
   with four workers, and one watchdog error was retried with two.
+
+
+## 2026-12-21 — Straight tools and spline guards
+
+- A synthetic regression exposed Rust selecting a straight pattern or split
+  tool from a sketch that also contained a spline. The single-tool and
+  straight-chain checks now match Python's rejection of that sketch.
+- Pytest passed 509 with 29 skipped, unittest ran 311 with 29 skipped, and
+  the Rust release suite passed 296 tests. The release WASM build passed.
+- The actual SolidCraft host delivered all eight public issue parts as
+  verified editable trees with 47 of 47 decoded dimensions linked. The paired
+  19-part reference check retained one geometry match with incomplete
+  dimensions and 18 imported-only results.
+- The 393-input public parity scan retained 361 completed inputs, 30
+  unreadable inputs and two timeouts. No completed agreement or existing
+  mismatch changed. General spline tools and the other open Priority 1
+  scopes still require separate verification.

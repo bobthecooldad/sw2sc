@@ -6,6 +6,8 @@ Each release has a survey log in `logs/survey-<version>.md`.
 ## [Unreleased]
 
 ### Changed
+- Reject sketches containing splines when selecting a straight pattern path or
+  a single or chained split tool, consistently across Python and Rust.
 - Correct elapsed-time accounting in the plugin search and verify delivered
   feature trees, geometry and linked dimension identities in regression reports.
 - Reconcile corroborated arc centres and sketch frames, retain alternative

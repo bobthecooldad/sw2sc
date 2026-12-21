@@ -75,3 +75,14 @@ def test_split_writer_preserves_chain_and_sketch_frame():
     assert d["features"][-1]["curves"] == ["l2"]
     assert d["features"][-1]["sketch"] == 3
     assert d["features"][0]["plane"]["plane"]["origin"] == [20, -10, 30]
+
+def test_straight_tools_reject_unlisted_splines():
+    from sw2sc.features import _single_split_curve, _straight_pattern_line
+    s = sketch([(0, 0), (1, 0), (1, 1)], [(1, 2)])
+    assert _straight_pattern_line(s) is not None
+    assert _single_split_curve(s)
+    s.splines.append([1, 2, 3])
+    assert _straight_pattern_line(s) is None
+    assert not _single_split_curve(s)
+    s.lines.append((2, 3))
+    assert split_curve_chain(s) == []
