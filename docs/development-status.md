@@ -537,3 +537,21 @@ record structure and behavior. Avoid file-specific tests, identifiers and expect
   present and one check timed out at the previous head. The 63 mutually absent
   designs were also absent in the previous Python writer. No measured prior
   agreement became a difference.
+
+## 2026-12-21 — Neutral-plane drafts read from their record
+
+- Problem: none of the 11 drafts in the public NIST parts was read. The reader marked
+  them unresolved before trying the selection reading, which also could not give the
+  neutral plane or direction and had to try combinations.
+- Change: both readers take the neutral plane, direction, count and a point on each face
+  from the record (layout in clean-room.md). The search tries that one draft first.
+- Result: 11 of 11 are read. Two were rebuilt: a one-face 12.5 degree draft and an
+  eight-face 2 degree draft. Their nine drafted planes agree with the saved solid's in
+  both directions to below 1e-12 mm, and changing either angle changes the solid.
+- The one-face draft was rebuilt on a prefix with a wrong cut placement excluded by the
+  measuring script. The other nine drafts have not been rebuilt.
+- No complete part with a draft matches yet. In the part whose only unread feature was
+  its draft, the search now runs and uses its whole time budget (300 s; it was skipped
+  before, 3 s). The draft step takes about 1 s of it. An earlier cut is accepted with a
+  start offset before the opposite direction is tried, and an earlier boss is misplaced.
+- A part without drafts converted in 41.7 s, against 41.9 s before, with the same result.

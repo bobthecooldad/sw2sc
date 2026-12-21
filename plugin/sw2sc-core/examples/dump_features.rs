@@ -55,6 +55,9 @@ fn feature(f: &Feature) -> Value {
     if !f.draft_faces.is_empty() {
         j["draft_faces"] = json!(f.draft_faces.iter().map(face).collect::<Vec<_>>());
     }
+    if let Some(d) = &f.draft_record {
+        j["draft_record"] = json!([d.points, d.origin, d.pull, d.sources]);
+    }
     j
 }
 

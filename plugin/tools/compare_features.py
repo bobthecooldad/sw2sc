@@ -84,6 +84,8 @@ def py_feature(f):
         out["sources"] = f.sources
     if f.draft_faces:
         out["draft_faces"] = [face(x) for x in f.draft_faces]
+    if f.draft_record:
+        out["draft_record"] = list(f.draft_record)
     return out
 
 
