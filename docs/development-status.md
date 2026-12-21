@@ -23,6 +23,9 @@ record structure and behavior. Avoid file-specific tests, identifiers and expect
   Lists are now told apart by their header (four references for an edge, more for a face).
   Nine fillets in five of the 11 parts changed. In one part all nine fillets then built on the
   first try with every selected edge, in a combination with the hole and 3D sketch work.
+- Where the names fit several places, the edges the finished part no longer has are tried
+  first. In the part above this moved one fillet from the wrong corners to the right ones,
+  confirmed by the material missing on each side against the saved solid.
 - Both searches give up a partial rebuild that holds less material than the part once only
   cuts are left. This is not applied where a later feature might add material.
 

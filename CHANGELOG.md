@@ -6,6 +6,8 @@ Each release has a survey log in `logs/survey-<version>.md`.
 ## [Unreleased]
 
 ### Changed
+- Try first the fillet and chamfer edges that the finished part no longer has, in
+  both converters.
 - Read a fillet's selected edges past the list of its own faces, whose borders were
   taken for edges, in both converters.
 - Give up a partial rebuild that already holds less material than the part when only

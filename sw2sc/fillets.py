@@ -900,6 +900,27 @@ def candidates(prefix: dict, fillet, feats: list, cli: str, tmp: str, known: lis
     return result
 
 
+def rounded_first(solutions: list, part_edges: list) -> list:
+    """Edge sets the part no longer has, first. An edge the fillet or chamfer took away isn't an
+    edge of the finished part, so a set with edges that are still there (same middle, mm) is
+    likely another place the names fit too. This only orders the sets. `part_edges`: (start,
+    end, middle, ...) of each edge of the part's own solid."""
+    if len(solutions) < 2 or not part_edges:
+        return solutions
+    tol = 1e-3
+    cells: dict = {}
+    for e in part_edges:
+        cells.setdefault(tuple(math.floor(x / tol) for x in e[2]), []).append(e[2])
+
+    def there(mid):
+        key = [math.floor(x / tol) for x in mid]
+        return any(math.dist(mid, m) <= tol for off in itertools.product((-1, 0, 1), repeat=3)
+                   for m in cells.get(tuple(k + o for k, o in zip(key, off)), ()))
+
+    most = max(len(edges) for edges, _maps in solutions)
+    return sorted(solutions, key=lambda s: most - len(s[0]) + sum(there(mid) for mid, _name in s[0]))
+
+
 def choice_limit(fillet) -> int:
     from .verify import MAX_FILLET_CHOICES
     return MAX_FILLET_CHOICES * (2 if getattr(fillet, "edge_alternatives", ()) else 1)

@@ -588,6 +588,32 @@ fn append_alternatives(out: &mut Vec<Solution>, alternatives: Vec<Solution>) {
     }
 }
 
+/// Edge sets the part no longer has, first: an edge the fillet or chamfer took away isn't an edge
+/// of the finished part, so a set with edges that are still there (same middle, mm) is likely
+/// another place the names fit too. This only orders the sets. `middles`: of each edge of the
+/// part's own solid.
+pub fn rounded_first(solutions: &mut [Solution], middles: &[[f64; 3]]) {
+    const TOL: f64 = 1e-3;
+    if solutions.len() < 2 || middles.is_empty() {
+        return;
+    }
+    let cell = |p: &[f64; 3]| p.map(|x| (x / TOL).floor() as i64);
+    let mut cells: HashMap<[i64; 3], Vec<[f64; 3]>> = HashMap::new();
+    for m in middles {
+        cells.entry(cell(m)).or_default().push(*m);
+    }
+    let there = |mid: &Value| {
+        let p = [0, 1, 2].map(|k| mid[k].as_f64().unwrap_or(f64::NAN));
+        let c = cell(&p);
+        (0..27).any(|n| {
+            let key = [c[0] + n % 3 - 1, c[1] + n / 3 % 3 - 1, c[2] + n / 9 - 1];
+            cells.get(&key).is_some_and(|v| v.iter().any(|m| (0..3).map(|k| (m[k] - p[k]).powi(2)).sum::<f64>().sqrt() <= TOL))
+        })
+    };
+    let most = solutions.iter().map(|s| s.0.len()).max().unwrap_or(0);
+    solutions.sort_by_cached_key(|s| most - s.0.len() + s.0.iter().filter(|e| there(&e.0)).count()); // stable
+}
+
 /// Keep the original search allowance and give a grouped reading a bounded fallback.
 pub fn choice_limit(fillet: &Feature) -> usize {
     crate::verify::MAX_FILLET_CHOICES * if fillet.edge_alternatives.is_empty() { 1 } else { 2 }
@@ -1377,6 +1403,20 @@ mod tests {
         assert_eq!(choice_limit(&f), 10);
         f.edge_alternatives.push((vec![], vec![]));
         assert_eq!(choice_limit(&f), 20);
+    }
+
+    /// An edge the finished part still has was not the one rounded.
+    #[test]
+    fn edge_sets_the_part_no_longer_has_come_first() {
+        let set = |v: &[(f64, &str)]| -> Solution { (v.iter().map(|(x, n)| (json!([x, 0.0, 5.0]), n.to_string())).collect(), vec![]) };
+        let names = |v: &[Solution]| v.iter().map(|s| s.0[0].1.clone()).collect::<Vec<_>>();
+        let all = vec![set(&[(1.0, "both"), (2.0, "x")]), set(&[(3.0, "short")]), set(&[(2.0, "one"), (4.0, "x")]), set(&[(3.0, "none"), (4.0, "x")])];
+        let mut got = all.clone();
+        rounded_first(&mut got, &[[1.0, 0.0, 5.0], [2.0004, 0.0, 5.0], [3.0, 0.0, 9.0]]);
+        assert_eq!(names(&got), ["none", "short", "one", "both"]);
+        let mut unchanged = all.clone();
+        rounded_first(&mut unchanged, &[]);
+        assert_eq!(names(&unchanged), names(&all));
     }
 
     #[test]

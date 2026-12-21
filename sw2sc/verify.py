@@ -937,7 +937,7 @@ def _search(name, feats, extr, revs, sk_list, options, rev_opts, path, cli, ref,
         return n_out
     from .profile_candidates import overlapping_circle_drops
     needs_edges = any((len(f.sketch.planes) > 1 and f.sketch.lines)
-                      or overlapping_circle_drops(f.sketch) for f in sk_list)
+                      or overlapping_circle_drops(f.sketch) for f in sk_list) or any(f.kind in ("fillet", "chamfer") for f in feats)
     edges = _reference_edges(cli, ref_path) if needs_edges else []
     next_sketches = {f.profile for f in feats if f.kind in ('boss', 'cut') and f.end_type == 2}
     needs_planes = any(f.name in next_sketches and len(f.sketch.planes) > 1 for f in sk_list)
@@ -2550,7 +2550,8 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
         if d.pop("pending", None) != f.name:
             return
         flips = [False, True] if f.kind == "chamfer" and (f.chamfer_mm2 is not None or abs(f.chamfer_deg - 45) > 1e-6) else [False]
-        for edges, amaps in fillets.candidates(d, f, feats, cli, tmp, picked.get(""))[:fillets.choice_limit(f)]:
+        found = fillets.rounded_first(fillets.candidates(d, f, feats, cli, tmp, picked.get("")), ref_edges)
+        for edges, amaps in found[:fillets.choice_limit(f)]:
             for flip in flips:
                 p2 = dict(picked, **{f.name: edges, "": amaps, "flip:" + f.name: flip})
                 _d, r = _prefix(name, feats, choices, planes, constraints, p2, f.name, cli, tmp)

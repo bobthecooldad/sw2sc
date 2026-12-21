@@ -5198,6 +5198,11 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
                     }
                 }
             }
+            if cands.len() > 1 && (f.kind == "fillet" || f.kind == "chamfer") {
+                load_ref_edges(ctx);
+                let middles: Vec<[f64; 3]> = ctx.ref_edges.iter().flatten().map(|e| e.2).collect();
+                fillets::rounded_first(&mut cands, &middles);
+            }
             // an edge flange: where its bend starts on the edge, and which way it bends
             let mut opts: Vec<Option<Value>> = vec![None];
             if f.kind == "sheetedge" {
