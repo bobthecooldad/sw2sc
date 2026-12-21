@@ -1748,6 +1748,29 @@ def _pattern_skips(pattern):
     return out
 
 
+def _recorded_patterns(pattern):
+    """The pattern as its record places it: the direction of each row, or the axis (the way
+    round it is not read, so both, and the angle as the step or as the whole)."""
+    n = int(pattern.get("count1") or 0)
+    if pattern["kind"] == "linear" and pattern.get("dir1"):
+        p = {"type": "rectangular", "dir1": [round(c, 12) + 0.0 for c in pattern["dir1"]], "count1": repr(n),
+             "spacing1": repr(pattern["spacing1"])}
+        if (pattern.get("count2") or 1) > 1:
+            if not pattern.get("dir2") or not pattern.get("spacing2"):
+                return []
+            p.update(dir2=[round(c, 12) + 0.0 for c in pattern["dir2"]], count2=repr(int(pattern["count2"])),
+                     spacing2=repr(pattern["spacing2"]))
+        return _pattern_variants([p], pattern)
+    if pattern["kind"] == "circular" and pattern.get("axis"):
+        step = pattern["angle"]
+        totals = ([step * (n - 1)] if 1 < n and step * (n - 1) < 360 else []) + [step]
+        ways = [{"type": "circular", "origin": [round(c, 9) + 0.0 for c in pattern["origin"]],
+                 "axis": [round(s * c, 12) + 0.0 for c in pattern["axis"]], "count": repr(n), "angle": f"{t:g} deg"}
+                for t in totals for s in (1, -1)]
+        return _pattern_variants(ways, pattern)
+    return []
+
+
 def _pattern_variants(pats, pattern):
     skips = _pattern_skips(pattern)
     if pattern["kind"] == "linear":
@@ -1804,13 +1827,26 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
             return area * ext if ext else None
         return area * f.depth_mm * 1.05
 
+    solids = ("boss", "revolve", "sweep", "rib", "dome", "thread", "import", *sheet_ops)
+
+    def copies_material(f):
+        """Whether a mirror or pattern can add material: unless its record names only features
+        that take it away, or nothing before it but the first solid adds any."""
+        if f.kind not in ("mirror", "pattern"):
+            return False
+        before = order[:order.index(f)]
+        if _record_sources(f, before):
+            by_name = {g.name: g for g in before}
+            return any(by_name[s].kind in solids or copies_material(by_name[s]) for s in f.sources)
+        return f.kind == "mirror" or sum(g.kind in solids for g in before) > 1
+
     # what the features after each step can still add (bosses) and take away (cuts) at most
     adds, takes = [], []
     for i in range(len(order) + 1):
         rest = order[i:]
         a = [most(f) for f in rest if f.kind in ("boss", "revolve", *sheet_ops) or getattr(f, "alt_kind", None) == "boss"]
         t = [most(f) for f in rest if f.kind in ("cut", "revcut", "hole", *sheet_ops) or getattr(f, "alt_kind", None) == "cut"]
-        adds.append(None if any(x is None for x in a) else sum(a))
+        adds.append(None if any(x is None for x in a) or any(copies_material(f) for f in rest) else sum(a))
         takes.append(None if any(x is None for x in t) or any(f.kind in ("hole", "split", "surfcut", "deletebody") for f in rest) else sum(t))
 
     def reachable(r, i):
@@ -2384,9 +2420,23 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                         if pc not in pats:
                             pats.append(pc)
             pats = _pattern_variants(pats, pt)
+            seen = []
+            # as its record places it, before the ways that are only tried
+            recorded = _recorded_patterns(pt)
+            for what in whats if recorded else []:
+                for p in recorded:
+                    p2 = dict(picked, **{"pattern:" + f.name: (p, what)})
+                    _d, r = _prefix(name, feats, choices, planes, constraints, p2, f.name, cli, tmp)
+                    if not ok(r, i, planes) or not reachable(r, i):
+                        continue
+                    key = geometry_key(r)
+                    if key in seen:
+                        continue
+                    seen.append(key)
+                    yield from advance(choices, p2, r["volume"])
             # every way first, then the ways that change the solid most: a direction that puts
             # copies off the part changes it less (FTC 09's LPattern1: 2 of its 4 holes)
-            seen, ways = [], []
+            ways = []
             for what in whats:
                 for p in pats[:40]:
                     p2 = dict(picked, **{"pattern:" + f.name: (p, what)})

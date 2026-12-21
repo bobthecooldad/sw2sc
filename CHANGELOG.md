@@ -11,6 +11,11 @@ Each release has a survey log in `logs/survey-<version>.md`.
   models that test the delivery audit itself.
 
 ### Changed
+- Keep a feature whose name has a slash (a fractional-inch hole) when it is the first of its
+  class. It was dropped from the tree without a trace, in both readers.
+- Read what mirrors and patterns copy using every feature tag as an anchor, and read a pattern's
+  exact spacings, directions and axis from its own dimensions. The rebuild tries that first.
+- Let later mirrors and patterns add material when judging a partly built solid.
 - Retain record-backed helical sweep candidates in both writers and rank crossing
   circular profiles using corroborating reference rims. Complete shape checks
   remain required for delivery.

@@ -19,6 +19,18 @@ pub fn data_start_at(b: &[u8], off: usize, new_class: bool) -> usize {
 
 /// The name of a feature record: its node tag, then `FF FE FF`, u8 length, UTF-16.
 pub fn name(b: &[u8], r: &Record) -> Option<String> {
+    // (an external reference's record holds the file it refers to where a feature holds its
+    // name: a path is never a feature's name)
+    written_name(b, r).filter(|n| !n.contains(['\\', '/']))
+}
+
+/// The name of a feature record, which may hold a slash where KeyWords lists a feature by exactly
+/// that name (a fractional-inch hole, `1/4 (0.25) Diameter Hole1`).
+pub fn listed_name(b: &[u8], r: &Record, listed: &std::collections::HashSet<String>) -> Option<String> {
+    name(b, r).or_else(|| written_name(b, r).filter(|n| listed.contains(n)))
+}
+
+fn written_name(b: &[u8], r: &Record) -> Option<String> {
     let s = data_start(b, r);
     // (the node tag's high byte is 0x81 and up where class numbers run past 255)
     if b.get(s + 1).map_or(true, |x| x & 0x80 == 0) || b.get(s + 2..s + 5) != Some(&[0xff, 0xfe, 0xff][..]) {
@@ -28,13 +40,7 @@ pub fn name(b: &[u8], r: &Record) -> Option<String> {
     if n == 0 {
         return None;
     }
-    let name = utf16(&b[(s + 6).min(b.len())..(s + 6 + 2 * n).min(b.len())]);
-    // (an external reference's record holds the file it refers to where a feature holds its
-    // name: a path is never a feature's name)
-    if name.contains('\\') || name.contains('/') {
-        return None;
-    }
-    Some(name)
+    Some(utf16(&b[(s + 6).min(b.len())..(s + 6 + 2 * n).min(b.len())]))
 }
 
 pub fn utf16(b: &[u8]) -> String {
@@ -916,5 +922,25 @@ mod tests {
         // on the plane itself, or not parallel to it
         assert_eq!(square_plane_by_shape(&put([0.0, 0.0, 0.0, 0.0, 0.0, 1.0]), &[], 0), None);
         assert_eq!(square_plane_by_shape(&put([0.0, 0.0, 0.054, 0.0, 1.0, 0.0]), &[], 0), None);
+    }
+}
+
+#[cfg(test)]
+mod name_tests {
+    use super::*;
+
+    #[test]
+    fn a_slash_is_a_path_unless_keywords_lists_that_feature() {
+        let (cls, text) = ("moHoleWzd_c", "15/64 (0.23438) Diameter Hole1");
+        let mut b = vec![0xff, 0xff, 1, 0, cls.len() as u8, 0];
+        b.extend(cls.bytes());
+        b.extend([4, 0x80, 0xff, 0xfe, 0xff, text.len() as u8]);
+        b.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+        b.extend([0; 16]);
+        let r = Record { offset: 0, number: 1, cls: cls.into(), new_class: true };
+        let listed = |n: &str| std::collections::HashSet::from([n.to_string()]);
+        assert_eq!(name(&b, &r), None);
+        assert_eq!(listed_name(&b, &r, &listed("another")), None);
+        assert_eq!(listed_name(&b, &r, &listed(text)).as_deref(), Some(text));
     }
 }

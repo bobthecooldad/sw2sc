@@ -925,3 +925,17 @@ and a recorded length matching the circumference. The edge interface does
 not identify the curve type, so this evidence only orders existing
 alternatives. Ambiguous contours remain unordered and the complete solid
 still has to pass the shape comparison.
+- **What a mirror or pattern copies:** the object numbers in its list are aligned with the features
+  using every feature tag, since `tag & 0x7FFF` is its class's number and the object that brought
+  the class in has the next one. An extrude's class can be corrected from KeyWords, so the tag may
+  belong to either extrude class; the numbering decides. Checked on public parts: hole patterns'
+  copies against the size and place of the holes in the part's own solid.
+- **A pattern's values and way:** its own dimensions `D1`, `D3`, `D2`, `D4` (linear: count and
+  spacing of each direction) and `D1`, `D2` (circular: count and angle) hold exact values. After
+  each spacing comes the frame the dimension is drawn in: `01 00`, a u8 saying whether a rotation
+  follows, 9 doubles by rows, a translation t in metres, the scale 1, `00 00 00 01`. A point of the
+  frame is at R(q - t); its x axis runs from the feature copied to its first copy, with its sign,
+  and its origin is that feature. For an angle the frame's z axis and origin are the axis of the
+  pattern (which way round it is not settled: one public example). The edge or axis named is stored after `C7 CF FF FF`
+  twice, four zero bytes, the code 7000 and 16 bytes: length, point, direction. Found by comparing
+  the frames with the hole positions of public parts.

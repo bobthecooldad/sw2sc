@@ -2666,7 +2666,7 @@ fn sequential(ctx: &mut Ctx, choices: &Choices, sink: &mut Sink) -> bool {
         // (a solid still to be made sheet metal, bodies still to be removed or a closed surface
         // still to be added or taken: its volume says nothing of the part's)
         let convert = rest.iter().any(|f| f.kind == "sheetconvert" || f.kind == "deletebody" || f.kind == "thicken");
-        adds.push(if convert || a.iter().any(Option::is_none) { None } else { Some(a.iter().map(|x| x.unwrap()).sum()) });
+        adds.push(if convert || a.iter().any(Option::is_none) || (i..order.len()).any(|k| copies_material(&order, k)) { None } else { Some(a.iter().map(|x| x.unwrap()).sum()) });
         takes.push(if convert || t.iter().any(Option::is_none) || rest.iter().any(|f| ["hole", "split", "surfcut"].contains(&f.kind.as_str())) { None } else { Some(t.iter().map(|x| x.unwrap()).sum()) });
     }
     // a scale changes the solid's size and place: before it, neither the volume bounds nor the
@@ -3132,6 +3132,66 @@ fn on_solid(ctx: &mut Ctx, f: &Feature, p: &Picks, r: &Option<Eval>) -> Option<P
 /// The features a mirror's or pattern's record says it copies, where all of them are built.
 fn sources(f: &Feature, built: &[Feature]) -> Option<Vec<String>> {
     (!f.sources.is_empty() && f.sources.iter().all(|s| built.iter().any(|x| x.name == *s))).then(|| f.sources.clone())
+}
+
+/// Whether the mirror or pattern at `k` can add material: unless its record names only features
+/// that take it away, or nothing before it but the first solid adds any.
+fn copies_material(order: &[Feature], k: usize) -> bool {
+    let f = &order[k];
+    if f.kind != "mirror" && f.kind != "pattern" {
+        return false;
+    }
+    let solid = |x: &Feature| {
+        ["boss", "revolve", "sweep", "rib", "dome", "thread", "import", "sheetbase", "sheettab", "sheetedge", "sheetcorner", "sheetclose", "sheetfold", "sheetconvert", "thicken"]
+            .contains(&x.kind.as_str())
+    };
+    match sources(f, &order[..k]) {
+        Some(names) => (0..k).any(|j| names.contains(&order[j].name) && (solid(&order[j]) || copies_material(order, j))),
+        None => f.kind == "mirror" || order[..k].iter().filter(|x| solid(x)).count() > 1,
+    }
+}
+
+/// The pattern as its record places it: the direction of each row, or the axis (the way round it
+/// is not read, so both, and the angle as the step or as the whole).
+fn recorded_patterns(f: &Feature) -> Vec<Value> {
+    let pt = &f.pattern;
+    let num = |k: &str| pt.get(k).and_then(Value::as_f64);
+    let vec = |k: &str, sign: f64, nd: usize| pt.get(k).filter(|v| v.is_array()).map(|v| v3(v).map(|c| round(sign * c, nd) + 0.0));
+    let n = num("count1").unwrap_or(0.0).trunc() as i64;
+    let mut out = Vec::new();
+    if pt.get("kind").and_then(Value::as_str) == Some("linear") {
+        let (Some(dir1), Some(spacing1)) = (vec("dir1", 1.0, 12), num("spacing1")) else { return out };
+        let mut p = json!({"type": "rectangular", "dir1": dir1, "count1": n.to_string(), "spacing1": repr(spacing1)});
+        let n2 = num("count2").unwrap_or(1.0).max(1.0);
+        if n2 > 1.0 {
+            let (Some(dir2), Some(spacing2)) = (vec("dir2", 1.0, 12), num("spacing2")) else { return out };
+            p["dir2"] = json!(dir2);
+            p["count2"] = json!((n2.trunc() as i64).to_string());
+            p["spacing2"] = json!(repr(spacing2));
+        }
+        let skip: Vec<Value> = skipped(f).into_iter().filter(|(i, j)| *i < n && (*j as f64) < n2).map(|(i, j)| json!([[0, i, j]])).collect();
+        if !skip.is_empty() {
+            p["skip"] = json!(skip);
+        }
+        out.push(p);
+        return out;
+    }
+    let (Some(origin), Some(step)) = (vec("origin", 1.0, 9), num("angle")) else { return out };
+    let whole = step * (n - 1) as f64;
+    for tot in if n > 1 && whole < 360.0 { vec![whole, step] } else { vec![step] } {
+        for sign in [1.0, -1.0] {
+            let Some(axis) = vec("axis", sign, 12) else { return vec![] };
+            out.push(json!({"type": "circular", "origin": origin, "axis": axis, "count": n.to_string(), "angle": format!("{} deg", g(tot))}));
+        }
+    }
+    let skip: Vec<Value> = skipped(f).into_iter().filter(|(i, _)| *i < n).map(|(i, _)| json!([[0, i, 0]])).collect();
+    if !skip.is_empty() {
+        let mut with = out.clone();
+        with.iter_mut().for_each(|p| p["skip"] = json!(skip));
+        with.extend(out);
+        out = with;
+    }
+    out
 }
 
 /// Directions of a common sketch frame for the explicitly recorded sources.
@@ -4765,7 +4825,10 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
             let mut seen = Vec::new();
             let mut unchanged: Option<(Picks, Option<Eval>)> = None;
             let mut solid_later: Vec<Picks> = Vec::new();
-            for what in &whats {
+            // as its record places it, before the ways that are only tried
+            let recorded = recorded_patterns(&f);
+            let tiers = [&recorded, &pats];
+            for (pats, what) in tiers.iter().filter(|t| !t.is_empty()).flat_map(|t| whats.iter().map(move |w| (*t, w))) {
                 let mut built: Vec<(f64, Picks, Option<Eval>)> = Vec::new();
                 // (rounds repeated with the rest take long, most of all where they fail: the rows
                 // told apart without them)
