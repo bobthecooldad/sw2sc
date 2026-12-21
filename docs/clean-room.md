@@ -607,9 +607,32 @@ distinct side identifiers. The search considers a bounded number of perpendicula
 planar face selections on the rebuilt prefix, using each possible end and pull
 direction. When a named blind end has been consumed, its plane is calculated
 from the rebuilt sketch and depth. The ends of the side's own blind extrude are
-also tried for a mixed-source selection. Curved faces and selections spanning
-multiple side sources remain unresolved. The mixed-source example has a matching
+also tried for a mixed-source selection. In this older reading, curved faces and
+selections spanning multiple side sources remain unresolved. The mixed-source example has a matching
 draft plane candidate, with the complete rebuild still under investigation.
+
+### Neutral-plane draft records
+
+Checked on the 11 drafts in three public NIST SolidWorks 2018 parts. Between the
+neutral face's wrapper and the first drafted face's wrapper is a plane block: four
+doubles (-1, 1, 1, -1), the neutral plane's origin and its unit normal in model
+space (metres). From the block's start, +138 is a u32 that is 0 or 1, +143 a u32
+that is 3 in all 11, +149 a u32 that is 1, and +153 a u16 count of drafted faces.
+After the last wrapper come 16 zero bytes, the count again as a u32, and one model
+space point on each drafted face, in the wrappers' order. Each wrapper's first
+reference names the feature its face came from.
+
+With the word at +138 zero, a drafted face's outward normal leans towards the
+neutral normal by the angle; with one, away from it. Six drafts whose drafted
+planes could be found in the saved solid established this. Cones of the matching
+half angle agree for two more, which were not used to find it. The other three were
+not confirmed independently. The saved solid was used only to check this reading;
+the converter takes no draft geometry from it.
+
+The reader requires the value 3, both counts and the wrappers to agree, and exactly
+one point list. Anything else falls back to the earlier selection reading. Points can
+lie on a later mirror's copy of the face's plane, so a missed single pick is retried
+on the source feature's faces in that plane.
 
 ### Older dimension references
 

@@ -184,6 +184,82 @@ def _extrude_end_planes(feature, prefix):
             for t in offsets]
 
 
+_NEUTRAL_BLOCK = struct.pack("<4d", -1, 1, 1, -1)
+
+
+def recorded_draft(b, start, end):
+    """Read a neutral-plane draft whose record gives its whole geometry.
+
+    The neutral face's wrapper ends in a plane block: bounds, origin, outward
+    normal, a reversed-direction word and the number of drafted faces. After
+    the last wrapper comes that many points, one on each drafted face, in model
+    space. Returns (points mm, origin mm, pull, source feature ids), or None
+    unless the count, the wrappers and exactly one point list agree.
+    """
+    from .sketchread import _FACE_REF
+    end = min(end, len(b))
+    headers = list(_FACE_HEADER.finditer(b, start, end))
+    if len(headers) < 2 or len({h.group(1) for h in headers}) != 1:
+        return None
+    q = b.find(_NEUTRAL_BLOCK, headers[0].end(), headers[1].start())
+    if q < 0 or q + 155 > headers[1].start():
+        return None
+    origin, normal = struct.unpack_from("<3d", b, q + 32), struct.unpack_from("<3d", b, q + 56)
+    reverse, form, one = (struct.unpack_from("<I", b, q + at)[0] for at in (138, 143, 149))
+    count = struct.unpack_from("<H", b, q + 153)[0]
+    # Only this form (3) has been seen; another kind of draft may use the block differently.
+    if (reverse > 1 or form != 3 or one != 1 or not 1 <= count <= 255 or len(headers) != count + 1
+            or not all(math.isfinite(v) and abs(v) < 1000 for v in origin + normal)
+            or abs(sum(v * v for v in normal) - 1) > 1e-6):
+        return None
+    sources = []
+    for i, h in enumerate(headers[1:], 1):
+        m = _FACE_REF.search(b, h.end(), min(headers[i + 1].start() if i < count else end, h.start() + 140))
+        if m is None:
+            return None
+        sources.append(struct.unpack("<I", m.group(3))[0])
+    lists, mark, at = [], bytes(16) + struct.pack("<I", count), headers[-1].end()
+    while (at := b.find(mark, at, end)) >= 0:
+        p = at + len(mark)
+        at += 1
+        if p + 24 * count > end:
+            break
+        points = [struct.unpack_from("<3d", b, p + 24 * k) for k in range(count)]
+        if (all(math.isfinite(v) and abs(v) < 1000 for pt in points for v in pt)
+                and all(max(map(abs, pt)) > 1e-7 for pt in points) and len(set(points)) == count):
+            lists.append(points)
+    if len(lists) != 1:
+        return None
+    sign = -1.0 if reverse else 1.0
+    return ([[v * 1000 + 0.0 for v in pt] for pt in lists[0]], [v * 1000 + 0.0 for v in origin],
+            [sign * v + 0.0 for v in normal], sources)
+
+
+def recorded_faces(f, features, prefix, faces):
+    """Other picks for a recorded draft of one face whose point misses the body.
+
+    A later mirror can leave the point on its copy of the same plane. The
+    source feature's faces on that plane are offered, nearest the neutral
+    plane first.
+    """
+    points, origin, pull, sources = f.draft_record
+    original = next((x for x in features if x.fid == sources[0]), None)
+    built = next((x for x in prefix["features"] if original and x.get("name") == original.name), None)
+    if len(points) != 1 or built is None:
+        return []
+    found = []
+    for x in faces:
+        n, q = x.get("plane_normal"), x.get("point")
+        if not n or not q or not x.get("name", "").startswith(f"F{built['id']}:"):
+            continue
+        if (abs(sum(a * (b - c) for a, b, c in zip(n, points[0], q))) > 1e-4
+                or max(abs(b - c) for b, c in zip(points[0], q)) < 1e-9):
+            continue
+        middle = x.get("centroid") or q
+        found.append((round(abs(sum(a * (b - c) for a, b, c in zip(pull, middle, origin))), 6), x["name"], q))
+    return [([q], origin, pull) for _far, _name, q in sorted(found, key=lambda x: x[:2])[:4]]
+
+
 def planar_selection(b, start, end, features):
     """Read one neutral end and side selections on an earlier extrude.
 

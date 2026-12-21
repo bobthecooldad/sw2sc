@@ -495,6 +495,7 @@ class Feature:
     draft_deg: float | None = None   # a draft's angle
     draft_faces: list = field(default_factory=list)  # faces after the neutral face in the record
     draft_selection: tuple | None = None  # side source id, side count, neutral source id
+    draft_record: tuple | None = None  # face points mm, neutral origin mm, pull, face source ids
     move_selection: tuple = ()      # (source feature id, face number, is end) per selected face
     move_mm: float | None = None     # a move face's distance
     move_translation: bool = False  # a recorded line-directed translation
@@ -1186,7 +1187,11 @@ def read(sw) -> list[Feature] | None:
                 f.draft_faces = [v for i, v in enumerate(faces) if i == 0 or v != faces[i - 1]]
                 f.angle_deg = round(deg, 9) if deg is not None else 0.0
                 f.draft_deg = deg if deg else None
-                if not f.draft_deg or f.mirror_face is None or not f.draft_faces:
+                from .drafts import recorded_draft
+                f.draft_record = recorded_draft(b, r.offset, end) if f.draft_deg else None
+                if f.draft_record:
+                    pass
+                elif not f.draft_deg or f.mirror_face is None or not f.draft_faces:
                     f.kind, f.reason = "tbd", "draft's angle or faces not read"
                 elif len(f.draft_faces) > 1:
                     f.kind, f.reason = "tbd", "draft of several faces not converted yet"
@@ -1477,7 +1482,7 @@ def read(sw) -> list[Feature] | None:
                 if mode == "unsupported":
                     f.kind, f.reason = "tbd", "move face: direction reference is not decoded"
     for f in out:
-        if (f.kind == "draft" and not f.draft_selection and not f.draft_faces) or (f.kind == "moveface" and not f.move_selection):
+        if (f.kind == "draft" and not f.draft_record and not f.draft_selection and not f.draft_faces) or (f.kind == "moveface" and not f.move_selection):
             f.reason = f"{f.kind}'s faces are only in the saved solid, not decoded from the record yet"
             f.kind = "tbd"
         elif f.kind == "hole" and getattr(f, "points3d", None):

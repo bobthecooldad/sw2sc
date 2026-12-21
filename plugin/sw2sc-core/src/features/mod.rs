@@ -501,6 +501,8 @@ pub struct Feature {
     pub draft_deg: Option<f64>,
     /// Earlier side source id, side count, and neutral-end source id.
     pub draft_selection: Option<(u32, usize, u32)>,
+    /// A draft read whole from its record.
+    pub draft_record: Option<DraftRecord>,
     /// Source feature, face number, and whether it is an extrusion end.
     pub move_selection: Vec<(u32, u32, bool)>,
     /// A move face's distance (mm).
@@ -521,6 +523,17 @@ pub struct Feature {
 }
 
 /// A sheet-metal rule's values (mm, unitless k-factor).
+/// A neutral-plane draft as its record gives it, in model mm: a point on each drafted face, a
+/// point of the neutral plane, the pull (each face's outward normal leans towards it by the
+/// angle) and the feature each face came from.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DraftRecord {
+    pub points: Vec<[f64; 3]>,
+    pub origin: [f64; 3],
+    pub pull: [f64; 3],
+    pub sources: Vec<u32>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SheetRuleData {
     pub thickness: f64,

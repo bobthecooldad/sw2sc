@@ -28,6 +28,8 @@ Each release has a survey log in `logs/survey-<version>.md`.
   3D points and lines are written as an editable 3D sketch.
 - Keep Hole Wizard features whose names contain `/`. They were dropped, which also
   shifted the source features of patterns.
+- Read a neutral-plane draft's plane, direction and faces directly from its record,
+  including several faces and curved faces, and write it with an editable angle.
 - Retain record-backed helical sweep candidates in both writers and rank crossing
   circular profiles using corroborating reference rims. Complete shape checks
   remain required for delivery.

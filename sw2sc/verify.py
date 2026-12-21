@@ -2272,7 +2272,17 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
             # The selected faces of the independently rebuilt prefix.
             d0, r0 = _prefix(name, feats, choices, planes, constraints, picked, f.name, cli, tmp)
             seen = []
-            if f.kind == "draft":
+            if f.kind == "draft" and f.draft_record:
+                # The record gives the whole draft. Its faces are only looked
+                # up when the recorded point is not on the body.
+                from .drafts import recorded_faces
+
+                def recorded():
+                    yield f.draft_record[:3]
+                    if not seen:
+                        yield from recorded_faces(f, feats, d0, _body_faces(cli, d0, tmp) or [])
+                opts = recorded()
+            elif f.kind == "draft":
                 from .drafts import planar_candidates
                 opts = planar_candidates(f, feats, d0, _body_faces(cli, d0, tmp) or [])
             else:

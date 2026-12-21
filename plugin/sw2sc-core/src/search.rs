@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 
 use crate::design::{self, design, Choices, Picks};
 use crate::features::planes::{cross, dot};
-use crate::features::{Feature, Sketch};
+use crate::features::{DraftRecord, Feature, Sketch};
 
 use crate::fillets::{self, Amap};
 use crate::pyfmt::{g, repr, round};
@@ -2239,6 +2239,28 @@ fn extrude_end_planes(feature: &Value, prefix: &Value) -> Vec<Value> {
     offsets.iter().map(|t| json!({"point": [o[0]+t*n[0], o[1]+t*n[1], o[2]+t*n[2]], "plane_normal": n})).collect()
 }
 
+/// Other picks for a recorded draft of one face whose point misses the body: a later mirror can
+/// leave the point on its copy of the same plane. The source feature's faces on that plane,
+/// nearest the neutral plane first.
+fn recorded_draft_faces(d: &DraftRecord, feats: &[Feature], prefix: &Value, faces: &[Value]) -> Vec<Value> {
+    let Some(original) = feats.iter().find(|x| d.sources.first() == Some(&x.fid)) else { return vec![] };
+    let Some(id) = prefix["features"].as_array().and_then(|a| a.iter().find(|x| x["name"] == original.name))
+        .and_then(|x| x["id"].as_i64()) else { return vec![] };
+    if d.points.len() != 1 { return vec![]; }
+    let along = |n: [f64; 3], p: [f64; 3], q: [f64; 3]| (0..3).map(|k| n[k] * (p[k] - q[k])).sum::<f64>().abs();
+    let (point, stem) = (d.points[0], format!("F{id}:"));
+    let mut found: Vec<(f64, &str, &Value)> = faces.iter().filter_map(|x| {
+        let name = x["name"].as_str().filter(|n| n.starts_with(&stem))?;
+        if !x["plane_normal"].is_array() || !x["point"].is_array() { return None; }
+        let (n, q) = (v3(&x["plane_normal"]), v3(&x["point"]));
+        if along(n, point, q) > 1e-4 || (0..3).all(|k| (point[k] - q[k]).abs() < 1e-9) { return None; }
+        let middle = if x["centroid"].is_array() { v3(&x["centroid"]) } else { q };
+        Some((round(along(d.pull, middle, d.origin), 6), name, &x["point"]))
+    }).collect();
+    found.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(b.1)));
+    found.into_iter().take(4).map(|(_, _, q)| json!([[q], d.origin, d.pull])).collect()
+}
+
 /// Candidate planar draft faces on the independently rebuilt prefix.
 fn planar_draft_candidates(f: &Feature, feats: &[Feature], prefix: &Value, faces: &[Value]) -> Vec<Value> {
     let Some((source, count, neutral)) = f.draft_selection else { return vec![] };
@@ -4071,6 +4093,26 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
             false
         }
         "draft" => {
+            if let Some(d) = &f.draft_record {
+                // The record gives the whole draft. Its faces are only looked up when the
+                // recorded point is not on the body.
+                let mut seen = Vec::new();
+                let p2 = picks.with(&format!("draft:{}", f.name), json!([d.points, d.origin, d.pull]));
+                if try_pick(ctx, sh, i, choices, p2, &mut seen, true, sink) {
+                    return true;
+                }
+                if seen.is_empty() {
+                    let (prefix, _) = ctx.prefix(choices, picks, &f.name);
+                    let faces = ctx.body_faces(&prefix);
+                    for opt in recorded_draft_faces(d, ctx.feats, &prefix, &faces) {
+                        let p2 = picks.with(&format!("draft:{}", f.name), opt);
+                        if try_pick(ctx, sh, i, choices, p2, &mut seen, true, sink) {
+                            return true;
+                        }
+                    }
+                }
+                return false;
+            }
             if f.draft_selection.is_some() {
                 let (prefix, _) = ctx.prefix(choices, picks, &f.name);
                 let faces = ctx.body_faces(&prefix);
@@ -5675,6 +5717,25 @@ mod rebuild_tests {
         faces[0]["plane_normal"] = json!([0,0,1]);
         faces[2]["plane_normal"] = json!([0,0,-1]);
         assert!(move_face_candidates(&moved, &sources, &prefix, &faces).is_empty());
+    }
+
+    #[test]
+    fn recorded_draft_faces_stay_on_the_recorded_plane_and_source() {
+        let mut source = Feature::new("boss", "B", 0, "moExtrusion_c");
+        source.fid = 8;
+        let mut d = DraftRecord { points: vec![[30.0, 1.0, 0.0]], origin: [-5.0, 0.0, 0.0], pull: [-1.0, 0.0, 0.0], sources: vec![8] };
+        let prefix = json!({"features": [{"id": 11, "name": "B"}]});
+        let faces = vec![
+            json!({"name":"F11:start#1", "point":[-1,0,0], "centroid":[-1,0,0], "plane_normal":[0,0,1]}),
+            json!({"name":"F11:start#2", "point":[-4,0,0], "centroid":[-4,0,0], "plane_normal":[0,0,1]}),
+            json!({"name":"F11:end", "point":[-4,0,9], "centroid":[-4,0,9], "plane_normal":[0,0,1]}),
+            json!({"name":"F12:start", "point":[-5,0,0], "centroid":[-5,0,0], "plane_normal":[0,0,1]}),
+        ];
+        let got = recorded_draft_faces(&d, &[source.clone()], &prefix, &faces);
+        assert_eq!(got.iter().map(|x| x[0][0].clone()).collect::<Vec<_>>(), vec![json!([-4,0,0]), json!([-1,0,0])]);
+        assert_eq!((&got[0][1], &got[0][2]), (&json!([-5.0, 0.0, 0.0]), &json!([-1.0, 0.0, 0.0])));
+        d.points.push([0.0, 0.0, 0.0]);
+        assert!(recorded_draft_faces(&d, &[source], &prefix, &faces).is_empty());
     }
 
     #[test]
