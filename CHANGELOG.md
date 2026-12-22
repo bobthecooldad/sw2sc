@@ -38,6 +38,10 @@ Each release has a survey log in `logs/survey-<version>.md`.
 - Read the sketch curves that lie on a model edge, and measure a distance from the line it names by
   its place in the sketch's list of curves, a model edge too. A distance is no longer given to a
   line that another dimension or relation names. Both converters.
+- Read the current state of each sketch dimension. Newer files keep its earlier states under the
+  same name, and an earlier one was often read, or none. Both converters.
+- `check_dimensions` compares the reading with the list of dimensions the file itself holds, and
+  fails where one was not read or was read with another value. It used to leave those out.
 - Read a distance of twice what it measures to a sketch's construction line, named by its place in
   the list of curves, as a diameter about that axis. Both converters.
 - End an extrude at the sketch point its feature names, so that it follows the dimension placing
