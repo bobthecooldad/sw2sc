@@ -245,12 +245,66 @@ def _extent(sk, ring: list) -> tuple:
     return min(xs), min(ys), max(xs), max(ys)
 
 
+def _numbered(b: bytes, start: int, end: int) -> tuple:
+    """A sketch's point records, and its curve records by segment number, each with whether it runs
+    anticlockwise."""
+    from .sketchread import _entities
+    numbers: list = []
+    records = _entities(b, start, end, True, numbers)
+    by_number: dict = {}
+    for (number, anticlockwise), record in zip(numbers, (x for x in records if x[0] in "SE")):
+        by_number.setdefault(number, []).append((record, anticlockwise))
+    return [x for x in records if x[0] == "P"], by_number
+
+
+def _arc_start(sk, n: int, numbered: tuple, points: list) -> int:
+    """The end of arc n it is drawn from anticlockwise, as its curve record says."""
+    record, anticlockwise = numbered
+    first = points[record[2 if anticlockwise else 3]][2:4]
+    return min(sk.arcs[n][:2], key=lambda pid: math.dist(sk.points[pid], first))
+
+
+def chain_curves(b: bytes, sk, start: int) -> list:
+    """The sketch's curves its chain record names, in order (`Sketch.chain`), where each runs on from
+    the one before; empty where one is not in the sketch, or they do not join. The arcs among them
+    then run the way their records say."""
+    import copy
+    if not sk.chain:
+        return []
+    points, by_number = _numbered(b, start, sk.end)
+    trial, out, before, starts = copy.deepcopy(sk), [], None, {}
+    for number in sk.chain:
+        got = by_number.get(number, ())
+        curve = _curve(trial, got[0][0], points, got[0][1]) if number and len(got) == 1 else None
+        if curve is None or curve[0] in out:
+            return []
+        ends = [points[n][2:4] for n in got[0][0][2:4]]
+        if before is not None and not any(math.dist(p, q) < 1e-7 for p in before for q in ends):
+            return []
+        before = ends
+        out.append(curve[0])
+        if curve[0][0] == "a":
+            n = int(curve[0][1:]) - 1
+            starts[n] = _arc_start(trial, n, got[0], points)
+    drawn = lambda s: (len(s.lines), len(s.arcs), len(s.circles))  # noqa: E731
+    if drawn(trial) != drawn(sk):
+        return []
+    sk.arc_starts.update(starts)
+    return out
+
+
 def read(b: bytes, feats: list) -> None:
-    """Give each extrude the regions its record picks (`Feature.regions`)."""
+    """Give each extrude the regions its record picks (`Feature.regions`), and the sketches of each
+    sweep the curves of their chain (`Sketch.chain_curves`)."""
     offsets = sorted(f.offset for f in feats)
     sketches = {f.name: f for f in feats if f.kind == "sketch" and f.sketch}
     by_id = {f.fid: f for f in feats if f.kind == "sketch" and f.sketch}
     for f in feats:
+        if f.kind in ("sweep", "sweepcut"):
+            for g in (sketches.get(f.profile), sketches.get(f.path)):
+                if g is not None:
+                    g.sketch.chain_curves = chain_curves(b, g.sketch, g.offset)
+            continue
         own = sketches.get(f.profile) if f.kind in ("boss", "cut") else None
         if own is None or f.thin_mm is not None or f.selected_loops is not None:
             continue
@@ -324,15 +378,10 @@ def picked_regions(b: bytes, source, start: int, contours: list, sk=None, outlin
     `outlines` are the curves whose whole outlines are picked besides."""
     import copy
     from .design import _construction_arc
-    from .sketchread import _entities, _loops
+    from .sketchread import _loops
     picked = outlines
     sk = copy.deepcopy(source if sk is None else sk)
-    numbers: list = []
-    records = _entities(b, start, source.end, True, numbers)
-    points = [x for x in records if x[0] == "P"]
-    by_number: dict = {}
-    for (number, anticlockwise), record in zip(numbers, (x for x in records if x[0] in "SE")):
-        by_number.setdefault(number, []).append((record, anticlockwise))
+    points, by_number = _numbered(b, start, source.end)
     sides = side_classes(b, contours)
     curves: dict = {}
     for edges in contours:
@@ -353,8 +402,7 @@ def picked_regions(b: bytes, source, start: int, contours: list, sk=None, outlin
                 sk.construction_arcs = set(sk.construction_arcs) - {n}
                 sk.arc_construction = set(sk.arc_construction) - {n}
             if cid[0] == "a":       # the way round it is drawn
-                first = points[got[0][0][2 if got[0][1] else 3]][2:4]
-                sk.arc_starts[n] = min(sk.arcs[n][:2], key=lambda pid: math.dist(sk.points[pid], first))
+                sk.arc_starts[n] = _arc_start(sk, n, got[0], points)
     out = []
     for edges in contours:
         runs = rings(edges)

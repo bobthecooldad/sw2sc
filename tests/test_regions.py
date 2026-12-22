@@ -3,6 +3,7 @@ import struct
 import unittest
 
 from sw2sc import regions
+from sw2sc.design import _sweep_path_curves
 from sw2sc.features import Feature, Sketch
 from sw2sc.sketchread import _arc_ends
 
@@ -133,6 +134,19 @@ class RegionTests(unittest.TestCase):
             self.assertIsNone(boss.regions)
             self.assertTrue(boss.regions_unread)
             self.assertEqual((sk.circles, sk.problems), (circles, []))
+
+    def test_a_sweep_runs_along_the_chain_of_its_path_sketch(self):
+        # an L whose sketch also holds a line from the origin; the chain names two of the three
+        points = [(0.0, 0.0), (0.0, 0.02), (0.01, 0.0), (0.01, 0.01), (0.03, 0.01)]
+        curves = [curve(1, 0, 1), curve(4, 2, 3), curve(6, 3, 4)]
+        for chain, want in (([6, 4], ["l3", "l2"]), ([4, 1], []), ([4, 5], []), ([], [])):
+            b, feats = part(points, curves, [], lines=[(1, 2), (3, 4), (4, 5)])
+            feats[0].sketch.chain = chain
+            feats[1].kind, feats[1].profile, feats[1].path = "sweep", None, "Sketch1"
+            regions.read(b, feats)
+            self.assertEqual(feats[0].sketch.chain_curves, want)
+        feats[0].sketch.chain_curves = ["l3", "l2"]
+        self.assertEqual(_sweep_path_curves(feats[0].sketch), ["l3", "l2"])
 
     def test_an_edge_with_a_vertex(self):
         edges = [(2, 2, 1, LEFT), (1, 1, 2, RIGHT)]
