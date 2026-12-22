@@ -5,6 +5,23 @@ lists open work and [clean-room notes](clean-room.md) describe the format eviden
 Keep detailed local diagnostics in the ignored working log. Describe inputs by their
 record structure and behavior. Avoid file-specific tests, identifiers and expectations.
 
+## 2026-12-22 — Saved solids that open without a volume
+
+- Problem: two parts were searched for up to 319 s although nothing could match. SolidCraft opens
+  their saved solid as loose surfaces, and a rebuilt solid never matches those.
+- Change: such a search now stops at once and says why, in both converters. The two parts take 2
+  and 4 s. A surface part whose tree deletes or splits bodies is still searched.
+- Open, a fault of its own: both saved bodies are closed solids in the source, with every edge on two
+  faces, and are written as one closed solid. SolidCraft refuses one face in the first (a cone, with
+  an edge far off its surface) and two in the second, and then opens the whole body as
+  surfaces. The writing of those faces has not been corrected.
+- The second pass of the Python search now also admits a build that reaches past the part's box where
+  a later round or chamfer can trim it. The Rust search already did.
+- Open: a chamfer or round on an imported body's own edges finds no edges in either converter. Its
+  faces come from no sketch curve, so the matching leaves them out, and edges between two numbered
+  faces are dropped as seams. With both lifted by hand, one part of an import, a cut and a chamfer
+  matches with its whole tree.
+
 ## 2026-12-22 — A curve record read as a point
 
 - Problem: some sketch points were read at the origin, with coordinates below 1e-300.

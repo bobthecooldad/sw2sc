@@ -34,6 +34,10 @@ Each release has a survey log in `logs/survey-<version>.md`.
   origin to the origin. Such sketches floated, and a changed dimension moved the whole profile.
 - Write an angle that is stored under a distance's class.
 - Leave out a sketch relation whose curve was not read, instead of giving it to the next curve.
+- Stop the rebuild at once, with the reason, when the saved solid opens without a volume. No rebuild
+  can match it. Both converters.
+- Let a partial build reach past the part's box in the second pass of the Python search where a later
+  round or chamfer can trim it, as the Rust search does.
 - Go past all sketch plane choices a stopped rebuild rules out in one step, in both searches. They
   were passed over one by one, which could use up the whole time limit.
 - Give up at once on an extrusion whose profile does not close however it is drawn, in both

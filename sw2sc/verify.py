@@ -681,6 +681,23 @@ def sketch_dimension_coverage(feats: list, design: dict) -> dict:
     return {"decoded": len(expected), "retained": len(retained), "missing": sorted(expected - retained)}
 
 
+def _reference_has_no_volume(feats: list, reference: dict, ref: dict) -> str | None:
+    """Why no rebuild can match a reference that opens without a volume: the tree makes a solid,
+    and a solid never matches loose surfaces. Where the part's own geometry is written as a closed
+    solid, that it opens as surfaces is a fault of its own. A surface part whose tree deletes
+    bodies can still end as surfaces."""
+    kinds = {f.kind for f in feats}
+    if ref["volume"] or not kinds & {"boss", "revolve", "sweep", "rib", "sheetbase"}:
+        return None
+    steps = [f["step"] for f in reference.get("features", []) if isinstance(f.get("step"), str)]
+    if any("MANIFOLD_SOLID_BREP" in s or "BREP_WITH_VOIDS" in s for s in steps):
+        return ("the part's own solid: SolidCraft opens it as surfaces, without a volume, though the file holds a "
+                "closed solid (a fault in the geometry as written, not in the feature tree)")
+    if kinds & {"deletebody", "split", "surfcut"}:
+        return None
+    return "the part's own geometry: it is surfaces without a volume, which a tree that makes a solid can't match"
+
+
 def rebuild(feats: list, reference: dict, name: str, cli: str | None = None) -> dict | None:
     """The feature tree as a SolidCraft design whose rebuild matches `reference` (a design with
     the part's own solid), or None."""
@@ -705,6 +722,10 @@ def rebuild(feats: list, reference: dict, name: str, cli: str | None = None) -> 
         if not ref or not (ref["volume"] or ref["area"]):
             return None
         LAST["ref"] = ref
+        why = _reference_has_no_volume(feats, reference, ref)
+        if why:
+            stop(name, why)
+            return None
         # A coil is a solid. An open reference cannot pass the solid/volume gate.
         sketches = {f.name: f.sketch for f in feats if f.kind == "sketch" and f.sketch}
         if not ref["volume"] and any(
@@ -1276,7 +1297,8 @@ def _can_trim_after(feats, f):
     if at is None:
         return False
     prior_cut = any(x.kind in ("cut", "hole") for x in feats[:at + 1])
-    trims = ("cut", "hole", "revcut", "sweepcut", "fillet", "chamfer", "draft", "sheetconvert", "deletebody", "thicken", "split", "surfcut")
+    trims = ("cut", "hole", "revcut", "sweepcut", "fillet", "chamfer", "draft", "sheetconvert", "deletebody", "thicken", "split", "surfcut",
+             "sheetbase", "sheettab", "sheetedge", "sheetcorner", "sheetclose", "sheetfold")
     return any(x.kind in trims or getattr(x, "alt_kind", None) == "cut"
                or (x.kind in ("pattern", "mirror") and prior_cut) for x in feats[at + 1:])
 
@@ -2087,8 +2109,7 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
     # whether a cut is still to come after step i: material outside the part's box can still go
     # a split still to come may throw away a piece: the build before it can reach past the part
     split_after = [any(x.kind in ("split", "surfcut", "deletebody") for x in feats[feats.index(f) + 1:]) for f in order]
-    cut_after = [any(x.kind in ("cut", "hole", "revcut", "sweepcut", "split", "surfcut", "deletebody", *sheet_ops) or getattr(x, "alt_kind", None) == "cut"
-                     for x in feats[feats.index(f) + 1:]) for f in order]
+    # (a round or chamfer on the corners that stick out also takes it)
     trim_after = [_can_trim_after(feats, f) for f in order]
 
     # whether anything still to come after step i can add material (and so grow the solid's box):
@@ -2108,14 +2129,14 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
         if not r or r["errors"] or not r["volume"]:
             prune(nm, "the body built so far did not build (a kernel error, or no volume)")
             return False
-        if ref and ref.get("lo") and r.get("lo") and first_scale == len(order) and not (_box["relax"] and cut_after[i]) \
+        if ref and ref.get("lo") and r.get("lo") and first_scale == len(order) and not (_box["relax"] and trim_after[i]) \
                 and not split_after[i] and not move_after[i]:
             size = max(max(h - lo for lo, h in zip(ref["lo"], ref["hi"])), 1.0)
             tol = REL * size
             outside = any(a < b - tol for a, b in zip(r["lo"], ref["lo"])) or any(a > b + tol for a, b in zip(r["hi"], ref["hi"]))
             temporary = outside and _temporary_box_matches_record(feats, active_planes or {}, order[i], r, trim_after[i])
             if outside and not temporary:
-                if cut_after[i]:
+                if trim_after[i]:
                     _box["blocked"] = True
                 prune(nm, "the body built so far lies outside the part's box")
                 return False
