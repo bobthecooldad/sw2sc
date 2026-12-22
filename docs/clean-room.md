@@ -1058,11 +1058,24 @@ The whole-body mirror class identifies a body target. Both searches try that
 target before feature subsets and retain the other candidates. A synthetic
 asymmetric solid verified the resulting mirror with two-way shape differences.
 
-Combine records contain body-chooser data and topology references in the checked
-layouts. The operation and the roles of the referenced bodies have not been
-established. The readers retain the combine as unresolved. Joining earlier
-features can otherwise hide a subtraction or intersection and omit the source
-operation from the editable timeline.
+A combine record (`moCombineBodies_c`) lists its bodies 153 bytes past the end of
+the feature's name, or 141 in older files: u32 1, u16 1, a u16 tag, u32 1, a u16
+count, then one u16 tag per body. One reference per body follows, the main body
+first: a u16 class tag, 02, six zero bytes and the body's number as two equal
+u32. Near its end the record has C7 CF FF FF, a zero u32 and a version number
+u32. A counter starts 12 or 16 bytes past the start of that number, or after FF FF FF FF in
+newer files; then come a zero u32 and the operation, a u32: 0 adds and 1 subtracts.
+
+In 30 records of 15 parts the operation is read in 25 (23 add, 2 subtract) and
+all bodies in 27. Subtract was checked on one part, where the combine's own faces
+are the floor and walls of a recess in the main body. Add rests on a combine of
+pattern copies that lie apart, which have nothing in common. The number for a
+common volume has not been seen, and records whose version is below 9000 keep no
+counter, so in both cases the operation stays unread.
+
+The bodies' numbers have not been matched to the bodies of the written design, so
+every combine is still left out. Joining all bodies instead is not safe: one
+part rebuilt that way did not match its saved solid.
 ### Point distances to a recorded origin axis
 
 A point-to-line dimension can name a line with no decoded segment. Both writers
@@ -1135,6 +1148,13 @@ still has to pass the shape comparison.
   25 holes placed by a 3D sketch or with no placement sketch read: all 25 lay on a wall of the hole's
   size in the saved solid. Of several planes read, the one after the sketch's records comes first,
   then the one of the feature using it.
+- **Holes on a curved face:** the drilled points of the 3D placement sketch are its points of kind 1
+  with an id of their own; in 6 such holes of 5 parts all 80 lie on a hole's axis in the saved solid.
+  Other points there belong to referenced round edges. Each of those has a numbered entry: u32 index,
+  u32 0, u32 7000, and 36 bytes past the index the point (3 doubles, metres) and a unit axis (3
+  doubles). This is the referenced geometry's axis, not the hole's: 34 drilled points lie on such an
+  axis and share it exactly, but 2 share it only to within 0.01 degrees and 44 have none. So it can
+  suggest a hole's axis and does not record it. Not used yet; these holes are left out.
 - **What a mirror or pattern copies:** the object numbers in its list are aligned with the features
   using every feature tag, since `tag & 0x7FFF` is its class's number and the object that brought
   the class in has the next one. An extrude's class can be corrected from KeyWords, so the tag may
