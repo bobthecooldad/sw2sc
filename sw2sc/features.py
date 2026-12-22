@@ -420,6 +420,7 @@ class Sketch:
     raw_point_ids: list = field(default_factory=list)  # point id at each point-record position
     srec_geom: dict = field(default_factory=dict)      # (kind, curve-record id) -> (pa, pc)
     record_lines: list = field(default_factory=list)   # (pa, pc, on a model edge, construction) or None at each curve-record position
+    measured: dict = field(default_factory=dict)       # name -> (class, handles) by record positions, where exact
     outside_points: set = field(default_factory=set)   # ends of model edges its dimensions measure from
     srec_of: dict = field(default_factory=dict)        # (kind, curve-record id) -> emitted curve id
     origin_external: bool = False                   # an external Point1@Origin declaration is present

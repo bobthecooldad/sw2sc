@@ -3256,7 +3256,7 @@ fn current_dimensions(b: &[u8], tags: &Tags, sk: &mut Sketch, s: usize, e: usize
     let parameters = parameter_records(b, s, e);
     let mut last: IndexMap<&str, usize> = IndexMap::new();
     for (n, (_, nm)) in parameters.iter().enumerate() { last.insert(nm, n); }
-    let (mut read, mut right) = (Vec::new(), 0);
+    let (mut read, mut right, mut measured) = (Vec::new(), 0, Vec::new());
     for (nm, n) in last {
         let j = parameters[n].0;
         let end = parameters.get(n + 1).map_or(e, |p| p.0).min(j + 400);
@@ -3270,10 +3270,14 @@ fn current_dimensions(b: &[u8], tags: &Tags, sk: &mut Sketch, s: usize, e: usize
         operands.sort_by_key(|h| h.cls == "sgLineHandle");
         let cls = if operands.iter().any(|h| h.cls == "sgArcHandle") { None } else { measured_as(sk, &operands, v) };
         right += cls.is_some() as usize;
+        if let Some(cls) = cls {
+            measured.push(Dim { name: nm.to_string(), cls: cls.into(), value: v, handles: operands.clone() });
+        }
         let guess = ["sgPntPntDist", "sgPntLineDist", "sgLLDist"][operands.iter().filter(|h| h.cls == "sgLineHandle").count()];
         read.push(Dim { name: nm.to_string(), cls: cls.unwrap_or(guess).into(), value: v, handles: operands });
     }
     if 2 * right <= read.len() { return; }
+    sk.measured = measured;
     for dim in read {
         match sk.dims.iter_mut().find(|d| d.name == dim.name) {
             None => sk.dims.push(dim),
@@ -3738,6 +3742,7 @@ pub(super) fn entities(b: &[u8], s: usize, e: usize) -> Vec<Ent> {
 /// A curve on a model edge refers to that edge as a point on something outside does, with its ends
 /// further on: past an `F0 3F` and 8 zero bytes, a zero flag and a -1.0 eight bytes on, as in a
 /// plain construction curve. It counts as a point not located, unless `edges` asks for it.
+/// In some records the third pair of the header's FF*8 holds a small number: with `edges` only.
 fn entities_on(b: &[u8], s: usize, e: usize, edges: bool) -> Vec<Ent> {
     let e = e.min(b.len());
     let mut heads = Vec::new();
@@ -3746,7 +3751,8 @@ fn entities_on(b: &[u8], s: usize, e: usize, edges: bool) -> Vec<Ent> {
         if j + 13 > e {
             break;
         }
-        if b[j + 2] <= 0x40 && b[j + 3] == 0 && (1..=8).contains(&b[j + 4]) && b[j + 5..j + 13] == [0xff; 8] {
+        if b[j + 2] <= 0x40 && b[j + 3] == 0 && (1..=8).contains(&b[j + 4]) && b[j + 5..j + 9] == [0xff; 4] && b[j + 11..j + 13] == [0xff; 2]
+            && (b[j + 9..j + 11] == [0xff; 2] || edges && b[j + 10] == 0) {
             heads.push(j);
             i = j + 13;
         } else {
@@ -4808,6 +4814,13 @@ mod segment_tests {
             b.extend(record(9, true, &curve(2, 0, flag, minus)));
             b.extend(record(1, false, &curve(0, 1, 1, -1.0)));
             assert_eq!(record_lines(&entities_on(&b, 0, b.len(), true), &raw, &points), want);
+            // a line whose header holds a small number among the FF counts too, asked for only
+            let mut odd = record(2, false, &curve(1, 2, 0, -1.0));
+            odd[13..15].copy_from_slice(&[4, 0]);
+            let with: Vec<u8> = [&b[..], &odd].concat();
+            let more: Vec<_> = want.iter().copied().chain([Some((20, 30, false, true))]).collect();
+            assert_eq!(record_lines(&entities_on(&with, 0, with.len(), true), &raw, &points), more);
+            assert_eq!(entities(&with, 0, with.len()).len(), entities(&b, 0, b.len()).len());
             // not asked for, it is the unlocated point it always was
             let located: Vec<bool> = entities(&b, 0, b.len()).iter().filter_map(|x| if let Ent::P(_, _, _, at) = x { Some(*at) } else { None }).collect();
             assert_eq!(located, [true, true, true, false]);

@@ -40,6 +40,8 @@ Each release has a survey log in `logs/survey-<version>.md`.
   line that another dimension or relation names. Both converters.
 - Read the current state of each sketch dimension. Newer files keep its earlier states under the
   same name, and an earlier one was often read, or none. Both converters.
+- Attach a distance to the points and lines its current record names, before searching for others
+  that lie as far apart. Both converters.
 - `check_dimensions` compares the reading with the list of dimensions the file itself holds, and
   fails where one was not read or was read with another value. It used to leave those out.
 - Read a distance of twice what it measures to a sketch's construction line, named by its place in

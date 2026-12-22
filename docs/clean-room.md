@@ -910,6 +910,11 @@ Tested on eleven public files without using the class numbers: in the classes wi
 last one measures exactly its value (49 of 49, 22 of 22, 16 of 16). Earlier states between lines
 mostly do not; between two points many still do, as the points first picked lie on model edges.
 
+The list of curve records holds one kind with a different header: where the others have eight `FF`
+bytes after the version, it has `FF FF FF FF`, a u16 (4 in the ones seen) and `FF FF`. Each curve
+record also holds the id of the next one, which shows where one was passed over. Left out, every
+line after it was numbered one too low.
+
 A dimension that was deleted can leave its records. `swXmlContents/KeyWords` lists the current ones
 of each sketch with the values SolidWorks shows, rounded, in the document's unit.
 

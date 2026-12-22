@@ -807,6 +807,14 @@ def sketch_constraints(sk: Sketch, index: dict, curves: list) -> tuple[list, lis
     drawn |= {q for ends in sk.arcs for q in ends} | {c[0] for c in sk.circles}
     sk.outside_points = set()
     by_record = _record_line_dimensions(sk, P)
+    # what the reader found a dimension's last record to measure exactly comes before any search
+    between = {}
+    for nm, _cls, val, _handles in sk.dims:
+        kind, operands = sk.measured.get(nm, ("", []))
+        if kind in ("sgPntPntDist", "sgPntPntHorDist", "sgPntPntVertDist"):
+            between[nm] = (kind, *(sk.raw_point_ids[h] for _c, h in operands))
+        elif reading := _record_line_reading(sk, P, kind, val, operands):
+            by_record[nm] = reading[:3]
     sk.dims_skipped = []
     sk.offsets = []
     offset_done: set = set()
@@ -903,6 +911,30 @@ def sketch_constraints(sk: Sketch, index: dict, curves: list) -> tuple[list, lis
         turn = math.atan2(ways[1][1], ways[1][0]) - math.atan2(ways[0][1], ways[0][0])
         return any(abs(math.remainder(s * turn - val, math.pi)) < 1e-9 for s in (1, -1))
 
+    def write_record_line(nm, mm, reading):
+        """One distance to or between lines read by record positions, as constraints and parameters."""
+        points, lines, diameter = reading[:3]
+        pi = pidx(points[0] if points else lines[0][0])
+        if pi is None:
+            return False
+        at = []
+        for a, b, edge, _axis in lines:
+            n = None if edge else next((n for n, ends in enumerate(sk.lines) if set(ends) == {a, b}), None)
+            cid = f"l{n + 1}" if n is not None else _recovered_line(sk, curves, index, a, b)
+            at.append(next(n for n, c in enumerate(curves) if c["id"] == cid))
+            if edge:
+                sk.outside_points.update({a, b} - drawn)
+        if len(at) == 2:
+            cons.append({"type": "parallel", "a": at[0], "b": at[1], "id": f"k{len(cons) + 1}"})
+        pname = param_name(sk.name, nm)
+        radial = pname + "_radial" if diameter else pname
+        cons.append({"type": "point_line_distance", "p": pi, "l": at[-1], "id": f"k{len(cons) + 1}",
+                     "param": radial, "value": round(mm / 2 if diameter else mm, 9)})
+        params.append({"name": pname, "expr": repr(round(mm, 9)), "model": True, "unit": "mm"})
+        if diameter:
+            params.append({"name": radial, "expr": f"{pname} / 2", "model": True, "unit": "mm"})
+        return True
+
     def write_dim(nm, cls, val, handles, phase2=False):
         """One dimension written as constraints and a parameter; False when nothing
         validated. Phase 2 retries a dimension whose curve handles number the curve
@@ -936,26 +968,17 @@ def sketch_constraints(sk: Sketch, index: dict, curves: list) -> tuple[list, lis
                 params.append({"name": radial, "expr": f"{pname} / 2", "model": True, "unit": "mm"})
                 return True
 
-        got = None if phase2 else by_record.get(nm)
-        pi = pidx(got[0][0] if got[0] else got[1][0][0]) if got else None
-        if pi is not None:
-            at = []
-            for a, b, edge, _axis in got[1]:
-                n = None if edge else next((n for n, ends in enumerate(sk.lines) if set(ends) == {a, b}), None)
-                cid = f"l{n + 1}" if n is not None else _recovered_line(sk, curves, index, a, b)
-                at.append(next(n for n, c in enumerate(curves) if c["id"] == cid))
-                if edge:
-                    sk.outside_points |= {a, b} - drawn
-            if len(at) == 2:
-                cons.append({"type": "parallel", "a": at[0], "b": at[1], "id": f"k{len(cons) + 1}"})
-            pname = param_name(sk.name, nm)
-            radial = pname + "_radial" if got[2] else pname
-            cons.append({"type": "point_line_distance", "p": pi, "l": at[-1], "id": f"k{len(cons) + 1}",
-                         "param": radial, "value": round(mm / 2 if got[2] else mm, 9)})
-            params.append({"name": pname, "expr": repr(round(mm, 9)), "model": True, "unit": "mm"})
-            if got[2]:
-                params.append({"name": radial, "expr": f"{pname} / 2", "model": True, "unit": "mm"})
+        if not phase2 and nm in by_record and write_record_line(nm, mm, by_record[nm]):
             return True
+        if not phase2 and nm in between:
+            kind, a, b = between[nm]
+            # along one axis two classes fit: the one it is stored under stands
+            con = (point_distance(cls, a, b) if cls in _DISTANCES[:3] else None) or point_distance(kind, a, b)
+            if con is not None:
+                pname = param_name(sk.name, nm)
+                cons.append({**con, "id": f"k{len(cons) + 1}", "param": pname, "value": round(mm, 9)})
+                params.append({"name": pname, "expr": repr(round(mm, 9)), "model": True, "unit": "mm"})
+                return True
 
         # a line that has a number of its own is no reading of a handle that names none
         named = _named_lines(sk, handles)

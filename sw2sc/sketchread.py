@@ -1717,6 +1717,7 @@ def _entities(b: bytes, s: int, e: int, edges: bool = False) -> list:
     A curve on a model edge refers to that edge in the same way, with its ends further on: past an
     `F0 3F` and 8 zero bytes, a zero flag and a -1.0 eight bytes on, as in a plain construction
     curve. Such a record counts as a point not located, unless `edges` asks for it as "E".
+    In some records the third pair of the FF*8 holds a small number instead: read with `edges` only.
     Returns ("P", id, x, y, located) and ("S" or "E", id, a, c, flag, tail) tuples."""
     heads = []
     i = max(s, 4)
@@ -1724,7 +1725,8 @@ def _entities(b: bytes, s: int, e: int, edges: bool = False) -> list:
         i = b.find(b"\xff\xff", i, e)
         if i < 0 or i + 13 > e:
             break
-        if b[i + 2] <= 0x40 and b[i + 3] == 0 and 1 <= b[i + 4] <= 8 and b[i + 5:i + 13] == b"\xff" * 8:
+        if b[i + 2] <= 0x40 and b[i + 3] == 0 and 1 <= b[i + 4] <= 8 and b[i + 5:i + 9] == b[i + 11:i + 13] * 2 == b"\xff" * 4 \
+                and (b[i + 9:i + 11] == b"\xff\xff" or edges and b[i + 10] == 0):
             heads.append(i)
             i += 13
         else:
@@ -3016,7 +3018,7 @@ def _current_dimensions(b: bytes, tags: dict, sk: Sketch, s: int, e: int) -> Non
     them measure exactly than not; there one that does not is kept, unread, over an earlier state."""
     parameters = _parameter_records(b, s, e)
     last = {nm: n for n, (_j, nm) in enumerate(parameters)}
-    read, right = {}, 0
+    read, right, measured = {}, 0, {}
     for nm, n in last.items():
         j = parameters[n][0]
         end = min(parameters[n + 1][0] if n + 1 < len(parameters) else e, j + 400)
@@ -3029,10 +3031,13 @@ def _current_dimensions(b: bytes, tags: dict, sk: Sketch, s: int, e: int) -> Non
         kinds, numbers = [k for k, _h in operands], [h for _k, h in operands]
         cls = None if "sgArcHandle" in kinds else _measured_as(sk, kinds, numbers, v)
         right += bool(cls)
+        if cls:
+            measured[nm] = (cls, operands)
         guess = ("sgPntPntDist", "sgPntLineDist", "sgLLDist")[kinds.count("sgLineHandle")]
         read[nm] = (nm, cls or guess, v, operands)
     if right <= len(read) - right:
         return
+    sk.measured = measured
     known = {d[0]: n for n, d in enumerate(sk.dims)}
     for nm, dim in read.items():
         if nm not in known:
