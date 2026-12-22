@@ -32,6 +32,8 @@ Each release has a survey log in `logs/survey-<version>.md`.
 - Place a hole by its profile sketch where its placement sketch gives no plane: the profile starts
   at the first hole and runs along it. This covers 3D placement points off any recorded plane and
   holes whose placement sketch isn't read.
+- Read a rib whose record holds a copy of a sketch another feature uses: its thickness follows the
+  copy, and only the curves the copy selects are used.
 - Place Hole Wizard holes on their sketch's own plane reference, the last one in its
   records, instead of the plane of an outside point or line it is dimensioned to.
 - Drill Hole Wizard holes first at the points the sketch's records mark as placed by

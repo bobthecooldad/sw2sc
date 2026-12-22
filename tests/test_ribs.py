@@ -69,6 +69,26 @@ class ReadTests(unittest.TestCase):
         f, _prof = rib(across(-0.003, 0.003), gap=21)
         self.assertEqual(f.rib["sides"], [[20.0, 20.0, -3.0], [20.0, 20.0, 3.0]])
 
+    def test_a_rib_holding_its_own_sketch_reads_what_follows_it(self):
+        # the rib's name, its sketch 24 bytes on with the curves it uses, then the rib's D1
+        for gap, pick, kind in ((24, (2, 1), "rib"), (25, (2, 1), "tbd"), (24, (1, 4), "tbd")):
+            head = b"\xff\xfe\xff\x04" + "Rib2".encode("utf-16le") + bytes(gap)
+            f = Feature("rib", "Rib2", 0, "moRib_c")
+            ribs.read_rib(f, head, 0, len(head), [("D1", "")], [], None)
+            self.assertEqual((f.kind, f.reason), ("tbd", "rib: its thickness isn't read"))
+            b = head + b"\x01\x00\x00\x00\xff\xff\xff\xff" + struct.pack("<2I", *pick) + \
+                b"\x01\x00\x00\x00\x05\x00\x00\x00\xff\xfe\xff\x00" + record(0, 0.006, across(-0.003, 0.003))
+            # a second line apart from the first
+            prof = sketch("Sketch1<2>", 9, [(0.0, 0.04), (0.04, 0.0), (0.04, -0.01), (0.1, 0.1)], [(1, 2), (3, 4)])
+            prof.offset = len(head)
+            feats = [f, prof]
+            ribs.finish(feats, b)
+            self.assertEqual(f.kind, kind)
+            if kind == "rib":
+                self.assertEqual((feats, f.profile), ([prof, f], "Sketch1<2>"))
+                self.assertAlmostEqual(f.thin_mm, 6.0)
+                self.assertEqual(ribs.open_chain(prof.sketch), ["l1"])
+
     def test_what_it_cannot_write_says_why(self):
         for args, kw, why in ((across(-0.003, 0.003), {"dims": ("D1", "D2")}, "draft"),
                               (across(0.01, 0.016), {}, "plane"),

@@ -19,6 +19,9 @@ const D1: &[u8] = &[0xff, 0xfe, 0xff, 0x02, b'D', 0, b'1', 0];
 const ENDS: [usize; 2] = [31, 29];
 /// From the end of the feature's name to its sketch's id.
 const PROFILE: usize = 163;
+/// From the end of the feature's name to its sketch, where the record holds that itself.
+const NESTED: usize = 24;
+const NO_THICKNESS: &str = "rib: its thickness isn't read";
 /// mm
 const TOL: f64 = 1e-4;
 
@@ -50,6 +53,59 @@ fn read_wall(b: &[u8], start: usize, end: usize) -> Option<(f64, Option<[V3; 2]>
         }
     }
     Some((t * 1000.0, None))
+}
+
+/// The curves a sketch's record says its feature uses, as (is an arc, index): each selection holds
+/// the ids of the curve's two end points. None where there are no selections or one names no curve.
+fn chosen_curves(sk: &Sketch, b: &[u8], start: usize, end: usize) -> Option<BTreeSet<(bool, usize)>> {
+    const HEAD: &[u8] = &[1, 0, 0, 0, 0xff, 0xff, 0xff, 0xff];
+    const TAIL: &[u8] = &[1, 0, 0, 0, 5, 0, 0, 0, 0xff, 0xfe, 0xff];
+    let same = |a: u32, c: u32, p: u32, q: u32| (a, c) == (p, q) || (a, c) == (q, p);
+    let mut out = BTreeSet::new();
+    for w in b.get(start..end.min(b.len()))?.windows(27).filter(|w| w.starts_with(HEAD) && w.ends_with(TAIL)) {
+        let (p, q) = (u32_at(w, 8), u32_at(w, 12));
+        let arc = sk.arcs.iter().rposition(|a| same(a.0, a.1, p, q)).map(|n| (true, n));
+        out.insert(arc.or_else(|| sk.lines.iter().rposition(|l| same(l.0, l.1, p, q)).map(|n| (false, n)))?);
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// A rib whose record holds its sketch: a second feature on a sketch gets a copy of it, written
+/// inside the feature's own record, and the rest of the rib's data follows the copy.
+fn read_nested(i: usize, b: &[u8], feats: &mut Vec<Feature>) {
+    let start = feats[i].offset;
+    let mut after: Vec<(usize, usize)> = feats.iter().enumerate().filter(|(_, g)| g.offset > start).map(|(k, g)| (g.offset, k)).collect();
+    after.sort();
+    let (Some(at), Some(&(from, k))) = (find_in(b, &[0xff, 0xfe, 0xff], start, b.len().min(start + 40)), after.first()) else { return };
+    if feats[k].kind != "sketch" || from != at + 4 + 2 * b[at + 3] as usize + NESTED {
+        return;
+    }
+    let end = after.get(1).map_or(b.len(), |a| a.0);
+    let mut walls = Vec::new();
+    let mut next = find_in(b, D1, from, end);
+    while let Some(d) = next {
+        if let Some((t, Some(sides))) = read_wall(b, d, end) {
+            walls.push((t, sides));
+        }
+        next = find_in(b, D1, d + 1, end);
+    }
+    let ([(t, sides)], Some(sk)) = (walls.as_slice(), feats[k].sketch.as_mut()) else { return };
+    if let Some(chosen) = chosen_curves(sk, b, from, end) {
+        // the copy keeps the sketch's other curves, which this rib doesn't use
+        sk.construction.extend((0..sk.lines.len()).filter(|&n| !chosen.contains(&(false, n))));
+        sk.construction_arcs.extend((0..sk.arcs.len()).filter(|&n| !chosen.contains(&(true, n))));
+    }
+    if open_chain(sk).is_none() {
+        feats[i].reason = "rib: its sketch isn't one open chain of curves".into();
+        return;
+    }
+    sk.used = true;
+    let name = feats[k].name.clone();
+    let f = &mut feats[i];
+    (f.kind, f.reason, f.profile) = ("rib".into(), String::new(), Some(name));
+    (f.thin_mm, f.rib, f.rib_unnamed) = (Some(*t), Some(*sides), false);
+    let prof = feats.remove(k);
+    feats.insert(if k < i { i - 1 } else { i }, prof);
 }
 
 /// The id of the sketch a rib's record names.
@@ -269,7 +325,7 @@ pub fn read_rib(f: &mut Feature, b: &[u8], start: usize, end: usize, dims: &[Str
     let chained = prof.filter(|&i| feats[i].sketch.as_ref().is_some_and(|sk| open_chain(sk).is_some()));
     let why = match (&wall, chained) {
         _ if dims.iter().any(|k| k != "D1") => "rib: a dimension besides its thickness (a draft) isn't decoded",
-        (None, _) => "rib: its thickness isn't read",
+        (None, _) => NO_THICKNESS,
         (_, None) => "rib: its sketch isn't one open chain of curves",
         (Some((t, sides)), Some(i)) => {
             feats[i].sketch.as_mut().unwrap().used = true;
@@ -284,8 +340,15 @@ pub fn read_rib(f: &mut Feature, b: &[u8], start: usize, end: usize, dims: &[Str
     f.reason = why.into();
 }
 
-/// Once every sketch has its planes: sets each rib against its sketch's.
-pub fn finish(feats: &mut [Feature]) {
+/// Once every sketch is read and has its planes: reads the ribs that hold their own sketch, and
+/// sets each rib against its sketch's planes.
+pub fn finish(feats: &mut Vec<Feature>, b: &[u8]) {
+    let bare: Vec<usize> = feats.iter().filter(|f| f.kind == "tbd" && f.reason == NO_THICKNESS).map(|f| f.offset).collect();
+    for at in bare {
+        if let Some(i) = feats.iter().position(|f| f.offset == at && f.reason == NO_THICKNESS) {
+            read_nested(i, b, feats);
+        }
+    }
     for i in (0..feats.len()).filter(|&i| feats[i].kind == "rib").collect::<Vec<_>>() {
         let (Some(sides), Some(t)) = (feats[i].rib, feats[i].thin_mm) else { continue };
         let profile = feats[i].profile.clone();
@@ -345,7 +408,7 @@ mod tests {
         let dims: Vec<String> = dims.iter().map(|d| d.to_string()).collect();
         read_rib(&mut f, &b, 0, b.len(), &dims, &mut feats, Some(0));
         feats.push(f.clone());
-        finish(&mut feats);
+        finish(&mut feats, &b);
         (feats.pop().unwrap(), feats)
     }
 
@@ -387,6 +450,38 @@ mod tests {
         let v = find_in(&b, &0.006f64.to_le_bytes(), 0, b.len()).unwrap();
         b.drain(v + 8..v + 10);
         assert_eq!(read_wall(&b, 0, b.len()).unwrap().1, Some([[20.0, 20.0, -3.0], [20.0, 20.0, 3.0]]));
+    }
+
+    #[test]
+    fn a_rib_holding_its_own_sketch_reads_what_follows_it() {
+        // the rib's name, its sketch 24 bytes on with the curves it uses, then the rib's D1
+        let selected = |p: u32, q: u32| [&[1, 0, 0, 0, 0xff, 0xff, 0xff, 0xff][..], &p.to_le_bytes(), &q.to_le_bytes(), &[1, 0, 0, 0, 5, 0, 0, 0, 0xff, 0xfe, 0xff, 0]].concat();
+        for (gap, pick, kind) in [(NESTED, (2, 1), "rib"), (NESTED + 1, (2, 1), "tbd"), (NESTED, (1, 4), "tbd")] {
+            let mut b = vec![0xff, 0xfe, 0xff, 4];
+            b.extend("Rib2".encode_utf16().flat_map(u16::to_le_bytes));
+            b.extend(vec![0; gap]);
+            let from = b.len();
+            let mut f = Feature::new("rib", "Rib2", 0, "moRib_c");
+            let mut feats = vec![];
+            read_rib(&mut f, &b, 0, from, &["D1".to_string()], &mut feats, None);
+            b.extend(selected(pick.0, pick.1));
+            b.extend(record(0, 0.006, [0.02, 0.02, -0.003, 0.02, 0.02, 0.003]));
+            let mut prof = sketch(&[FRONT]);
+            (prof.name, prof.offset) = ("Sketch1<2>".into(), from);
+            // a second line apart from the first
+            let sk = prof.sketch.as_mut().unwrap();
+            sk.lines = vec![(1, 2), (3, 4)];
+            sk.points.insert(4, (0.1, 0.1));
+            let mut feats = vec![f, prof];
+            finish(&mut feats, &b);
+            let rib = feats.iter().find(|f| f.cls == "moRib_c").unwrap();
+            assert_eq!(rib.kind, kind);
+            if kind == "rib" {
+                assert_eq!((feats[0].name.as_str(), rib.profile.as_deref()), ("Sketch1<2>", Some("Sketch1<2>")));
+                assert!((rib.thin_mm.unwrap() - 6.0).abs() < 1e-9);
+                assert_eq!(open_chain(feats[0].sketch.as_ref().unwrap()), Some(vec!["l1".to_string()]));
+            }
+        }
     }
 
     #[test]

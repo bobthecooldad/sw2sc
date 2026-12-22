@@ -715,6 +715,14 @@ other parts with 30 ribs; no outside code or documentation was used.
   one file the ends were on the other side of the sketch from the solid's wall, so other planes and
   sides stay as options for the rebuild.
 
+- **A rib that holds its own sketch:** where a second feature uses a sketch, a copy of it (`Name<n>`)
+  can be written inside that feature's record. On a rib it starts 24 bytes after the end of the rib's
+  name, where other ribs refer to a sketch written before, and the rest of the rib's data, with its D1,
+  follows the copy. The copy holds all the sketch's curves. The ones used are in its selections: u32 1,
+  `FF FF FF FF`, the ids of the curve's two end points as u32s, u32 1, u32 5, then a text. Found in one
+  public design, whose first rib selects three of four lines and whose second selects the fourth; there
+  the ends of the second rib's thickness lie either side of that line's middle.
+
 Not found in the record: which way the wall fills and whether its ends run on to the body. The
 rebuild tries both of each. A rib with any dimension besides D1 is left unread. The saved solids were
 used only to check this reading.

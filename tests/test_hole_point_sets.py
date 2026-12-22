@@ -237,6 +237,13 @@ class HolesPlacedByTheirProfile(unittest.TestCase):
         for points in ([self.START], [self.START, second]):
             self.check(features._place_holes(self.feats(points)), points)
 
+    def test_a_lost_dimension_is_named_but_does_not_stop_the_part(self):
+        out = self.feats([self.START])
+        out[1].placed3d.unread = ["D2"]
+        sk = features._place_holes(out)[0].sketch
+        self.assertEqual(sk.problems, [])
+        self.assertIn("D2 not read", sk.planes[0][2])
+
     def test_points_with_other_directions_are_not_forced_onto_one_plane(self):
         out = features._place_holes(self.feats([self.START, (-0.03, 0.04, 0.01)]))
         self.assertEqual(out[0].kind, "tbd")

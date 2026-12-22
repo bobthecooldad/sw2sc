@@ -2976,7 +2976,7 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
     super::sources::read_sources(b, &recs, &mut out);
     apply_end_faces(&mut out, &edge_tags);
     let mut out = place_holes(out);
-    super::ribs::finish(&mut out);
+    super::ribs::finish(&mut out, b);
     // NOTE: the saved solid is used ONLY by the rebuild check, never to source feature geometry
     // here. The former solid-evidence passes reconstructed fillet/draft/hole/surface geometry
     // from the answer; they are no longer called, and the features that needed them are TBD until
@@ -4474,7 +4474,14 @@ fn place_by_profile(after: &mut [Feature]) {
         }
         let Some(sk) = super::spatial::hole_placement(&host.name, host.offset, sk3, Some((x, v, o))) else { return };
         let plane = sk.planes[0].0;
-        (sk, plane, "square to the hole's profile sketch, at its start")
+        // its points are read, so a dimension that isn't doesn't stop the hole; it is named here
+        let mut sk = sk;
+        let lost: Vec<String> = sk.problems.iter().filter_map(|pr| pr.strip_prefix("3D sketch: dimension ")?.split(' ').next().map(String::from)).collect();
+        if lost.len() == sk.problems.len() {
+            sk.problems.clear();
+        }
+        let named = if lost.is_empty() { String::new() } else { format!(" (its dimension {} not read)", lost.join(", ")) };
+        (sk, plane, format!("square to the hole's profile sketch, at its start{named}"))
     } else {
         let mut sk = Sketch::new(&host.name, host.offset);
         for (id, flag) in [(1, 0), (2, 2)] {
@@ -4482,10 +4489,10 @@ fn place_by_profile(after: &mut [Feature]) {
             sk.point_flags.insert(id, flag);
         }
         sk.placed_points.push(2);
-        (sk, ([x, v, n], o), "square to the hole's profile sketch, at its origin (its placement sketch isn't read)")
+        (sk, ([x, v, n], o), "square to the hole's profile sketch, at its origin (its placement sketch isn't read)".to_string())
     };
     sk.planes.clear();
-    sk.add_plane(&plane, how, false);
+    sk.add_plane(&plane, &how, false);
     sk.end = host.sketch.as_ref().map_or(0, |s| s.end);
     let host = &mut after[0];
     host.kind = "sketch".into();
@@ -6002,7 +6009,7 @@ mod tests {
             out[0].hole.insert("diameter".into(), serde_json::json!(4.0));
             if let Some(points) = points {
                 let mut place = Feature::new("tbd", "S", 10, "mo3DProfileFeature_c");
-                let mut sk3 = crate::features::spatial::SpatialSketch::default();
+                let mut sk3 = crate::features::spatial::SpatialSketch { unread: vec!["D2".into()], ..Default::default() };
                 for (id, xyz) in points.into_iter().enumerate() {
                     sk3.points.push(crate::features::spatial::SpatialPoint { id: id as u32, kind: 1, shared: false, xyz, handles: vec![] });
                 }
@@ -6022,6 +6029,9 @@ mod tests {
             let ([x, y, n], o) = sk.planes[0].0;
             assert!((n[0] + 0.6).abs() + (n[1] + 0.8).abs() + n[2].abs() < 1e-12);
             assert_eq!(sk.placed_points.len(), want.len());
+            // a dimension it lost is named, and doesn't stop the part
+            assert!(sk.problems.is_empty());
+            assert_eq!(sk.planes[0].1.contains("D2 not read"), out.iter().any(|f| f.name == "S"));
             for (p, w) in sk.placed_points.iter().zip(&want) {
                 let (u, v) = sk.points[p];
                 assert!((0..3).all(|k| (o[k] + u * x[k] + v * y[k] - w[k]).abs() < 1e-12));

@@ -1515,7 +1515,7 @@ def read(sw) -> list[Feature] | None:
     from .patternread import read_pattern_records
     read_pattern_records(b, recs, out)
     out = _place_holes(out)
-    ribs.finish(out)
+    ribs.finish(out, b)
     # NOTE: the saved solid is used ONLY by the rebuild check (verify), never to source feature
     # geometry here. The former solid-evidence passes (_correct_repeated_sketches, _edge_lines,
     # _hole_planes, _hole_point_axes, _final_planes, _absorb_surface_inputs) reconstructed
@@ -1989,6 +1989,12 @@ def _place_by_profile(after: list) -> None:
         if sk is None:
             return
         plane, how = sk.planes[0][:2], "square to the hole's profile sketch, at its start"
+        # its points are read, so a dimension that isn't doesn't stop the hole; it is named here
+        lost = [m[1] for pr in sk.problems if (m := re.match(r"3D sketch: dimension (\S+) ", pr))]
+        if len(lost) == len(sk.problems):
+            sk.problems = []
+        if lost:
+            how += f" (its dimension {', '.join(lost)} not read)"
     else:
         sk = Sketch(host.name, host.offset)
         sk.points.update({1: (0.0, 0.0), 2: (0.0, 0.0)})
