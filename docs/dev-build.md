@@ -18,23 +18,17 @@ whether the feature tree was rebuilt or the imported solid was used.
 Adds the work on fillets, chamfers, holes, patterns, mirrors, drafts, 3D sketches, stored solids and
 extrude placement. It has known faults and is for testing, not for general use.
 
-Measured on this build with the Rust converter and SolidCraft 0.68.0, on the eleven public
-NIST 2018 parts:
+Measured with the plugin in SolidCraft 0.69.1:
 
-- Three parts deliver an editable tree that matches the saved solid by geometry: CTC 01 with 61 of
-  64 sketch dimensions, CTC 04 with 91 of 94 and FTC 08 with 25 of 29. At `dfda6b0` only CTC 01 did.
-  These are command-line results. The plugin stops at 300 s, so in SolidCraft CTC 04 and FTC 08
-  still arrive as imported solids.
-- The other eight fall back to the imported solid.
-- Some parts that fall back take up to about 380 s, because the search gets further before it stops.
-- Fixed since the last dev build: a part that `dfda6b0` delivers with its tree arrived as an imported
-  solid in the plugin. It arrives with its tree again.
-- SolidCraft 0.69: the plugin of earlier builds gives only plain solids there. SolidCraft 0.69 notes
-  that a cut removes all of a body, and the plugin took any note for a failed check. Fixed: on
-  0.69.1, 14 of 14 parts tried arrive with their tree again.
-- Python and Rust designs agree on the eight parts that can be compared. The readers agree on ten
-  of eleven parts; FTC 10 differs in one sketch's `used` flag.
-- Tests: 753 Python passed with 29 skipped; all Rust tests passed.
+- On the same 21 parts, 21 arrive with their feature tree (18 in the build before), 18 match in
+  shape and pictures (16) and 14 pass the dimension check too (12). No tree was lost. These are
+  parts chosen because one of the builds can rebuild them: many others still arrive as solids.
+- NIST CTC 01 2018 arrives with its tree and 67 of 69 sketch dimensions linked.
+- NIST CTC 04 and FTC 08 2018 can now arrive with their tree and a matching shape, in 236 and 260 s
+  on the test PC. The plugin stops at 300 s: on a slower machine CTC 04 ran out of time.
+- Three of the 21 parts fail the shape check, one of them also in the build before.
+- The earlier builds give only solids in SolidCraft 0.69; use this one or 8b95391 there.
+- Python and Rust designs agree on the eight NIST 2018 parts that can be compared.
 
 The rule for fillets that list their own faces first is now used only where it finds at least as many
 edges as the older reading. Correction: an earlier version of this page said 70 changed fillets and
