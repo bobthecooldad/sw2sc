@@ -3161,8 +3161,11 @@ _TWO_SHORT_HANDLES = re.compile(rb"(?:[\x00-\xff][\x80-\xfe][\x00-\xff]{2}\xff{4
 def _short_handles(b: bytes, s: int, e: int) -> bool:
     """Whether references in these records are 8 bytes, `<class tag> <u16 id> FF FF FF FF`, as files
     saved by SolidWorks 2012 have them. Later ones add 4 zero bytes. Told by where two follow each
-    other, as the two operands of a dimension or the curves through a point do."""
-    return bool(_TWO_SHORT_HANDLES.search(b, s, e)) and not _TWO_HANDLES.search(b, s, e)
+    other, as the two operands of a dimension or the curves through a point do; a sketch without
+    such a pair (circles alone) goes by the rest of the file, as no file mixes the two."""
+    if _TWO_HANDLES.search(b, s, e):
+        return False
+    return bool(_TWO_SHORT_HANDLES.search(b, s, e)) or not _TWO_HANDLES.search(b) and bool(_TWO_SHORT_HANDLES.search(b))
 
 
 def _handle_re(sk: Sketch) -> re.Pattern:

@@ -55,6 +55,8 @@ Each release has a survey log in `logs/survey-<version>.md`.
 - Write a circular sketch pattern as a SolidCraft pattern with its number of copies as a parameter,
   and extrude such a sketch as the area drawn, so that added copies count. Partial circles, linear
   patterns and copies that share a corner are still separate curves. Both converters.
+- Read drafts of several faces in files saved by SolidWorks 2012, whose list of points comes after 12
+  zero bytes, not 16. Both converters.
 - Read all curves, dimensions and relations of sketches in files saved by SolidWorks 2012. A reference
   is 8 bytes there, not 12, so only the first curve of each point was read, no current dimension and
   half of each relation. Both converters.

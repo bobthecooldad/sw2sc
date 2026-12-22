@@ -3091,14 +3091,16 @@ fn handle_re(short: bool) -> &'static Regex {
 
 /// Whether references in these records are 8 bytes, `<class tag> <u16 id> FF FF FF FF`, as files
 /// saved by SolidWorks 2012 have them. Later ones add 4 zero bytes. Told by where two follow each
-/// other, as the two operands of a dimension or the curves through a point do.
+/// other, as the two operands of a dimension or the curves through a point do; a sketch without
+/// such a pair (circles alone) goes by the rest of the file, as no file mixes the two.
 fn short_handles(b: &[u8], s: usize, e: usize) -> bool {
     static R: OnceLock<[Regex; 2]> = OnceLock::new();
     let [two, two_short] = R.get_or_init(|| [
         Regex::new(r"(?s-u)(?:[\x00-\xff][\x80-\xfe][\x00-\xff]{2}\xff{4}\x00{4}){2}").unwrap(),
         Regex::new(r"(?s-u)(?:[\x00-\xff][\x80-\xfe][\x00-\xff]{2}\xff{4}){2}").unwrap(),
     ]);
-    b.get(s..e.min(b.len())).is_some_and(|r| two_short.is_match(r) && !two.is_match(r))
+    let Some(r) = b.get(s..e.min(b.len())) else { return false };
+    !two.is_match(r) && (two_short.is_match(r) || !two.is_match(b) && two_short.is_match(b))
 }
 
 /// Whether a reference of the given size starts at k: a class tag, a number and its filling.

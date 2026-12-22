@@ -757,20 +757,26 @@ fn recorded_draft(b: &[u8], start: usize, end: usize) -> Option<DraftRecord> {
         let hi = headers.get(i + 1).map_or(end, |n| n.0).min(h.0 + 140);
         sources.push(face_ref_at(b, hi, h.1)?.1);
     }
-    let mut mark = vec![0u8; 16];
-    mark.extend((count as u32).to_le_bytes());
     let mut lists: Vec<Vec<[f64; 3]>> = Vec::new();
-    let mut at = headers[headers.len() - 1].1;
-    while let Some(i) = find(&mark, at, end) {
-        at = i + 1;
-        let p = i + mark.len();
-        if p + 24 * count > end {
-            break;
+    // the list's count follows 16 zero bytes, 12 in SolidWorks 2012 files
+    for zeros in [16, 12] {
+        let mut mark = vec![0u8; zeros];
+        mark.extend((count as u32).to_le_bytes());
+        let mut at = headers[headers.len() - 1].1;
+        while let Some(i) = find(&mark, at, end) {
+            at = i + 1;
+            let p = i + mark.len();
+            if p + 24 * count > end {
+                break;
+            }
+            let points: Vec<[f64; 3]> = (0..count).map(|k| point(p + 24 * k)).collect();
+            let distinct = points.iter().enumerate().all(|(k, a)| !points[..k].contains(a));
+            if distinct && points.iter().all(|a| sane(a) && a.iter().any(|v| v.abs() > 1e-7)) {
+                lists.push(points);
+            }
         }
-        let points: Vec<[f64; 3]> = (0..count).map(|k| point(p + 24 * k)).collect();
-        let distinct = points.iter().enumerate().all(|(k, a)| !points[..k].contains(a));
-        if distinct && points.iter().all(|a| sane(a) && a.iter().any(|v| v.abs() > 1e-7)) {
-            lists.push(points);
+        if !lists.is_empty() {
+            break;
         }
     }
     if lists.len() != 1 {
@@ -5382,13 +5388,16 @@ mod tests {
             b
         }
         fn record(reverse: u8, form: u8, count: u8, points: &[[f64; 3]]) -> Vec<u8> {
+            spaced(reverse, form, count, points, 20)
+        }
+        fn spaced(reverse: u8, form: u8, count: u8, points: &[[f64; 3]], zeros: usize) -> Vec<u8> {
             let mut b = vec![9];
             b.extend(wrapper(8, 1, 0));
             for v in [-1.0f64, 1.0, 1.0, -1.0, 0.0, 0.0, 0.002, 0.0, 0.0, 1.0] { b.extend(v.to_le_bytes()); }
             b.extend([0u8; 58]);
             b.extend([reverse, 0, 0, 0, 0, form, 0, 0, 0, 0, 0, 1, 0, 0, 0, count, 0]);
             for v in [3, 4] { b.extend(wrapper(7, v, u32::MAX)); }
-            b.extend([0u8; 20]);
+            b.extend(vec![0u8; zeros]);
             b.extend(2u32.to_le_bytes());
             for v in points.iter().flatten() { b.extend(v.to_le_bytes()); }
             b
@@ -5396,6 +5405,7 @@ mod tests {
         let pts = [[0.01, 0.0, 0.005], [0.0, 0.01, 0.005]];
         let read = |b: Vec<u8>| recorded_draft(&b, 1, b.len());
         let d = read(record(0, 3, 2, &pts)).unwrap();
+        assert_eq!(read(spaced(0, 3, 2, &pts, 12)).as_ref(), Some(&d)); // the older form
         assert_eq!((d.points, d.origin, d.pull, d.sources),
                    (vec![[10.0, 0.0, 5.0], [0.0, 10.0, 5.0]], [0.0, 0.0, 2.0], [0.0, 0.0, 1.0], vec![7, 7]));
         assert_eq!(read(record(1, 3, 2, &pts)).unwrap().pull, [0.0, 0.0, -1.0]);

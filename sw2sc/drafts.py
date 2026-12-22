@@ -218,16 +218,19 @@ def recorded_draft(b, start, end):
         if m is None:
             return None
         sources.append(struct.unpack("<I", m.group(3))[0])
-    lists, mark, at = [], bytes(16) + struct.pack("<I", count), headers[-1].end()
-    while (at := b.find(mark, at, end)) >= 0:
-        p = at + len(mark)
-        at += 1
-        if p + 24 * count > end:
+    for zeros in (16, 12):      # the list's count follows 16 zero bytes, 12 in SolidWorks 2012 files
+        lists, mark, at = [], bytes(zeros) + struct.pack("<I", count), headers[-1].end()
+        while (at := b.find(mark, at, end)) >= 0:
+            p = at + len(mark)
+            at += 1
+            if p + 24 * count > end:
+                break
+            points = [struct.unpack_from("<3d", b, p + 24 * k) for k in range(count)]
+            if (all(math.isfinite(v) and abs(v) < 1000 for pt in points for v in pt)
+                    and all(max(map(abs, pt)) > 1e-7 for pt in points) and len(set(points)) == count):
+                lists.append(points)
+        if lists:
             break
-        points = [struct.unpack_from("<3d", b, p + 24 * k) for k in range(count)]
-        if (all(math.isfinite(v) and abs(v) < 1000 for pt in points for v in pt)
-                and all(max(map(abs, pt)) > 1e-7 for pt in points) and len(set(points)) == count):
-            lists.append(points)
     if len(lists) != 1:
         return None
     sign = -1.0 if reverse else 1.0
