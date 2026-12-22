@@ -163,3 +163,13 @@ def test_matched_bodies_are_drawn_under_one_name():
     assert named["features"][0]["body_names"] == ["Boss-Extrude2", "Boss-Extrude1"]
     assert "body_names" not in saved["features"][0]
     assert check_shape.named_alike(saved, [body("a", 20)], ours) is saved     # a body is missing: nothing to match
+
+
+def test_a_saved_design_keeps_its_imported_solid(tmp_path):
+    import delivery_common
+    import zipfile
+    saved = tmp_path / "saved.solidcraft"
+    with zipfile.ZipFile(saved, "w") as archive:
+        archive.writestr("blobs/a.step", "ISO-10303-21;")
+        archive.writestr("document.json", json.dumps({"features": [{"type": "import", "step_blob": "blobs/a.step"}, {"type": "box"}]}))
+    assert delivery_common.read_design(saved)["features"] == [{"type": "import", "step": "ISO-10303-21;"}, {"type": "box"}]
