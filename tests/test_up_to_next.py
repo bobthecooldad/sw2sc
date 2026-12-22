@@ -20,6 +20,20 @@ def _bar_with_a_side_hole(end_type):
             features.Feature("sketch", "Sketch2", 2, "moProfileFeature_c", sketch=hole), cut]
 
 
+def test_an_end_is_looked_for_on_the_body_before_the_feature():
+    feats = _bar_with_a_side_hole(None)     # through all: its own way needs no end
+    slot = copy.deepcopy(feats[2:])
+    slot[0].name = slot[0].sketch.name = slot[1].profile = "Sketch3"
+    slot[1].name = "Cut-Extrude2"
+    feats += slot
+    boss, cut, later = feats[1], feats[3], feats[5]
+    made = {f.name: ("positive", "cut") for f in (cut, later)}
+    names = lambda i, order: [f["name"] for f in verify._design_before(i, order, "t", feats, made, None, True, {})["features"]]  # noqa: E731
+    assert names(1, [boss, cut, later]) == ["Sketch1", "Boss-Extrude1", "Sketch2"]
+    # one built out of turn has to be in the body
+    assert "Cut-Extrude2" in names(2, [boss, later, cut])
+
+
 @pytest.mark.parametrize("side, end_type", [("positive", 2), ("negative", 2), ("positive", 4)])
 def test_a_cut_up_to_a_round_wall_is_rebuilt(side, end_type):
     cli = verify.find_cli()

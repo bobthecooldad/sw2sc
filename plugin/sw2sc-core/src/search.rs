@@ -3964,6 +3964,22 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
     found
 }
 
+/// The design up to the feature before step `i`'s: the body its end is looked for on. (With no last
+/// feature given, a design has the features still to come in it too, made in a default way: faces
+/// that aren't there yet, and a large part built once more for them.)
+fn design_before(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks) -> Value {
+    let last = last_before(ctx.feats, &sh.order, i);
+    ctx.design(choices, picks, last.as_deref())
+}
+
+/// The feature before step `i`'s in the file; none where one built already comes after it there and
+/// would be left out.
+fn last_before(feats: &[Feature], order: &[Feature], i: usize) -> Option<String> {
+    let place = |name: &str| feats.iter().position(|x| x.name == name);
+    let at = place(&order[i].name).filter(|at| *at > 0)?;
+    order[..i].iter().all(|x| place(&x.name).is_some_and(|p| p < at)).then(|| feats[at - 1].name.clone())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, vol: Option<f64>, sink: &mut Sink) -> bool {
     if ctx.late() {
@@ -4094,7 +4110,7 @@ fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Pick
             }
             let mut end_spans = crate::features::endrefs::target_spans(&f, ctx.feats, &ctx.planes);
             if f.end_type == Some(2) && !first {
-                let prefix = ctx.design(choices, picks, None);
+                let prefix = design_before(ctx, sh, i, choices, picks);
                 let faces = ctx.body_faces(&prefix);
                 end_spans = crate::features::endrefs::next_spans(&f, ctx.feats, &ctx.planes, &faces);
                 // the next face the outline meets isn't always the nearest level one (a groove
@@ -4118,7 +4134,7 @@ fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Pick
             let mut anchor = None;
             let mut tos: Vec<Option<Value>> = Vec::new();
             if (f.through_all || matches!(f.end_type, Some(4 | 5))) && !first {
-                let d0 = ctx.design(choices, picks, None);
+                let d0 = design_before(ctx, sh, i, choices, picks);
                 let faces = ctx.body_faces(&d0);
                 named_spans = named_end_spans(&f, ctx.feats, &d0, &faces, &ctx.planes);
                 named_pairs = named_end_pairs(&f, ctx.feats, &d0, &faces, &ctx.planes);
@@ -6670,6 +6686,16 @@ mod rebuild_tests {
     }
 
     struct EvalAll;
+
+    #[test]
+    fn an_end_is_looked_for_on_the_body_before_the_feature() {
+        let feats = ["Sketch1", "Boss1", "Sketch2", "Cut1", "Sketch3", "Boss2"].map(|n| Feature::new("boss", n, 0, ""));
+        let order = |names: &[&str]| -> Vec<Feature> { names.iter().map(|n| Feature::new("boss", n, 0, "")).collect() };
+        assert_eq!(last_before(&feats, &order(&["Boss1", "Cut1", "Boss2"]), 1).as_deref(), Some("Sketch2"));
+        assert_eq!(last_before(&feats, &order(&["Boss1", "Cut1", "Boss2"]), 2).as_deref(), Some("Sketch3"));
+        // Boss2, built out of turn, has to be in the body
+        assert_eq!(last_before(&feats, &order(&["Boss1", "Boss2", "Cut1"]), 2), None);
+    }
 
     #[test]
     fn a_reference_without_volume_stops_a_tree_that_makes_a_solid() {

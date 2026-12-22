@@ -1784,7 +1784,7 @@ def face_moves(f, faces, lo=None, hi=None) -> list:
     return sorted(out, key=lambda o: (o[0] is not strict[o[1]], -len(o[0])))
 
 
-def _prefix(name, feats, choices, planes, constraints, picked, upto, cli, tmp):
+def _prefix_design(name, feats, choices, planes, constraints, picked, upto):
     # Pending designs normally retain later sketches for dimension reporting.
     # Those sketches can fail to solve and prevent evaluation of this prefix.
     end = next((i + 1 for i, f in enumerate(feats) if f.name == upto), len(feats))
@@ -1796,6 +1796,22 @@ def _prefix(name, feats, choices, planes, constraints, picked, upto, cli, tmp):
             prefix = [*prefix, rule]
     d = features.design(name, prefix, choices, planes, constraints, picked, upto)
     d.pop("pending", None)
+    return d
+
+
+def _design_before(i, order, name, feats, choices, planes, constraints, picked):
+    """The design up to the feature before step `i`'s: the body its end is looked for on. (With no
+    last feature given, a design has the features still to come in it too, made in a default way:
+    faces that aren't there yet, and a large part built once more for them.)"""
+    place = {f.name: n for n, f in reversed(list(enumerate(feats)))}
+    at = place.get(order[i].name, 0)
+    # (one built out of turn, from further on, has to be in it)
+    in_turn = at > 0 and all(place.get(f.name, at) < at for f in order[:i])
+    return _prefix_design(name, feats, choices, planes, constraints, picked, feats[at - 1].name if in_turn else None)
+
+
+def _prefix(name, feats, choices, planes, constraints, picked, upto, cli, tmp):
+    d = _prefix_design(name, feats, choices, planes, constraints, picked, upto)
     return d, _evaluate_design(cli, d, tmp) if not _shut["hopeless"] else None
 
 
@@ -2402,8 +2418,7 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
             named_spans, named_pairs, anchor = [], [], None
             if (f.through_all or f.end_type in (4, 5)) and not first:
                 from .endrefs import curved_face_points
-                d0 = features.design(name, feats, choices, planes, constraints, picked)
-                d0.pop("pending", None)
+                d0 = _design_before(i, order, name, feats, choices, planes, constraints, picked)
                 faces = _body_faces(cli, d0, tmp)
                 named_spans = _named_end_spans(f, feats, d0, faces, planes or {})
                 named_pairs = _named_end_pairs(f, feats, d0, faces, planes or {})
@@ -2415,8 +2430,7 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
             from .endrefs import next_spans, target_spans
             end_spans = named_spans + [s for s in target_spans(f, feats, planes or {}) if s not in named_spans]
             if f.end_type == 2 and not first:
-                d0 = features.design(name, feats, choices, planes, constraints, picked)
-                d0.pop("pending", None)
+                d0 = _design_before(i, order, name, feats, choices, planes, constraints, picked)
                 end_spans = next_spans(f, feats, planes or {}, _body_faces(cli, d0, tmp))
                 # the next face the outline meets isn't always the nearest level one (a groove
                 # beside it): those where the part has edges along the outline first
