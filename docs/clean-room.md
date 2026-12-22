@@ -1222,14 +1222,15 @@ of edges, then an edge reference (`moEdgeRef_c`) for each edge round the region.
   then lack a neighbour on one side at least.
 - **The sketch's own list:** the sketch keeps a list of its regions in the same layout, each with a
   u32 from 100000 where the choice has its class and count. It is not a choice.
-- **Outlines picked by a curve:** these follow the regions: class, `01 00`, u32 segment number,
-  `01 00`, u32 place in the list, u32 1, 12 bytes of FF. A number whose curve is gone picks nothing.
+- **Outlines picked whole:** these follow the regions: class, a u16 count, that many u32 segment
+  numbers, `01 00`, u32 place in the list, u32 1, 12 bytes of FF. An outline is named by one of its
+  curves or by all of them. One whose curves are all gone picks nothing.
 
 Found by comparing files. In 457 parts, 199 extrudes of 96 parts pick regions; 82 of them are read, and
 69 of those differ from what the whole sketch would give. In 81 a region has a curve that is not found
 among the sketch's records, often because the number is of no curve record there. In one public sketch
-the missing one belongs to an edge from outside it. Outlines picked by a curve are in 38
-extrudes of 31 parts, and in 33 of them every number is of a curve record.
+the missing one belongs to an edge from outside it. Outlines picked whole are in 122 extrudes of 73
+parts; in 85 of these extrudes one is named by several curves.
 Checked against saved solids: two public parts take their right shape with the regions read and not without. In
 one of them four circles are picked as regions and two by a curve, and the solid has all six holes.
 In a third the three regions add up to the saved volume, but SolidCraft fills two holes that a line
