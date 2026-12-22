@@ -73,6 +73,9 @@ static NEXT_ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize:
 /// How far a sample of an approximated intersection edge may lie off the curve (Parasolid
 /// works in metres: 1e-8 is 0.00001 mm, what a STEP reader takes as on the surface).
 const SNAP_TOL: f64 = 1e-8;
+/// How near the curve its samples are put: one only just within [`SNAP_TOL`] at its samples is
+/// past it between them.
+const FIT_TOL: f64 = 1e-9;
 /// A point moving this many times its distance from two surfaces: they touch there.
 const TOUCHING: f64 = 200.0;
 
@@ -606,10 +609,10 @@ impl<'a> Converter<'a> {
     /// tolerant edge taken from one face's SP-curve (by the edge's tolerance from the other
     /// face), and a reader then can't put the edge on its faces. Sample it, move each sample
     /// onto the curve, fit again, with more samples each round, until no sample moves more
-    /// than SNAP_TOL. A sample that would move further than a tenth of the edge (onto another
+    /// than FIT_TOL. A sample that would move further than a tenth of the edge (onto another
     /// branch) stays where it is.
     fn snap_to(&mut self, on: On<'a>, mut c: Curve, start: Option<V>, end: Option<V>, limit: Option<f64>) -> Curve {
-        let mut k = 48;
+        let mut k = 53; // (no divisor of a usual number of points: samples at the points alone show nothing)
         for _ in 0..4 {
             let (lo, hi) = c.domain();
             let pts: Vec<V> = (0..=k).map(|i| v3(&c.at(lo + (hi - lo) * i as f64 / k as f64))).collect();
@@ -628,7 +631,7 @@ impl<'a> Converter<'a> {
                 moved = moved.max(dist(p2, *p));
                 q.push(p2);
             }
-            if moved <= SNAP_TOL {
+            if moved <= FIT_TOL {
                 break;
             }
             // (an interpolant that swings out between its points is not taken)
@@ -3019,6 +3022,27 @@ mod tests {
         let c = interp(&p).unwrap();
         let k = c.pts.len();
         assert!(c.pts[1][1].abs() < 0.02 && c.pts[k - 2][0].abs() < 0.02);
+    }
+
+    #[test]
+    fn a_crossing_of_two_cylinders_lies_on_both_all_along() {
+        // a cylinder of radius 2 mm along z through one of 5 mm along x, fitted through n points
+        let (r, big) = (0.002, 0.005);
+        let at = |t: f64| -> V { [r * t.cos(), r * t.sin(), (big * big - (r * t.sin()).powi(2)).sqrt()] };
+        let cylinder = |index: i64, axis: V, x: V, radius: f64| {
+            let f = [("pvec", F::V3([0.0; 3])), ("axis", F::V3(axis)), ("x_axis", F::V3(x)), ("radius", F::Real(radius))];
+            (index, Node { ty: 51, name: "CYLINDER".into(), index, f: f.into_iter().map(|(k, v)| (k.to_string(), v)).collect() })
+        };
+        let nodes = [cylinder(1, [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], r), cylinder(2, [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], big)];
+        let part = Partition { modeller: String::new(), schema: String::new(), nodes: nodes.into_iter().collect(), order: vec![1, 2], warnings: vec![] };
+        for n in [24, 40, 48] {
+            let pts: Vec<V> = (0..=n).map(|i| at(2.0 * std::f64::consts::PI * (i % n) as f64 / n as f64)).collect();
+            let c = Converter::new(&part).snap_to(On::Surfaces(1, 2), interp(&pts).unwrap(), Some(pts[0]), Some(pts[0]), None);
+            let (lo, hi) = c.domain();
+            let worst = (0..=3001).map(|i| v3(&c.at(lo + (hi - lo) * i as f64 / 3001.0)))
+                .map(|p| (p[0].hypot(p[1]) - r).abs().max((p[1].hypot(p[2]) - big).abs())).fold(0.0, f64::max);
+            assert!(worst < 2e-9, "{n} points: {worst:.2e}");
+        }
     }
 
     #[test]

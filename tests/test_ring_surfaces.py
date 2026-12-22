@@ -138,6 +138,20 @@ class ClosedEdges(unittest.TestCase):
         worst = max(abs(math.hypot(*c(lo + (hi - lo) * i / 1000)) - 1) for i in range(1001))
         self.assertLess(worst, 1e-6)
 
+    def test_a_crossing_of_two_cylinders_lies_on_both_all_along(self):
+        r, big = 0.002, 0.005       # one along z through one along x, fitted through n points
+
+        def at(t):
+            return r * math.cos(t), r * math.sin(t), math.sqrt(big ** 2 - (r * math.sin(t)) ** 2)
+        b = xtgeom.Converter(parasolid.Partition("", "", {}, []))
+        b.on_intersection = lambda _n, q: at(math.atan2(q[1], q[0]))
+        for n in (24, 40, 48):
+            c = b.snap_to(None, nurbs.interpolate([at(TAU * (i % n) / n) for i in range(n + 1)], 3), at(0), at(0))
+            lo, hi = c.domain
+            pts = [c(lo + (hi - lo) * i / 3001) for i in range(3002)]
+            worst = max(max(abs(math.hypot(p[0], p[1]) - r), abs(math.hypot(p[1], p[2]) - big)) for p in pts)
+            self.assertLess(worst, 2e-9, n)
+
 
 class TouchingSurfaces(unittest.TestCase):
     """Two unit-ish cylinders along z that meet along a line at x = 1 at a small angle."""
