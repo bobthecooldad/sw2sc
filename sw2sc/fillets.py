@@ -363,7 +363,18 @@ def solve(sw_edges: list, sc_edges: list, design_id: dict, sketch_curves: dict, 
     # restarts: each way of placing the most constrained edge is searched on its own budget,
     # so a wrong start that runs long can't starve the right one
     every_edge = list(range(len(sw_edges)))
+    # all the search asks of a start: the faces of these edges' references, of those beside them and
+    # of their features' other ends, and what else is on a face an edge could take. Starts that
+    # differ in other faces only (an earlier fillet's, elsewhere) are one search: where that found
+    # nothing it isn't run again
+    asked = {x for e in sw_edges for r in e for x in (r, ("end", r[1], 1 - r[2]), *borders.get(r, ()))}
+    taken_faces = {f for es in pool for e in es for f in e[0]}
+    nothing = set()
     for k in known or [{}]:
+        same = frozenset((r, f) for r, f in k.items() if r in asked or f in taken_faces)
+        if same in nothing:
+            continue
+        had = len(solutions)
         firsts = [(i, matches(i, dict(k), frozenset())) for i in every_edge]
         dead = sum(not o for _i, o in firsts)
         if dead > max_skip or dead == len(firsts):
@@ -375,6 +386,8 @@ def solve(sw_edges: list, sc_edges: list, design_id: dict, sketch_curves: dict, 
             walk([j for j in live if j != i0], {**k, **binds}, frozenset({e[1]}), {i0: e})
             if len(solutions) >= MAX_SOLUTIONS:
                 break
+        if len(solutions) == had:
+            nothing.add(same)
     # the same edges reached by different assignments are one answer, keeping the assignments
     groups: dict = {}
     for s, amap in solutions:

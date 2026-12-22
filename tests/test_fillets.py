@@ -264,6 +264,25 @@ class SolverTests(unittest.TestCase):
         corner = [s for s in sols if s[0][0][1] == "F2:side:l1|F2:side:l2"][0]
         self.assertEqual(len(corner[1]), 2)
 
+    def test_a_start_that_found_nothing_stands_for_those_that_differ_elsewhere(self):
+        side = lambda fid, n: ("side", fid, n)
+        face = lambda c: ("side", 2, c)
+        solve = lambda known: fillets.solve([(side(50, 7), side(50, 8))], box_edges(), {50: 2},
+                                            {2: ["l1", "l2", "l3", "l4"]}, known)
+        apart = {side(50, 7): face("l1"), side(50, 8): face("l3")}      # two faces that don't meet
+        elsewhere = {side(60, 1): ("side", 9, "l1")}
+        self.assertEqual(solve([apart, {**apart, **elsewhere}]), [])
+        # one that differs in a face the edge asks for is searched, and keeps all it had bound
+        good = {side(50, 7): face("l1"), side(50, 8): face("l2"), **elsewhere}
+        self.assertEqual(solve([apart, {**apart, **elsewhere}, good]), solve([good]))
+        self.assertEqual(solve([good])[0][1], [good])
+        # so is one where only another entity on one of the edge's faces differs
+        held = {side(50, 7): face("l1"), side(50, 9): face("l2"), side(50, 10): face("l4")}
+        free = {side(50, 7): face("l1"), side(50, 9): face("l2")}
+        self.assertEqual(solve([held]), [])
+        self.assertEqual(solve([held, free]), solve([free]))
+        self.assertTrue(solve([free]))
+
     def test_impossible_selection_finds_nothing(self):
         # three side faces can't all meet the same entity's face on a 4-sided box... twice over
         sw = [(("side", 50, 7), ("side", 50, 8)), (("side", 50, 8), ("side", 50, 9)),

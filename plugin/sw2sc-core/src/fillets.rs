@@ -539,7 +539,21 @@ fn solve_skipping(
         Some(k) if !k.is_empty() => k,
         _ => &empty,
     };
+    // all the search asks of a start: the faces of these edges' references, of those beside them and
+    // of their features' other ends, and what else is on a face an edge could take. Starts that
+    // differ in other faces only (an earlier fillet's, elsewhere) are one search: where that found
+    // nothing it isn't run again
+    let asked: HashSet<FaceRef> = sw_edges.iter().flat_map(|e| [e.0, e.1])
+        .flat_map(|r| borders.get(&r).into_iter().flatten().copied().chain([r, FaceRef { side: false, fid: r.fid, v: 1u32.wrapping_sub(r.v) }])).collect();
+    let taken_faces: HashSet<usize> = pool.iter().flatten().flat_map(|e| [e.faces.0, e.faces.1]).collect();
+    let mut nothing: HashSet<BTreeSet<(bool, u32, u32, usize)>> = HashSet::new();
     for k in starts {
+        let same: BTreeSet<_> = k.iter().map(|(r, f)| (r, number[f])).filter(|(r, f)| asked.contains(r) || taken_faces.contains(f))
+            .map(|(r, f)| (r.side, r.fid, r.v, f)).collect();
+        if nothing.contains(&same) {
+            continue;
+        }
+        let had = ctx.solutions.len();
         let mut bound: Bound = k.iter().map(|(r, f)| (*r, number[f])).collect();
         let firsts: Vec<(usize, Vec<Opt>)> = every.iter().map(|&i| (i, matches(&mut ctx.work, i, &mut bound, &[]))).collect();
         let dead = firsts.iter().filter(|(_, o)| o.is_empty()).count();
@@ -558,6 +572,9 @@ fn solve_skipping(
             if ctx.solutions.len() >= MAX_SOLUTIONS {
                 break;
             }
+        }
+        if ctx.solutions.len() == had {
+            nothing.insert(same);
         }
     }
     let solutions: Vec<(Vec<(Value, String)>, Amap)> = ctx.solutions.into_iter().map(|(found, bound)| {
@@ -1333,6 +1350,35 @@ mod tests {
         assert_eq!(round_between(&circle(20.0, 0.0), &circle(20.0, 6.0), &[]), Some(3.0)); // a disc's rim
         assert_eq!(round_between(&circle(20.0, 6.0), &circle(12.0, 6.0), &[]), Some(4.0)); // a tube's end
         assert_eq!(round_between(&circle(20.0, 0.0), &circle(12.0, 6.0), &[]), None);
+    }
+
+    #[test]
+    fn a_start_that_found_nothing_stands_for_those_that_differ_elsewhere() {
+        use super::{Amap, FaceRef, ScEdge, ScFace, Solution};
+        let side = |fid, v| FaceRef { side: true, fid, v };
+        let face = |c: &str| -> ScFace { ("side", 2, c.to_string()) };
+        let corners: Vec<ScEdge> = [("l1", "l2"), ("l2", "l3"), ("l3", "l4"), ("l4", "l1")].iter()
+            .map(|(a, b)| ((face(a), face(b)), json!([0, 0, 0]), format!("F2:side:{a}|F2:side:{b}"))).collect();
+        let curves = [(2, ["l1", "l2", "l3", "l4"].map(String::from).to_vec())].into();
+        let solve = |known: &[&Amap]| -> Vec<Solution> {
+            let known: Vec<Amap> = known.iter().map(|k| (*k).clone()).collect();
+            super::solve(&[(side(50, 7), side(50, 8))], &corners, &[(50, vec![2])].into(), &curves, Some(&known), &Default::default(), &[], &[])
+        };
+        let with = |binds: &[(FaceRef, ScFace)]| -> Amap { binds.iter().cloned().collect() };
+        let elsewhere = (side(60, 1), ("side", 9, "l1".to_string()));
+        let apart = with(&[(side(50, 7), face("l1")), (side(50, 8), face("l3"))]); // two faces that don't meet
+        let apart_too = with(&[(side(50, 7), face("l1")), (side(50, 8), face("l3")), elsewhere.clone()]);
+        assert!(solve(&[&apart, &apart_too]).is_empty());
+        // one that differs in a face the edge asks for is searched, and keeps all it had bound
+        let good = with(&[(side(50, 7), face("l1")), (side(50, 8), face("l2")), elsewhere]);
+        assert_eq!(solve(&[&apart, &apart_too, &good]), solve(&[&good]));
+        assert_eq!(solve(&[&good])[0].1, [good.clone()]);
+        // so is one where only another entity on one of the edge's faces differs
+        let held = with(&[(side(50, 7), face("l1")), (side(50, 9), face("l2")), (side(50, 10), face("l4"))]);
+        let free = with(&[(side(50, 7), face("l1")), (side(50, 9), face("l2"))]);
+        assert!(solve(&[&held]).is_empty());
+        assert_eq!(solve(&[&held, &free]), solve(&[&free]));
+        assert!(!solve(&[&free]).is_empty());
     }
 
     struct Edges(Vec<serde_json::Value>);
