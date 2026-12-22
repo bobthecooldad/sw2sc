@@ -28,6 +28,25 @@ record structure and behavior. Avoid file-specific tests, identifiers and expect
   the one they are given, so two sketches or their uses are read the wrong way round. In several
   2012 files profiles are read with gaps. Rounds on the copied faces of a mirror are not found.
 
+## 2026-12-21 — Ribs read from their records
+
+- Problem: a rib was left undecoded, which stopped the rebuild search of any part with one. The
+  earlier rib code took the wall from the saved solid.
+- Change: `ribs.py` and `ribs.rs` read the thickness, the sketch and the side of it the wall lies on
+  from the rib's record. The writer puts the rib on its own sketch. A one-sided wall moves that
+  sketch by half the thickness parameter, because SolidCraft's rib is always midway. The code that
+  took the wall from the saved solid is removed. A body before a rib is no longer dropped as too
+  small for the part.
+- Result: the one public part with a rib reads it alike in Python and Rust. With the part's first
+  extrusion set by hand to its two-way depth, all four faces of the rebuilt rib lie on the saved
+  solid's planes. The complete part does not rebuild yet: that extrusion is read as one-way.
+- Generated brackets with the wall midway and on either side give the expected volume and wall
+  positions, before and after a thickness change.
+- Checked on 13 other parts with 30 ribs: 19 are read, and all 19 lie on the right side against the
+  saved solid. One of them is a wall beside its line in the sketch plane, which is written on lines
+  set over by half the thickness. Still unread: drafted ribs, ribs drawn as several lines and ribs
+  without a decoded thickness.
+
 ## 2026-12-21 — Independent checks on the delivery audit
 
 - Problem: the delivery audit accepted some models that were wrong and refused

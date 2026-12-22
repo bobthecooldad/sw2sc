@@ -19,7 +19,7 @@ import struct
 from dataclasses import dataclass, field, replace
 from itertools import takewhile
 
-from . import archive, sheetread
+from . import archive, ribs, sheetread
 
 STREAM = "Contents/Config-0-ResolvedFeatures"
 _CONFIG_STREAM = re.compile(r"^Contents/Config-(\d+)-ResolvedFeatures$")
@@ -490,7 +490,8 @@ class Feature:
     thread: dict = field(default_factory=dict)  # a thread's diameter, pitch, length (mm)
     pattern: dict = field(default_factory=dict)  # a pattern's kind, counts, spacings (mm) or angle (deg)
     sources: list = field(default_factory=list)  # features copied by a mirror or pattern
-    rib: dict = field(default_factory=dict)  # a rib's mid plane (origin, x, y; mm) and free-edge chain (2D points, mm)
+    rib: dict = field(default_factory=dict)  # a rib's "sides": the two ends of its thickness in the model (mm)
+    rib_unnamed: bool = False    # a rib whose record names no sketch read: it takes the one before it
     thin_mm: float | None = None  # a thin extrude's wall thickness
     alt_thin_mm: float | None = None  # alternative sheet thickness from a body rule
     k_factor: float | None = None  # sheet-metal bend K-factor
@@ -1140,10 +1141,11 @@ def read(sw) -> list[Feature] | None:
                 mm = _kw_length(d1.strip().lstrip("R"), b, r.offset, end, unit) if d1 is not None else None
                 rad = mm / 1000 if mm is not None else None
             tagged, alt_tagged = [], []
-            groups = _edge_refs(b, recs, k, end, fids, _fid(b, r), r.offset, tagged=tagged)
+            groups = _edge_refs(b, recs, k, end, fids, _fid(b, r), r.offset, tagged=tagged, own_faces_first=f.kind == "fillet")
             f.edges = [g[:2] for g in groups]
             f.edge_ends = [g[2:] for g in groups]
-            explicit = (_edge_refs(b, recs, k, end, fids, _fid(b, r), r.offset, explicit=True, tagged=alt_tagged)
+            explicit = (_edge_refs(b, recs, k, end, fids, _fid(b, r), r.offset, explicit=True, tagged=alt_tagged,
+                                   own_faces_first=f.kind == "fillet")
                         if b.find(_GROUP_HEAD, r.offset, end) >= 0 else [])
             if explicit and explicit != groups:
                 edges, ends = [g[:2] for g in explicit], [g[2:] for g in explicit]
@@ -1309,11 +1311,9 @@ def read(sw) -> list[Feature] | None:
             else:
                 f.rotation, f.translate = mv[0], tuple(x * 1000 for x in mv[1])
         elif r.cls == "moRib_c":
-            # a rib's wall is not decoded from its record; reconstructing it from the part's saved
-            # solid would be copying the answer, not decoding the feature. Left TBD until the
-            # record is genuinely decoded (the solid-evidence code is kept in solidevidence.py)
-            f = Feature("tbd", nm, r.offset, r.cls,
-                        reason="rib: its wall is only in the saved solid, not decoded from the record yet")
+            # its thickness, the side of its sketch the wall lies on and the sketch (ribs.py)
+            f = Feature("rib", nm, r.offset, r.cls)
+            ribs.read_rib(f, b, r.offset, end, sheetread.own_dims(kw, nm), out, last_sketch)
         elif r.cls == "moDome_c":
             # a dome: its height is KeyWords' D1 for it; the face it sits on is chosen in the rebuild
             f = Feature("dome", nm, r.offset, r.cls)
@@ -1508,10 +1508,11 @@ def read(sw) -> list[Feature] | None:
     from .patternread import read_pattern_records
     read_pattern_records(b, recs, out)
     out = _place_holes(out)
+    ribs.finish(out)
     # NOTE: the saved solid is used ONLY by the rebuild check (verify), never to source feature
     # geometry here. The former solid-evidence passes (_correct_repeated_sketches, _edge_lines,
-    # _hole_planes, _hole_point_axes, _final_planes, _ribs, _absorb_surface_inputs) reconstructed
-    # fillet/draft/hole/rib/surface geometry from the answer; they are no longer called, and the
+    # _hole_planes, _hole_point_axes, _final_planes, _absorb_surface_inputs) reconstructed
+    # fillet/draft/hole/surface geometry from the answer; they are no longer called, and the
     # features that needed them are TBD until decoded from the records. The code is kept in
     # solidevidence.py for that genuine decode.
     # An older standalone import may have only an unnamed partition. A partition also
@@ -1545,7 +1546,8 @@ def read(sw) -> list[Feature] | None:
             f.kind = "tbd"
         elif f.kind == "hole" and getattr(f, "points3d", None):
             f.kind, f.reason = "tbd", "3D-placed hole: its axis is only in the saved solid, not decoded from the record yet"
-    return out
+    from .extrudeends import annotate
+    return annotate(sw, out)
 
 
 def _final_planes(sw, feats) -> None:
@@ -1945,7 +1947,7 @@ from .planes import (_plane_record, _plane_frames, _standard_planes_by_name, _fa
 
 # the saved-solid evidence pass lives in solidevidence.py; imported here, after this module
 # is defined, so solidevidence.py can import the helpers above without a cycle
-from .solidevidence import (_absorb_surface_inputs, _cut_sheet, _ribs, _rib_from_faces, _face_points, _hole_planes, _hole_point_axes, _saved_circular_edges, _correct_sketch_from_saved, _select_boss_loops, _correct_repeated_sketches, _shared_sketches, _face_edge_points, _tagged_faces)  # noqa: E402
+from .solidevidence import (_absorb_surface_inputs, _cut_sheet, _face_points, _hole_planes, _hole_point_axes, _saved_circular_edges, _correct_sketch_from_saved, _select_boss_loops, _correct_repeated_sketches, _shared_sketches, _face_edge_points, _tagged_faces)  # noqa: E402
 
 
 # the sketch readers live in sketchread.py; imported here, after this module is defined, so
