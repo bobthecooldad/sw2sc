@@ -26,7 +26,9 @@ record structure and behavior. Avoid file-specific tests, identifiers and expect
   same fillet, whose edges lie where two separately dimensioned sketches meet. Whether
   the original also fails there was not checked.
 - Unwritten dimensions in a second public part fell from 49 to 9 of 94, counted in the
-  writer. Its changes have not been checked one by one yet. Files saved by 2015 or
+  writer. Each of its 126
+  dimensions was then changed once, when 14 were still unwritten: 95 respond, 13 do
+  nothing, 4 fail and 14 are missing. There is no such count from before the change. Files saved by 2015 or
   earlier gained nothing: most of their unwritten dimensions are read without handles.
 - The surfaces of that second part match within 0.0025 mm, but six of eleven pictures
   differ by up to 0.09%. The cause is two source sketches no feature uses, a circle and
