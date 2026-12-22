@@ -129,6 +129,18 @@ Record each new finding here.
 - **Offset dimension (`sgSkOffsetDim`):** a value and no handles; the offset loop is the one its
   curves' relations don't hold. Written as parallel + distance and concentric + tangent.
 
+- **Handles by record position:** in newer files a dimension's or relation's point handle h is the
+  h-th of the sketch's point records, the numbering curve records use for their end points, so it
+  counts records that are not drawn points. A line handle is the curve record's number, for a whole
+  sketch at most one off the reader's. Used only where two or more distances of the sketch with
+  different values measure exactly right and no unwritten one contradicts it. Derived from our own
+  comparison of stored values with the coordinates in the public NIST parts.
+- **Distance class is not the direction:** a horizontal distance can be stored as a vertical or plain
+  one, and an angle (radians) as a line or point distance. The stored value and the coordinates
+  decide, when exactly one direction fits.
+- **Reference points:** a point record that names another object, with a class tag where a drawn
+  point has `00 00`, stands for a vertex or the origin outside the sketch. It has no flag. In 80 of
+  86 NIST sketches that declare `Point1@Origin` exactly one lies at (0, 0). Written as fixed.
 - **Point record marker, older files:** files saved before about 2010 write `FF FF 07 00` where
   later ones write `FF FF 1F 00`; the rest of the record (`F0 3F 1E 00`, x, y, handle list) is the
   same. Found from the files.

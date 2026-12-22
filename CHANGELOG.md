@@ -11,6 +11,13 @@ Each release has a survey log in `logs/survey-<version>.md`.
   models that test the delivery audit itself.
 
 ### Changed
+- Read more sketch dimensions and relations by the place of their points in the sketch's list of
+  point records, where two or more of the sketch's own dimensions measure right that way. A
+  distance stored under the wrong direction is written along the direction its value fits.
+- Hold sketch points that stand for something outside the sketch, and tie the one at the model
+  origin to the origin. Such sketches floated, and a changed dimension moved the whole profile.
+- Write an angle that is stored under a distance's class.
+- Leave out a sketch relation whose curve was not read, instead of giving it to the next curve.
 - Keep a feature whose name has a slash (a fractional-inch hole) when it is the first of its
   class. It was dropped from the tree without a trace, in both readers.
 - Read what mirrors and patterns copy using every feature tag as an anchor, and read a pattern's

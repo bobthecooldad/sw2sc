@@ -5,6 +5,30 @@ lists open work and [clean-room notes](clean-room.md) describe the format eviden
 Keep detailed local diagnostics in the ignored working log. Describe inputs by their
 record structure and behavior. Avoid file-specific tests, identifiers and expectations.
 
+## 2026-12-22 — Dimensions named by record position
+
+- Problem: on the public part with the fullest feature tree, 6 of 77 dimensions were
+  missing, 19 made the model fail when changed and 6 did nothing. The profile sketch
+  floated: its origin record was written as a loose point, so a change moved every
+  point. One relation whose curve was not read was given to the next curve, where it
+  happened to hold, and conflicted with four dimensions.
+- Change: point handles are also read by record position where the sketch's own
+  distances establish it, the stored value decides the direction of a mislabeled
+  distance, points standing for outside geometry are fixed and the one at the origin
+  is the origin, and a relation read at an outvoted curve number is left out.
+  Python and Rust changed together and write the same sketches on the parts compared.
+- Measured on that part: 62 of 77 dimensions respond (46 before), 7 make the model
+  fail (19), 4 do nothing (6) and 3 are missing (6). One more is an angle stored as a
+  distance. It responds, but `check_dimensions.py` expects a length and reports a
+  wrong value. The converted shape stays within 0.0025 mm and all eleven pictures match.
+- One dimension that responded now makes a fillet fail. It places the outline from the
+  origin. Before, the outline stayed and the holes moved instead. All 7 failures are the
+  same fillet, whose edges lie where two separately dimensioned sketches meet. Whether
+  the original also fails there was not checked.
+- Unwritten dimensions in a second public part fell from 49 to 14 of 94, counted in the
+  writer. Its changes have not been checked one by one yet. Files saved by 2015 or
+  earlier gained nothing: most of their unwritten dimensions are read without handles.
+
 ## 2026-12-21 — Independent checks on the delivery audit
 
 - Problem: the delivery audit accepted some models that were wrong and refused
