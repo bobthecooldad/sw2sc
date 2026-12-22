@@ -908,7 +908,9 @@ double -1.0 eight bytes after the first end. The ends are places in the list of 
 for other curves. In files saved by 2018 a line handle of a dimension is the line's place in this
 list: 89 of 113 distances between lines measure exactly right that way, against 72 by the
 numbers the curves carry. Older files mostly number them otherwise (12 of 42), so the place
-is used only where more of a sketch's distances fit it than not.
+is used only where more of a sketch's distances fit it than not. The list can hold a line twice, once
+with flag 0 (construction) and once with 1. A distance named to the first of the two in a turned
+profile is a diameter: exactly twice what it measures, three of three in one file.
 
 ### Missing construction operands
 

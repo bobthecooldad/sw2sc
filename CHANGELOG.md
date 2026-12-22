@@ -36,6 +36,8 @@ Each release has a survey log in `logs/survey-<version>.md`.
 - Read the sketch curves that lie on a model edge, and measure a distance from the line it names by
   its place in the sketch's list of curves, a model edge too. A distance is no longer given to a
   line that another dimension or relation names. Both converters.
+- Read a distance of twice what it measures to a sketch's construction line, named by its place in
+  the list of curves, as a diameter about that axis. Both converters.
 - End an extrude at the sketch point its feature names, so that it follows the dimension placing
   that point. Its length was a fixed number. Both converters.
 - Put the point that stands for the model origin at the origin where its record keeps another

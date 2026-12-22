@@ -1693,13 +1693,13 @@ def unsettled_arcs(sk: Sketch) -> list[int]:
 
 def _record_lines(ents: list, raw_ids: list, points: dict) -> list:
     """The line at each position of the sketch's list of curve records, by which newer files name
-    lines in dimensions: (first end, last end, whether it lies on a model edge), None for a curve
-    that is no line read."""
+    lines in dimensions: (first end, last end, whether it lies on a model edge, whether it is
+    construction), None for a curve that is no line read."""
     out = []
-    for tag, _cid, a, c, _flag, tail in (x for x in ents if x[0] in "SE"):
+    for tag, _cid, a, c, flag, tail in (x for x in ents if x[0] in "SE"):
         pa, pc = (raw_ids[k] if k < len(raw_ids) else None for k in (a, c))
         read = tail[1] != 0xFFFE and None not in (pa, pc) and pa != pc and pa in points and pc in points
-        out.append((pa, pc, tag == "E") if read else None)
+        out.append((pa, pc, tag == "E", flag == 0) if read else None)
     return out
 
 

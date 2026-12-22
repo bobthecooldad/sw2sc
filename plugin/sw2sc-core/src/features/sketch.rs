@@ -3623,17 +3623,17 @@ pub(super) enum Ent {
 }
 
 /// The line at each position of the sketch's list of curve records, by which newer files name
-/// lines in dimensions: (first end, last end, whether it lies on a model edge), None for a curve
-/// that is no line read.
-fn record_lines(ents: &[Ent], raw_ids: &[Option<u32>], points: &IndexMap<u32, (f64, f64)>) -> Vec<Option<(u32, u32, bool)>> {
+/// lines in dimensions: (first end, last end, whether it lies on a model edge, whether it is
+/// construction), None for a curve that is no line read.
+fn record_lines(ents: &[Ent], raw_ids: &[Option<u32>], points: &IndexMap<u32, (f64, f64)>) -> Vec<Option<(u32, u32, bool, bool)>> {
     ents.iter().filter_map(|x| match x {
         Ent::P(..) => None,
-        Ent::S(_, a, c, _, tail) => Some((*a, *c, tail, false)),
-        Ent::E(a, c, tail) => Some((*a, *c, tail, true)),
-    }).map(|(a, c, tail, edge)| {
+        Ent::S(_, a, c, flag, tail) => Some((*a, *c, tail, false, *flag == 0)),
+        Ent::E(a, c, tail) => Some((*a, *c, tail, true, true)),
+    }).map(|(a, c, tail, edge, axis)| {
         let at = |k: u16| raw_ids.get(k as usize).copied().flatten().filter(|p| points.contains_key(p));
         let (pa, pc) = (at(a)?, at(c)?);
-        (tail[1] != 0xFFFE && pa != pc).then_some((pa, pc, edge))
+        (tail[1] != 0xFFFE && pa != pc).then_some((pa, pc, edge, axis))
     }).collect()
 }
 
@@ -4659,8 +4659,8 @@ mod segment_tests {
         };
         let points: IndexMap<u32, (f64, f64)> = [(10, (0.0, 0.0)), (20, (1.0, 0.0)), (30, (0.0, 1.0))].into_iter().collect();
         let raw = [Some(10), Some(20), Some(30)];
-        let plain = Some((10, 20, false));
-        for (flag, minus, want) in [(0, -1.0, vec![Some((30, 10, true)), plain]), (1, -1.0, vec![plain]), (0, 1.0, vec![plain])] {
+        let plain = Some((10, 20, false, false));
+        for (flag, minus, want) in [(0, -1.0, vec![Some((30, 10, true, true)), plain]), (1, -1.0, vec![plain]), (0, 1.0, vec![plain])] {
             let mut b = Vec::new();
             for (id, (x, y)) in &points {
                 let mut body = vec![0x1e, 0];
