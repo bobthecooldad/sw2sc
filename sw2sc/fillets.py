@@ -144,12 +144,36 @@ def body_faces(design: dict, cli: str, tmp: str) -> list | None:
 def body_edges(design: dict, cli: str, tmp: str, raw: list | None = None, records: list | None = None) -> list | None:
     """Every edge of the design's bodies: (faces, mid point, name). `raw` gets every edge as
     (mid point, name), those whose faces aren't read too (a hole's bore, `F4:bore:side:2`)."""
+    res = _edge_answers(design, cli, tmp)
+    if res is None:
+        return None
+    edges = []
+    for r in res if isinstance(res, list) else []:
+        for e in r.get("edges", []):
+            if records is not None:
+                records.append(e)
+            if raw is not None and e.get("mid") is not None:
+                raw.append((e["mid"], e.get("name")))
+            fc = _faces(e.get("name"), design)
+            if fc:
+                edges.append((fc, e["mid"], e["name"]))
+    return edges
+
+
+_LAST_EDGES: list = []   # the design `_edge_answers` had last, and its answer
+
+
+def _edge_answers(design: dict, cli: str, tmp: str) -> list | None:
+    """What SolidCraft lists of each body's edges (the last design's is kept)."""
     from .verify import past_deadline
     if past_deadline():
         return None
+    text = json.dumps(design)
+    if _LAST_EDGES and _LAST_EDGES[0] == (cli, text):
+        return _LAST_EDGES[1]
     src, out, script = (os.path.join(tmp, n) for n in ("pre.solidcraft", "pre.json", "edges.json"))
     with open(src, "w", encoding="utf-8") as fh:
-        json.dump(design, fh)
+        fh.write(text)
     try:
         ev = json.loads(subprocess.run([cli, "eval", src], capture_output=True, timeout=300).stdout)
     except (OSError, ValueError, subprocess.TimeoutExpired):
@@ -167,17 +191,8 @@ def body_edges(design: dict, cli: str, tmp: str, raw: list | None = None, record
             res = json.load(fh)
     except (OSError, ValueError, subprocess.TimeoutExpired):
         return None
-    edges = []
-    for r in res if isinstance(res, list) else []:
-        for e in r.get("edges", []):
-            if records is not None:
-                records.append(e)
-            if raw is not None and e.get("mid") is not None:
-                raw.append((e["mid"], e.get("name")))
-            fc = _faces(e.get("name"), design)
-            if fc:
-                edges.append((fc, e["mid"], e["name"]))
-    return edges
+    _LAST_EDGES[:] = [(cli, text), res]
+    return res
 
 
 def _inherited_edge_sets(fillet, design_id, sc, records, selected):

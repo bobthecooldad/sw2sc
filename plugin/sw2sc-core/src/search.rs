@@ -258,6 +258,9 @@ struct Ctx<'a> {
     reference: Value,
     /// The planes of its flat faces (unit normal, distance from the origin in mm), once looked up.
     ref_planes: Option<Vec<([f64; 3], f64)>>,
+    /// The solids whose roundings, the only features left, all failed (`roundings_key`), and the
+    /// `reach` of that search.
+    unrounded: HashMap<String, Option<usize>>,
     /// `planes_missed` per partial build already asked (the search comes back to the same ones).
     missed: HashMap<String, usize>,
     /// The edges of the part's own solid (start, end, mm), once looked up.
@@ -847,7 +850,7 @@ pub fn rebuild_placed(feats: &mut Vec<Feature>, reference: &Value, name: &str, e
         name: name.into(), feats, planes: HashMap::new(), constraints: true, dimensions_only: false, ev: &mut timed, placing, rf: Some(rf), deadline: until, last_deadline: deadline + budget, out: outcome,
         relax_box: false, box_blocked: false, reach: None, unsupported: HashMap::new(), deepest: 0, fails: HashMap::new(),
         reference: reference.clone(),
-        ref_planes: None, missed: HashMap::new(), ref_edges: None, ref_edge_lengths: Vec::new(),
+        ref_planes: None, unrounded: HashMap::new(), missed: HashMap::new(), ref_edges: None, ref_edge_lengths: Vec::new(),
         solid: false, solid_wanted: false, first_until: deadline - 0.6 * budget, deep_at: deadline - budget, patience: 0.1 * budget,
         unclosed: HashSet::new(), closed: HashSet::new(), hopeless: None,
     };
@@ -3863,8 +3866,62 @@ fn go_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, p2: Picks, r: 
     step(ctx, sh, i + 1, choices, &p2, r.volume, sink)
 }
 
+/// All that the search of a design's roundings asks of it, where they are its last features and it
+/// has none before them: each edge of its body, by name and place, its sketches' curves and its
+/// features. How a cut was made (its direction, start and end) shows in the body alone.
+fn roundings_key(d: &Value, edges: &Value, vol: Option<f64>) -> String {
+    fn put(v: &Value, out: &mut String) {
+        match v {
+            Value::Number(n) if n.is_f64() => out.push_str(&k6(n.as_f64()).to_string()),
+            Value::Array(a) => a.iter().for_each(|x| { put(x, out); out.push(','); }),
+            Value::Object(o) => o.iter().for_each(|(k, x)| { out.push_str(k); out.push(':'); put(x, out); out.push(','); }),
+            _ => out.push_str(&v.to_string()),
+        }
+    }
+    let mut out = format!("{}|", k6(vol));
+    put(edges, &mut out);
+    for f in d["features"].as_array().into_iter().flatten() {
+        let part = if f["type"] == "sketch" {
+            json!([f["id"], f["name"], f["sketch"]["points"], f["sketch"]["curves"]])
+        } else if f["type"] == "extrude" && f["operation"] == "cut" {
+            json!([f["id"], f["name"], f["sketch"]])
+        } else {
+            f.clone()
+        };
+        out.push('|');
+        put(&part, &mut out);
+    }
+    out
+}
+
+/// A step of the search, once for each solid where only roundings are left: different ways to
+/// make the cuts before them often come to the same solid, and where no way to round it made the
+/// part, none will.
 #[allow(clippy::too_many_arguments)]
 fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, vol: Option<f64>, sink: &mut Sink) -> bool {
+    let rounds = |f: &Feature| f.kind == "fillet" || f.kind == "chamfer";
+    if i == 0 || i >= sh.order.len() || !sh.order[i..].iter().all(rounds) || sh.order[..i].iter().any(rounds)
+        || ctx.feats.iter().any(|f| f.kind.starts_with("sheet")) || ctx.late() {
+        return step_on(ctx, sh, i, choices, picks, vol, sink);
+    }
+    let mut d = ctx.raw_design(choices, picks, None);
+    d.as_object_mut().map(|o| o.remove("pending"));
+    let Some(edges) = ctx.ev.edges(&d) else { return step_on(ctx, sh, i, choices, picks, vol, sink) };
+    let key = format!("{:?}|{}", (ctx.constraints, ctx.dimensions_only, ctx.relax_box, ctx.solid), roundings_key(&d, &edges, vol));
+    let before = ctx.reach.take();
+    let known = ctx.unrounded.get(&key).copied();
+    let found = known.is_none() && step_on(ctx, sh, i, choices, picks, vol, sink);
+    let reach = known.unwrap_or(ctx.reach);
+    ctx.reach = before.max(reach);
+    // (only a search that ran to its end says so)
+    if known.is_none() && !found && !ctx.late() {
+        ctx.unrounded.insert(key, reach);
+    }
+    found
+}
+
+#[allow(clippy::too_many_arguments)]
+fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, vol: Option<f64>, sink: &mut Sink) -> bool {
     if ctx.late() {
         return false;
     }
@@ -6024,6 +6081,27 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
 mod rebuild_tests {
     use super::*;
 
+    /// The closing roundings are searched once for each solid: only how a cut was made is left out.
+    #[test]
+    fn a_solids_roundings_are_told_apart_by_all_but_its_cuts_settings() {
+        let design = json!({"features": [
+            {"id": 1, "name": "Sketch1", "type": "sketch", "plane": "XY", "sketch": {"points": [{"pos": [0.0, 1.0]}], "curves": [{"id": "l1"}]}},
+            {"id": 2, "name": "Boss", "type": "extrude", "sketch": 1, "operation": "new", "extent": {"direction": "positive"}},
+            {"id": 4, "name": "Cut", "type": "extrude", "sketch": 1, "operation": "cut", "extent": {"direction": "positive"}}]});
+        let edges = json!([{"name": "F2:side:l1|F2:top", "mid": [1.0, 2.0, 3.0]}]);
+        let same = roundings_key(&design, &edges, Some(5.0));
+        let with = |at: &str, v: Value| { let mut d = design.clone(); *d.pointer_mut(at).unwrap() = v; roundings_key(&d, &edges, Some(5.0)) };
+        let edge = |at: &str, v: Value| { let mut e = edges.clone(); *e.pointer_mut(at).unwrap() = v; roundings_key(&design, &e, Some(5.0)) };
+        assert_eq!(with("/features/2/extent/direction", json!("symmetric")), same);
+        assert_eq!(edge("/0/mid/0", json!(1.0 + 1e-9)), same);
+        assert_ne!(with("/features/1/extent/direction", json!("negative")), same);
+        assert_ne!(with("/features/0/sketch/points/0/pos/1", json!(1.5)), same);
+        assert_ne!(with("/features/2/id", json!(5)), same);
+        assert_ne!(edge("/0/mid/2", json!(3.1)), same);
+        assert_ne!(edge("/0/name", json!("F2:side:l1|F2:start")), same);
+        assert_ne!(roundings_key(&design, &edges, Some(5.1)), same);
+    }
+
     #[test]
     fn named_planar_end_pairs_use_parallel_faces_and_preserve_offsets() {
         use crate::features::{FaceRef, FRONT};
@@ -6470,7 +6548,7 @@ mod rebuild_tests {
             constraints: false, dimensions_only: false, ev: evidence, placing: None, rf: None, deadline: Rc::new(std::cell::Cell::new(10.0)),
             last_deadline: 10.0, out: Outcome::default(), relax_box: false, box_blocked: false,
             unsupported: HashMap::new(), reach: None, deepest: 0, fails: HashMap::new(),
-            reference: json!({}), ref_planes: None, missed: HashMap::new(), ref_edges: None, ref_edge_lengths: Vec::new(),
+            reference: json!({}), ref_planes: None, unrounded: HashMap::new(), missed: HashMap::new(), ref_edges: None, ref_edge_lengths: Vec::new(),
             solid: false, solid_wanted: false, first_until: 0.0, deep_at: 0.0, patience: 0.0,
             unclosed: HashSet::new(), closed: HashSet::new(), hopeless: None,
         };
@@ -6623,7 +6701,7 @@ mod rebuild_tests {
             constraints: true, dimensions_only: false, ev: evidence, placing: None, rf, deadline: Rc::new(std::cell::Cell::new(10.0)),
             last_deadline: 10.0, out: Outcome::default(), relax_box: false, box_blocked: false,
             unsupported: HashMap::new(), reach: None, deepest: 0, fails: HashMap::new(),
-            reference, ref_planes: None, missed: HashMap::new(), ref_edges: None, ref_edge_lengths: Vec::new(),
+            reference, ref_planes: None, unrounded: HashMap::new(), missed: HashMap::new(), ref_edges: None, ref_edge_lengths: Vec::new(),
             solid: false, solid_wanted: false, first_until: 0.0, deep_at: 0.0, patience: 0.0,
             unclosed: HashSet::new(), closed: HashSet::new(), hopeless: None,
         };

@@ -736,6 +736,7 @@ def rebuild(feats: list, reference: dict, name: str, cli: str | None = None, pla
     LAST.clear()
     _EVALS.clear()
     _FACES.clear()
+    _UNROUNDED.clear()
     import time
     _deadline[0] = time.time() + TIME_BUDGET
     # LOOP PREVENTION: cap the number of _search attempts to prevent infinite loops on
@@ -1800,6 +1801,28 @@ def _prefix(name, feats, choices, planes, constraints, picked, upto, cli, tmp):
 
 _EVALS: dict = {}
 _FACES: dict = {}
+_UNROUNDED: dict = {}   # the solids whose roundings, the only features left, all failed: how far that search got
+
+
+def _roundings_key(d, edges, vol) -> str:
+    """All that the search of a design's roundings asks of it, where they are its last features and
+    it has none before them: each edge of its body, by name and place, its sketches' curves and its
+    features. How a cut was made (its direction, start and end) shows in the body alone."""
+    def plain(v):
+        if isinstance(v, float):
+            return round(v * 1e6)
+        if isinstance(v, dict):
+            return {k: plain(x) for k, x in v.items()}
+        return [plain(x) for x in v] if isinstance(v, (list, tuple)) else v
+    parts = []
+    for f in d["features"]:
+        if f["type"] == "sketch":
+            parts.append([f["id"], f["name"], f["sketch"].get("points"), f["sketch"].get("curves")])
+        elif f["type"] == "extrude" and f.get("operation") == "cut":
+            parts.append([f["id"], f["name"], f.get("sketch")])
+        else:
+            parts.append(f)
+    return json.dumps(plain([vol, edges, parts]), sort_keys=True)
 
 
 def _moved_after(feats, f) -> bool:
@@ -2236,7 +2259,39 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                 return False
         return True
 
+    rounds = ("fillet", "chamfer")
+
     def step(i, choices, picked, vol, planes):
+        """A step of the search, once for each solid where only roundings are left: different ways
+        to make the cuts before them often come to the same solid, and where no way to round it
+        made the part, none will."""
+        late = lambda: __import__("time").time() > _deadline[0] or _shut["hopeless"]  # noqa: E731
+        if not 0 < i < len(order) or any(f.kind not in rounds for f in order[i:]) or any(f.kind in rounds for f in order[:i]) \
+                or any(f.kind.startswith("sheet") for f in feats) or late():
+            yield from step_on(i, choices, picked, vol, planes)
+            return
+        d = features.design(name, feats, choices, planes, constraints, picked)
+        d.pop("pending", None)
+        edges = fillets._edge_answers(d, cli, tmp)
+        if edges is None:
+            yield from step_on(i, choices, picked, vol, planes)
+            return
+        key = f"{constraints}|{_box['relax']}|{_roundings_key(d, edges, vol)}"
+        before = progress[0] if progress is not None else -1
+        if key in _UNROUNDED:
+            if progress is not None:
+                progress[0] = max(before, _UNROUNDED[key])
+            return
+        if progress is not None:
+            progress[0] = -1
+        yield from step_on(i, choices, picked, vol, planes)
+        # (only a search that ran to its end says so)
+        if not late():
+            _UNROUNDED[key] = progress[0] if progress is not None else -1
+        if progress is not None:
+            progress[0] = max(before, progress[0])
+
+    def step_on(i, choices, picked, vol, planes):
         def advance(c, p, v, next_planes=None):
             yield from step(i + 1, c, p, v, planes if next_planes is None else next_planes)
 
