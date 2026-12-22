@@ -23,6 +23,8 @@ Each release has a survey log in `logs/survey-<version>.md`.
 ### Changed
 - Do not take a curve record for a point where the curve starts at the 31st point of its sketch. It
   moved the point with its number to the origin, and the curve was lost. Both converters.
+- `check_shape.py` draws matched bodies under one name. SolidCraft hatches a cut face by the body's
+  name, so three parts of the right shape failed on their cut pictures.
 - Rebuild a cut that ends at the next face, or up to a surface, where that face is round or slanted or
   is not found. Only faces it could name were tried since the end condition is read, so such a part
   fell back to a plain solid. Both converters.

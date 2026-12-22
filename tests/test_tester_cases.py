@@ -115,3 +115,15 @@ def test_shape_check_judges_the_case(name, tmp_path):
     reference = delivery_common.import_design((tmp_path / "original.step").read_text(encoding="utf-8"))
     result = check_shape.check(CLI, tmp_path, design, reference)
     assert result["status"] == ("verified" if CASES[name]["fault"] is None else "failed"), result
+
+
+def test_matched_bodies_are_drawn_under_one_name():
+    # SolidCraft hatches a cut face by the body's name, so two names made one shape look different
+    import check_shape
+    body = lambda name, x: {"name": name, "bbox": {"min": [x, 0, 0], "max": [x + 5, 5, 5]}, "center_of_mass": [x + 2.5, 2.5, 2.5]}  # noqa: E731
+    saved = {"features": [{"id": 1, "type": "import", "step": "x"}]}
+    ours = [body("Boss-Extrude1", 0), body("Boss-Extrude2", 20)]
+    named = check_shape.named_alike(saved, [body("a", 20), body("b", 0)], ours)
+    assert named["features"][0]["body_names"] == ["Boss-Extrude2", "Boss-Extrude1"]
+    assert "body_names" not in saved["features"][0]
+    assert check_shape.named_alike(saved, [body("a", 20)], ours) is saved     # a body is missing: nothing to match
