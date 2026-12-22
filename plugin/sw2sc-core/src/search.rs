@@ -217,6 +217,9 @@ impl Evaluator for Timed<'_> {
     fn now(&self) -> f64 {
         self.inner.now()
     }
+    fn out_of_time(&self) -> bool {
+        self.inner.now() > self.deadline.get()
+    }
 }
 
 impl Drop for Timed<'_> {

@@ -17,6 +17,8 @@ use crate::verify::Evaluator;
 
 pub const MAX_SOLUTIONS: usize = 40;
 pub const BUDGET: usize = 200_000;
+/// How many steps of the edge search go by before it asks the clock again.
+const STEPS_PER_LOOK: usize = 32;
 
 /// A SolidCraft face: (side | end | blend, design feature id, curve / start|top|bottom|end / edge).
 pub type ScFace = (&'static str, i64, String);
@@ -311,16 +313,20 @@ pub fn solve(
     sw_edges: &[Edge], sc_edges: &[ScEdge], design_id: &HashMap<u32, Vec<i64>>, sketch_curves: &HashMap<i64, Vec<String>>,
     known: Option<&[Amap]>, blends: &HashMap<i64, Vec<String>>, ends: &[Edge], all_edges: &[ScEdge],
 ) -> Vec<Solution> {
-    solve_skipping(sw_edges, sc_edges, design_id, sketch_curves, known, blends, ends, all_edges, 0, false)
+    solve_skipping(sw_edges, sc_edges, design_id, sketch_curves, known, blends, ends, all_edges, 0, false, &|| false)
 }
 
 /// `solve`, leaving out up to `max_skip` of SolidWorks' edges that no assignment can name at all
-/// (each answer then has fewer edges; those with more come first).
+/// (each answer then has fewer edges; those with more come first). It stops once `late`, with what it
+/// has: a search over many edges can take minutes, and nothing is built after that.
 #[allow(clippy::too_many_arguments)]
 fn solve_skipping(
     sw_edges: &[Edge], sc_edges: &[ScEdge], design_id: &HashMap<u32, Vec<i64>>, sketch_curves: &HashMap<i64, Vec<String>>,
-    known: Option<&[Amap]>, blends: &HashMap<i64, Vec<String>>, ends: &[Edge], all_edges: &[ScEdge], max_skip: usize, distinct: bool,
+    known: Option<&[Amap]>, blends: &HashMap<i64, Vec<String>>, ends: &[Edge], all_edges: &[ScEdge], max_skip: usize, distinct: bool, late: &dyn Fn() -> bool,
 ) -> Vec<Solution> {
+    if late() {
+        return vec![];
+    }
     let all_edges = if all_edges.is_empty() { sc_edges } else { all_edges };
     let touching: HashSet<(ScFace, ScFace)> = all_edges.iter().map(|(fc, _, _)| key_pair(&fc.0, &fc.1)).collect();
     // (face ref, face ref) pairs that must touch: an edge's end faces border its faces
@@ -458,6 +464,10 @@ fn solve_skipping(
         solutions: Vec<(Vec<&'a PoolEdge<'a>>, Bound)>,
         work: usize,
         edges: usize,
+        /// Steps taken (the clock is asked every `STEPS_PER_LOOK`), and whether time was up.
+        steps: usize,
+        stopped: bool,
+        late: &'a dyn Fn() -> bool,
     }
     /// An edge that can be taken, and the faces that binds.
     type Opt<'a> = (&'a PoolEdge<'a>, [Option<(FaceRef, usize)>; 2]);
@@ -500,7 +510,11 @@ fn solve_skipping(
     };
     type Matches<'a, 'b> = &'b dyn Fn(&mut usize, usize, &mut Bound, &[usize]) -> Vec<Opt<'a>>;
     fn walk<'a>(ctx: &mut Ctx<'a>, left: &[usize], bound: &mut Bound, used: &mut Vec<usize>, picked: &mut Vec<(usize, &'a PoolEdge<'a>)>, matches: Matches<'a, '_>) {
-        if ctx.solutions.len() >= MAX_SOLUTIONS || ctx.work > BUDGET {
+        ctx.steps += 1;
+        if ctx.steps % STEPS_PER_LOOK == 0 {
+            ctx.stopped |= (ctx.late)();
+        }
+        if ctx.stopped || ctx.solutions.len() >= MAX_SOLUTIONS || ctx.work > BUDGET {
             return;
         }
         if left.is_empty() {
@@ -531,7 +545,7 @@ fn solve_skipping(
             bound.truncate(n);
         }
     }
-    let mut ctx = Ctx { solutions: Vec::new(), work: 0, edges: sw_edges.len() };
+    let mut ctx = Ctx { solutions: Vec::new(), work: 0, edges: sw_edges.len(), steps: 0, stopped: false, late };
     // restarts: each way of placing the most constrained edge is searched on its own budget
     let every: Vec<usize> = (0..sw_edges.len()).collect();
     let empty = [Amap::new()];
@@ -548,6 +562,10 @@ fn solve_skipping(
     let taken_faces: HashSet<usize> = pool.iter().flatten().flat_map(|e| [e.faces.0, e.faces.1]).collect();
     let mut nothing: HashSet<BTreeSet<(bool, u32, u32, usize)>> = HashSet::new();
     for k in starts {
+        ctx.stopped |= late();
+        if ctx.stopped {
+            break;
+        }
         let same: BTreeSet<_> = k.iter().map(|(r, f)| (r, number[f])).filter(|(r, f)| asked.contains(r) || taken_faces.contains(f))
             .map(|(r, f)| (r.side, r.fid, r.v, f)).collect();
         if nothing.contains(&same) {
@@ -569,7 +587,7 @@ fn solve_skipping(
             bound.extend(binds.into_iter().flatten());
             walk(&mut ctx, &rest, &mut bound, &mut vec![e.name], &mut vec![(i0, e)], &matches);
             bound.truncate(n);
-            if ctx.solutions.len() >= MAX_SOLUTIONS {
+            if ctx.stopped || ctx.solutions.len() >= MAX_SOLUTIONS {
                 break;
             }
         }
@@ -1109,7 +1127,7 @@ fn candidates_with(prefix: &Value, fillet: &Feature, feats: &[Feature], ev: &mut
         .map(|f| (f["id"].as_i64().unwrap_or(0), f["edge_names"].as_array().map_or(vec![], |a| a.iter().map(|x| x.as_str().unwrap_or("").to_string()).collect())))
         .collect();
     if !less_one {
-        let mut out = solve_skipping(&fillet.edges, &sc, &design_id, &curves, known, &blends, &fillet.edge_ends, &every, 0, distinct);
+        let mut out = solve_skipping(&fillet.edges, &sc, &design_id, &curves, known, &blends, &fillet.edge_ends, &every, 0, distinct, &|| ev.out_of_time());
         let wanted: HashSet<u32> = fillet.edges.iter().flat_map(|e| [e.0, e.1]).map(|r| r.fid).collect();
         let joined = feats.iter().any(|f| wanted.contains(&f.fid) && f.kind == "boss" &&
             by_name.get(f.name.as_str()).is_some_and(|g| g["operation"] == "join"));
@@ -1118,7 +1136,7 @@ fn candidates_with(prefix: &Value, fillet: &Feature, feats: &[Feature], ev: &mut
             if !aliases.is_empty() {
                 let augmented: Vec<ScEdge> = aliases.iter().chain(sc.iter()).cloned().collect();
                 let all: Vec<ScEdge> = every.iter().chain(aliases.iter()).cloned().collect();
-                let extra = solve_skipping(&fillet.edges, &augmented, &design_id, &curves, known, &blends, &fillet.edge_ends, &all, 0, distinct);
+                let extra = solve_skipping(&fillet.edges, &augmented, &design_id, &curves, known, &blends, &fillet.edge_ends, &all, 0, distinct, &|| ev.out_of_time());
                 for s in extra {
                     let names = |x: &Solution| x.0.iter().map(|p| p.1.clone()).collect::<BTreeSet<_>>();
                     if !out.iter().any(|o| names(o) == names(&s)) { out.push(s); }
@@ -1137,7 +1155,7 @@ fn candidates_with(prefix: &Value, fillet: &Feature, feats: &[Feature], ev: &mut
         } else {
             fillet.edge_ends.clone()
         };
-        for s in solve_skipping(&edges, &sc, &design_id, &curves, known, &blends, &ends, &every, 0, distinct) {
+        for s in solve_skipping(&edges, &sc, &design_id, &curves, known, &blends, &ends, &every, 0, distinct, &|| ev.out_of_time()) {
             if more.len() < MAX_SOLUTIONS && !more.iter().any(|m| m.0 == s.0) {
                 more.push(s);
             }
@@ -1146,7 +1164,7 @@ fn candidates_with(prefix: &Value, fillet: &Feature, feats: &[Feature], ev: &mut
     // edges SolidWorks still names that a feature before the fillet took off (a fillet made before
     // a cut that was put in ahead of it later): up to half of them left out
     if more.is_empty() && fillet.edges.len() >= 4 {
-        for s in solve_skipping(&fillet.edges, &sc, &design_id, &curves, known, &blends, &fillet.edge_ends, &every, fillet.edges.len() / 2, distinct) {
+        for s in solve_skipping(&fillet.edges, &sc, &design_id, &curves, known, &blends, &fillet.edge_ends, &every, fillet.edges.len() / 2, distinct, &|| ev.out_of_time()) {
             if more.len() < MAX_SOLUTIONS && !more.iter().any(|m| m.0 == s.0) {
                 more.push(s);
             }
@@ -1162,7 +1180,7 @@ fn candidates_with(prefix: &Value, fillet: &Feature, feats: &[Feature], ev: &mut
             }
             let edges: Vec<Edge> = keep.iter().map(|&j| fillet.edges[j]).collect();
             let ends: Vec<Edge> = if fillet.edge_ends.len() == fillet.edges.len() { keep.iter().map(|&j| fillet.edge_ends[j]).collect() } else { fillet.edge_ends.clone() };
-            for s in solve_skipping(&edges, &sc, &design_id, &curves, known, &blends, &ends, &every, 0, distinct) {
+            for s in solve_skipping(&edges, &sc, &design_id, &curves, known, &blends, &ends, &every, 0, distinct, &|| ev.out_of_time()) {
                 if more.len() < MAX_SOLUTIONS && !more.iter().any(|m| m.0 == s.0) {
                     more.push(s);
                 }
@@ -1379,6 +1397,46 @@ mod tests {
         assert!(solve(&[&held]).is_empty());
         assert_eq!(solve(&[&held, &free]), solve(&[&free]));
         assert!(!solve(&[&free]).is_empty());
+    }
+
+    /// A search over many edges stops as soon as the clock says the time is up.
+    #[test]
+    fn the_edge_search_stops_when_the_time_is_up() {
+        use super::{FaceRef, ScEdge, ScFace};
+        let face = |k: usize| -> ScFace { ("side", 2, format!("l{k}")) };
+        // nine faces that all meet, and twelve entities that need a face each
+        let edges: Vec<ScEdge> = (1..10).flat_map(|a| (a + 1..10).map(move |b| (a, b)))
+            .map(|(a, b)| ((face(a), face(b)), json!([0, 0, 0]), format!("F2:side:l{a}|F2:side:l{b}"))).collect();
+        let curves = [(2, (1..10).map(|k| format!("l{k}")).collect())].into();
+        let side = |v| FaceRef { side: true, fid: 50, v };
+        let asked: Vec<_> = (0..12).map(|v| (side(v), side(v + 1))).collect();
+        let looks = |after: usize| {
+            let n = std::cell::Cell::new(0);
+            let late = || { n.set(n.get() + 1); n.get() > after };
+            let found = super::solve_skipping(&asked, &edges, &[(50, vec![2])].into(), &curves, None, &Default::default(), &[], &[], 0, false, &late);
+            assert!(found.is_empty());
+            n.get()
+        };
+        assert_eq!(looks(0), 1);
+        assert_eq!(looks(5), 6); // it doesn't go on after the clock said so
+        // the evaluator's clock is the one it asks
+        struct Late;
+        impl crate::verify::Evaluator for Late {
+            fn evaluate(&mut self, _: &serde_json::Value) -> Option<crate::verify::Eval> { None }
+            fn edges(&mut self, _: &serde_json::Value) -> Option<serde_json::Value> {
+                Some(json!([{"name": "F1:face:0|F1:face:1", "mid": [0, 0, 0], "start": [0, 0, 0], "end": [0, 1, 0]}]))
+            }
+            fn faces(&mut self, _: &serde_json::Value) -> Option<serde_json::Value> { None }
+            fn difference_volume(&mut self, _: &serde_json::Value, _: &serde_json::Value) -> Option<f64> { None }
+            fn now(&self) -> f64 { 0.0 }
+            fn out_of_time(&self) -> bool { true }
+        }
+        let mut body = crate::features::Feature::new("import", "Body", 0, "");
+        body.fid = 24;
+        let mut chamfer = crate::features::Feature::new("chamfer", "Chamfer", 0, "");
+        chamfer.edges = vec![(FaceRef { side: true, fid: 24, v: 1 }, FaceRef { side: true, fid: 24, v: 0 })];
+        let prefix = json!({"features": [{"id": 1, "name": "Body", "type": "import"}]});
+        assert!(super::candidates(&prefix, &chamfer, &[body], &mut Late, None).is_empty());
     }
 
     struct Edges(Vec<serde_json::Value>);

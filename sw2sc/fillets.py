@@ -20,6 +20,7 @@ import subprocess
 
 MAX_SOLUTIONS = 40    # assignments kept per fillet
 BUDGET = 200_000      # matches tried per start before giving it up (no start: the part keeps its solid)
+STEPS_PER_LOOK = 32   # steps of the edge search before it asks the clock again
 # a face split in pieces carries `#[its neighbours]`; SolidWorks names every piece by its entity too
 _FACE = re.compile(r"F(\d+):(?:side:([A-Za-z]+\d+)|(start|top|bottom|end)|blend\((.*)\))(?:#\[.*\])?$")
 _NUMBERED_FACE = re.compile(r"F(\d+):face:(\d+)(?:#\[[^\]]*\])?(?:#\d+)?$")
@@ -262,7 +263,12 @@ def solve(sw_edges: list, sc_edges: list, design_id: dict, sketch_curves: dict, 
     A constraint search: the edge with the fewest consistent matches goes next, and a branch
     stops as soon as some edge has none. `ends`: for each edge the two faces at its ends; each
     borders a face of the edge, so their SolidCraft faces must share an edge too (`all_edges`:
-    every edge of the body, smooth ones included)."""
+    every edge of the body, smooth ones included). It stops when the rebuild's time is up, with
+    what it has: a search over many edges can take minutes, and nothing is built after that."""
+    from .verify import past_deadline
+    if past_deadline():
+        return []
+    steps, stopped = [0], [False]
     blends = blends or {}
     solutions = []
     plain = lambda f: f if f[0] != "side" else ("side", f[1], f[2])  # noqa: E731
@@ -358,7 +364,10 @@ def solve(sw_edges: list, sc_edges: list, design_id: dict, sketch_curves: dict, 
         return out
 
     def walk(left, amap, used, picked):
-        if len(solutions) >= MAX_SOLUTIONS or work[0] > BUDGET:
+        steps[0] += 1
+        if steps[0] % STEPS_PER_LOOK == 0:
+            stopped[0] = stopped[0] or past_deadline()
+        if stopped[0] or len(solutions) >= MAX_SOLUTIONS or work[0] > BUDGET:
             return
         if not left:
             solutions.append(([picked[i] for i in sorted(picked)], amap))
@@ -386,6 +395,9 @@ def solve(sw_edges: list, sc_edges: list, design_id: dict, sketch_curves: dict, 
     taken_faces = {f for es in pool for e in es for f in e[0]}
     nothing = set()
     for k in known or [{}]:
+        stopped[0] = stopped[0] or past_deadline()
+        if stopped[0]:
+            break
         same = frozenset((r, f) for r, f in k.items() if r in asked or f in taken_faces)
         if same in nothing:
             continue
@@ -399,7 +411,7 @@ def solve(sw_edges: list, sc_edges: list, design_id: dict, sketch_curves: dict, 
         for e, binds in opts:
             work[0] = 0
             walk([j for j in live if j != i0], {**k, **binds}, frozenset({e[1]}), {i0: e})
-            if len(solutions) >= MAX_SOLUTIONS:
+            if stopped[0] or len(solutions) >= MAX_SOLUTIONS:
                 break
         if len(solutions) == had:
             nothing.add(same)
