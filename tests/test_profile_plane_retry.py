@@ -52,6 +52,7 @@ class ProfilePlaneRetryTests(unittest.TestCase):
             try:
                 with patch.object(verify, "_profile_plane_alternatives", return_value=[]):
                     self.assertIsNone(next(verify._sequential("Test", fs, {}, {}, False, cli, tmp, target), None))
+                verify._DEAD_ENDS.clear()   # (as `rebuild` does: this search may go another way)
                 found = next(verify._sequential("Test", fs, {}, {}, False, cli, tmp, target), None)
                 self.assertIsNotNone(found)
                 candidate = Path(tmp) / "candidate.json"
