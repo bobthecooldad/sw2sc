@@ -73,8 +73,10 @@ def part(points, curves, picked, lines=(), arcs=(), circles=(), cut=0, outlines=
     f = Feature("sketch", "Sketch1", 16, "", sketch=sk)
     f.fid = SKETCH
     record = Record().choice(picked, **how)
-    for n, number in enumerate(outlines):       # outlines picked by a curve
-        record += b"\x10\x90\x01\x00" + struct.pack("<IHII", number, 1, n, 1) + b"\xff" * 12 + struct.pack("<II", 5, 5)
+    for n, numbers in enumerate(outlines):      # outlines picked by a curve, or by all of theirs
+        numbers = numbers if isinstance(numbers, tuple) else (numbers,)
+        record += (b"\x10\x90" + struct.pack(f"<H{len(numbers)}I", len(numbers), *numbers) + struct.pack("<HII", 1, n, 1) + b"\xff" * 12 +
+                   struct.pack("<II", 5, 5))
     b += bytes(8) + (record[:-cut] if cut else record) + bytes(40)
     boss = Feature("boss", "Boss1", len(b), "", profile="Sketch1")
     return b + bytes(16), [f, boss]
@@ -174,6 +176,23 @@ class RegionTests(unittest.TestCase):
         for picked, outlines, want in (([alone(2, LEFT)], (1, 9), [c2, c1]), ([], (1,), [c1]), ([], (9,), None)):
             _sk, boss = self.read(points, crossed(), picked, circles=circles, outlines=outlines)
             self.assertEqual(boss.regions, want)
+            self.assertEqual(bool(boss.regions_unread), want is None)
+
+        # (all there is: no choice)
+        _sk, boss = self.read(points, crossed(), [], circles=circles, outlines=(1, 2))
+        self.assertEqual((boss.regions, boss.regions_unread), (None, ""))
+
+    def test_an_outline_picked_by_all_its_curves(self):
+        # two triangles; one is picked as a region, the other by its three curves
+        points = [(0.0, 0.0), (0.01, 0.0), (0.0, 0.01), (0.02, 0.0), (0.03, 0.0), (0.02, 0.01)]
+        curves = [curve(*x) for x in ((1, 0, 1), (2, 1, 2), (3, 2, 0), (4, 3, 4), (5, 4, 5), (6, 5, 3))]
+        lines = [(1, 2), (2, 3), (3, 1), (4, 5), (5, 6), (6, 4)]
+        ring = [(3, 2, 1, LEFT), (1, 3, 2, LEFT), (2, 1, 3, LEFT)]
+        first, second = {"l1", "l2", "l3"}, {"l4", "l5", "l6"}
+        # (where one of its curves is gone, it isn't known what is left)
+        for picked, numbers, want in (([ring], (5, 4, 6), [first, second]), ([], (5, 4, 6), [second]), ([ring], (5, 4, 9), None)):
+            _sk, boss = self.read(points, curves, picked, lines=lines, outlines=(numbers,))
+            self.assertEqual(boss.regions and [{c for c, _side in r} for r in boss.regions], want)
             self.assertEqual(bool(boss.regions_unread), want is None)
 
     def test_no_choice_is_no_region(self):

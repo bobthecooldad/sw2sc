@@ -44,3 +44,43 @@ def test_a_current_state_not_understood_is_kept_over_an_earlier_one():
 
 def test_records_that_mostly_measure_something_else_are_not_used():
     assert read(state("D1", .07, (L, 0), (L, 1)) + state("D2", .1, (L, 2), (P, 0)), [OLD]) == [OLD]
+
+
+def test_a_distance_that_fits_both_axes_runs_along_the_one_its_class_names():
+    number = b"\x55\x80"
+
+    def record(name, head, value, *ids):
+        return bytes(20) + head + state(name, value, *((P, h) for h in ids)).replace(b"\x99\x87\0\0\0\0\x88\x88\4\x80", bytes(8))
+
+    def axes(raw):
+        sk = features.Sketch("S", 0, len(raw))
+        sk.points = {1: (0., 0.), 2: (.03, .03), 3: (.05, .02)}
+        sk.raw_point_ids = [1, 2, 3]
+        sketchread._current_dimensions(raw, {}, sk, 0, len(raw))
+        sketchread._settle_axes(raw, [sk])
+        assert [d[1] for d in sk.dims] == [cls for cls, _operands in sk.measured.values()]
+        return [d[1][8:] for d in sk.dims]
+    both = record("D1", number, .03, 0, 1)
+    # its class number is that of a vertical distance elsewhere
+    assert axes(both + record("D2", number, .02, 0, 2)) == ["VertDist", "VertDist"]
+    # nothing tells, or another number does: as before
+    assert axes(both) == ["HorDist"]
+    assert axes(both + record("D2", b"\x56\x80", .02, 0, 2)) == ["HorDist", "VertDist"]
+    # the first of a class declares its name
+    assert axes(record("D1", b"sgPntPntVertDist", .03, 0, 1)) == ["VertDist"]
+
+
+def test_a_number_of_copies_is_not_a_size():
+    copies = struct.unpack("<d", b"\3" + bytes(6) + b"\x1a")[0]
+    raw = state("D1", .1, (P, 0), (P, 1)) + state("D2", copies, (P, 0), (P, 3))
+
+    def names(counts):
+        sk = features.Sketch("S", 0)
+        sk.points = {10: (0., 0.), 20: (.1, 0.), 40: (0., .04)}
+        sk.raw_point_ids = [10, 20, 30, 40]
+        sk.counts = counts
+        sketchread._current_dimensions(raw, {}, sk, 0, len(raw))
+        return [d[0] for d in sk.dims]
+    counts = sketchread._whole_numbers(raw, 0, len(raw))
+    assert counts == {"D2": 3}
+    assert names({}) == ["D1", "D2"] and names(counts) == ["D1"]

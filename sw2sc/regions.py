@@ -19,9 +19,10 @@ sense -1 is drawn clockwise, and there it is the other way round.
 The sketch keeps a list of all its regions in the same layout, each with a u32 from 100000 where the
 choice has its class and its count. That list is not a choice and is passed over.
 
-A closed outline picked by one of its curves is not a region of that record. It follows them, before
-the extrude's own record, as `<class> 01 00 <u32 segment number> 01 00 <u32 place in the list>
-01 00 00 00 FF*12`. The number of a curve since deleted from the sketch picks nothing.
+A closed outline that is picked whole is not a region of that record. It follows them, before the
+extrude's own record, as `<class> <u16 count> <count u32 segment numbers> 01 00 <u32 place in the list>
+01 00 00 00 FF*12`: one curve of it or all of them. An outline whose curves are all since deleted from
+the sketch picks nothing. Outlines that are all the sketch has are no choice.
 
 Nothing is guessed: a record that does not read whole, or names a curve the sketch reader did not
 read, is reported and leaves the feature as it was."""
@@ -41,7 +42,7 @@ _CONTOUR = re.compile(rb"(?:" + _INTRO + rb"\x0e\x00moOneContour_c|" + _TAG + rb
 _CHOOSER = re.compile(rb"(?:" + _INTRO + rb"\x12\x00moContourChooser_c|" + _TAG + rb")([\x01-\xff]\x00)(?="
                       + _CONTOUR.pattern + rb")", re.S)
 _VERTEX_END = re.compile(rb"\x02\0{11}(?=" + _TAG + rb"\0\0|" + _INTRO + rb"[\x04-\x40]\0mo)", re.S)
-_OUTLINE = re.compile(rb"[\x00-\xff]{2}\x01\0(.{4})\x01\0(.{2})\0\0\x01\0\0\0\xff{12}", re.S)
+_OUTLINE_END = re.compile(rb"\x01\0(.{2})\0\0\x01\0\0\0\xff{12}", re.S)
 _WRITTEN_OUT = 600    # the longest a reference that spells out its document has been seen to be
 
 
@@ -140,11 +141,19 @@ def picked_contours(b: bytes, start: int, end: int, sketches: set):
 
 
 def picked_outlines(b: bytes, start: int, end: int) -> list:
-    """The segment numbers of the curves whose outlines are picked in b[start:end], in order."""
+    """The outlines picked in b[start:end], in order, each as the segment numbers it is named by."""
     out: list = []
-    for m in _OUTLINE.finditer(b, start, end):
-        if struct.unpack("<H", m[2])[0] == len(out):
-            out.append(struct.unpack("<I", m[1])[0])
+    for m in _OUTLINE_END.finditer(b, start, end):
+        if struct.unpack("<H", m[1])[0] != len(out):
+            continue
+        # (the count is where a longer or shorter list would have the high half of a number: 0)
+        for n in range(1, min(4096, (m.start() - start - 4) // 4 + 1)):
+            at = m.start() - 4 * n
+            if struct.unpack_from("<H", b, at - 2)[0] == n:
+                out.append(list(struct.unpack_from(f"<{n}I", b, at)))
+                break
+            if b[at + 2:at + 4] != b"\0\0":
+                break
     return out
 
 
@@ -322,6 +331,8 @@ def read(b: bytes, feats: list) -> None:
                 else picked_regions(b, source.sketch, source.offset, got[1], own.sketch, outlines)
             if not isinstance(got, str) and not alone and not _same_curves(own.sketch, got[0]):
                 got = "a region has a curve the sketch does not"    # (another feature uses the sketch as it is)
+        if got == "":
+            continue
         if isinstance(got, str):
             f.regions_unread = got
         else:
@@ -375,7 +386,8 @@ def picked_regions(b: bytes, source, start: int, contours: list, sk=None, outlin
     used twice was read as two. The sketch comes back as a copy where the regions need a curve the
     handles did not give, or one read as construction: a region of the record is bounded by it.
     A region's inner outlines are left out: SolidCraft takes what lies inside a region as its holes.
-    `outlines` are the curves whose whole outlines are picked besides."""
+    `outlines` are the outlines picked whole besides, by their curves. "" where they are all the
+    sketch has."""
     import copy
     from .design import _construction_arc
     from .sketchread import _loops
@@ -431,14 +443,27 @@ def picked_regions(b: bytes, source, start: int, contours: list, sk=None, outlin
                 return "a region's outer outline is not clear"
             outlines = [outlines[outer[0]]]
         out.append(outlines[0])
-    for number in picked:
-        if number not in by_number:
+    whole = []
+    for named in picked:
+        if not any(number in by_number for number in named):
             continue
-        got = by_number[number]
-        curve = _curve(sk, got[0][0], points, got[0][1]) if len(got) == 1 else None
-        loops = [ids for ids, _poly in _loops(sk) if curve and curve[0] in ids]
+        ids = set()
+        for number in named:
+            got = by_number.get(number, ())
+            curve = _curve(sk, got[0][0], points, got[0][1]) if len(got) == 1 else None
+            if curve is None:
+                return "a picked outline is not clear"
+            ids.add(curve[0])
+        loops = [loop for loop, _poly in _loops(sk) if ids <= set(loop) and (len(named) == 1 or ids == set(loop))]
         if len(loops) != 1:
             return "a picked outline is not clear"
-        if all({c for c, _side in region} != set(loops[0]) for region in out):
-            out.append([(c, "inside" if c[0] == "c" else None) for c in loops[0]])
+        whole.append([(c, "inside" if c[0] == "c" else None) for c in loops[0]])
+    if whole and not contours and {frozenset(c for c, _side in r) for r in whole} == {frozenset(loop) for loop, _poly in _loops(sk)}:
+        return ""
+    boxes = [_extent(sk, r) for r in whole]
+    if any(x[0] < y[0] and x[1] < y[1] and x[2] > y[2] and x[3] > y[3] for x in boxes for y in boxes):
+        return "a picked outline may be a hole in another"
+    for region in whole:
+        if all({c for c, _side in r} != {c for c, _side in region} for r in out):
+            out.append(region)
     return (sk, out) if out else "its picked outlines are gone"

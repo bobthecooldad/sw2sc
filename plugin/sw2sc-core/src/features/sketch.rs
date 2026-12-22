@@ -451,7 +451,9 @@ fn read_sketch_once(
             }
         }
         sk.srec_geom = srec_geom;
-        sk.record_lines = record_lines(&entities_on(b, s, e, true, None), &sk.raw_point_ids, &sk.points);
+        let on_edges = entities_on(b, s, e, true, None);
+        sk.record_lines = record_lines(&on_edges, &sk.raw_point_ids, &sk.points);
+        sk.record_circles = record_circles(&on_edges, &sk.raw_point_ids, &sk.points);
     }
     let (segs, shift) = read_segments(b, sk, s, e, &partial, old);
     let mut on_ellipse: IndexMap<u16, Vec<u32>> = IndexMap::new();
@@ -513,6 +515,7 @@ fn read_sketch_once(
             raw_added.insert(pid);
         }
     }
+    sk.counts = whole_numbers(b, s, e);
     current_dimensions(b, &tags, sk, s, e);
     sk.origin_external = find_in(b, ORIGIN_NAME, s, e).is_some();
     recover_dimension_lines(sk);
@@ -3037,6 +3040,28 @@ pub fn param_value(b: &[u8], s: usize) -> Option<f64> {
     None
 }
 
+/// The sketch's parameters that hold a number of copies, by name: the record of `param_value` with
+/// a u32 where a size has its double, and 3 more zero bytes. The last record is current.
+fn whole_numbers(b: &[u8], s: usize, e: usize) -> IndexMap<String, u32> {
+    let e = e.min(b.len());
+    let mut out = IndexMap::new();
+    for (j, nm) in parameter_records(b, s, e) {
+        out.shift_remove(&nm);
+        let mut i = j + 4 + 2 * b[j + 3] as usize + 8;
+        if b.get(i..i + 8) != Some(&[0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0]) { continue; }
+        i += 8;
+        if b.get(i..i + 3) == Some(&[0xff, 0xfe, 0xff]) {
+            let Some(&n) = b.get(i + 3) else { continue };
+            i += 4 + 2 * n as usize;
+        }
+        if i + 9 <= e && b[i..i + 2] == [0; 2] && b[i + 6..i + 9] == [0; 3] {
+            let n = u32_at(b, i + 2);
+            if (2..=500).contains(&n) { out.insert(nm, n); }
+        }
+    }
+    out
+}
+
 fn rel_head() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
     R.get_or_init(|| Regex::new(r"(?s-u)([\x00-\xff])\x00\x00\x00\x02\x00\x00\x00(?:\x00\x00){1,2}\xfe\xff\x00\x00").unwrap())
@@ -3247,16 +3272,36 @@ fn measured_as(sk: &Sketch, operands: &[Handle], v: f64) -> Option<&'static str>
     }
 }
 
+/// A dimension's operands with each circle or arc, named by its place among their records, taken by
+/// its centre; two with one centre stay, where v is the gap between them. None where it names a
+/// circle not read, or two with one centre measure something else.
+fn circles_apart(sk: &Sketch, operands: &[Handle], v: f64) -> Option<Vec<Handle>> {
+    let rings = operands.iter().filter(|h| h.cls == "sgArcHandle")
+        .map(|h| sk.record_circles.get(h.id as usize).copied().flatten()).collect::<Option<Vec<_>>>()?;
+    let apart = |a: u32, b: u32| (sk.points[&a].0 - sk.points[&b].0).hypot(sk.points[&a].1 - sk.points[&b].1);
+    if let [(c, q, _), (c2, q2, _)] = rings[..] {
+        if apart(c, c2) < 1e-9 {
+            return (((apart(c, q) - apart(c2, q2)).abs() - v.abs()).abs() < 1e-9).then(|| operands.to_vec());
+        }
+    }
+    let mut centres = rings.iter().map(|r| sk.raw_point_ids.iter().position(|id| *id == Some(r.0)).unwrap() as u32);
+    Some(operands.iter().map(|h| if h.cls != "sgArcHandle" { h.clone() } else {
+        Handle { cls: "sgPointHandle".into(), id: centres.next().unwrap() }
+    }).collect())
+}
+
 /// Newer files keep a dimension's earlier states: a run of parameter records under one name, each
 /// with the two handles it had, the last one current. The class number before a record is not
 /// always known, so what the last one measures tells its class. Only for a sketch where more of
 /// them measure exactly than not; there one that does not is kept, unread, over an earlier state.
+/// A number of copies has the same record: read as a size it is next to nothing, and could seem to
+/// measure two points in line.
 fn current_dimensions(b: &[u8], tags: &Tags, sk: &mut Sketch, s: usize, e: usize) {
     let e = e.min(b.len());
     let parameters = parameter_records(b, s, e);
     let mut last: IndexMap<&str, usize> = IndexMap::new();
-    for (n, (_, nm)) in parameters.iter().enumerate() { last.insert(nm, n); }
-    let (mut read, mut right) = (Vec::new(), 0);
+    for (n, (_, nm)) in parameters.iter().enumerate().filter(|(_, p)| !sk.counts.contains_key(&p.1)) { last.insert(nm, n); }
+    let (mut read, mut right, mut measured) = (Vec::new(), 0, Vec::new());
     for (nm, n) in last {
         let j = parameters[n].0;
         let end = parameters.get(n + 1).map_or(e, |p| p.0).min(j + 400);
@@ -3268,18 +3313,56 @@ fn current_dimensions(b: &[u8], tags: &Tags, sk: &mut Sketch, s: usize, e: usize
             cls: tags.get(&tag).filter(|c| matches!(c.as_str(), "sgLineHandle" | "sgArcHandle")).cloned().unwrap_or_else(|| "sgPointHandle".into()), id,
         }).collect();
         operands.sort_by_key(|h| h.cls == "sgLineHandle");
-        let cls = if operands.iter().any(|h| h.cls == "sgArcHandle") { None } else { measured_as(sk, &operands, v) };
+        let apart = circles_apart(sk, &operands, v);
+        let cls = apart.as_ref().and_then(|on| if on[0].cls == "sgArcHandle" { Some("sgPntPntDist") } else { measured_as(sk, on, v) });
         right += cls.is_some() as usize;
+        if let (Some(cls), Some(on)) = (cls, apart) {
+            measured.push(Dim { name: nm.to_string(), cls: cls.into(), value: v, handles: on });
+        }
         let guess = ["sgPntPntDist", "sgPntLineDist", "sgLLDist"][operands.iter().filter(|h| h.cls == "sgLineHandle").count()];
         read.push(Dim { name: nm.to_string(), cls: cls.unwrap_or(guess).into(), value: v, handles: operands });
     }
     if 2 * right <= read.len() { return; }
+    sk.measured = measured;
     for dim in read {
         match sk.dims.iter_mut().find(|d| d.name == dim.name) {
             None => sk.dims.push(dim),
             Some(old) if (old.value.abs() - dim.value.abs()).abs() > 1e-9 => *old = dim,
             _ => {}
         }
+    }
+}
+
+/// A distance along an axis between two points as far apart both ways fits either axis. Its
+/// record's class tells which: the class name where it is declared, else the class number, which
+/// is the same all through the file, where the other distances with it all run along one axis.
+pub(super) fn settle_axes(b: &[u8], mut sketches: Vec<&mut Sketch>) {
+    const AXES: [&str; 2] = ["sgPntPntHorDist", "sgPntPntVertDist"];
+    let mut told: IndexMap<[u8; 2], HashSet<&str>> = IndexMap::new();
+    let mut open = Vec::new();
+    for (k, sk) in sketches.iter().enumerate() {
+        let last: HashMap<String, usize> = parameter_records(b, sk.offset, sk.end.min(b.len())).into_iter().map(|(j, nm)| (nm, j)).collect();
+        for (n, m) in sk.measured.iter().enumerate() {
+            let Some(cls) = AXES.into_iter().find(|c| *c == m.cls) else { continue };
+            let Some(&j) = last.get(&m.name).filter(|j| **j >= 24) else { continue };
+            let at = |h: &Handle| sk.raw_point_ids.get(h.id as usize).copied().flatten().and_then(|p| sk.points.get(&p)).copied();
+            let [Some(p), Some(q)] = [at(&m.handles[0]), at(&m.handles[1])] else { continue };
+            let named = AXES.into_iter().find(|c| b[..j - 8].ends_with(c.as_bytes()));
+            let number = [b[j - 10], b[j - 9]];
+            if ((p.0 - q.0).abs() - (p.1 - q.1).abs()).abs() < 1e-9 {
+                open.push((k, n, named, number));
+            } else if named.is_none() {
+                told.entry(number).or_default().insert(cls);
+            }
+        }
+    }
+    for (k, n, named, number) in open {
+        let one = told.get(&number).filter(|t| t.len() == 1).and_then(|t| t.iter().next().copied());
+        let Some(cls) = named.or(one) else { continue };
+        let sk = &mut *sketches[k];
+        let was = std::mem::replace(&mut sk.measured[n].cls, cls.into());
+        let name = &sk.measured[n].name;
+        for d in sk.dims.iter_mut().filter(|d| d.name == *name && d.cls == was) { d.cls = cls.into(); }
     }
 }
 
@@ -3729,6 +3812,22 @@ fn record_lines(ents: &[Ent], raw_ids: &[Option<u32>], points: &IndexMap<u32, (f
     }).collect()
 }
 
+/// The circles and arcs of the same list, which dimensions number by themselves: (centre, first
+/// end, whether it lies on a model edge), None where one is not read or its ends are not as far
+/// from its centre.
+fn record_circles(ents: &[Ent], raw_ids: &[Option<u32>], points: &IndexMap<u32, (f64, f64)>) -> Vec<Option<(u32, u32, bool)>> {
+    ents.iter().filter_map(|x| match x {
+        Ent::S(_, a, c, _, tail) if tail[1] == 0xFFFE => Some((tail[0], *a, *c, false)),
+        Ent::E(a, c, tail) if tail[1] == 0xFFFE => Some((tail[0], *a, *c, true)),
+        _ => None,
+    }).map(|(centre, a, c, edge)| {
+        let at = |k: u16| raw_ids.get(k as usize).copied().flatten().and_then(|id| Some((id, *points.get(&id)?)));
+        let ((pk, m), (pa, u), (_, v)) = (at(centre)?, at(a)?, at(c)?);
+        let (r, r2) = ((u.0 - m.0).hypot(u.1 - m.1), (v.0 - m.0).hypot(v.1 - m.1));
+        (r > 1e-9 && (r - r2).abs() < 1e-9).then_some((pk, pa, edge))
+    }).collect()
+}
+
 /// A sketch's point and curve records in order (see the Python `_entities`).
 /// Ported from cadkit-kernel crates/ck-sldprt/src/sketch.rs `entities`, MIT OR Apache-2.0.
 pub(super) fn entities(b: &[u8], s: usize, e: usize) -> Vec<Ent> {
@@ -3749,8 +3848,9 @@ fn segment(b: &[u8], h: usize, k: usize) -> (u32, bool) {
 }
 
 /// A curve on a model edge refers to that edge as a point on something outside does, with its ends
-/// further on: past an `F0 3F` and 8 zero bytes, a zero flag and a -1.0 eight bytes on, as in a
-/// plain construction curve. It counts as a point not located, unless `edges` asks for it.
+/// further on: past an `F0 3F` (and 8 zero bytes in newer streams), a zero flag and a -1.0 eight
+/// bytes on, as in a plain construction curve. It counts as a point not located, unless `edges` asks for it.
+/// A record drawn in a line style of its own (a small number in the header's third FF pair) too.
 fn entities_on(b: &[u8], s: usize, e: usize, edges: bool, mut numbers: Option<&mut Vec<(u32, bool)>>) -> Vec<Ent> {
     let e = e.min(b.len());
     let mut heads = Vec::new();
@@ -3759,8 +3859,8 @@ fn entities_on(b: &[u8], s: usize, e: usize, edges: bool, mut numbers: Option<&m
         if j + 13 > e {
             break;
         }
-        let styled = numbers.is_some() && b[j + 5..j + 9] == [0xff; 4] && b[j + 10] == 0 && b[j + 11..j + 13] == [0xff; 2];
-        if b[j + 2] <= 0x40 && b[j + 3] == 0 && (1..=8).contains(&b[j + 4]) && (b[j + 5..j + 13] == [0xff; 8] || styled) {
+        if b[j + 2] <= 0x40 && b[j + 3] == 0 && (1..=8).contains(&b[j + 4]) && b[j + 5..j + 9] == [0xff; 4] && b[j + 11..j + 13] == [0xff; 2]
+            && (b[j + 9..j + 11] == [0xff; 2] || (edges || numbers.is_some()) && b[j + 10] == 0) {
             heads.push(j);
             i = j + 13;
         } else {
@@ -3798,11 +3898,12 @@ fn entities_on(b: &[u8], s: usize, e: usize, edges: bool, mut numbers: Option<&m
                 }
                 o = q + 1;
             }
-            if edges && zeros && found.is_none() {
+            if edges && found.is_none() {
                 let mut o = h + 35;
                 let mut edge = None;
-                while let Some(q) = find_in(b, &[0xf0, 0x3f, 0, 0, 0, 0, 0, 0, 0, 0], o, end) {
-                    let k = q + 10;
+                let mark: &[u8] = if zeros { &[0xf0, 0x3f, 0, 0, 0, 0, 0, 0, 0, 0] } else { &[0xf0, 0x3f] };
+                while let Some(q) = find_in(b, mark, o, end) {
+                    let k = q + mark.len();
                     if k + 32 <= b.len() && b[k + 4..k + 6] == [0; 2] && b[k + 8..k + 16] == (-1.0f64).to_le_bytes() {
                         if let Some(numbers) = numbers.as_deref_mut() {
                             numbers.push(segment(b, h, k));
@@ -4154,7 +4255,7 @@ mod tests {
         assert!(sk.origin_external);
     }
 
-    fn parameter(name: &str, value: f64) -> Vec<u8> {
+    pub(super) fn parameter(name: &str, value: f64) -> Vec<u8> {
         let mut out = vec![0xff, 0xfe, 0xff, name.len() as u8];
         out.extend(name.encode_utf16().flat_map(u16::to_le_bytes));
         out.extend([0; 8]);
@@ -4692,6 +4793,7 @@ mod tests {
 #[cfg(test)]
 mod segment_tests {
     // F-039: segment records number their end points by file age (see the Python test_segments).
+    use super::tests::parameter;
     use super::*;
 
     /// One segment record: u32 curve id, `FF FF 1F 00`, `F0 3F`, then the two references, the flag
@@ -4828,10 +4930,153 @@ mod segment_tests {
             b.extend(record(9, true, &curve(2, 0, flag, minus)));
             b.extend(record(1, false, &curve(0, 1, 1, -1.0)));
             assert_eq!(record_lines(&entities_on(&b, 0, b.len(), true, None), &raw, &points), want);
+            // a line whose header holds a small number among the FF counts too, asked for only
+            let mut odd = record(2, false, &curve(1, 2, 0, -1.0));
+            odd[13..15].copy_from_slice(&[4, 0]);
+            let with: Vec<u8> = [&b[..], &odd].concat();
+            let more: Vec<_> = want.iter().copied().chain([Some((20, 30, false, true))]).collect();
+            assert_eq!(record_lines(&entities_on(&with, 0, with.len(), true, None), &raw, &points), more);
+            assert_eq!(entities(&with, 0, with.len()).len(), entities(&b, 0, b.len()).len());
             // not asked for, it is the unlocated point it always was
             let located: Vec<bool> = entities(&b, 0, b.len()).iter().filter_map(|x| if let Ent::P(_, _, _, at) = x { Some(*at) } else { None }).collect();
             assert_eq!(located, [true, true, true, false]);
         }
+    }
+
+    #[test]
+    fn circles_are_numbered_among_themselves_and_one_on_a_model_edge_is_among_them() {
+        // the older layout: no zero bytes between `F0 3F` and the body
+        let record = |id: u32, refers: bool, body: &[u8]| {
+            let mut r = id.to_le_bytes().to_vec();
+            r.extend([0xff, 0xff, 0x1f, 0, 3]);
+            r.extend([0xff; 8]);
+            r.extend([0, 0, 0x80, 0xbf]);
+            r.extend([0; 16]);
+            r.extend([0x80, 0xbf]);
+            if refers { r.extend([0xca, 0x80]); r.extend([7; 60]); } else { r.extend([0; 20]); }
+            r.extend([0xf0, 0x3f]);
+            r.extend(body);
+            r
+        };
+        let curve = |a: u16, c: u16, centre: Option<u16>, flag: u16| {
+            let mut r: Vec<u8> = [a, c, flag, 0].iter().flat_map(|v| v.to_le_bytes()).collect();
+            r.extend((-1.0f64).to_le_bytes());
+            r.extend([0; 4]);
+            r.extend([centre.unwrap_or(0xFFFE), if centre.is_some() { 0xFFFE } else { 0xFFFF }].iter().flat_map(|v| v.to_le_bytes()));
+            r.extend([0; 16]);
+            r
+        };
+        let points: IndexMap<u32, (f64, f64)> = [(10, (0.0, 0.0)), (20, (0.1, 0.0)), (30, (0.06, 0.0)), (40, (0.0, 0.05))].into_iter().collect();
+        let mut b = Vec::new();
+        for (id, (x, y)) in &points {
+            let mut body = vec![0x1e, 0];
+            body.extend(x.to_le_bytes());
+            body.extend(y.to_le_bytes());
+            body.extend([0; 20]);
+            b.extend(record(*id, false, &body));
+        }
+        for (id, refers, body) in [(1, false, curve(1, 2, None, 1)), (2, false, curve(2, 2, Some(0), 1)),
+                                   (3, false, curve(1, 3, Some(0), 1)), (9, true, curve(3, 3, Some(0), 0))] {
+            b.extend(record(id, refers, &body));
+        }
+        let raw = [Some(10), Some(20), Some(30), Some(40)];
+        let ents = entities_on(&b, 0, b.len(), true, None);
+        assert_eq!(record_circles(&ents, &raw, &points), [Some((10, 30, false)), None, Some((10, 40, true))]); // the second no arc
+        assert_eq!(record_lines(&ents, &raw, &points), [Some((20, 30, false, false)), None, None, None]);
+        let located: Vec<bool> = entities(&b, 0, b.len()).iter().filter_map(|x| if let Ent::P(_, _, _, at) = x { Some(*at) } else { None }).collect();
+        assert_eq!(located, [true, true, true, true, false]);
+    }
+
+    #[test]
+    fn two_circles_with_one_centre_are_as_far_apart_as_their_edges() {
+        let state = |name: &str, value: f64, handles: [(u16, u16); 2]| {
+            let mut out = vec![0x99, 0x87, 0, 0, 0, 0, 0x88, 0x88, 4, 0x80];
+            out.extend(parameter(name, value));
+            for (tag, id) in handles {
+                out.extend(tag.to_le_bytes());
+                out.extend(id.to_le_bytes());
+                out.extend([0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0]);
+            }
+            out
+        };
+        let read = |raw: &[u8]| {
+            let mut sk = Sketch::new("S", 0);
+            sk.points.extend([(1, (0.02, 0.01)), (2, (0.06, 0.01)), (3, (0.02, 0.01)), (4, (0.02, 0.06)), (5, (0.12, 0.01)), (6, (0.15, 0.01))]);
+            sk.raw_point_ids = vec![Some(1), Some(2), None, Some(3), Some(4), Some(5), Some(6)];
+            sk.record_circles = vec![Some((1, 2, false)), Some((5, 6, false)), Some((3, 4, true))];
+            let tags: Tags = [(0x8030, "sgArcHandle".to_string())].into();
+            current_dimensions(raw, &tags, &mut sk, 0, raw.len());
+            sk.measured.iter().map(|d| (d.name.clone(), d.cls.clone(), d.handles.iter().map(|h| (h.cls.clone(), h.id)).collect::<Vec<_>>())).collect::<Vec<_>>()
+        };
+        let c = 0x8030;
+        let want = |name: &str, cls: &str, a: u32, b: u32| (name.to_string(), "sgPntPntDist".to_string(), vec![(cls.to_string(), a), (cls.to_string(), b)]);
+        assert_eq!(read(&[state("D1", 0.01, [(c, 0), (c, 2)]), state("D2", 0.1, [(c, 1), (c, 2)]), state("D3", 0.1, [(c, 1), (0x8010, 0)])].concat()),
+                   [want("D1", "sgArcHandle", 0, 2), want("D2", "sgPointHandle", 5, 3), want("D3", "sgPointHandle", 5, 0)]);
+        assert_eq!(read(&state("D1", 0.02, [(c, 0), (c, 2)])), []);
+    }
+
+    #[test]
+    fn a_distance_that_fits_both_axes_runs_along_the_one_its_class_names() {
+        const V: u16 = 0x8055;
+        let state = |name: &str, head: &[u8], v: f64, ids: [u16; 2]| {
+            let mut out = head.to_vec();
+            out.extend([0; 8]);
+            out.extend(parameter(name, v));
+            for id in ids {
+                out.extend(0x8010u16.to_le_bytes());
+                out.extend(id.to_le_bytes());
+                out.extend([0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0]);
+            }
+            out
+        };
+        let read = |raw: &[u8]| {
+            let mut sk = Sketch::new("S", 0);
+            sk.end = raw.len();
+            sk.points.extend([(1, (0.0, 0.0)), (2, (0.03, 0.03)), (3, (0.05, 0.02))]);
+            sk.raw_point_ids = vec![Some(1), Some(2), Some(3)];
+            current_dimensions(raw, &Tags::new(), &mut sk, 0, raw.len());
+            settle_axes(raw, vec![&mut sk]);
+            assert_eq!(sk.dims.iter().map(|d| &d.cls).collect::<Vec<_>>(), sk.measured.iter().map(|d| &d.cls).collect::<Vec<_>>());
+            sk.dims.iter().map(|d| d.cls.replace("sgPntPnt", "")).collect::<Vec<_>>()
+        };
+        let pad = |tag: u16| [vec![0; 20], tag.to_le_bytes().to_vec()].concat();
+        let both = state("D1", &pad(V), 0.03, [0, 1]);
+        // its class number is that of a vertical distance elsewhere
+        assert_eq!(read(&[both.clone(), state("D2", &pad(V), 0.02, [0, 2])].concat()), ["VertDist", "VertDist"]);
+        // nothing tells, or another number does: as before
+        assert_eq!(read(&both), ["HorDist"]);
+        assert_eq!(read(&[both, state("D2", &pad(V + 1), 0.02, [0, 2])].concat()), ["HorDist", "VertDist"]);
+        // a number of copies is no size, though its bytes read as one are nearly 0, as these points measure
+        let copies = f64::from_le_bytes([3, 0, 0, 0, 0, 0, 0, 0x1a]);
+        let count = |known: bool| {
+            let raw = [state("D1", &pad(V), 0.02, [0, 2]), state("D2", &pad(V), copies, [0, 3])].concat();
+            let mut sk = Sketch::new("S", 0);
+            sk.points.extend([(1, (0.0, 0.0)), (3, (0.05, 0.02)), (4, (0.05, 0.0))]);
+            sk.raw_point_ids = vec![Some(1), None, Some(3), Some(4)];
+            if known { sk.counts = whole_numbers(&raw, 0, raw.len()); }
+            current_dimensions(&raw, &Tags::new(), &mut sk, 0, raw.len());
+            (sk.counts.get("D2").copied(), sk.dims.len())
+        };
+        assert_eq!((count(false), count(true)), ((None, 2), (Some(3), 1)));
+        // the first of a class declares its name
+        assert_eq!(read(&state("D1", b"\0\0\0\0\0\0\0\0sgPntPntVertDist", 0.03, [0, 1])), ["VertDist"]);
+    }
+
+    #[test]
+    fn a_parameter_that_holds_a_whole_number() {
+        let number = |name: &str, n: u32, text: bool| {
+            let mut out = parameter(name, 0.0);
+            out.truncate(out.len() - 14);
+            if text { out.extend([0xff, 0xfe, 0xff, 0]); }
+            out.extend([0, 0]);
+            out.extend(n.to_le_bytes());
+            out.extend([0, 0, 0, 0x35]);
+            out.extend([0; 8]);
+            out
+        };
+        let raw = [number("D1", 6, true), number("D2", 24, false), number("D1", 7, true), parameter("D3", 0.25), number("D4", 1, true),
+                   number("D5", 501, true)].concat();
+        assert_eq!(whole_numbers(&raw, 0, raw.len()), IndexMap::from([("D2".to_string(), 24), ("D1".to_string(), 7)]));
     }
 
     #[test]

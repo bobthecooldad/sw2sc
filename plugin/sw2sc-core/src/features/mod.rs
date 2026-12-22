@@ -284,6 +284,14 @@ pub struct Sketch {
     pub srec_geom: HashMap<(String, u16), (u32, u32, Option<u32>)>,
     /// (first end, last end, on a model edge, construction) at each curve-record position; None for no line read.
     pub record_lines: Vec<Option<(u32, u32, bool, bool)>>,
+    /// (centre, first end, on a model edge) of each circle or arc record; None for one not read.
+    pub record_circles: Vec<Option<(u32, u32, bool)>>,
+    /// Parameters that hold a whole number (copies in a pattern), by name.
+    pub counts: IndexMap<String, u32>,
+    /// SolidCraft sketch patterns written.
+    pub patterns: Vec<serde_json::Value>,
+    /// Dimensions as their last records measure exactly, by record positions.
+    pub measured: Vec<Dim>,
     /// Ends of model edges its dimensions measure from.
     pub outside_points: HashSet<u32>,
     pub srec_of: HashMap<(String, u16), String>,

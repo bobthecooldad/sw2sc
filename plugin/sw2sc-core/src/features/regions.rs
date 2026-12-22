@@ -177,16 +177,26 @@ fn picked_contours(b: &[u8], start: usize, end: usize, sketches: &BTreeSet<u32>)
     Some(Ok((known?.0, out)))
 }
 
-/// The segment numbers of the curves whose outlines are picked in b[start..end], in order.
-fn picked_outlines(b: &[u8], start: usize, end: usize) -> Vec<u32> {
+/// The outlines picked in b[start..end], in order, each as the segment numbers it is named by.
+fn picked_outlines(b: &[u8], start: usize, end: usize) -> Vec<Vec<u32>> {
     let (mut out, mut p, end) = (Vec::new(), start, end.min(b.len()));
-    while p + 30 <= end {
-        let x = &b[p..p + 30];
-        if x[2..4] == [1, 0] && x[8..10] == [1, 0] && x[12..18] == [0, 0, 1, 0, 0, 0] && x[18..] == [0xff; 12] {
-            if u16_at(b, p + 10) as usize == out.len() {
-                out.push(u32_at(b, p + 4));
+    while p + 22 <= end {
+        let x = &b[p..p + 22];
+        if x[..2] == [1, 0] && x[4..10] == [0, 0, 1, 0, 0, 0] && x[10..] == [0xff; 12] {
+            if u16_at(b, p + 2) as usize == out.len() {
+                // (the count is where a longer or shorter list would have the high half of a number: 0)
+                for n in 1..4096.min((p - start).saturating_sub(4) / 4 + 1) {
+                    let at = p - 4 * n;
+                    if u16_at(b, at - 2) as usize == n {
+                        out.push((0..n).map(|k| u32_at(b, at + 4 * k)).collect());
+                        break;
+                    }
+                    if b[at + 2..at + 4] != [0, 0] {
+                        break;
+                    }
+                }
             }
-            p += 30;
+            p += 22;
         } else {
             p += 1;
         }
@@ -324,9 +334,9 @@ fn extent(sk: &Sketch, region: &Region) -> [f64; 4] {
 /// and `own` the one the extrude has, where a sketch used twice was read as two. The sketch comes
 /// back with any curve the regions need that the handles did not give, and with none of them
 /// construction: a region of the record is bounded by it. A region's inner outlines are left out:
-/// SolidCraft takes what lies inside a region as its holes. `picked` are the curves whose whole
-/// outlines are picked besides.
-fn picked_regions(b: &[u8], source: &Sketch, start: usize, contours: &[Vec<Edge>], own: &Sketch, picked: &[u32]) -> Result<(Sketch, Vec<Region>), String> {
+/// SolidCraft takes what lies inside a region as its holes. `picked` are the outlines picked
+/// whole besides, by their curves. An empty reason where they are all the sketch has.
+fn picked_regions(b: &[u8], source: &Sketch, start: usize, contours: &[Vec<Edge>], own: &Sketch, picked: &[Vec<u32>]) -> Result<(Sketch, Vec<Region>), String> {
     let mut sk = own.clone();
     let (points, by_number) = numbered(b, start, source.end);
     let sides = side_classes(b, contours);
@@ -389,19 +399,40 @@ fn picked_regions(b: &[u8], source: &Sketch, start: usize, contours: &[Vec<Edge>
         }
         out.push(outlines.swap_remove(0));
     }
-    for number in picked {
-        let Some(records) = by_number.get(number) else { continue };
-        let got = if records.len() == 1 { curve(&mut sk, &records[0], &points) } else { None };
-        let id = got.map(|(kind, n, _)| format!("{kind}{}", n + 1));
-        let mut loops: Vec<Vec<String>> = design::loops(&sk).into_iter().map(|(ids, _)| ids)
-            .filter(|ids| id.as_ref().is_some_and(|id| ids.contains(id))).collect();
-        if loops.len() != 1 {
-            return Err("a picked outline is not clear".into());
+    let mut whole: Vec<Region> = Vec::new();
+    let names = |r: &Region| r.iter().map(|(c, _)| c.clone()).collect::<BTreeSet<_>>();
+    for named in picked {
+        if !named.iter().any(|number| by_number.contains_key(number)) {
+            continue;
         }
-        let ids = loops.remove(0);
-        let set: BTreeSet<&str> = ids.iter().map(String::as_str).collect();
-        if out.iter().all(|r| r.iter().map(|(c, _)| c.as_str()).collect::<BTreeSet<_>>() != set) {
-            let region = ids.iter().map(|c| (c.clone(), c.starts_with('c').then_some("inside"))).collect();
+        let not_clear = || "a picked outline is not clear".to_string();
+        let mut ids = BTreeSet::new();
+        for number in named {
+            let record = *by_number.get(number).filter(|x| x.len() == 1).ok_or_else(not_clear)?.first().unwrap();
+            let (kind, n, _) = curve(&mut sk, &record, &points).ok_or_else(not_clear)?;
+            ids.insert(format!("{kind}{}", n + 1));
+        }
+        let mut loops: Vec<Vec<String>> = design::loops(&sk).into_iter().map(|(loop_ids, _)| loop_ids).filter(|x| {
+            let x: BTreeSet<String> = x.iter().cloned().collect();
+            ids.is_subset(&x) && (named.len() == 1 || ids == x)
+        }).collect();
+        if loops.len() != 1 {
+            return Err(not_clear());
+        }
+        whole.push(loops.remove(0).into_iter().map(|c| { let side = c.starts_with('c').then_some("inside"); (c, side) }).collect());
+    }
+    if !whole.is_empty() && contours.is_empty() {
+        let all: BTreeSet<BTreeSet<String>> = design::loops(&sk).into_iter().map(|(ids, _)| ids.into_iter().collect()).collect();
+        if whole.iter().map(names).collect::<BTreeSet<_>>() == all {
+            return Err(String::new());
+        }
+    }
+    let boxes: Vec<[f64; 4]> = whole.iter().map(|r| extent(&sk, r)).collect();
+    if boxes.iter().any(|x| boxes.iter().any(|y| x[0] < y[0] && x[1] < y[1] && x[2] > y[2] && x[3] > y[3])) {
+        return Err("a picked outline may be a hole in another".into());
+    }
+    for region in whole {
+        if out.iter().all(|r| names(r) != names(&region)) {
             out.push(region);
         }
     }
@@ -521,6 +552,7 @@ pub(super) fn read(b: &[u8], feats: &mut [Feature]) {
                 feats[own].sketch = Some(sk);
                 feats[k].regions = Some(regions);
             }
+            // (an empty reason: the outlines are all the sketch has, no choice)
             Err(why) => feats[k].regions_unread = why,
         }
     }
@@ -801,11 +833,12 @@ mod tests {
         assert_eq!(boss.regions, region(&[("c1", "inside")]));
     }
 
-    fn outlines(numbers: &[u32]) -> Vec<u8> {
+    fn outlines(picked: &[&[u32]]) -> Vec<u8> {
         let mut b = Vec::new();
-        for (n, number) in numbers.iter().enumerate() {
-            b.extend([0x10, 0x90, 1, 0]);
-            b.extend(number.to_le_bytes());
+        for (n, numbers) in picked.iter().enumerate() {
+            b.extend([0x10, 0x90]);
+            b.extend((numbers.len() as u16).to_le_bytes());
+            b.extend(numbers.iter().flat_map(|x| x.to_le_bytes()));
             b.extend([1, 0]);
             b.extend((n as u32).to_le_bytes());
             b.extend([1, 0, 0, 0]);
@@ -818,14 +851,40 @@ mod tests {
     #[test]
     fn outlines_picked_by_a_curve_go_with_the_regions() {
         let points = [(0.0, 0.0), (0.01, 0.0), (0.05, 0.0), (0.06, 0.0)];
-        let record = [Record::choice(&[vec![(2, 2, 2, LEFT)]], &[], false), outlines(&[1, 9])].concat();
+        let record = [Record::choice(&[vec![(2, 2, 2, LEFT)]], &[], false), outlines(&[&[1], &[9]])].concat();
         let (_, boss) = with(&points, &crossed(1), &record, two);     // curve 9 is no longer in the sketch
         let one = |c: &str| vec![(c.to_string(), Some("inside"))];
         assert_eq!(boss.regions, Some(vec![one("c2"), one("c1")]));
-        let (_, boss) = with(&points, &crossed(1), &outlines(&[1]), two);
+        let (_, boss) = with(&points, &crossed(1), &outlines(&[&[1]]), two);
         assert_eq!(boss.regions, Some(vec![one("c1")]));
-        let (_, boss) = with(&points, &crossed(1), &outlines(&[9]), two);
+        let (_, boss) = with(&points, &crossed(1), &outlines(&[&[9]]), two);
         assert!(boss.regions.is_none() && !boss.regions_unread.is_empty());
+        let (_, boss) = with(&points, &crossed(1), &outlines(&[&[1], &[2]]), two);      // all there is: no choice
+        assert!(boss.regions.is_none() && boss.regions_unread.is_empty());
+    }
+
+    #[test]
+    fn an_outline_picked_by_all_its_curves() {
+        // two triangles; one is picked as a region, the other by its three curves
+        let points = [(0.0, 0.0), (0.01, 0.0), (0.0, 0.01), (0.02, 0.0), (0.03, 0.0), (0.02, 0.01)];
+        let curves: Vec<Vec<u8>> = [(1, 0, 1), (2, 1, 2), (3, 2, 0), (4, 3, 4), (5, 4, 5), (6, 5, 3)].iter()
+            .map(|&(n, a, c)| drawn(n, a, c, None, 1, false, 1)).collect();
+        let draw = |sk: &mut Sketch| sk.lines = vec![(1, 2), (2, 3), (3, 1), (4, 5), (5, 6), (6, 4)];
+        let ring = |n: u32| vec![(n + 2, n + 1, n, LEFT), (n, n + 2, n + 1, LEFT), (n + 1, n, n + 2, LEFT)];
+        let of = |regions: &Option<Vec<Region>>| regions.as_ref().map(|x| x.iter().map(|r| r.iter().map(|(c, _)| c.clone()).collect::<BTreeSet<_>>()).collect::<Vec<_>>());
+        let set = |x: [&str; 3]| x.iter().map(|c| c.to_string()).collect::<BTreeSet<_>>();
+        let (first, second) = (set(["l1", "l2", "l3"]), set(["l4", "l5", "l6"]));
+        for (regions, picked, want) in [
+            (vec![ring(1)], vec![5, 4, 6], Some(vec![first, second.clone()])),
+            (vec![], vec![5, 4, 6], Some(vec![second])),
+            (vec![ring(1)], vec![5, 4, 9], None),       // one of its curves is gone: not known what is left
+        ] {
+            let mut record = if regions.is_empty() { Vec::new() } else { Record::choice(&regions, &[], false) };
+            record.extend(outlines(&[&picked]));
+            let (_, boss) = with(&points, &curves, &record, draw);
+            assert_eq!(of(&boss.regions), want);
+            assert_eq!(boss.regions_unread.is_empty(), want.is_some());
+        }
     }
 
     #[test]

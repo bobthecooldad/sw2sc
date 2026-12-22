@@ -62,23 +62,46 @@ def _chain_points(b: bytes, s: int, e: int) -> list:
     return out
 
 
-def _fit_ellipse(points: dict, on: list):
-    """Fit an ellipse using recorded opposite axis endpoints and points naming its handle."""
-    if not 1 <= len(on) <= 2 or any(q not in points for q in on):
-        return None
+def _half_axes(points: dict):
+    """A function giving a centre's possible half-axes, (end, length, direction): the points that
+    have another opposite them. Points are looked up by place, and each centre is worked out once."""
     near = lambda a, b: math.dist(a, b) < TOL
-    for centre, cp in points.items():
-        halves = []
+    cells, known = {}, {}
+    for q, (x, y) in points.items():
+        if math.isfinite(x) and math.isfinite(y):
+            cells.setdefault((math.floor(x / TOL), math.floor(y / TOL)), []).append(q)
+
+    def of(centre):
+        if centre in known:
+            return known[centre]
+        cp, halves = points[centre], []
         for a, ap in points.items():
+            opposite = (2 * cp[0] - ap[0], 2 * cp[1] - ap[1])
+            if not (math.isfinite(opposite[0]) and math.isfinite(opposite[1])):
+                continue
+            i, j = math.floor(opposite[0] / TOL), math.floor(opposite[1] / TOL)
+            if not any(o != a and near(points[o], opposite) for di in (0, -1, 1) for dj in (0, -1, 1)
+                       for o in cells.get((i + di, j + dj), ())):
+                continue
             radius = math.dist(ap, cp)
             if a == centre or radius < 1000 * TOL:
                 continue
             if any(abs(r - radius) < TOL and near((cp[0] + u[0] * radius, cp[1] + u[1] * radius), ap)
                    for _id, r, u in halves):
                 continue
-            opposite = (2 * cp[0] - ap[0], 2 * cp[1] - ap[1])
-            if any(o != a and near(op, opposite) for o, op in points.items()):
-                halves.append((a, radius, ((ap[0] - cp[0]) / radius, (ap[1] - cp[1]) / radius)))
+            halves.append((a, radius, ((ap[0] - cp[0]) / radius, (ap[1] - cp[1]) / radius)))
+        known[centre] = halves
+        return halves
+    return of
+
+
+def _fit_ellipse(points: dict, on: list, half_axes=None):
+    """Fit an ellipse using recorded opposite axis endpoints and points naming its handle."""
+    if not 1 <= len(on) <= 2 or any(q not in points for q in on):
+        return None
+    half_axes = half_axes or _half_axes(points)
+    for centre, cp in points.items():
+        halves = half_axes(centre)
         for i, h1 in enumerate(halves):
             for h2 in halves[i + 1:]:
                 dot = sum(a * b for a, b in zip(h1[2], h2[2]))
@@ -98,9 +121,10 @@ def _fit_ellipse(points: dict, on: list):
 def _read_ellipses(sk: Sketch, on: dict) -> None:
     """Read whole ellipses or split trimmed ellipses into rational conic pieces."""
     points = dict(sk.points)
+    half_axes = _half_axes(points) if on else None
     for cid, ids in on.items():
         ids = list(dict.fromkeys(ids))
-        fitted = _fit_ellipse(points, ids)
+        fitted = _fit_ellipse(points, ids, half_axes)
         if fitted is None:
             sk.problems.append(f"ellipse {cid}: not read ({len(ids)} points on it; its centre and axes not found)")
             continue
@@ -224,11 +248,12 @@ def _counted_centres(sk: Sketch, curves: dict) -> None:
 
 def _recover_ellipse_tags(points: dict, by_tag: dict, tags: dict) -> None:
     """Identify a handle from fitted ellipses, excluding their recorded axes."""
+    half_axes = _half_axes(points)
     for tag, items in list(by_tag.items()):
         fits = []
         for _cid, ps in items:
             ends = list(dict.fromkeys(ps))
-            fit = _fit_ellipse(points, ends)
+            fit = _fit_ellipse(points, ends, half_axes)
             if fit is None:
                 break
             centre = points[fit[0]]
@@ -564,7 +589,9 @@ def _read_sketch_once(b: bytes, tags: dict, sk: Sketch, s: int, e: int, learned:
         elif pa != pc:
             srec_geom[("line", x[1])] = (pa, pc)
     sk.srec_geom = srec_geom
-    sk.record_lines = _record_lines(_entities(b, s, e, edges=True), raw_ids, sk.points)
+    on_edges = _entities(b, s, e, edges=True)
+    sk.record_lines = _record_lines(on_edges, raw_ids, sk.points)
+    sk.record_circles = _record_circles(on_edges, raw_ids, sk.points)
     segs, segment_shift = _read_segments(b, sk, s, e, partial, old)
     on_ellipse = {}
     for tag, inline_class, cid, pid in entries:
@@ -607,6 +634,7 @@ def _read_sketch_once(b: bytes, tags: dict, sk: Sketch, s: int, e: int, learned:
             if pid not in sk.points:
                 sk.points[pid] = (x, y)
                 raw_added.add(pid)
+    sk.counts = _whole_numbers(b, s, e)
     _current_dimensions(b, tags, sk, s, e)
     sk.origin_external = b.find("Point1@Origin".encode("utf-16le"), s, e) >= 0
     _recover_dimension_lines(sk)
@@ -1704,6 +1732,21 @@ def _record_lines(ents: list, raw_ids: list, points: dict) -> list:
     return out
 
 
+def _record_circles(ents: list, raw_ids: list, points: dict) -> list:
+    """The circles and arcs of the same list, which dimensions number by themselves: (centre, first
+    end, whether it lies on a model edge), None where one is not read or its ends are not as far
+    from its centre."""
+    out = []
+    for tag, _cid, a, c, _flag, tail in (x for x in ents if x[0] in "SE" and x[5][1] == 0xFFFE):
+        ids = [raw_ids[k] if k < len(raw_ids) else None for k in (tail[0], a, c)]
+        read = all(q in points for q in ids)
+        if read:
+            r, r2 = (math.dist(points[ids[0]], points[q]) for q in ids[1:])
+            read = r > 1e-9 and abs(r - r2) < 1e-9
+        out.append((ids[0], ids[1], tag == "E") if read else None)
+    return out
+
+
 def _segment(b: bytes, h: int, k: int) -> tuple:
     """(segment number, whether it runs anticlockwise) of the curve record with its head at h."""
     return struct.unpack_from("<I", b, h - 8)[0] if h >= 8 else 0, struct.unpack_from("<i", b, k + 16)[0] != -1
@@ -1720,21 +1763,20 @@ def _entities(b: bytes, s: int, e: int, edges: bool = False, numbers: list | Non
     `00 00`) has its coordinates further on. The ends and the centre are positions in the
     sketch's list of point records, not point ids.
     A curve on a model edge refers to that edge in the same way, with its ends further on: past an
-    `F0 3F` and 8 zero bytes, a zero flag and a -1.0 eight bytes on, as in a plain construction
-    curve. Such a record counts as a point not located, unless `edges` asks for it as "E".
+    `F0 3F` (and 8 zero bytes in newer streams), a zero flag and a -1.0 eight bytes on, as in a
+    plain construction curve. Such a record counts as a point not located, unless `edges` asks for it as "E".
     Returns ("P", id, x, y, located) and ("S" or "E", id, a, c, flag, tail) tuples. `numbers` is given
     each such curve's segment number, the u32 before its id, which the region records name it by, and
     whether an arc or circle runs anticlockwise (the i32 sense is 1, else -1); a record drawn in a line
-    style of its own (`FF*4 <u16> FF FF` for the FF*8) is then read too."""
+    style of its own (`FF*4 <u16> FF FF` for the FF*8) is read with either."""
     heads = []
     i = max(s, 4)
     while True:
         i = b.find(b"\xff\xff", i, e)
         if i < 0 or i + 13 > e:
             break
-        if b[i + 2] <= 0x40 and b[i + 3] == 0 and 1 <= b[i + 4] <= 8 and (
-                b[i + 5:i + 13] == b"\xff" * 8 or numbers is not None and b[i + 5:i + 9] == b"\xff" * 4
-                and b[i + 10] == 0 and b[i + 11:i + 13] == b"\xff\xff"):
+        if b[i + 2] <= 0x40 and b[i + 3] == 0 and 1 <= b[i + 4] <= 8 and b[i + 5:i + 9] == b[i + 11:i + 13] * 2 == b"\xff" * 4 \
+                and (b[i + 9:i + 11] == b"\xff\xff" or (edges or numbers is not None) and b[i + 10] == 0):
             heads.append(i)
             i += 13
         else:
@@ -1767,9 +1809,9 @@ def _entities(b: bytes, s: int, e: int, edges: bool = False, numbers: list | Non
                     if math.isfinite(x) and math.isfinite(y):
                         found = (x, y)
                 o += 1
-            r = h + 35 if edges and zeros and found is None else -1
-            while r >= 0 and (r := b.find(b"\xf0?" + bytes(8), r, end)) >= 0:
-                k = r + 10
+            r = h + 35 if edges and found is None else -1
+            while r >= 0 and (r := b.find(b"\xf0?" + bytes(8 if zeros else 0), r, end)) >= 0:
+                k = r + (10 if zeros else 2)
                 if k + 32 <= len(b) and b[k + 4:k + 6] == bytes(2) and b[k + 8:k + 16] == struct.pack("<d", -1.0):
                     out.append(("E", pid, *struct.unpack_from("<HHH", b, k), struct.unpack_from("<6H", b, k + 20)))
                     if numbers is not None:
@@ -3023,14 +3065,30 @@ def _measured_as(sk: Sketch, kinds: list, numbers: list, v: float) -> str | None
     return "sgAnglDim" if any(abs(math.remainder(s * turn - v, math.pi)) < 1e-9 for s in (1, -1)) else None
 
 
+def _circles_apart(sk: Sketch, operands: list, v: float) -> list | None:
+    """A dimension's operands with each circle or arc, named by its place among their records,
+    taken by its centre; two with one centre stay, where v is the gap between them. None where it
+    names a circle not read, or two with one centre measure something else."""
+    rings = [sk.record_circles[h] if h < len(sk.record_circles) else None for c, h in operands if c == "sgArcHandle"]
+    if None in rings:
+        return None
+    if len(rings) == 2 and math.dist(*(sk.points[ring[0]] for ring in rings)) < 1e-9:
+        radii = [math.dist(sk.points[c], sk.points[q]) for c, q, _edge in rings]
+        return operands if abs(abs(radii[0] - radii[1]) - abs(v)) < 1e-9 else None
+    centres = iter(sk.raw_point_ids.index(ring[0]) for ring in rings)
+    return [("sgPointHandle", next(centres)) if c == "sgArcHandle" else (c, h) for c, h in operands]
+
+
 def _current_dimensions(b: bytes, tags: dict, sk: Sketch, s: int, e: int) -> None:
     """Newer files keep a dimension's earlier states: a run of parameter records under one name,
     each with the two handles it had, the last one current. The class number before a record is not
     always known, so what the last one measures tells its class. Only for a sketch where more of
-    them measure exactly than not; there one that does not is kept, unread, over an earlier state."""
+    them measure exactly than not; there one that does not is kept, unread, over an earlier state.
+    A number of copies has the same record: read as a size it is next to nothing, and could seem to
+    measure two points in line."""
     parameters = _parameter_records(b, s, e)
-    last = {nm: n for n, (_j, nm) in enumerate(parameters)}
-    read, right = {}, 0
+    last = {nm: n for n, (_j, nm) in enumerate(parameters) if nm not in sk.counts}
+    read, right, measured = {}, 0, {}
     for nm, n in last.items():
         j = parameters[n][0]
         end = min(parameters[n + 1][0] if n + 1 < len(parameters) else e, j + 400)
@@ -3040,19 +3098,53 @@ def _current_dimensions(b: bytes, tags: dict, sk: Sketch, s: int, e: int) -> Non
             continue
         kinds = [k if (k := tags.get(tag, "")) in ("sgLineHandle", "sgArcHandle") else "sgPointHandle" for tag, _h in handles]
         operands = sorted(zip(kinds, (h for _tag, h in handles)), key=lambda x: x[0] == "sgLineHandle")
-        kinds, numbers = [k for k, _h in operands], [h for _k, h in operands]
-        cls = None if "sgArcHandle" in kinds else _measured_as(sk, kinds, numbers, v)
+        kinds = [k for k, _h in operands]
+        apart = _circles_apart(sk, operands, v)
+        cls = (None if apart is None else "sgPntPntDist" if apart[0][0] == "sgArcHandle" else
+               _measured_as(sk, [k for k, _h in apart], [h for _k, h in apart], v))
         right += bool(cls)
+        if cls:
+            measured[nm] = (cls, apart)
         guess = ("sgPntPntDist", "sgPntLineDist", "sgLLDist")[kinds.count("sgLineHandle")]
         read[nm] = (nm, cls or guess, v, operands)
     if right <= len(read) - right:
         return
+    sk.measured = measured
     known = {d[0]: n for n, d in enumerate(sk.dims)}
     for nm, dim in read.items():
         if nm not in known:
             sk.dims.append(dim)
         elif abs(abs(sk.dims[known[nm]][2]) - abs(dim[2])) > 1e-9:
             sk.dims[known[nm]] = dim
+
+
+def _settle_axes(b: bytes, sketches: list) -> None:
+    """A distance along an axis between two points as far apart both ways fits either axis. Its
+    record's class tells which: the class name where it is declared, else the class number, which
+    is the same all through the file, where the other distances with it all run along one axis."""
+    axes = ("sgPntPntHorDist", "sgPntPntVertDist")
+    told: dict = {}
+    open_ones = []
+    for sk in sketches:
+        last = {nm: j for j, nm in _parameter_records(b, sk.offset, sk.end)}
+        for nm, (cls, operands) in sk.measured.items():
+            j = last.get(nm, 0)
+            if cls not in axes or j < 24:
+                continue
+            (ax, ay), (bx, by) = (sk.points[sk.raw_point_ids[h]] for _k, h in operands)
+            named = next((c for c in axes if b[j - 8 - len(c):j - 8] == c.encode()), None)
+            if abs(abs(ax - bx) - abs(ay - by)) < 1e-9:
+                open_ones.append((sk, nm, named, b[j - 10:j - 8]))
+            elif not named:
+                told.setdefault(b[j - 10:j - 8], set()).add(cls)
+    for sk, nm, named, number in open_ones:
+        found = {named} if named else told.get(number, ())
+        if len(found) != 1:
+            continue
+        (cls,) = found
+        was, operands = sk.measured[nm]
+        sk.measured[nm] = (cls, operands)
+        sk.dims = [(nm, cls, *d[2:]) if d[0] == nm and d[1] == was else d for d in sk.dims]
 
 
 _REL_HEAD = re.compile(rb"([\x00-\xff])\x00\x00\x00\x02\x00\x00\x00(?:\x00\x00){1,2}\xfe\xff\x00\x00", re.S)
@@ -3538,6 +3630,25 @@ def _param_value(b: bytes, s: int) -> float | None:
     if b[i + 4:i + 6] == b"\x00\x00" and i + 14 <= len(b):
         return struct.unpack_from("<d", b, i + 6)[0]
     return None
+
+
+def _whole_numbers(b: bytes, s: int, e: int) -> dict:
+    """The sketch's parameters that hold a number of copies, by name: the record of `_param_value`
+    with a u32 where a size has its double, and 3 more zero bytes. The last record is current."""
+    out = {}
+    for i, nm in _parameter_records(b, s, e):
+        i += 4 + 2 * b[i + 3] + 8
+        out.pop(nm, None)
+        if b[i:i + 8] != b"\xff" * 4 + bytes(4):
+            continue
+        i += 8
+        if b[i:i + 3] == b"\xff\xfe\xff":
+            i += 4 + 2 * b[i + 3]
+        if b[i:i + 2] == bytes(2) and b[i + 6:i + 9] == bytes(3) and i + 9 <= e:
+            n = struct.unpack_from("<I", b, i + 2)[0]
+            if 2 <= n <= 500:
+                out[nm] = n
+    return out
 
 
 # the length units KeyWords can show a document's sizes in, as mm: mm, inch, cm, m, foot
