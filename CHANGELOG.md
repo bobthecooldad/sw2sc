@@ -67,7 +67,15 @@ Each release has a survey log in `logs/survey-<version>.md`.
 - Write a circular sketch pattern as a SolidCraft pattern with its number of copies as a parameter,
   and extrude such a sketch as the area drawn, so that added copies count. Partial circles, linear
   patterns and copies that share a corner are still separate curves. Both converters.
-- Do not read a sketch pattern's number of copies as a distance of nearly 0. Both converters.
+- Read drafts whose list of face points comes after 12 zero bytes, not 16, as in files saved by
+  SolidWorks 2012 and one later file. Both converters.
+- Read all curves, dimensions and relations of sketches in files saved by SolidWorks 2012. A reference
+  is 8 bytes there, not 12, so only the first curve of each point was read, no current dimension and
+  half of each relation. Both converters.
+- Read round sizes (such as 500 mm) in files saved by SolidWorks 2012. They were read four bytes off,
+  as nearly 0. Both converters.
+- Do not read a sketch pattern's number of copies as a distance of nearly 0, or give it a size its
+  name stood for earlier. Both converters.
 - Take the axis of a distance from its record's class where its points are as far apart both ways.
   It was always taken as horizontal, and changing it could conflict. Both converters.
 - Find a sketch's ellipses faster in the Python reader, with the same result. One public part took

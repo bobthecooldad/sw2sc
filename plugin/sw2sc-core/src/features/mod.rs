@@ -213,6 +213,8 @@ pub struct Sketch {
     pub offset: usize,
     /// One past the sketch's records (its feature boundary).
     pub end: usize,
+    /// References of 8 bytes, not 12 (see `sketch::short_handles`).
+    pub short_handles: bool,
     /// id -> (x, y) in metres, sketch plane, in the order read.
     pub points: IndexMap<u32, (f64, f64)>,
     /// Original record order, kept when contours remove points.
