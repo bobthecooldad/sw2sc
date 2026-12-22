@@ -18,21 +18,25 @@ whether the feature tree was rebuilt or the imported solid was used.
 Adds the work on fillets, chamfers, holes, patterns, mirrors, drafts, 3D sketches, stored solids and
 extrude placement. It has known faults and is for testing, not for general use.
 
-Measured on this build with the Rust converter and SolidCraft 0.68.0, on nine of the eleven public
-NIST 2018 parts (CTC 03 and FTC 10 were still running when this was written):
+Measured on this build with the Rust converter and SolidCraft 0.68.0, on the eleven public
+NIST 2018 parts:
 
 - Two parts deliver an editable tree that matches the saved solid by geometry: CTC 01 with 58 of 64
   sketch dimensions and CTC 04 with 45 of 94. At `dfda6b0` only CTC 01 did. No match was lost.
   CTC 04 has not passed the picture check, which draws a leftover sketch, so neither is a full pass.
-- The other seven fall back to the imported solid.
+- The other nine fall back to the imported solid.
 - CTC 02 and CTC 05 now take about 300 s, up from under a minute, because the search gets further
   before it gives up. CTC 04 takes about 340 s and FTC 08 about 390 s.
 - Python and Rust designs agree on the seven parts that can be compared. The readers agree on ten
   of eleven parts; FTC 10 differs in one sketch's `used` flag.
 - Tests: 665 Python passed with 28 skipped; all Rust tests passed.
 
-Known fault: in some parts the new rule for fillets that list their own faces first drops real edges.
-Of the features it changed in a wider set, 13 read better and 12 worse. A fix is in progress.
+The rule for fillets that list their own faces first is now used only where it finds at least as many
+edges as the older reading. Of the 92 fillets and chamfers that read differently from `dfda6b0` in a
+wider set, 70 match the saved solid better, 1 worse and 21 can't be judged fully. Ribs are now read:
+19 of 30 in that set. After these changes CTC 01 and CTC 04 still match by geometry.
+
+Known differences between Python and Rust: one sketch line in CTC 03 and one sketch plane in FTC 06.
 
 ## Earlier verification, 2026-12-19
 

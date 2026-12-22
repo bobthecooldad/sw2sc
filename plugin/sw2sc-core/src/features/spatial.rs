@@ -142,7 +142,7 @@ pub fn read_spatial_lines(b: &[u8], start: usize, end: usize, tags: &Tags) -> Ve
 }
 
 // --- a whole 3D sketch (see spatial.py) ---------------------------------------------------------
-const NO_ID: u32 = 0xffff_ffff;
+pub(super) const NO_ID: u32 = 0xffff_ffff;
 const FIT: f64 = 1e-9; // metres
 type P3 = [f64; 3];
 
@@ -609,7 +609,9 @@ fn handle(class: &str, id: usize) -> Handle {
 
 /// A Hole Wizard's 3D placement sketch as a sketch on the plane its points are held on, with its
 /// dimensions (see the Python). None where the points or their plane aren't recorded.
-pub fn hole_placement(name: &str, offset: usize, sk3: &SpatialSketch) -> Option<Sketch> {
+/// `frame`: the plane's x and y axes and a point on it, where something else records them; the
+/// points must lie on it.
+pub fn hole_placement(name: &str, offset: usize, sk3: &SpatialSketch, frame: Option<(P3, P3, P3)>) -> Option<Sketch> {
     let real: Vec<usize> = (0..sk3.points.len()).filter(|&i| sk3.points[i].id != NO_ID).collect();
     let drill: Vec<usize> = real.iter().copied().filter(|&i| sk3.points[i].kind == 1).collect();
     let held = |i: usize| -> BTreeSet<usize> {
@@ -617,12 +619,20 @@ pub fn hole_placement(name: &str, offset: usize, sk3: &SpatialSketch) -> Option<
             .flat_map(|(_, ops)| ops.iter().filter(|o| o.0 == Role::Plane).map(|o| o.1)).collect()
     };
     let common = drill.iter().map(|&i| held(i)).reduce(|a, b| &a & &b)?;
-    let pl = &sk3.planes[*common.first()?];
-    let (x, y) = (pl.x, pl.y);
+    let (x, y, origin) = match frame {
+        Some(frame) => frame,
+        None => {
+            let pl = &sk3.planes[*common.first()?];
+            (pl.x, pl.y, pl.origin)
+        }
+    };
     let n = cross(&x, &y);
-    let d = dot(&pl.origin, &n);
+    let d = dot(&origin, &n);
     let o = [n[0] * d, n[1] * d, n[2] * d];
-    let on = |i: usize| dot(&sub(&sk3.points[i].xyz, &o), &n).abs() < FIT;
+    let on = |i: usize| dot(&sub(&sk3.points[i].xyz, &o), &n).abs() < if frame.is_some() { 1e-7 } else { FIT };
+    if frame.is_some() && !drill.iter().all(|&i| on(i)) {
+        return None;
+    }
 
     // the model's edges only where a dimension or relation is taken from them
     let used: HashSet<usize> = sk3.relations.iter().flat_map(|r| &r.1).chain(sk3.dims.iter().flat_map(|d| &d.2))
@@ -645,6 +655,7 @@ pub fn hole_placement(name: &str, offset: usize, sk3: &SpatialSketch) -> Option<
         sk.points.insert(i as u32 + 2, (dot(&p, &x), dot(&p, &y)));
         sk.point_flags.insert(i as u32 + 2, if drill.contains(&i) { 2 } else if extra.contains(&i) { 1 } else { 0 });
     }
+    sk.placed_points = drill.iter().map(|&i| i as u32 + 2).collect();
     for &k in &keep {
         let c = &sk3.lines[k];
         let (a, b) = (c.a as u32 + 2, c.c as u32 + 2);
@@ -1071,7 +1082,7 @@ mod reader_tests {
     #[test]
     fn placement_dimensions_drive_the_written_sketch() {
         let mut b = placement();
-        let mut sk = hole_placement("P", 0, &read(&b, &Tags::default())).unwrap();
+        let mut sk = hole_placement("P", 0, &read(&b, &Tags::default()), None).unwrap();
         let ([_, _, n], o) = sk.plane().unwrap();
         assert_eq!((n, o), ([0.0, 1.0, 0.0], [0.0, 0.03, 0.0]));
         assert_eq!(sk.problems, ["3D sketch: dimension D3 not read"]);
@@ -1083,7 +1094,7 @@ mod reader_tests {
         assert_eq!(fixed, ["origin", "p5", "p6"]);
         // a point off the plane: no one plane takes them all
         b.extend(point(9, [0.04, 0.5, 0.0], 1, &[], true));
-        assert!(hole_placement("P", 0, &read(&b, &Tags::default())).is_none());
+        assert!(hole_placement("P", 0, &read(&b, &Tags::default()), None).is_none());
     }
 
     #[test]

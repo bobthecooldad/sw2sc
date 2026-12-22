@@ -439,6 +439,8 @@ pub struct Feature {
     pub fid: u32,
     /// A fillet's radius, a chamfer's distance.
     pub radius_mm: Option<f64>,
+    /// A fillet that replaces the face between its two edges; it has no size.
+    pub full_round: bool,
     /// Named radii read from a variable fillet. The converter currently writes one radius per fillet.
     pub variable_radii_mm: Vec<(String, f64)>,
     /// The fillet's own face number for each decoded edge, in record order.
@@ -455,6 +457,8 @@ pub struct Feature {
     pub hole: IndexMap<String, serde_json::Value>,
     /// A hole's placement points (metres) where they aren't on one plane.
     pub points3d: Vec<[f64; 3]>,
+    /// A hole's 3D placement sketch where the plane of its points isn't read.
+    pub placed3d: Option<spatial::SpatialSketch>,
     /// For each 3D placement point, its hole's axis in the solid, oriented into the material.
     pub hole_axes: Vec<([f64; 3], [f64; 3])>,
     /// A surface cut's: (sheet STEP, a point on it mm) per imprint face.
@@ -486,6 +490,8 @@ pub struct Feature {
     pub rib: Option<[[f64; 3]; 2]>,
     /// A rib whose record names no sketch read: it takes the one before it.
     pub rib_unnamed: bool,
+    /// A rib drawn as separate lines, one wall each: their ids.
+    pub rib_walls: Vec<String>,
     /// A sweep's path sketch (its profile sketch is `profile`).
     pub path: Option<String>,
     /// A helical sweep's recorded pitch in mm and number of turns.

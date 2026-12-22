@@ -784,6 +784,8 @@ class HoleNameTests(unittest.TestCase):
         self.assertEqual(features._hole_from_name("M8 Clearance Hole1"), 9.0)
         self.assertEqual(features._hole_from_name("M8 Durchgangsbohrung1"), 9.0)
         self.assertIsNone(features._hole_from_name("Bohrung1"))
+        self.assertEqual(features._hole_from_name("Ø12.5 (12.5) Diameter Hole1"), 12.5)
+        self.assertIsNone(features._hole_from_name("Ø8.5 (8.5) Diameter Slot1"))
 
 
 if __name__ == "__main__":

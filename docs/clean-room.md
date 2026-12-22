@@ -166,6 +166,11 @@ Record each new finding here.
   side, an end, the other side, the other end). Some fillets list the faces before the edges; the
   selection is then the edge lists up to the first one repeated. Checked on the public NIST
   parts: in the fillets read right before, the edge lists give the same edges.
+- **Full round fillets:** a `Fillet_c` that KeyWords lists without any dimension has exactly three of
+  those face lists, each headed `<n> 00 00 00 00 03 00 00`: one side, the other side and the face
+  between them, each with the faces around it in order. The third borders both others, which gives
+  the two edges it takes away. From our own comparison of the unread fillets of 20 parts: 30 of 73
+  have this layout.
 - **End faces in fillet and chamfer selections where the end-face class isn't named:** the class tag
   of a face reference stands for one kind of face throughout a file, but one selection rarely shows
   which. Taken over every fillet and chamfer of the file, a tag with an entity number above 1 is a
@@ -715,6 +720,19 @@ other parts with 30 ribs; no outside code or documentation was used.
   one file the ends were on the other side of the sketch from the solid's wall, so other planes and
   sides stay as options for the rebuild.
 
+- **A rib that holds its own sketch:** where a second feature uses a sketch, a copy of it (`Name<n>`)
+  can be written inside that feature's record. On a rib it starts 24 bytes after the end of the rib's
+  name, where other ribs refer to a sketch written before, and the rest of the rib's data, with its D1,
+  follows the copy. The copy holds all the sketch's curves. The ones used are in its selections: u32 1,
+  `FF FF FF FF`, the ids of the curve's two end points as u32s, u32 1, u32 5, then a text. Found in one
+  public design, whose first rib selects three of four lines and whose second selects the fourth; there
+  the ends of the second rib's thickness lie either side of that line's middle.
+
+- **A rib of separate lines:** its sketch, or the lines its sketch's selections name, are lines of
+  which no two meet, and there is one wall on each. Its one thickness has its two ends either side of
+  one of the lines. Seen in two ribs of one design; the saved solid has the wall read for the middle
+  line. The readers note the lines, but the rib stays out until the writer makes one wall per line.
+
 Not found in the record: which way the wall fills and whether its ends run on to the body. The
 rebuild tries both of each. A rib with any dimension besides D1 is left unread. The saved solids were
 used only to check this reading.
@@ -1084,6 +1102,18 @@ and a recorded length matching the circumference. The edge interface does
 not identify the curve type, so this evidence only orders existing
 alternatives. Ambiguous contours remain unordered and the complete solid
 still has to pass the shape comparison.
+- **Hole Wizard slots:** in a hole's own data, two empty strings are followed by a u32 and a double.
+  The u32 is 1 for a slot, the double its length in metres; for a round hole it is 0 and the double
+  a default 0.01. In 121 holes with this record, the 4 with a 1 were the 4 slots. Among the numbers
+  after it is the distance between the end centres. It is the length less the hole's diameter in the
+  samples, so the length is end to end. The slot is centred on each placed point, along the sketch
+  entity centred there. In one part the end walls of the saved solid lie exactly there; in the other
+  three, saves of one design, the solid has no such walls, so they confirm nothing.
+- **A hole's profile sketch:** the plane read from a face for the second sketch after a hole has its
+  origin where the first hole starts and its y axis along that hole, into the material. Checked on
+  25 holes placed by a 3D sketch or with no placement sketch read: all 25 lay on a wall of the hole's
+  size in the saved solid. Of several planes read, the one after the sketch's records comes first,
+  then the one of the feature using it.
 - **What a mirror or pattern copies:** the object numbers in its list are aligned with the features
   using every feature tag, since `tag & 0x7FFF` is its class's number and the object that brought
   the class in has the next one. An extrude's class can be corrected from KeyWords, so the tag may

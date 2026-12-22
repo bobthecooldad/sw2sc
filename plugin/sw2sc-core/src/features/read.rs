@@ -978,7 +978,7 @@ fn variable_radius_points(b: &[u8], start: usize, end: usize, radii: &[(String, 
 /// `grouped`, else from the groups each edge is written in (`edge_groups`).
 #[allow(clippy::too_many_arguments)]
 fn edge_refs(b: &[u8], recs: &[Record], k: Option<usize>, end: usize, fids: &HashSet<u32>, own: u32, s0: usize, grouped: bool, explicit: bool) -> Vec<[FaceRef; 4]> {
-    edge_refs_tagged(b, recs, k, end, fids, own, s0, grouped, explicit, true).0
+    edge_refs_tagged(b, recs, k, end, fids, own, s0, grouped, explicit, true, false).0
 }
 
 /// `edge_refs`, with the references as read where the stream doesn't name the end-face class, for
@@ -986,7 +986,7 @@ fn edge_refs(b: &[u8], recs: &[Record], k: Option<usize>, end: usize, fids: &Has
 /// `own_faces_first`: look past a list of the fillet's own faces (`selected_edges`); a chamfer has
 /// not been seen to list its faces that way.
 #[allow(clippy::too_many_arguments)]
-fn edge_refs_tagged(b: &[u8], recs: &[Record], k: Option<usize>, end: usize, fids: &HashSet<u32>, own: u32, s0: usize, grouped: bool, explicit: bool, own_faces_first: bool) -> (Vec<[FaceRef; 4]>, Vec<RawRef>) {
+fn edge_refs_tagged(b: &[u8], recs: &[Record], k: Option<usize>, end: usize, fids: &HashSet<u32>, own: u32, s0: usize, grouped: bool, explicit: bool, own_faces_first: bool, full_round: bool) -> (Vec<[FaceRef; 4]>, Vec<RawRef>) {
     let (mut raw, mut every): (Vec<RawRef>, Vec<RawRef>) = Default::default();
     let mut i = s0;
     while let Some(m) = face_ref_at(b, end, i) {
@@ -1075,6 +1075,9 @@ fn edge_refs_tagged(b: &[u8], recs: &[Record], k: Option<usize>, end: usize, fid
     if !selected.is_empty() {
         refs = selected;
     }
+    if full_round {
+        refs = full_round_refs(b, &every);
+    }
     if refs.is_empty() || refs.len() % 4 != 0 {
         return (vec![], vec![]);
     }
@@ -1137,6 +1140,33 @@ fn selected_edges(b: &[u8], every: &[RawRef], refs: &[RawRef]) -> Vec<RawRef> {
         out.extend(g.iter().copied());
     }
     out
+}
+
+/// The two edges a full round takes away, each as four references like any fillet's edge. Such a
+/// fillet has no size: it lists three faces, one side, the other side and the face between them
+/// that it replaces, each headed by how many words of it follow (`06 00 00 00 00 03 00 00`) and
+/// then the faces around it in order. Empty where there are not exactly three such lists, or the
+/// third does not border both others.
+fn full_round_refs(b: &[u8], every: &[RawRef]) -> Vec<RawRef> {
+    let mut lists: Vec<&[RawRef]> = Vec::new();
+    for (n, r) in every.iter().enumerate() {
+        let Some(h) = r.4.checked_sub(LIST_HEAD_AT).map(|at| &b[at..at + 8]) else { continue };
+        if h[0] < 4 || h[1..] != [0, 0, 0, 0, 3, 0, 0] {
+            continue;
+        }
+        let Some(g) = every.get(n..n + h[0] as usize - 1).filter(|g| g.len() >= 5 && g.windows(2).all(|w| w[1].4 - w[0].4 <= 72)) else { return vec![] };
+        lists.push(g);
+    }
+    let [one, two, last] = lists[..] else { return vec![] };
+    let face = |r: &RawRef| (r.0, r.1, r.2);
+    let (middle, around) = (last[0], &last[1..]);
+    let mut out = Vec::new();
+    for side in [one[0], two[0]] {
+        let at: Vec<usize> = (0..around.len()).filter(|&n| face(&around[n]) == face(&side)).collect();
+        let [at] = at[..] else { return vec![] };
+        out.extend([middle, side, around[(at + around.len() - 1) % around.len()], around[(at + 1) % around.len()]]);
+    }
+    if face(&one[0]) == face(&two[0]) { vec![] } else { out }
 }
 
 /// A fillet's or chamfer's edges where its own faces aren't numbered 1…N in order: each edge a
@@ -2291,17 +2321,29 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
                 let d = kw_feature_own(&kw, nm).and_then(|i| kw_dims(&i).into_iter().find(|d| d.0 == "D1")).map(|d| unescape(&d.1));
                 rad = d.and_then(|t| kw_length(Some(t.trim().trim_start_matches('R')), b, r.offset, end, &mut unit)).map(|mm| mm / 1000.0);
             }
-            let (groups, mut tagged) = edge_refs_tagged(b, &recs, k, end, &fids, fid(b, r), r.offset, true, false, f.kind == "fillet");
+            let (groups, mut tagged) = edge_refs_tagged(b, &recs, k, end, &fids, fid(b, r), r.offset, true, false, f.kind == "fillet", false);
             f.edges = groups.iter().map(|g| (g[0], g[1])).collect();
             f.edge_ends = groups.iter().map(|g| (g[2], g[3])).collect();
-            let (explicit, alt_tagged) = if find_in(b, &GROUP_HEAD, r.offset, end).is_some() {
-                edge_refs_tagged(b, &recs, k, end, &fids, fid(b, r), r.offset, true, true, f.kind == "fillet")
+            let (explicit, mut alt_tagged) = if find_in(b, &GROUP_HEAD, r.offset, end).is_some() {
+                edge_refs_tagged(b, &recs, k, end, &fids, fid(b, r), r.offset, true, true, f.kind == "fillet", false)
             } else { Default::default() };
             if !explicit.is_empty() && explicit != groups {
                 let edges = explicit.iter().map(|g| (g[0], g[1])).collect();
                 let ends = explicit.iter().map(|g| (g[2], g[3])).collect();
                 if groups.is_empty() { f.edges = edges; f.edge_ends = ends; tagged = alt_tagged.clone(); }
                 else { f.edge_alternatives.push((edges, ends)); }
+            }
+            let unsized_in_kw = || kw_saved_types.contains_key(nm) && kw_feature_own(&kw, nm).is_none_or(|i| kw_dims(&i).is_empty());
+            if rad.is_none() && cls == FILLET && unsized_in_kw() {
+                // KeyWords lists it without a size: a full round
+                let (groups, round_tagged) = edge_refs_tagged(b, &recs, k, end, &fids, fid(b, r), r.offset, true, false, true, true);
+                if !groups.is_empty() {
+                    f.full_round = true;
+                    f.edge_alternatives.clear();
+                    f.edges = groups.iter().map(|g| (g[0], g[1])).collect();
+                    f.edge_ends = groups.iter().map(|g| (g[2], g[3])).collect();
+                    (tagged, alt_tagged) = (round_tagged, vec![]);
+                }
             }
             edge_tags.push((r.offset, tagged, alt_tagged));
             if f.kind == "chamfer" {
@@ -2330,6 +2372,7 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
                     f.kind = "absorbed".into();
                     f.reason = "a dimension's record, not a feature (KeyWords doesn't list it)".into();
                 }
+                _ if f.full_round => {}
                 Some(v) if v != 0.0 && 1e-7 < v && v < 10.0 && !f.edges.is_empty() => f.radius_mm = Some(v * 1000.0),
                 // in sheet metal, a fillet whose edges aren't read rounds corners through the
                 // sheet's thickness as a rule: tried as a break corner is
@@ -2367,14 +2410,11 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
                 f.kind = "tbd".into();
                 f.reason = "hole's size not read".into();
             }
-            // a slot's length: in the Hole Wizard's data after its size's text, in metres, end to
-            // end or from centre to centre; each slot as built after it says which
-            let lower = nm.to_lowercase();
-            if lower.contains("langloch") || lower.contains("slot") {
-                if let Some((l, after)) = slot_length(&b[r.offset.min(b.len())..stop.min(b.len())]) {
-                    f.hole.insert("slot_length".into(), json!(py_round(l * 1000.0, 9)));
-                    f.hole.insert("slot_after".into(), json!(after.iter().map(|v| py_round(v * 1000.0, 9)).collect::<Vec<_>>()));
-                }
+            // the hole's own data says whether it is a slot, whatever it is named: its length is
+            // in metres, end to end or from centre to centre; each slot as built after it says which
+            if let Some((l, after)) = slot_length(&b[r.offset.min(b.len())..stop.min(b.len())]) {
+                f.hole.insert("slot_length".into(), json!(py_round(l * 1000.0, 9)));
+                f.hole.insert("slot_after".into(), json!(after.iter().map(|v| py_round(v * 1000.0, 9)).collect::<Vec<_>>()));
             }
         } else if cls == "moDraft_c" {
             // a draft: its angle (its angle parameter, or KeyWords' D1), the neutral face (the
@@ -2747,7 +2787,16 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
                     }
                 }
             }
-            let placed = super::spatial::hole_placement(nm, r.offset, &sk3).or_else(|| sets.iter().find_map(|s| {
+            let held = super::spatial::hole_placement(nm, r.offset, &sk3, None);
+            let own: Vec<[f64; 3]> = if held.is_none() {
+                sk3.points.iter().filter(|p| p.id != super::spatial::NO_ID && p.kind == 1).map(|p| p.xyz).collect()
+            } else {
+                vec![]
+            };
+            if !own.is_empty() {
+                sets.insert(0, own.iter().map(|p| (*p, 2)).collect());
+            }
+            let placed = held.or_else(|| sets.iter().find_map(|s| {
                 let pts: Vec<[f64; 3]> = s.iter().map(|x| x.0).collect();
                 let mut sk = placement_from_3d(nm, r.offset, &pts)?;
                 for (k, (_, fl)) in s.iter().enumerate() {
@@ -2768,6 +2817,7 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
                     f.sketch = Some(sk);
                 }
             }
+            f.placed3d = Some(sk3.clone()).filter(|_| !own.is_empty());
         } else if is_3d {
             // a 3D sketch: a profile on a 3D surface (not a plane), used for sweep paths,
             // 3D patterns, etc. Its points are read from the record; the sketch is written
@@ -2969,7 +3019,7 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
     super::sources::read_sources(b, &recs, &mut out);
     apply_end_faces(&mut out, &edge_tags);
     let mut out = place_holes(out);
-    super::ribs::finish(&mut out);
+    super::ribs::finish(&mut out, b);
     // NOTE: the saved solid is used ONLY by the rebuild check, never to source feature geometry
     // here. The former solid-evidence passes reconstructed fillet/draft/hole/surface geometry
     // from the answer; they are no longer called, and the features that needed them are TBD until
@@ -4287,95 +4337,49 @@ fn shared_sketches(out: &mut Vec<Feature>) {
     }
 }
 
-/// Hole Wizard slots (`Ø8.5 (8.5) Diameter Slot1`, also in other languages): their placement
-/// sketch holds each slot's centre line (from one end's centre to the other's), the name its width.
-/// Each becomes a slot outline round its line (two lines and two half circles; the line itself
-/// construction), cut as deep as the hole is, or through.
+fn is_slot_name(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    lower.contains("langloch") || lower.contains("slot")
+}
+
+/// Hole Wizard slots become a cut of their outline: two lines and two half circles round each
+/// slot's centre line, which stays as construction. The width is the hole's diameter. Where the
+/// record gives the length, a slot is centred on each placement point, along the sketch entity
+/// centred there (the length as drawn), else along the sketch's x axis. Without a length, a hole
+/// named as a slot takes the lines standing alone in its sketch as centre lines.
 fn slot_holes(out: &mut [Feature]) {
-    static D: OnceLock<Regex> = OnceLock::new();
-    let width = D.get_or_init(|| Regex::new(r"^(?:Ø|&#216;)\s*(\d+(?:[.,]\d+)?)\s*(?:\(|mm|$)").unwrap());
     for i in 0..out.len() {
-        let lower = out[i].name.to_lowercase();
-        if out[i].kind != "hole" || !(lower.contains("langloch") || lower.contains("slot")) {
+        if out[i].kind != "hole" || !(out[i].hole.contains_key("slot_length") || is_slot_name(&out[i].name)) {
             continue;
         }
-        let Some(w) = width.captures(&out[i].name).and_then(|c| c[1].replace(',', ".").parse::<f64>().ok()) else { continue };
+        let Some(w) = out[i].hole.get("diameter").and_then(Value::as_f64).filter(|w| *w > 0.0) else { continue };
         let Some(prof) = out[i].profile.clone() else { continue };
         let Some(k) = out.iter().position(|x| x.kind == "sketch" && x.name == prof) else { continue };
-        // half the centre line: the length less the width where the slots as built say so, or
-        // say nothing; the length itself where they show it (a length from centre to centre)
+        let length = out[i].hole.get("slot_length").and_then(Value::as_f64);
+        // end to end, unless the slots as built (after it) show the length itself between centres
         let after: Vec<f64> = out[i].hole.get("slot_after").and_then(Value::as_array).map_or(vec![], |a| a.iter().filter_map(Value::as_f64).collect());
         let shows = |x: f64| after.iter().any(|v| (v - x).abs() < 1e-6);
-        let long = out[i]
-            .hole
-            .get("slot_length")
-            .and_then(Value::as_f64)
-            .map(|l| if !shows(l - w) && shows(l) { l / 2000.0 } else { (l - w) / 2000.0 })
-            .filter(|h| *h > 1e-9);
+        let half = length.map(|l| if !shows(l - w) && shows(l) { l / 2000.0 } else { (l - w) / 2000.0 });
         let sk = out[k].sketch.as_mut().unwrap();
-        let drawn: Vec<usize> = (0..sk.lines.len()).filter(|n| !sk.construction.contains(n)).collect();
-        // a slot's centre line stands alone; lines meeting others are helpers (a chain through
-        // the origin to place it), made construction
-        let mut meets: HashMap<u32, usize> = HashMap::new();
-        for &n in &drawn {
-            for p in [sk.lines[n].0, sk.lines[n].1] {
-                *meets.entry(p).or_default() += 1;
+        let made = if sk.circles.is_empty() && sk.ellipses.is_empty() && sk.conics.is_empty() && sk.splines.is_empty() {
+            slot_lines(sk, half.zip(length))
+        } else {
+            vec![]
+        };
+        if made.is_empty() {
+            if length.is_some() {
+                out[i].kind = "tbd".into();
+                out[i].reason = "slot's place or direction not read".into();
             }
-        }
-        let (mut lines, helpers): (Vec<usize>, Vec<usize>) = drawn.iter().partition(|&&n| meets[&sk.lines[n].0] == 1 && meets[&sk.lines[n].1] == 1);
-        if !sk.arcs.is_empty() || !sk.circles.is_empty() || !sk.splines.is_empty() {
             continue;
         }
         let r = w / 2000.0;
         let mut next = sk.points.keys().copied().max().unwrap_or(0).max(31_000_000) + 1;
-        // where the Hole Wizard gives the slot's length (end to end), a slot centred on each of
-        // its placement points (the flagged points no line ends on), along a line centred there
-        // or else the sketch's x axis; every line drawn is then a helper
-        if let Some(half) = long {
-            let ends: HashSet<u32> = sk.lines.iter().flat_map(|l| [l.0, l.1]).collect();
-            let mut centres: Vec<(f64, f64)> = Vec::new();
-            for (id, q) in &sk.points {
-                if !ends.contains(id) && sk.point_flags.get(id).is_some_and(|f| *f != 0) && !centres.iter().any(|c| (c.0 - q.0).hypot(c.1 - q.1) < 1e-9) {
-                    centres.push(*q);
-                }
-            }
-            if !centres.is_empty() {
-                let mut made = Vec::new();
-                for c in centres {
-                    let along = sk
-                        .lines
-                        .iter()
-                        .map(|l| (sk.points[&l.0], sk.points[&l.1]))
-                        .find(|(a, b)| ((a.0 + b.0) / 2.0 - c.0).hypot((a.1 + b.1) / 2.0 - c.1) < 1e-9 && (b.0 - a.0).hypot(b.1 - a.1) > 1e-9)
-                        .map_or((1.0, 0.0), |(a, b)| {
-                            let l = (b.0 - a.0).hypot(b.1 - a.1);
-                            ((b.0 - a.0) / l, (b.1 - a.1) / l)
-                        });
-                    let (a, b) = (next, next + 1);
-                    next += 2;
-                    sk.points.insert(a, (c.0 - along.0 * half, c.1 - along.1 * half));
-                    sk.points.insert(b, (c.0 + along.0 * half, c.1 + along.1 * half));
-                    sk.lines.push((a, b));
-                    made.push(sk.lines.len() - 1);
-                }
-                sk.construction.extend(drawn.iter().copied());
-                lines = made;
-            }
-        }
-        if lines.is_empty() {
-            continue;
-        }
-        sk.construction.extend(helpers);
-        let mut ok = true;
-        for n in lines {
+        for n in made {
             let (a, b) = sk.lines[n];
             let (pa, pb) = (sk.points[&a], sk.points[&b]);
             let (dx, dy) = (pb.0 - pa.0, pb.1 - pa.1);
             let l = dx.hypot(dy);
-            if l < 1e-9 {
-                ok = false;
-                break;
-            }
             let (nx, ny) = (-dy / l * r, dx / l * r);
             let ids = [next, next + 1, next + 2, next + 3];
             next += 4;
@@ -4389,9 +4393,6 @@ fn slot_holes(out: &mut [Feature]) {
             sk.arcs.push((ids[1], ids[2], b));
             sk.arcs.push((ids[3], ids[0], a));
         }
-        if !ok {
-            continue;
-        }
         let f = &mut out[i];
         f.kind = "cut".into();
         f.depth_mm = f.hole.get("depth").and_then(Value::as_f64);
@@ -4400,11 +4401,156 @@ fn slot_holes(out: &mut [Feature]) {
     }
 }
 
+/// The indices of the slots' centre lines in the sketch, the rest of its curves made
+/// construction; empty (and the sketch unchanged) where they can't be told. `size`: half the
+/// length between the end centres (metres) and the recorded length (mm).
+fn slot_lines(sk: &mut Sketch, size: Option<(f64, f64)>) -> Vec<usize> {
+    let near = |p: (f64, f64), q: (f64, f64)| (p.0 - q.0).hypot(p.1 - q.1) < 1e-9;
+    let drawn: Vec<usize> = (0..sk.lines.len()).filter(|n| !sk.construction.contains(n)).collect();
+    let Some((half, length)) = size else {
+        if !sk.arcs.is_empty() {
+            return vec![];
+        }
+        let mut meets: HashMap<u32, usize> = HashMap::new();
+        for &n in &drawn {
+            for p in [sk.lines[n].0, sk.lines[n].1] {
+                *meets.entry(p).or_default() += 1;
+            }
+        }
+        let made: Vec<usize> = drawn
+            .iter()
+            .copied()
+            .filter(|&n| {
+                let (a, b) = sk.lines[n];
+                meets[&a] == 1 && meets[&b] == 1 && !near(sk.points[&a], sk.points[&b])
+            })
+            .collect();
+        if !made.is_empty() {
+            sk.construction.extend(drawn);
+        }
+        return made;
+    };
+    if half <= 1e-9 {
+        return vec![];
+    }
+    let spans: Vec<(u32, u32)> = sk
+        .lines
+        .iter()
+        .copied()
+        .chain(sk.arcs.iter().map(|a| (a.0, a.1)))
+        .filter(|(a, b)| matches!((sk.points.get(a), sk.points.get(b)), (Some(p), Some(q)) if !near(*p, *q)))
+        .collect();
+    let ends: HashSet<u32> = spans.iter().flat_map(|s| [s.0, s.1]).chain(sk.arcs.iter().map(|a| a.2)).collect();
+    // the points marked as placed by the user; without any, the flagged ones no curve uses
+    let mut placed: Vec<u32> = sk.placed_points.iter().copied().filter(|p| sk.points.contains_key(p)).collect();
+    if placed.is_empty() {
+        placed = sk.points.keys().copied().filter(|p| !ends.contains(p) && sk.point_flags.get(p).is_some_and(|f| *f != 0)).collect();
+    }
+    let mut centres: Vec<(f64, f64)> = Vec::new();
+    for p in placed {
+        let q = sk.points[&p];
+        if !centres.iter().any(|c| near(*c, q)) {
+            centres.push(q);
+        }
+    }
+    let mut next = sk.points.keys().copied().max().unwrap_or(0).max(31_000_000) + 1;
+    let mut made = Vec::new();
+    for c in centres {
+        let at = |s: &(u32, u32)| (sk.points[&s.0], sk.points[&s.1]);
+        let along: Vec<_> = spans.iter().map(at).filter(|(p, q)| near(c, ((p.0 + q.0) / 2.0, (p.1 + q.1) / 2.0))).collect();
+        // the length as drawn, before another curve that happens to be centred there
+        let d = along
+            .iter()
+            .find(|(p, q)| ((q.0 - p.0).hypot(q.1 - p.1) - length / 1000.0).abs() <= 1e-7)
+            .or(along.first())
+            .map_or((1.0, 0.0), |(p, q)| {
+                let l = (q.0 - p.0).hypot(q.1 - p.1);
+                ((q.0 - p.0) / l, (q.1 - p.1) / l)
+            });
+        sk.points.insert(next, (c.0 - d.0 * half, c.1 - d.1 * half));
+        sk.points.insert(next + 1, (c.0 + d.0 * half, c.1 + d.1 * half));
+        sk.lines.push((next, next + 1));
+        made.push(sk.lines.len() - 1);
+        next += 2;
+    }
+    if !made.is_empty() {
+        sk.construction.extend(drawn);
+        let arcs = sk.arcs.len();
+        sk.arc_construction.extend(0..arcs);
+    }
+    made
+}
+
+/// The x and y axes and origin of a hole's profile sketch: the plane read from the face after its
+/// records, else the one of the feature using it, else the face it is on. Its origin is where the
+/// first hole starts and its y axis runs along that hole, into the material.
+fn profile_frame(sk: &Sketch) -> Option<(V3, V3, V3)> {
+    ["plane reference after it: face", "plane of the feature using it: face", "face it is on"].iter().find_map(|start| {
+        sk.planes.iter().find(|(_, how)| how.starts_with(start) && !how.contains("its offset in")).map(|(p, _)| (p.0[0], p.0[1], p.1))
+    })
+}
+
+/// Places a hole by its profile sketch's frame where its own placement sketch gives no plane: a 3D
+/// sketch whose points aren't held on a recorded one, or no placement sketch at all (the one
+/// sketch after the hole is then its profile, which has no placed point).
+fn place_by_profile(after: &mut [Feature]) {
+    let count = after.iter().take_while(|g| g.cls == SKETCH || g.cls == "mo3DProfileFeature_c").count();
+    if count == 0 || after[count - 1].kind != "sketch" {
+        return;
+    }
+    let Some(prof) = after[count - 1].sketch.as_ref() else { return };
+    let host = &after[0];
+    if (count == 1 && (host.placed3d.is_some() || host.cls != SKETCH || !prof.placed_points.is_empty() || prof.lines.is_empty()))
+        || (count == 2 && host.placed3d.is_none())
+    {
+        return;
+    }
+    let Some((x, y, o)) = profile_frame(prof) else { return };
+    let n = [-y[0], -y[1], -y[2]];
+    let v = [n[1] * x[2] - n[2] * x[1], n[2] * x[0] - n[0] * x[2], n[0] * x[1] - n[1] * x[0]];
+    let (mut sk, plane, how) = if count == 2 {
+        // its points, with the lines and dimensions that place them, on that plane
+        let sk3 = host.placed3d.as_ref().unwrap();
+        let away = |p: &V3| ((p[0] - o[0]).powi(2) + (p[1] - o[1]).powi(2) + (p[2] - o[2]).powi(2)).sqrt() > 1e-7;
+        if sk3.points.iter().filter(|p| p.id != super::spatial::NO_ID && p.kind == 1).all(|p| away(&p.xyz)) {
+            return;
+        }
+        let Some(sk) = super::spatial::hole_placement(&host.name, host.offset, sk3, Some((x, v, o))) else { return };
+        let plane = sk.planes[0].0;
+        // its points are read, so a dimension that isn't doesn't stop the hole; it is named here
+        let mut sk = sk;
+        let lost: Vec<String> = sk.problems.iter().filter_map(|pr| pr.strip_prefix("3D sketch: dimension ")?.split(' ').next().map(String::from)).collect();
+        if lost.len() == sk.problems.len() {
+            sk.problems.clear();
+        }
+        let named = if lost.is_empty() { String::new() } else { format!(" (its dimension {} not read)", lost.join(", ")) };
+        (sk, plane, format!("square to the hole's profile sketch, at its start{named}"))
+    } else {
+        let mut sk = Sketch::new(&host.name, host.offset);
+        for (id, flag) in [(1, 0), (2, 2)] {
+            sk.points.insert(id, (0.0, 0.0));
+            sk.point_flags.insert(id, flag);
+        }
+        sk.placed_points.push(2);
+        (sk, ([x, v, n], o), "square to the hole's profile sketch, at its origin (its placement sketch isn't read)".to_string())
+    };
+    sk.planes.clear();
+    sk.add_plane(&plane, &how, false);
+    sk.end = host.sketch.as_ref().map_or(0, |s| s.end);
+    let host = &mut after[0];
+    host.kind = "sketch".into();
+    host.reason = String::new();
+    host.sketch = Some(sk);
+    host.points3d = vec![];
+}
+
 fn place_holes(mut out: Vec<Feature>) -> Vec<Feature> {
     let holes: Vec<(String, usize)> = out.iter().filter(|x| x.kind == "hole").map(|x| (x.name.clone(), x.offset)).collect();
     for (name, off) in holes {
         let i = out.iter().position(|x| x.name == name && x.offset == off).unwrap();
         let after: Vec<usize> = (i + 1..(i + 3).min(out.len())).collect();
+        let end = (i + 3).min(out.len());
+        place_by_profile(&mut out[i + 1..end]);
         let ok = after.first().is_some_and(|&a| out[a].kind == "sketch" && !out[a].sketch.as_ref().unwrap().points.is_empty());
         if !ok {
             // holes on a face that isn't a plane (a cylinder's side): the placement sketch's
@@ -4431,8 +4577,8 @@ fn place_holes(mut out: Vec<Feature>) -> Vec<Feature> {
             out[after[1]].reason = String::new();
         }
     }
-    slot_holes(&mut out);
     let placements: HashSet<String> = out.iter().filter(|f| f.kind == "hole").filter_map(|f| f.profile.clone()).collect();
+    slot_holes(&mut out);
     for f in out.iter_mut() {
         if f.kind != "sketch" {
             continue;
@@ -5069,9 +5215,25 @@ mod tests {
         let numbered: Vec<u8> = (1..4).flat_map(|n| reference(0x8098, FILLET, n, 0)).collect();
         let short = [&numbered[..], &faces, &edge(3, 4, 7), &edge(3, 4, 7)].concat();
         assert_eq!(read(&short, false).len(), 3);
-        let chamfer = |b: &[u8]| edge_refs_tagged(b, &[], None, b.len(), &ids, FILLET, 0, true, false, false).0;
+        let chamfer = |b: &[u8]| edge_refs_tagged(b, &[], None, b.len(), &ids, FILLET, 0, true, false, false, false).0;
         assert_ne!(chamfer(&data), want); // a chamfer's references are read as before
         assert_eq!(chamfer(&edges), want);
+        // a full round lists one side, the other and the face between, each with the faces around it
+        let faces = |refs: &[Vec<u8>]| {
+            let mut b = listed(refs, 3, 0);
+            b[0] = refs.len() as u8 + 1;
+            b
+        };
+        let round = |lists: &[Vec<u8>]| edge_refs_tagged(&lists.concat(), &[], None, lists.concat().len(), &ids, FILLET, 0, true, false, true, true).0;
+        let one = faces(&[side(3), side(4), end(10), side(6), side(5)]);
+        let other = faces(&[side(5), side(4), side(3), side(6), end(10)]);
+        let top = faces(&[end(10), side(3), side(4), side(5), side(6)]);
+        let (s, t) = (|v| f(true, POCKET, v), f(false, 10, 1));
+        assert_eq!(round(&[one.clone(), other.clone(), top.clone()]), vec![[t, s(3), s(6), s(4)], [t, s(5), s(4), s(6)]]);
+        let apart = faces(&[end(10), side(3), side(4), side(7), side(6)]);
+        for no in [vec![one.clone(), other.clone()], vec![one.clone(), other.clone(), apart], vec![one.clone(), one.clone(), top.clone()], vec![one, other.clone(), top, other]] {
+            assert!(round(&no).is_empty());
+        }
     }
 
     #[test]
@@ -5782,6 +5944,7 @@ mod tests {
         s.sketch = Some(sk);
         let mut h = Feature::new("hole", "Ø8.5 (8.5) Diameter Slot1", 1, "moHoleWzd_c");
         h.profile = Some("S6".into());
+        h.hole.insert("diameter".into(), serde_json::json!(8.5));
         h.hole.insert("depth".into(), serde_json::json!(4.0));
         let mut out = vec![s, h];
         slot_holes(&mut out);
@@ -5829,8 +5992,10 @@ mod tests {
             sk.lines.extend([(3, 4), (5, 6), (6, 10)]);
             let mut s = Feature::new("sketch", "S7", 0, "moProfileFeature_c");
             s.sketch = Some(sk);
-            let mut h = Feature::new("hole", "Ø13.0 (13) Diameter Slot1", 1, "moHoleWzd_c");
+            // (its record says it is a slot; the name need not)
+            let mut h = Feature::new("hole", "Hole1", 1, "moHoleWzd_c");
             h.profile = Some("S7".into());
+            h.hole.insert("diameter".into(), serde_json::json!(13.0));
             h.hole.insert("depth".into(), serde_json::json!(6.0));
             h.hole.insert("slot_length".into(), serde_json::json!(length));
             h.hole.insert("slot_after".into(), serde_json::json!(after));
@@ -5846,6 +6011,94 @@ mod tests {
                 let (a, b) = (sk.points[&sk.lines[n].0], sk.points[&sk.lines[n].1]);
                 assert!((a.0 + 0.0585).abs() < 1e-12 && (b.0 - 0.0585).abs() < 1e-12 && (a.1 - y).abs() < 1e-12 && (b.1 - y).abs() < 1e-12);
             }
+        }
+    }
+
+    #[test]
+    fn a_slot_drawn_along_an_arc_entry_or_not_placed() {
+        let slot = |sk: Sketch| {
+            let mut s = Feature::new("sketch", "S", 0, "moProfileFeature_c");
+            s.sketch = Some(sk);
+            let mut h = Feature::new("hole", "Hole1", 1, "moHoleWzd_c");
+            h.profile = Some("S".into());
+            for (k, v) in [("diameter", 13.0), ("depth", 6.0), ("slot_length", 20.0)] {
+                h.hole.insert(k.into(), serde_json::json!(v));
+            }
+            let mut out = vec![s, h];
+            slot_holes(&mut out);
+            out
+        };
+        // the length drawn (end to end) read as an arc about the placed point; the second along x
+        let mut sk = Sketch::new("S", 0);
+        for (k, q) in [(1, (0.0, 0.015)), (2, (0.0, 0.005)), (3, (0.0, 0.025)), (4, (0.04, 0.0))] {
+            sk.points.insert(k, q);
+        }
+        sk.placed_points = vec![1, 4];
+        sk.arcs.push((2, 3, 1));
+        let out = slot(sk);
+        assert_eq!((out[1].kind.as_str(), out[1].depth_mm, out[1].through_all), ("cut", Some(6.0), false));
+        let sk = out[0].sketch.as_ref().unwrap();
+        assert!(sk.arc_construction.contains(&0) && sk.arc_construction.len() == 1);
+        assert_eq!((sk.lines.len(), sk.arcs.len()), (6, 5));
+        for (arc, want) in sk.arcs[1..].iter().zip([(0.0, 0.0185), (0.0, 0.0115), (0.0435, 0.0), (0.0365, 0.0)]) {
+            let q = sk.points[&arc.2];
+            assert!((q.0 - want.0).hypot(q.1 - want.1) < 1e-12);
+        }
+        // no placed point: not written as a round hole
+        let mut sk = Sketch::new("S", 0);
+        sk.points.insert(1, (0.0, 0.0));
+        let out = slot(sk);
+        assert_eq!((out[1].kind.as_str(), out[1].reason.as_str()), ("tbd", "slot's place or direction not read"));
+        assert!(out[0].sketch.as_ref().unwrap().lines.is_empty());
+    }
+
+    #[test]
+    fn a_hole_is_placed_by_its_profile_sketch() {
+        // the profile's origin is where the first hole starts, its y axis along the hole
+        let start = [0.03, 0.04, 0.01];
+        let feats = |points: Option<Vec<[f64; 3]>>| {
+            let mut prof = Sketch::new("P", 20);
+            for (k, q) in [(1, (0.0, 0.0)), (2, (0.0, 0.012)), (3, (0.002, 0.01))] {
+                prof.points.insert(k, q);
+            }
+            prof.lines.extend([(1, 2), (2, 3)]);
+            prof.add_plane(&(FRONT, [1.0; 3]), "plane reference before it: face the sketch is on", false);
+            prof.add_plane(&([[0.0, 0.0, 1.0], [0.6, 0.8, 0.0], [-0.8, 0.6, 0.0]], start), "plane reference after it: face it is on (after its points)", false);
+            let mut out = vec![Feature::new("hole", "Hole1", 1, "moHoleWzd_c")];
+            out[0].hole.insert("diameter".into(), serde_json::json!(4.0));
+            if let Some(points) = points {
+                let mut place = Feature::new("tbd", "S", 10, "mo3DProfileFeature_c");
+                let mut sk3 = crate::features::spatial::SpatialSketch { unread: vec!["D2".into()], ..Default::default() };
+                for (id, xyz) in points.into_iter().enumerate() {
+                    sk3.points.push(crate::features::spatial::SpatialPoint { id: id as u32, kind: 1, shared: false, xyz, handles: vec![] });
+                }
+                place.placed3d = Some(sk3);
+                out.push(place);
+            }
+            let mut p = Feature::new("sketch", "P", 20, "moProfileFeature_c");
+            p.sketch = Some(prof);
+            out.push(p);
+            super::place_holes(out)
+        };
+        let second = [0.03 + 0.8 * 0.01, 0.04 - 0.6 * 0.01, 0.02];
+        for (points, want) in [(Some(vec![start]), vec![start]), (Some(vec![start, second]), vec![start, second]), (None, vec![start])] {
+            let out = feats(points);
+            let hole = out.iter().find(|f| f.cls == "moHoleWzd_c").unwrap();
+            let sk = out.iter().find(|f| Some(&f.name) == hole.profile.as_ref()).unwrap().sketch.as_ref().unwrap();
+            let ([x, y, n], o) = sk.planes[0].0;
+            assert!((n[0] + 0.6).abs() + (n[1] + 0.8).abs() + n[2].abs() < 1e-12);
+            assert_eq!(sk.placed_points.len(), want.len());
+            // a dimension it lost is named, and doesn't stop the part
+            assert!(sk.problems.is_empty());
+            assert_eq!(sk.planes[0].1.contains("D2 not read"), out.iter().any(|f| f.name == "S"));
+            for (p, w) in sk.placed_points.iter().zip(&want) {
+                let (u, v) = sk.points[p];
+                assert!((0..3).all(|k| (o[k] + u * x[k] + v * y[k] - w[k]).abs() < 1e-12));
+            }
+        }
+        // points with other directions, or that the profile doesn't start at, aren't placed
+        for points in [vec![start, [-0.03, 0.04, 0.01]], vec![[0.0; 3]]] {
+            assert_eq!(feats(Some(points))[0].kind, "tbd");
         }
     }
 

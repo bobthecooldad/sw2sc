@@ -3180,7 +3180,7 @@ def _five_ref_edges(recs, k, end, raw, tags):
 
 def _edge_refs(b: bytes, recs: list, k: int | None, end: int, fids: set, own: int, s0: int | None = None,
                grouped: bool = True, explicit: bool = False, tagged: list | None = None,
-               own_faces_first: bool = True) -> list:
+               own_faces_first: bool = True, full_round: bool = False) -> list:
     """The edges a fillet rounds. Each edge is named by four face references: the two faces
     that meet there, then the two at its ends. A face reference: class tag, 2 zero bytes, a
     feature reference (tag, 2 bytes, u32 feature id, u32 save stamp), then for a face made from
@@ -3192,7 +3192,8 @@ def _edge_refs(b: bytes, recs: list, k: int | None, end: int, fids: set, own: in
     feature starts, for a feature found by name rather than by its record (`k` None). `tagged`
     gets the references as read, for `resolve_end_faces` to tell the end faces apart by what the
     whole file says of each class tag. `own_faces_first`: look past a list of the fillet's own
-    faces (`_selected_edges`); a chamfer has not been seen to list its faces that way."""
+    faces (`_selected_edges`); a chamfer has not been seen to list its faces that way. `full_round`:
+    read a full round's two edges (`_full_round_refs`) and nothing else."""
     s0 = recs[k].offset if s0 is None else s0
     raw, every, own_faces, i = [], [], [], s0
     while True:
@@ -3266,6 +3267,8 @@ def _edge_refs(b: bytes, recs: list, k: int | None, end: int, fids: set, own: in
         selected = _selected_edges(b, every, borders) if own_faces_first else []
         if selected and (len(borders) % 4 or len(selected) >= len(borders)):
             refs = selected
+    if full_round:
+        refs = _full_round_refs(b, every)
     if not refs or len(refs) % 4:
         return []
     # which class tag is the end face: by name where this stream defines the class, else the tag
@@ -3320,6 +3323,34 @@ def _selected_edges(b: bytes, every: list, refs: list) -> list:
         seen.add(key)
         out.extend(g)
     return out
+
+
+def _full_round_refs(b: bytes, every: list) -> list:
+    """The two edges a full round takes away, each as four references like any fillet's edge. Such a
+    fillet has no size: it lists three faces, one side, the other side and the face between them
+    that it replaces. Each list is headed by how many words of it follow (`06 00 00 00 00 03 00 00`)
+    and names the face, then the faces around it in order. Empty where there are not exactly three
+    such lists, or the third does not border both others."""
+    lists = []
+    for n, r in enumerate(every):
+        m = _LIST_HEAD.match(b, r[4] - _LIST_HEAD_AT) if r[4] >= _LIST_HEAD_AT else None
+        if m is None or b[r[4] - _LIST_HEAD_AT + 5] != 3:
+            continue
+        g = every[n:n + m.group(1)[0] - 1]
+        if len(g) < 5 or len(g) != m.group(1)[0] - 1 or any(q[4] - p[4] > 72 for p, q in zip(g, g[1:])):
+            return []
+        lists.append(g)
+    if len(lists) != 3:
+        return []
+    face = lambda r: r[:3]  # noqa: E731
+    middle, around = lists[2][0], lists[2][1:]
+    out = []
+    for side, *_borders in lists[:2]:
+        at = [n for n, r in enumerate(around) if face(r) == face(side)]
+        if len(at) != 1:
+            return []
+        out += [middle, side, around[at[0] - 1], around[(at[0] + 1) % len(around)]]
+    return out if face(out[1]) != face(out[5]) else []
 
 
 def _edge_groups(b: bytes, raw: list, s0: int, end: int) -> list:

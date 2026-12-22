@@ -3228,6 +3228,11 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                 }
                 if let Some(span) = pick(&format!("span:{}", f.name)).and_then(Value::as_f64).or(default_span) {
                     g["extent"] = json!({"convention": "total_distance", "direction": d, "distance": repr(round(span, 9))});
+                    if f.kind == "cut" && f.end_type == Some(2) && span == 0.0 {
+                        // up to next, by going all the way
+                        g["extent"]["distance"] = json!("0");
+                        g["extent"]["through_all"] = json!(true);
+                    }
                 }
                 if let Some(start) = pick(&format!("start:{}", f.name)).and_then(Value::as_f64) {
                     // starting at a face of the body so far (verify)
@@ -3290,7 +3295,12 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                                    "edges": once.values().cloned().collect::<Vec<_>>(), "edge_names": once.keys().cloned().collect::<Vec<_>>()});
                 if f.kind == "fillet" {
                     g["tangent_chain"] = json!(false);
-                    g["radius"] = json!(param_name(&f.name, "D1"));
+                    // (a full round has no dimension: half the distance between its edges, as built)
+                    g["radius"] = if f.full_round {
+                        json!(repr(pick(&format!("round:{}", f.name)).and_then(Value::as_f64).unwrap_or(0.0)))
+                    } else {
+                        json!(param_name(&f.name, "D1"))
+                    };
                 } else {
                     g["distance"] = json!(param_name(&f.name, "D1"));
                     if f.chamfer_mm2.is_some() {
@@ -4490,7 +4500,7 @@ pub fn design_tail(name: &str, feats: &[Feature], mut out: Vec<Value>, nid: i64)
     for f in feats.iter().filter(|f| f.kind == "sketch" && written.contains(&f.name)) {
         params.extend(f.sketch.as_ref().unwrap().params.iter().cloned());
     }
-    for f in feats.iter().filter(|f| (f.kind == "fillet" || f.kind == "chamfer") && written.contains(&f.name)) {
+    for f in feats.iter().filter(|f| (f.kind == "fillet" || f.kind == "chamfer") && !f.full_round && written.contains(&f.name)) {
         params.push(json!({"name": param_name(&f.name, "D1"), "expr": repr(round(f.radius_mm.unwrap_or(0.0), 9)), "model": true, "unit": "mm"}));
     }
     // (a draft's angle as its parameter only where it was written so: one placed by its pick's

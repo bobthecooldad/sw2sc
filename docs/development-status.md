@@ -5,6 +5,20 @@ lists open work and [clean-room notes](clean-room.md) describe the format eviden
 Keep detailed local diagnostics in the ignored working log. Describe inputs by their
 record structure and behavior. Avoid file-specific tests, identifiers and expectations.
 
+## 2026-12-22 — Cuts up to the next face, and full rounds
+
+- Regression, now fixed: since the "up to next" end condition is read, such a cut was only tried up
+  to level faces. Where the next face is round or slanted no length fits, so a part that was
+  delivered whole became a plain solid after the full search time. The search now also tries going
+  all the way through, after the level faces; the saved solid still decides. The part is delivered
+  whole again, with shape and dimensions verified, in 11 s (18 s before the regression).
+- Of 457 parts, 35 extrusions in all have this end condition, and 11 fully read parts have one.
+- Full round fillets have no size, only three lists of faces. Their edges are read from those, and
+  the radius is half the distance between the edges. 30 of the 73 unread fillets in 20 parts are
+  read this way, and 6 more parts are fully read. One of the six was rebuilt with its whole tree by
+  the Python search; its shape check has not been run. The others stop at other features.
+- Open: the radius is a number, so it does not follow a changed width.
+
 ## 2026-12-22 — Where the rebuild search spent its time
 
 - Problem: most public parts with every feature read used the whole search time and still
@@ -55,8 +69,10 @@ record structure and behavior. Avoid file-specific tests, identifiers and expect
   positions, before and after a thickness change.
 - Checked on 13 other parts with 30 ribs: 19 are read, and all 19 lie on the right side against the
   saved solid. One of them is a wall beside its line in the sketch plane, which is written on lines
-  set over by half the thickness. Still unread: drafted ribs, ribs drawn as several lines and ribs
-  without a decoded thickness.
+  set over by half the thickness. Still unread: drafted ribs and ribs drawn as several lines.
+- A rib whose record holds a copy of its sketch is now read, in Python and Rust. In the one design
+  that has it the thickness equals the one in KeyWords and lies midway on the one line the copy
+  selects. The saved solid has no flat walls there, so it neither confirms nor refutes the reading.
 
 ## 2026-12-21 — Independent checks on the delivery audit
 
@@ -81,6 +97,29 @@ record structure and behavior. Avoid file-specific tests, identifiers and expect
   faces by about 0.3 and 0.7 mm³ in total. One opens as loose surfaces from
   either writer, so no shape check against it can establish a pass.
 - The comparison tools that named Windows programs now also run on Linux.
+## 2026-12-22 — Hole Wizard slots and holes placed by their profile
+
+- Slots were recognised by name, and only in the plugin; the Python reader wrote round holes.
+  Both now use the slot flag and length in the hole's record. Slots are rare here: 4 of 167 Hole
+  Wizard features, in 4 of 457 parts, three of them saves of one design. One slot could be
+  checked against the saved solid, and its end walls agree.
+- Built in SolidCraft from synthetic records, two slots remove exactly the expected volume.
+- 14 holes were drilled in the wrong place or direction because their placement sketch gave no
+  plane or was not read. They now use the frame of the hole's profile sketch. Of 155 holes
+  checked for position and direction, 129 matched a wall of the saved solid before. After, 143 of
+  the remaining 151 do (the other 4 are the slots), and none that matched before was lost.
+- Of the 8 that don't match, four sit before a recorded body move that explains the difference.
+  Two are one hole of a public part in two saves. It counted as right when only the points flagged
+  2 were tried. The record marks eleven points as placed; the eleventh, flagged 3, lies on the axis
+  of a 52 mm bore, so it cuts nothing and leaves no wall to match. Leaving out points flagged 3
+  would be wrong: 110 of the 112 placed points with that flag have a wall of the hole's size, and
+  the other two are this point.
+- A 3D placement sketch placed this way keeps its lines and the dimensions that were read. One that
+  wasn't read is named in the sketch's placement and doesn't stop the part from being built.
+- Open: seven holes with several 3D points on a curved face stay unread, since only the first
+  one's direction is recorded in the frame used here. A slot's length and width are not yet
+  dimensions of its sketch. No complete part became a verified match from these changes.
+
 ## 2026-12-21 — Hole Wizard placement
 
 - Problem: of the 57 Hole Wizard holes read from the 11 public NIST SolidWorks 2018

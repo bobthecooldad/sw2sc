@@ -474,6 +474,7 @@ class Feature:
     angle_deg: float = 360.0     # a revolve's angle
     fid: int = 0                 # SolidWorks' id of the feature (what face references name)
     radius_mm: float | None = None   # a fillet's radius, a chamfer's distance
+    full_round: bool = False         # a fillet that replaces the face between its two edges; it has no size
     variable_radii_mm: list = field(default_factory=list)  # named radii of a variable fillet
     variable_edge_ids: list = field(default_factory=list)  # its own face number per decoded edge
     variable_radius_points: list = field(default_factory=list)  # named radius points, in metres
@@ -482,6 +483,8 @@ class Feature:
     chamfer_mm2: float | None = None
     hole: dict = field(default_factory=dict)  # a hole's sizes (mm, degrees) by SolidCraft's names
     points3d: list = field(default_factory=list)  # a hole's placement points (metres) where they aren't on one plane
+    rib_walls: list = field(default_factory=list)  # a rib drawn as separate lines, one wall each: their ids
+    placed3d: object = None                          # a hole's 3D placement sketch where the plane of its points isn't read
     hole_axes: list = field(default_factory=list)  # for each placement point, its hole's axis in the solid, oriented into the material
     alt_kind: str | None = None  # an extrude whose name says the other kind (boss / cut): tried too
     from_face: bool = False      # an extrude of a sketch with no curves of its own: a face of the body's outline
@@ -805,6 +808,8 @@ def _finish_round(f, rad, sheet, dim_named):
     if dim_named and not f.edges:
         f.kind = "absorbed"
         f.reason = "a dimension's record, not a feature (KeyWords doesn't list it)"
+    elif f.full_round:
+        return
     elif rad is not None and 1e-7 < rad < 10 and f.edges:
         f.radius_mm = rad * 1000
     elif rad is not None and 1e-7 < rad < 10 and sheet and f.kind == "fillet":
@@ -1153,6 +1158,13 @@ def read(sw) -> list[Feature] | None:
                     f.edges, f.edge_ends, tagged = edges, ends, alt_tagged
                 else:
                     f.edge_alternatives.append((edges, ends))
+            if rad is None and r.cls == FILLET and nm in kw_feature_types and not sheetread.own_dims(kw, nm):
+                # KeyWords lists it without a size: a full round
+                round_tagged: list = []
+                groups = _edge_refs(b, recs, k, end, fids, _fid(b, r), r.offset, tagged=round_tagged, full_round=True)
+                if groups:
+                    f.full_round, f.edge_alternatives, tagged, alt_tagged = True, [], round_tagged, []
+                    f.edges, f.edge_ends = [g[:2] for g in groups], [g[2:] for g in groups]
             edge_tags.append((f, tagged, alt_tagged))
             if f.kind == "chamfer":
                 # a chamfer: D1 its distance; D2 its angle (an angle parameter, radians) or a
@@ -1192,11 +1204,11 @@ def read(sw) -> list[Feature] | None:
                 f.hole["diameter"] = _hole_from_name(nm)
             if "diameter" not in f.hole:
                 f.kind, f.reason = "tbd", "hole's size not read"
-            if "langloch" in nm.lower() or "slot" in nm.lower():
-                slot = _slot_length(b[r.offset:stop])
-                if slot is not None:
-                    f.hole["slot_length"] = round(slot[0] * 1000, 9)
-                    f.hole["slot_after"] = [round(v * 1000, 9) for v in slot[1]]
+            # the hole's own data says whether it is a slot, whatever it is named
+            slot = _slot_length(b[r.offset:stop])
+            if slot is not None:
+                f.hole["slot_length"] = round(slot[0] * 1000, 9)
+                f.hole["slot_after"] = [round(v * 1000, 9) for v in slot[1]]
         elif r.cls == "moShell_c":
             # a shell: KeyWords' D1 its thickness; the face it opens named like a mirror's
             f = Feature("shell", nm, r.offset, r.cls)
@@ -1456,6 +1468,11 @@ def read(sw) -> list[Feature] | None:
                 sk3.unread = [d for d in sk3.unread if d in keep]
             pts = _points_3d(b, r.offset, end)
             sk = hole_placement(nm, r.offset, sk3) if placing else None
+            own = [p.xyz for p in sk3.points if p.id != _NO_ID and p.kind == 1] if placing and sk is None else []
+            if own:
+                sk = _placement_from_3d(nm, r.offset, own)
+                if sk is not None:
+                    sk.point_flags = dict.fromkeys(sk.points, 2)
             if sk is None and pts:
                 sk = _placement_from_3d(nm, r.offset, pts)
             if not placing:
@@ -1466,6 +1483,7 @@ def read(sw) -> list[Feature] | None:
             else:
                 sk.end = end
                 f = Feature("sketch", nm, r.offset, r.cls, sketch=sk)
+            f.placed3d = sk3 if own else None
         else:
             f = Feature("tbd", nm, r.offset, r.cls, reason=f"{r.cls} not converted yet")
         if r.cls not in (SKETCH, "moSketchBitmap_c") and last_sketch and not last_sketch.sketch.used:
@@ -1508,7 +1526,7 @@ def read(sw) -> list[Feature] | None:
     from .patternread import read_pattern_records
     read_pattern_records(b, recs, out)
     out = _place_holes(out)
-    ribs.finish(out)
+    ribs.finish(out, b)
     # NOTE: the saved solid is used ONLY by the rebuild check (verify), never to source feature
     # geometry here. The former solid-evidence passes (_correct_repeated_sketches, _edge_lines,
     # _hole_planes, _hole_point_axes, _final_planes, _absorb_surface_inputs) reconstructed
@@ -1751,6 +1769,10 @@ def _hole_from_name(name: str) -> float | None:
     `Tap Drill for M3 Tap1` (the tap drill: the major diameter less the coarse pitch, or the pitch
     the name gives, `M3x0.5`); in German `M3 Durchgangsbohrung1` and `M3 Gewindebohrung1`. The
     rebuild check says whether it's right (a name can be changed)."""
+    # a plain drilled hole named by its diameter (`Ø12.5 (12.5) Diameter Hole1`); not a slot
+    m = re.match(r"(?:Ø|&#216;)\s*(\d+(?:[.,]\d+)?)\s*(?:\(|mm|$)", name)
+    if m:
+        return None if _is_slot_name(name) else float(m.group(1).replace(",", "."))
     m = re.match(r"M(\d+(?:\.\d+)?)(?:x(\d+(?:\.\d+)?))?\s+(?:Clearance Hole|Durchgangsbohrung)", name)
     if m:
         return _ISO_CLEARANCE.get(float(m.group(1)))
@@ -1813,7 +1835,9 @@ def _hole_kw_sizes(kw: str, name: str) -> list:
 
 
 def _slot_length(b: bytes) -> tuple | None:
-    """Read a slot length only after the paired empty-string marker and count."""
+    """A Hole Wizard slot's length (metres) and the numbers in the 200 bytes after it: the first
+    double after two empty strings and a u32 of 1. A round hole has a 0 there, with an unused
+    default length after it."""
     mark = b"\xff\xfe\xff\0\xff\xfe\xff\0\x01\0\0\0"
     at = b.find(mark)
     while at >= 0 and at + len(mark) + 8 <= len(b):
@@ -1830,6 +1854,170 @@ def _slot_length(b: bytes) -> tuple | None:
     return None
 
 
+def _is_slot_name(name: str) -> bool:
+    return "langloch" in name.lower() or "slot" in name.lower()
+
+
+def _slot_holes(out: list) -> None:
+    """Hole Wizard slots become a cut of their outline: two lines and two half circles round each
+    slot's centre line, which stays as construction. The width is the hole's diameter. Where the
+    record gives the length, a slot is centred on each placement point, along the sketch entity
+    centred there (the length as drawn), else along the sketch's x axis. Without a length, a hole
+    named as a slot takes the lines standing alone in its sketch as centre lines."""
+    for f in out:
+        if f.kind != "hole" or not ("slot_length" in f.hole or _is_slot_name(f.name)):
+            continue
+        host = next((x for x in out if x.kind == "sketch" and x.name == f.profile), None)
+        w = f.hole.get("diameter")
+        if host is None or not w:
+            continue
+        sk = host.sketch
+        length = f.hole.get("slot_length")
+        half = None
+        if length is not None:
+            # end to end, unless the slots as built (after it) show the length itself between centres
+            shows = lambda v: any(abs(q - v) < 1e-6 for q in f.hole.get("slot_after", ()))  # noqa: E731,B023
+            half = length / 2000 if not shows(length - w) and shows(length) else (length - w) / 2000
+        made = None
+        if not (sk.circles or sk.ellipses or sk.conics or sk.splines):
+            made = _slot_lines(sk, half, length)
+        if not made:
+            if length is not None:
+                f.kind, f.reason = "tbd", "slot's place or direction not read"
+            continue
+        r = w / 2000
+        nxt = max(31_000_000, max(sk.points, default=0)) + 1
+        for n in made:
+            a, c = sk.lines[n]
+            pa, pc = sk.points[a], sk.points[c]
+            ln = math.dist(pa, pc)
+            nx, ny = -(pc[1] - pa[1]) / ln * r, (pc[0] - pa[0]) / ln * r
+            ids = [nxt, nxt + 1, nxt + 2, nxt + 3]
+            nxt += 4
+            for i, q in zip(ids, ((pa[0] + nx, pa[1] + ny), (pc[0] + nx, pc[1] + ny),
+                                  (pc[0] - nx, pc[1] - ny), (pa[0] - nx, pa[1] - ny))):
+                sk.points[i] = q
+            sk.construction.add(n)
+            sk.lines += [(ids[0], ids[1]), (ids[2], ids[3])]
+            sk.arcs += [(ids[1], ids[2], c), (ids[3], ids[0], a)]
+        f.kind = "cut"
+        f.depth_mm = f.hole.get("depth")
+        f.through_all = f.depth_mm is None
+        f.hole = {}
+
+
+def _slot_lines(sk, half, length) -> list:
+    """The indices of the slots' centre lines in the sketch, the rest of its curves made
+    construction; empty (and the sketch unchanged) where they can't be told."""
+    near = lambda p, q: math.dist(p, q) < 1e-9  # noqa: E731
+    drawn = [n for n in range(len(sk.lines)) if n not in sk.construction]
+    if half is None:
+        if sk.arcs:
+            return []
+        meets: dict = {}
+        for n in drawn:
+            for p in sk.lines[n]:
+                meets[p] = meets.get(p, 0) + 1
+        made = [n for n in drawn if all(meets[p] == 1 for p in sk.lines[n])
+                and not near(sk.points[sk.lines[n][0]], sk.points[sk.lines[n][1]])]
+        if made:
+            sk.construction.update(drawn)
+        return made
+    if half <= 1e-9:
+        return []
+    spans = [tuple(x) for x in sk.lines] + [tuple(a[:2]) for a in sk.arcs]
+    spans = [(a, c) for a, c in spans if a in sk.points and c in sk.points and not near(sk.points[a], sk.points[c])]
+    ends = {p for s in spans for p in s} | {a[2] for a in sk.arcs}
+    centres: list = []
+    # the points marked as placed by the user; without any, the flagged ones no curve uses
+    placed = [p for p in sk.placed_points if p in sk.points] or \
+        [p for p in sk.points if p not in ends and sk.point_flags.get(p, 0) != 0]
+    for p in placed:
+        if not any(near(sk.points[p], sk.points[q]) for q in centres):
+            centres.append(p)
+    if not centres:
+        return []
+    nxt = max(31_000_000, max(sk.points, default=0)) + 1
+    made = []
+    for p in centres:
+        c = sk.points[p]
+        along = [s for s in spans if near(c, tuple((u + v) / 2 for u, v in zip(sk.points[s[0]], sk.points[s[1]])))]
+        # the length as drawn, before another curve that happens to be centred there
+        along.sort(key=lambda s: abs(math.dist(sk.points[s[0]], sk.points[s[1]]) - length / 1000) > 1e-7)
+        d = (1.0, 0.0)
+        if along:
+            q0, q1 = (sk.points[q] for q in along[0])
+            d = tuple((v - u) / math.dist(q0, q1) for u, v in zip(q0, q1))
+        sk.points[nxt] = (c[0] - d[0] * half, c[1] - d[1] * half)
+        sk.points[nxt + 1] = (c[0] + d[0] * half, c[1] + d[1] * half)
+        sk.lines.append((nxt, nxt + 1))
+        made.append(len(sk.lines) - 1)
+        nxt += 2
+    sk.construction.update(drawn)
+    sk.arc_construction.update(range(len(sk.arcs)))
+    return made
+
+
+def _profile_frame(sk):
+    """The x and y axes and origin of a hole's profile sketch: the plane read from the face after
+    its records, else the one of the feature using it, else the face it is on. Its origin is where
+    the first hole starts and its y axis runs along that hole, into the material."""
+    for start in ("plane reference after it: face", "plane of the feature using it: face", "face it is on"):
+        for (x, y, _n), o, how in sk.planes:
+            if how.startswith(start) and "its offset in" not in how:
+                return x, y, o
+    return None
+
+
+def _place_by_profile(after: list) -> None:
+    """Place a hole by its profile sketch's frame where its own placement sketch gives no plane:
+    a 3D sketch whose points aren't held on a recorded one, or no placement sketch at all (the one
+    sketch after the hole is then its profile, which has no placed point)."""
+    sketches = []
+    for g in after:
+        if g.cls not in (SKETCH, "mo3DProfileFeature_c"):
+            break
+        sketches.append(g)
+    if not sketches or sketches[-1].kind != "sketch":
+        return
+    host, prof = sketches[0], sketches[-1].sketch
+    if len(sketches) == 1 and (host.placed3d or host.cls != SKETCH or prof.placed_points or not prof.lines):
+        return
+    if len(sketches) == 2 and not host.placed3d:
+        return
+    frame = _profile_frame(prof)
+    if frame is None:
+        return
+    x, y, o = frame
+    n = tuple(-c for c in y)
+    v = (n[1] * x[2] - n[2] * x[1], n[2] * x[0] - n[0] * x[2], n[0] * x[1] - n[1] * x[0])
+    if len(sketches) == 2:
+        # its points, with the lines and dimensions that place them, on that plane
+        sk3 = host.placed3d
+        if all(math.dist(p.xyz, o) > 1e-7 for p in sk3.points if p.id != _NO_ID and p.kind == 1):
+            return
+        sk = hole_placement(host.name, host.offset, sk3, (x, v, o))
+        if sk is None:
+            return
+        plane, how = sk.planes[0][:2], "square to the hole's profile sketch, at its start"
+        # its points are read, so a dimension that isn't doesn't stop the hole; it is named here
+        lost = [m[1] for pr in sk.problems if (m := re.match(r"3D sketch: dimension (\S+) ", pr))]
+        if len(lost) == len(sk.problems):
+            sk.problems = []
+        if lost:
+            how += f" (its dimension {', '.join(lost)} not read)"
+    else:
+        sk = Sketch(host.name, host.offset)
+        sk.points.update({1: (0.0, 0.0), 2: (0.0, 0.0)})
+        sk.point_flags.update({1: 0, 2: 2})
+        sk.placed_points.append(2)
+        plane, how = ((x, v, n), o), "square to the hole's profile sketch, at its origin (its placement sketch isn't read)"
+    sk.planes = []
+    sk.add_plane(plane, how)
+    sk.end = host.sketch.end if host.sketch else 0
+    host.kind, host.reason, host.sketch, host.points3d = "sketch", "", sk, []
+
+
 def _place_holes(feats: list) -> list:
     """A hole's placement sketch (its points) comes after it in the file; SolidCraft's hole
     drills at a sketch's points, so the sketch goes first. The sketch after that is the
@@ -1838,6 +2026,7 @@ def _place_holes(feats: list) -> list:
     for f in [x for x in out if x.kind == "hole"]:
         i = out.index(f)
         after = out[i + 1:i + 3]
+        _place_by_profile(after)
         if not after or after[0].kind != "sketch" or not after[0].sketch.points:
             if after and after[0].kind == "tbd" and after[0].points3d:
                 # holes on a face that isn't a plane (a cylinder's side): the placement sketch's
@@ -1856,6 +2045,7 @@ def _place_holes(feats: list) -> list:
     # a frame read as a rotation from a plane reference: its transpose too, as a later candidate
     # A symmetric sketch can be ambiguous between the stored rotation and its transpose.
     placements = {f.profile for f in out if f.kind == "hole"}
+    _slot_holes(out)
     for f in out:
         if f.kind != "sketch":
             continue
@@ -1941,7 +2131,7 @@ def _after_what_it_rounds(out: list) -> list:
 
 # the plane readers live in planes.py; imported here, after this module is defined, so
 # planes.py can import the stream helpers above without a cycle
-from .spatial import drawn_sketch, hole_placement, is_spatial, read_spatial_lines, read_spatial_sketch  # noqa: E402
+from .spatial import _NO_ID, drawn_sketch, hole_placement, is_spatial, read_spatial_lines, read_spatial_sketch  # noqa: E402
 from .planes import (_plane_record, _plane_frames, _standard_planes_by_name, _face_frame_at, _face_candidates, _face_plane, _plane_before, _plane_from_ref, _Ref, _plane_refs, _origin_normal_plane, _plane_inside, _sketch_plane)  # noqa: E402
 
 

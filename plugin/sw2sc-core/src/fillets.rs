@@ -661,6 +661,86 @@ fn straight_edge(record: &Value) -> Option<([f64; 3], [f64; 3])> {
     Some((a, b))
 }
 
+/// The radius (mm) of the full round that replaces the face between these two edges: half the
+/// distance between them. Only where one radius does it: straight parallel edges whose outer faces
+/// are flat and square to the face between, or circles on one axis.
+pub fn full_round_radius(design: &Value, picked: &[(Value, String)], ev: &mut dyn Evaluator) -> Option<f64> {
+    let [one, two] = picked else { return None };
+    let (_, _, records) = body_edges_records(design, ev)?;
+    let find = |(mid, name): &(Value, String)| records.iter().find(|e| e["name"].as_str() == Some(name) && dist(at(&e["mid"]), at(mid)) < 1e-6).cloned();
+    let (one, two) = (find(one)?, find(two)?);
+    let straight = [&one, &two].iter().all(|e| dist(at(&e["start"]), at(&e["end"])) > 1e-6);
+    let planes = if straight { body_faces(design, ev) } else { vec![] };
+    round_between(&one, &two, &planes)
+}
+
+fn at(v: &Value) -> [f64; 3] {
+    [0, 1, 2].map(|i| v[i].as_f64().unwrap_or(f64::NAN))
+}
+
+fn dist(a: [f64; 3], b: [f64; 3]) -> f64 {
+    (0..3).map(|i| (a[i] - b[i]).powi(2)).sum::<f64>().sqrt()
+}
+
+/// `full_round_radius` from the two edges' records and the faces.
+fn round_between(one: &Value, two: &Value, faces: &[Value]) -> Option<f64> {
+    let less = |a: [f64; 3], b: [f64; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let half = |gap: f64| Some((gap / 2.0 * 1e9).round() / 1e9);
+    let both = [one, two];
+    let ends = both.map(|e| less(at(&e["end"]), at(&e["start"])));
+    let long = ends.map(|v| dot(v, v).sqrt());
+    let length = [one["length"].as_f64()?, two["length"].as_f64()?];
+    if long.iter().all(|n| *n > 1e-6) {
+        if (0..2).any(|i| (long[i] - length[i]).abs() > 1e-6 * long[i].max(1.0)) {
+            return None; // (an arc)
+        }
+        let u = ends[0].map(|c| c / long[0]);
+        if (dot(u, ends[1]).abs() - long[1]).abs() > 1e-9 * long[1] {
+            return None;
+        }
+        let w = less(at(&two["start"]), at(&one["start"]));
+        let t = dot(w, u);
+        let w = [w[0] - t * u[0], w[1] - t * u[1], w[2] - t * u[2]];
+        let gap = dot(w, w).sqrt();
+        let names = both.map(|e| split(e["name"].as_str().unwrap_or("")));
+        let shared: HashSet<&String> = names[0].iter().filter(|n| names[1].contains(n)).collect();
+        if gap < 1e-6 || shared.len() != 1 {
+            return None;
+        }
+        for of in &names {
+            let outer = of.iter().find(|n| !shared.contains(n))?;
+            let n = faces.iter().rfind(|f| f["name"].as_str() == Some(outer)).filter(|f| f["plane_normal"].is_array()).map(|f| at(&f["plane_normal"]))?;
+            if (dot(n, w).abs() - gap * dot(n, n).sqrt()).abs() > 1e-6 * gap {
+                return None;
+            }
+        }
+        return half(gap);
+    }
+    if long.iter().any(|n| *n > 1e-6) {
+        return None;
+    }
+    let centres = both.map(|e| {
+        let (a, b) = (at(&e["start"]), at(&e["mid"]));
+        [0, 1, 2].map(|i| (a[i] + b[i]) / 2.0)
+    });
+    let spokes = [0, 1].map(|i| less(at(&both[i]["start"]), centres[i]));
+    let radii = spokes.map(|s| dot(s, s).sqrt());
+    if (0..2).any(|i| (2.0 * std::f64::consts::PI * radii[i] - length[i]).abs() > 1e-6 * length[i]) {
+        return None; // (not a circle)
+    }
+    let w = less(centres[1], centres[0]);
+    let gap = dot(w, w).sqrt();
+    if gap < 1e-6 {
+        let gap = (radii[0] - radii[1]).abs();
+        return if gap > 1e-6 { half(gap) } else { None };
+    }
+    if (radii[0] - radii[1]).abs() > 1e-6 || (0..2).any(|i| dot(spokes[i], w).abs() > 1e-6 * gap * radii[i]) {
+        return None;
+    }
+    half(gap)
+}
+
 /// Clip a straight edge to a convex cap, requiring positive overlap.
 fn cap_overlap(a: [f64; 3], b: [f64; 3], poly: &[[f64; 3]], n: [f64; 3], origin: [f64; 3]) -> bool {
     let sub = |a: [f64; 3], b: [f64; 3]| [0, 1, 2].map(|i| a[i] - b[i]);
@@ -1195,6 +1275,25 @@ fn smooth_pairs(design: &Value) -> HashSet<(i64, (String, String))> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_full_rounds_radius_is_half_the_distance_between_its_edges() {
+        let line = |name: &str, y: f64| json!({"name": name, "start": [0.0, y, 20.0], "end": [40.0, y, 20.0], "mid": [20.0, y, 20.0], "length": 40.0});
+        let circle = |r: f64, z: f64| json!({"name": "A|B", "start": [r, 0.0, z], "end": [r, 0.0, z], "mid": [-r, 0.0, z], "length": 2.0 * std::f64::consts::PI * r});
+        let left = json!({"name": "L", "plane_normal": [0.0, -1.0, 0.0]});
+        let flat = [left.clone(), json!({"name": "R", "plane_normal": [0.0, 1.0, 0.0]})];
+        let slanted = [left.clone(), json!({"name": "R", "plane_normal": [0.0, 0.8, 0.6]})];
+        let (a, b) = (line("L|T", 0.0), line("R|T", 10.0));
+        assert_eq!(round_between(&a, &b, &flat), Some(5.0));
+        assert_eq!(round_between(&a, &b, &slanted), None);
+        assert_eq!(round_between(&a, &b, &[left]), None); // a curved side
+        let mut askew = b.clone();
+        askew["end"][1] = json!(11.0);
+        assert_eq!(round_between(&a, &askew, &flat), None);
+        assert_eq!(round_between(&circle(20.0, 0.0), &circle(20.0, 6.0), &[]), Some(3.0)); // a disc's rim
+        assert_eq!(round_between(&circle(20.0, 6.0), &circle(12.0, 6.0), &[]), Some(4.0)); // a tube's end
+        assert_eq!(round_between(&circle(20.0, 0.0), &circle(12.0, 6.0), &[]), None);
+    }
+
     #[test]
     fn split_edges_and_cut_up_rounds_keep_their_faces() {
         use super::faces_in;
