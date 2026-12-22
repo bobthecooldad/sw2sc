@@ -1815,9 +1815,11 @@ def _only_takes_away(rest) -> bool:
 
 
 def _holes_only(rest, feats):
-    """Where these features are holes and nothing else that changes the solid: the area (mm2) of
-    all their circles together, each at its widest and at every point the hole may be drilled at."""
-    area = 0.0
+    """These features where they are holes and nothing else that changes the solid, each as the most
+    it can take: the area (mm2) of its circle at its widest, for every point it may be drilled at
+    together, and the ways it may run (its sketch's normal on each plane the sketch may lie on;
+    none given: any way)."""
+    out = []
     for f in rest:
         if f.kind in ("sketch", "absorbed", "plane"):
             continue
@@ -1826,6 +1828,7 @@ def _holes_only(rest, feats):
         wide = [f.hole[k] for k in ("diameter", "cs_diameter", "cb_diameter") if k in f.hole]
         if not wide or not all(isinstance(d, (int, float)) and math.isfinite(d) and d > 0 for d in wide):
             return None
+        along = []
         if f.points3d:
             points = len(f.points3d)
         else:
@@ -1835,18 +1838,24 @@ def _holes_only(rest, feats):
             # (its sketch's own points, not those of curves, unless it has no other; and the origin)
             on_curve = {p for ln in sk.lines for p in ln} | {p for a in sk.arcs for p in a} | {c[0] for c in sk.circles}
             own = sum(p not in on_curve or p in sk.placed_points for p in sk.points)
+            # (one on a 3D sketch's point may run square to the face there instead)
+            if not any(plane[2].startswith("a 3D sketch") for plane in sk.planes):
+                along = [plane[0][2] for plane in sk.planes]
             points = 1 + (own if own > 1 else len(sk.points))
-        area += points * math.pi * (max(wide) / 2) ** 2
-    return area
+        out.append((points * math.pi * (max(wide) / 2) ** 2, along))
+    return out
 
 
-def _too_much_for_holes(area, want, r) -> bool:
-    """Whether a build holds more material than the part and holes of this `area` in all, the only
-    features left, can't take the rest away: none is longer than the longest line through the
-    build, in each of its bodies."""
-    if area is None or not r.get("volume") or not r.get("lo") or not r.get("hi"):
+def _too_much_for_holes(holes, want, r) -> bool:
+    """Whether a build holds more material than the part and these holes, the only features left,
+    can't take the rest away: none is longer than the build's box is along it, in each of its
+    bodies."""
+    if holes is None or not r.get("volume") or not r.get("lo") or not r.get("hi"):
         return False
-    return r["volume"] - area * math.dist(r["lo"], r["hi"]) * max(len(r.get("bodies") or []), 1) > want * (1 + REL)
+    size = [h - lo for lo, h in zip(r["lo"], r["hi"])]
+    most = sum(area * max((sum(abs(c) * s for c, s in zip(n, size)) / math.hypot(*n) for n in along),
+                          default=math.hypot(*size)) for area, along in holes)
+    return r["volume"] - most * max(len(r.get("bodies") or []), 1) > want * (1 + REL)
 
 
 def _dkey(d: dict) -> str:

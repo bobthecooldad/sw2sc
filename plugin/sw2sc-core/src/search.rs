@@ -3085,7 +3085,7 @@ fn sequential(ctx: &mut Ctx, choices: &Choices, sink: &mut Sink) -> bool {
         only_takes_away(&ctx.feats[at + 1..])
     }).collect();
     let move_after: Vec<bool> = order.iter().map(|f| moved_after(ctx.feats, &f.name)).collect();
-    let holes_after: Vec<Option<f64>> = order.iter().map(|f| {
+    let holes_after: Vec<Option<Vec<Drilled>>> = order.iter().map(|f| {
         let at = ctx.feats.iter().position(|x| x.name == f.name).unwrap_or(0);
         holes_only(&ctx.feats[at + 1..], ctx.feats)
     }).collect();
@@ -3094,8 +3094,8 @@ fn sequential(ctx: &mut Ctx, choices: &Choices, sink: &mut Sink) -> bool {
 }
 
 struct Shared {
-    /// Where only holes follow a step: how wide they are together (`holes_only`).
-    holes_after: Vec<Option<f64>>,
+    /// Where only holes follow a step: those holes (`holes_only`).
+    holes_after: Vec<Option<Vec<Drilled>>>,
     /// Whether the sheet is unfolded at each step (between an unfold and the fold after it).
     flat: Vec<bool>,
     first_scale: usize,
@@ -3167,10 +3167,17 @@ fn only_takes_away(rest: &[Feature]) -> bool {
     })
 }
 
-/// Where these features are holes and nothing else that changes the solid: the area (mm²) of all
-/// their circles together, each at its widest and at every point the hole may be drilled at.
-fn holes_only(rest: &[Feature], feats: &[Feature]) -> Option<f64> {
-    let mut area = 0.0;
+/// The most a hole feature can take: the area (mm²) of its circle at its widest, for every point it
+/// may be drilled at together, and the ways it may run (its sketch's normal on each plane the
+/// sketch may lie on; none given: any way).
+struct Drilled {
+    area: f64,
+    along: Vec<[f64; 3]>,
+}
+
+/// These features where they are holes and nothing else that changes the solid.
+fn holes_only(rest: &[Feature], feats: &[Feature]) -> Option<Vec<Drilled>> {
+    let mut out = Vec::new();
     for f in rest {
         match f.kind.as_str() {
             "sketch" | "absorbed" | "plane" => {}
@@ -3180,29 +3187,39 @@ fn holes_only(rest: &[Feature], feats: &[Feature]) -> Option<f64> {
                 }
                 let wide = ["diameter", "cs_diameter", "cb_diameter"].iter().filter_map(|k| f.hole.get(*k)).map(|v| v.as_f64().filter(|d| d.is_finite() && *d > 0.0))
                     .collect::<Option<Vec<f64>>>()?.into_iter().reduce(f64::max)?;
+                let mut along = Vec::new();
                 let points = if !f.points3d.is_empty() { f.points3d.len() } else {
                     let sk = feats.iter().find(|x| Some(&x.name) == f.profile.as_ref())?.sketch.as_ref()?;
                     // (its sketch's own points, not those of curves, unless it has no other; and
                     // the origin)
                     let on_curve: HashSet<u32> = sk.lines.iter().flat_map(|l| [l.0, l.1]).chain(sk.arcs.iter().flat_map(|a| [a.0, a.1, a.2])).chain(sk.circles.iter().map(|c| c.0)).collect();
                     let own = sk.points.keys().filter(|q| !on_curve.contains(q) || sk.placed_points.contains(q)).count();
+                    // (one on a 3D sketch's point may run square to the face there instead)
+                    if !sk.planes.iter().any(|p| p.1.starts_with("a 3D sketch")) {
+                        along = sk.planes.iter().map(|(([_, _, n], _), _)| *n).collect();
+                    }
                     1 + if own > 1 { own } else { sk.points.len() }
                 };
-                area += points as f64 * std::f64::consts::PI * (wide / 2.0).powi(2);
+                out.push(Drilled { area: points as f64 * std::f64::consts::PI * (wide / 2.0).powi(2), along });
             }
             _ => return None,
         }
     }
-    Some(area)
+    Some(out)
 }
 
-/// Whether a build holds more material than the part and holes of this `area` in all, the only
-/// features left, can't take the rest away: none is longer than the longest line through the
-/// build, in each of its bodies.
-fn too_much_for_holes(area: Option<f64>, want: f64, r: &Eval) -> bool {
-    let (Some(area), Some(have), Some(lo), Some(hi)) = (area, r.volume, r.lo, r.hi) else { return false };
-    let long = (0..3).map(|k| (hi[k] - lo[k]).powi(2)).sum::<f64>().sqrt();
-    have - area * long * r.names.len().max(1) as f64 > want * (1.0 + REL)
+/// Whether a build holds more material than the part and these holes, the only features left, can't
+/// take the rest away: none is longer than the build's box is along it, in each of its bodies.
+fn too_much_for_holes(holes: Option<&[Drilled]>, want: f64, r: &Eval) -> bool {
+    let (Some(holes), Some(have), Some(lo), Some(hi)) = (holes, r.volume, r.lo, r.hi) else { return false };
+    let size = [0, 1, 2].map(|k| hi[k] - lo[k]);
+    let across = size.iter().map(|s| s * s).sum::<f64>().sqrt();
+    let most: f64 = holes.iter().map(|h| {
+        let long = h.along.iter().map(|n| (0..3).map(|k| n[k].abs() * size[k]).sum::<f64>() / n.iter().map(|c| c * c).sum::<f64>().sqrt())
+            .reduce(f64::max).filter(|l| l.is_finite()).unwrap_or(across);
+        h.area * long
+    }).sum();
+    have - most * r.names.len().max(1) as f64 > want * (1.0 + REL)
 }
 
 /// Whether a build holds less material than the part with nothing left that could add any.
@@ -3229,7 +3246,7 @@ fn ok_at(ctx: &mut Ctx, sh: &Shared, r: &Option<Eval>, i: usize) -> bool {
             }
             // with only holes left, nor can one with far more (a cut before them that took too
             // little): the ways of the holes needn't be tried on it
-            if !sh.flat[i] && r.as_ref().is_some_and(|r| too_much_for_holes(sh.holes_after[i], want, r)) {
+            if !sh.flat[i] && r.as_ref().is_some_and(|r| too_much_for_holes(sh.holes_after[i].as_deref(), want, r)) {
                 return false;
             }
         }
@@ -6933,7 +6950,7 @@ mod both_ways_spans_tests {
         let f = |kind: &str| Feature { kind: kind.into(), ..Default::default() };
         assert!(only_takes_away(&[]));
 
-        // holes alone: each point's widest circle, along the longest line through every body
+        // holes alone: each point's widest circle, as long as the box is along them
         let mut sk = Sketch::new("Points", 0);
         sk.points.extend([(1, (0.0, 0.0)), (2, (0.01, 0.0)), (3, (0.02, 0.0)), (4, (0.03, 0.0)), (5, (0.04, 0.0))]);
         sk.lines = vec![(4, 5)];
@@ -6945,23 +6962,35 @@ mod both_ways_spans_tests {
         hole.hole.insert("diameter".into(), json!(2.0));
         hole.hole.insert("cb_diameter".into(), json!(4.0));
         let feats = [points, hole.clone()];
-        let area = holes_only(&feats, &feats).unwrap();
-        assert!((area - 4.0 * std::f64::consts::PI * 4.0).abs() < 1e-9, "{area}");
-        assert_eq!(holes_only(&[], &feats), Some(0.0));
+        let drilled = holes_only(&feats, &feats).unwrap();
+        assert!(drilled.len() == 1 && drilled[0].along.is_empty());
+        assert!((drilled[0].area - 4.0 * std::f64::consts::PI * 4.0).abs() < 1e-9, "{}", drilled[0].area);
+        let mut placed = feats.clone();
+        placed[0].sketch.as_mut().unwrap().add_plane(&(crate::features::FRONT, [0.0; 3]), "test", false);
+        assert_eq!(holes_only(&placed, &placed).unwrap()[0].along, [crate::features::FRONT[2]]);
+        // (on a 3D sketch's points it may run another way)
+        placed[0].sketch.as_mut().unwrap().planes[0].1 = "a 3D sketch's plane".into();
+        assert!(holes_only(&placed, &placed).unwrap()[0].along.is_empty());
+        assert!(holes_only(&[], &feats).is_some_and(|h| h.is_empty()));
         for kind in ["cut", "fillet", "pattern", "mirror", "shell", "boss", "deletebody"] {
-            assert_eq!(holes_only(&[f(kind)], &feats), None, "{kind}");
+            assert!(holes_only(&[f(kind)], &feats).is_none(), "{kind}");
         }
         let mut slot = hole.clone();
         slot.hole.insert("slot_length".into(), json!(9.0));
-        assert_eq!(holes_only(&[slot], &feats), None);
+        assert!(holes_only(&[slot], &feats).is_none());
         hole.hole.shift_remove("diameter");
         hole.hole.insert("cb_diameter".into(), json!("?"));
-        assert_eq!(holes_only(&[hole], &feats), None);
+        assert!(holes_only(&[hole], &feats).is_none());
         let built = |volume: f64, bodies: usize| Eval { volume: Some(volume), lo: Some([0.0; 3]), hi: Some([3.0, 4.0, 0.0]), names: vec!["B".into(); bodies], ..Default::default() };
-        assert!(too_much_for_holes(Some(10.0), 1000.0, &built(1052.0, 1)));
-        assert!(!too_much_for_holes(Some(10.0), 1000.0, &built(1050.0, 1)));
-        assert!(!too_much_for_holes(Some(10.0), 1000.0, &built(1052.0, 2)));
+        let any_way = [Drilled { area: 10.0, along: vec![] }];
+        assert!(too_much_for_holes(Some(&any_way), 1000.0, &built(1052.0, 1)));
+        assert!(!too_much_for_holes(Some(&any_way), 1000.0, &built(1050.0, 1)));
+        assert!(!too_much_for_holes(Some(&any_way), 1000.0, &built(1052.0, 2)));
         assert!(!too_much_for_holes(None, 1000.0, &built(9000.0, 1)));
+        // on either of two planes: the longer way counts (3 or 4 mm here, not 5)
+        let two_ways = [Drilled { area: 10.0, along: vec![[1.0, 0.0, 0.0], [0.0, -1.0, 0.0]] }];
+        assert!(too_much_for_holes(Some(&two_ways), 1000.0, &built(1042.0, 1)));
+        assert!(!too_much_for_holes(Some(&two_ways), 1000.0, &built(1040.0, 1)));
         assert!(only_takes_away(&[f("sketch"), f("cut"), f("hole"), f("revcut"), f("shell")]));
         for kind in ["boss", "fillet", "chamfer", "pattern", "mirror", "scale", "draft"] {
             assert!(!only_takes_away(&[f("cut"), f(kind)]), "{kind} may add material");

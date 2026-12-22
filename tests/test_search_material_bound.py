@@ -53,14 +53,20 @@ class MaterialBoundTests(unittest.TestCase):
 
 
     def test_a_build_with_too_much_material_is_given_up_before_holes_only(self):
-        """Each point's widest circle, along the longest line through every body."""
+        """Each point's widest circle, as long as the box is along the hole."""
         from tests.test_features import sketch
         sk = sketch({1: (0, 0), 2: (10, 0), 3: (20, 0), 4: (30, 0), 5: (40, 0)}, lines=[(4, 5)])
         points = feature("sketch", "Points", sketch=sk)
         hole = feature("hole", profile="Points", hole={"diameter": 2.0, "cb_diameter": 4.0})
         feats = [points, hole]
-        self.assertAlmostEqual(verify._holes_only(feats, feats), 4 * math.pi * 4)
-        self.assertEqual(verify._holes_only([], feats), 0)
+        frame = ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
+        sk.planes = [(frame, (0.0, 0.0, 0.0), "test")]
+        (area, along), = verify._holes_only(feats, feats)
+        self.assertAlmostEqual(area, 4 * math.pi * 4)
+        self.assertEqual(along, [frame[2]])
+        sk.planes = [(frame, (0.0, 0.0, 0.0), "a 3D sketch's plane")]   # there it may run another way
+        self.assertEqual(verify._holes_only(feats, feats)[0][1], [])
+        self.assertEqual(verify._holes_only([], feats), [])
         for kind in ("cut", "fillet", "pattern", "mirror", "shell", "boss", "deletebody"):
             self.assertIsNone(verify._holes_only([feature(kind)], feats), kind)
         for sizes in ({"diameter": 2.0, "slot_length": 9.0}, {"cb_diameter": "?"}, {}):
@@ -68,9 +74,14 @@ class MaterialBoundTests(unittest.TestCase):
 
         def built(volume, bodies):
             return {"volume": volume, "lo": [0, 0, 0], "hi": [3, 4, 0], "bodies": ["B"] * bodies}
-        self.assertTrue(verify._too_much_for_holes(10.0, 1000.0, built(1052.0, 1)))
-        self.assertFalse(verify._too_much_for_holes(10.0, 1000.0, built(1050.0, 1)))
-        self.assertFalse(verify._too_much_for_holes(10.0, 1000.0, built(1052.0, 2)))
+        any_way = [(10.0, [])]
+        self.assertTrue(verify._too_much_for_holes(any_way, 1000.0, built(1052.0, 1)))
+        self.assertFalse(verify._too_much_for_holes(any_way, 1000.0, built(1050.0, 1)))
+        self.assertFalse(verify._too_much_for_holes(any_way, 1000.0, built(1052.0, 2)))
+        # on either of two planes: the longer way counts (3 or 4 mm here, not 5)
+        two_ways = [(10.0, [(1, 0, 0), (0, -1, 0)])]
+        self.assertTrue(verify._too_much_for_holes(two_ways, 1000.0, built(1042.0, 1)))
+        self.assertFalse(verify._too_much_for_holes(two_ways, 1000.0, built(1040.0, 1)))
         self.assertFalse(verify._too_much_for_holes(None, 1000.0, built(9000.0, 1)))
 
 
