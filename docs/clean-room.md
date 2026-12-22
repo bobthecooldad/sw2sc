@@ -1032,11 +1032,24 @@ The whole-body mirror class identifies a body target. Both searches try that
 target before feature subsets and retain the other candidates. A synthetic
 asymmetric solid verified the resulting mirror with two-way shape differences.
 
-Combine records contain body-chooser data and topology references in the checked
-layouts. The operation and the roles of the referenced bodies have not been
-established. The readers retain the combine as unresolved. Joining earlier
-features can otherwise hide a subtraction or intersection and omit the source
-operation from the editable timeline.
+A combine record (`moCombineBodies_c`) lists its bodies 153 bytes past the end of
+the feature's name, or 141 in older files: u32 1, u16 1, a u16 tag, u32 1, a u16
+count, then one u16 tag per body. One reference per body follows, the main body
+first: a u16 class tag, 02, six zero bytes and the body's number as two equal
+u32. Near its end the record has C7 CF FF FF, a zero u32 and a version number
+u32. A counter starts 12 or 16 bytes past the start of that number, or after FF FF FF FF in
+newer files; then come a zero u32 and the operation, a u32: 0 adds and 1 subtracts.
+
+In 30 records of 15 parts the operation is read in 25 (23 add, 2 subtract) and
+all bodies in 27. Subtract was checked on one part, where the combine's own faces
+are the floor and walls of a recess in the main body. Add rests on a combine of
+pattern copies that lie apart, which have nothing in common. The number for a
+common volume has not been seen, and records whose version is below 9000 keep no
+counter, so in both cases the operation stays unread.
+
+The bodies' numbers have not been matched to the bodies of the written design, so
+every combine is still left out. Joining all bodies instead is not safe: one
+part rebuilt that way did not match its saved solid.
 ### Point distances to a recorded origin axis
 
 A point-to-line dimension can name a line with no decoded segment. Both writers

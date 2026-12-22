@@ -12,6 +12,9 @@ Each release has a survey log in `logs/survey-<version>.md`.
 
 - Read ribs from their own records and write them as SolidCraft ribs on their own sketch, with
   the thickness as a parameter. Drafted ribs and ribs on several contours are still left out.
+- Read whether a combine adds or subtracts, and which bodies it takes. Combines are still left
+  out, as their bodies are not yet matched to those of the design. Common volumes and combines
+  in older files are not read.
 
 ### Changed
 - Go past all sketch plane choices a stopped rebuild rules out in one step, in both searches. They

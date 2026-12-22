@@ -2474,10 +2474,11 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
                 f.reason = "solid made sheet metal with no sheet metal settings read".into();
             }
         } else if cls == "moCombineBodies_c" {
-            // The operation and body roles are not yet resolved. Joining bosses
-            // as they are read would silently lose subtraction or intersection.
+            // Its operation and bodies are read (combines.rs), but not which body of the design
+            // each is, so it isn't written: joining every boss instead can give another solid.
             f = Feature::new("tbd", nm, r.offset, cls);
-            f.reason = "combine operation and target/tool bodies not read".into();
+            (f.combine, f.combine_bodies) = super::combines::read_combine(b, r.offset, end);
+            f.reason = super::combines::reason(f.combine, &f.combine_bodies);
         } else if cls == "moSweep_c" || cls == "moSweepCut_c" {
             // a sweep: a profile and a path, the two sketches before it (the profile the one
             // with a closed loop; the search tries them the other way round too)
@@ -4839,7 +4840,7 @@ mod tests {
         let feats = read(&sw).expect("a feature");
         assert_eq!(feats.len(), 1);
         assert_eq!(feats[0].kind, "tbd");
-        assert_eq!(feats[0].reason, "combine operation and target/tool bodies not read");
+        assert_eq!(feats[0].reason, "combine: its operation isn't read");
         assert!(!crate::verify::fully_decoded(&feats));
     }
 

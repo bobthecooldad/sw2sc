@@ -19,7 +19,7 @@ import struct
 from dataclasses import dataclass, field, replace
 from itertools import takewhile
 
-from . import archive, ribs, sheetread
+from . import archive, combines, ribs, sheetread
 
 STREAM = "Contents/Config-0-ResolvedFeatures"
 _CONFIG_STREAM = re.compile(r"^Contents/Config-(\d+)-ResolvedFeatures$")
@@ -483,6 +483,8 @@ class Feature:
     hole: dict = field(default_factory=dict)  # a hole's sizes (mm, degrees) by SolidCraft's names
     points3d: list = field(default_factory=list)  # a hole's placement points (metres) where they aren't on one plane
     rib_walls: list = field(default_factory=list)  # a rib drawn as separate lines, one wall each: their ids
+    combine: str | None = None                     # a combine's operation, "join" or "cut"
+    combine_bodies: list = field(default_factory=list)  # the source's numbers of the bodies it takes, the main one first
     placed3d: object = None                          # a hole's 3D placement sketch where the plane of its points isn't read
     hole_axes: list = field(default_factory=list)  # for each placement point, its hole's axis in the solid, oriented into the material
     alt_kind: str | None = None  # an extrude whose name says the other kind (boss / cut): tried too
@@ -1273,10 +1275,11 @@ def read(sw) -> list[Feature] | None:
             f = Feature("absorbed", nm, r.offset, r.cls,
                         reason=f"{r.cls}: references kept to the assembly the part was edited in, no solid")
         elif r.cls == "moCombineBodies_c":
-            # The record does not yet establish the operation and the body roles.
-            # Joining every boss would silently lose subtraction or intersection.
-            f = Feature("tbd", nm, r.offset, r.cls,
-                        reason="combine operation and target/tool bodies not read")
+            # Its operation and bodies are read (combines.py), but not which body of the design
+            # each is, so it isn't written: joining every boss instead can give another solid.
+            f = Feature("tbd", nm, r.offset, r.cls)
+            f.combine, f.combine_bodies = combines.read_combine(b, r.offset, end)
+            f.reason = combines.reason(f.combine, f.combine_bodies)
         elif r.cls in ("moSweep_c", "moSweepCut_c"):
             # a sweep: a profile and a path, the two sketches before it (the profile the one with
             # a closed loop; the search tries them the other way round too)
