@@ -19,9 +19,10 @@ record structure and behavior. Avoid file-specific tests, identifiers and expect
   solid's planes. The complete part does not rebuild yet: that extrusion is read as one-way.
 - Generated brackets with the wall midway and on either side give the expected volume and wall
   positions, before and after a thickness change.
-- Checked on 13 other parts with 30 ribs: 19 read with the right thickness and sketch, before files
-  saved by 2016 or earlier were read in full. A wall beside its line in the sketch plane is written
-  on lines set over by half the thickness. That form is checked on generated models only.
+- Checked on 13 other parts with 30 ribs: 19 are read, and all 19 lie on the right side against the
+  saved solid. One of them is a wall beside its line in the sketch plane, which is written on lines
+  set over by half the thickness. Still unread: drafted ribs, ribs drawn as several lines and ribs
+  without a decoded thickness.
 
 ## 2026-12-21 — Independent checks on the delivery audit
 
