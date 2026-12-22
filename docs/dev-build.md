@@ -32,11 +32,11 @@ NIST 2018 parts:
 - Tests: 665 Python passed with 28 skipped; all Rust tests passed.
 
 The rule for fillets that list their own faces first is now used only where it finds at least as many
-edges as the older reading. Of the 92 fillets and chamfers that read differently from `dfda6b0` in a
-wider set, 70 match the saved solid better, 1 worse and 21 can't be judged fully. Ribs are now read:
-19 of 30 in that set. After these changes CTC 01 and CTC 04 still match by geometry.
-
-Known differences between Python and Rust: one sketch line in CTC 03 and one sketch plane in FTC 06.
+edges as the older reading. Correction: an earlier version of this page said 70 changed fillets and
+chamfers matched better and 1 worse. That check was wrong, and the figures are withdrawn. About 20
+fillets and chamfers in 8 parts of a wider set now have an end face read as a side face. A fix is in
+progress. Ribs, Hole Wizard slots and cuts up to a round or slanted next face are now read.
+After these changes CTC 01 and CTC 04 still match by geometry.
 
 ## Earlier verification, 2026-12-19
 

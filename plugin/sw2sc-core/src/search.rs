@@ -3855,11 +3855,6 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
                         -(outline_on_edges(sk, plane, height, edges).round() as i64)
                     });
                 }
-                if f.kind == "cut" {
-                    // a round or slanted face can be the next one, which no length to a level face
-                    // reaches: where only one wall is in the way, that is through all (span 0)
-                    end_spans.extend([("positive", 0.0), ("negative", 0.0)]);
-                }
             }
             // no depth in the file: through all, or up to a flat face of the body so far
             let mut named_spans = Vec::new();
@@ -3882,6 +3877,11 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
                 }
             } else {
                 tos.push(None);
+            }
+            if f.kind == "cut" && matches!(f.end_type, Some(2..=5)) && !first {
+                // the face it ends at can be round or slanted, or not be found: where nothing lies
+                // beyond it, that is through all (span 0)
+                end_spans.extend(["positive", "negative", "symmetric"].map(|side| (side, 0.0)));
             }
             // a boss through all reaches as far as the body does: the distance from its sketch
             // plane to the body's box

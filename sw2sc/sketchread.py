@@ -3133,21 +3133,27 @@ def _end_face_tags(refs, tags):
     return named
 
 
-def resolve_end_faces(selections, blends):
+def resolve_end_faces(selections, blends, extrudes=frozenset(), unread=frozenset()):
     """The end-face class tags of each selection whose stream doesn't name the class, from every
     such selection of the file together.
 
     A class tag stands for one kind of face throughout a file. An end face is numbered 0 or 1, so
     a tag with a higher number in any fillet or chamfer names sketch entities in all of them, and
     one that names a face of a fillet or chamfer (`blends`, their ids) is no extrude's end either.
+    A sketch entity is never numbered 0, so a tag that names face 0 of an extrude (`extrudes`, the
+    ids of the bosses and cuts) names ends, whatever its trailing words; only a feature that isn't
+    read (`unread`) may number other faces of that class higher.
     `selections`: per selection its references (tag, feature id, number, trailing word)."""
-    sides = {t for refs in selections for t, fd, v, _n in refs if v > 1 or fd in blends}
+    refs_all = [r for refs in selections for r in refs]
+    known = {t for t, fd, v, _n in refs_all if fd in blends or v > 1 and fd not in unread}
+    zero = {t for t, fd, v, _n in refs_all if v == 0 and fd in extrudes} - known
+    sides = (known | {t for t, _fd, v, _n in refs_all if v > 1}) - zero
     # (an entity's trailing word is a number of its own, an end face's next to nothing)
     wordy = {t for refs in selections for t, _fd, _v, nxt in refs if nxt >= 16}
     out = []
     for refs in selections:
         small = {t for t, *_r in refs} - sides
-        out.append(small if len(small) == 1 else small - wordy)
+        out.append(small if len(small) == 1 else small - (wordy - zero))
     return out
 
 

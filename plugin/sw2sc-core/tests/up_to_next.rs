@@ -32,11 +32,11 @@ fn bar_with_a_side_hole(end_type: Option<i32>) -> Vec<Feature> {
 #[test]
 fn a_cut_up_to_a_round_wall_is_rebuilt() {
     let Some(mut ev) = CliEvaluator::find() else { return };
-    for side in ["positive", "negative"] {
+    for (side, end_type) in [("positive", 2), ("negative", 2), ("positive", 4)] {
         let mut choices = Choices::new();
         choices.insert("Cut-Extrude1".into(), serde_json::json!([side, "cut"]));
         let saved = design("t", &mut bar_with_a_side_hole(None), &choices, &HashMap::new(), true, &Picks::new(), None);
-        let (built, _out) = rebuild(&mut bar_with_a_side_hole(Some(2)), &saved, "t", &mut ev);
+        let (built, _out) = rebuild(&mut bar_with_a_side_hole(Some(end_type)), &saved, "t", &mut ev);
         let built = built.expect("a rebuild that matches");
         let extent = &built["features"].as_array().unwrap().last().unwrap()["extent"];
         assert_eq!((extent["direction"].as_str(), extent["through_all"].as_bool()), (Some(side), Some(true)));
