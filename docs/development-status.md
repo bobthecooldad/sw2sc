@@ -33,6 +33,21 @@ record structure and behavior. Avoid file-specific tests, identifiers and expect
 - Of 457 parts, 344 are read fully (325 on the release branch) and none is lost. 62 fillets and
   chamfers read better and 19 score lower: 14 full rounds, which this cannot judge, one that is right
   by its geometry, and 4 chamfers along a split that isn't read.
+## 2026-12-22 — Picked sketch regions
+
+- Problem: an extrude of part of a sketch was tried with the whole sketch and a few guessed loops, so a
+  fully read part could still end as a plain solid.
+- Change: the regions and outlines picked are read from the extrude's own record (layout in the
+  clean-room notes) and given to SolidCraft by their curves and the side of each. The search then
+  tries no other loops for that extrude.
+- Measured on a sample of 30 parts, with the Rust converter: two more parts get their tree. One
+  is verified against the saved solid. The other's surfaces lie within 0.0025 mm, but two of its eleven
+  pictures differ by a column of pixels at the outline, so it is not verified. The 15 parts of the
+  samples that had a tree before still have one; the two that failed the picture check still fail it.
+- Not done: 117 of the 199 extrudes with picked regions are not read, 81 of them for a curve that is not
+  found. Regions cut off by an edge of the model have no counterpart in the sketch. A hole
+  that a sketch line crosses is filled when its region is written. Revolves are not looked at.
+- The regions add curves and settle arc directions only in the sketches of extrudes that pick them.
 
 ## 2026-12-22 — Hidden sketches
 
