@@ -19,7 +19,7 @@ import struct
 from dataclasses import dataclass, field, replace
 from itertools import takewhile
 
-from . import archive, sheetread
+from . import archive, ribs, sheetread
 
 STREAM = "Contents/Config-0-ResolvedFeatures"
 _CONFIG_STREAM = re.compile(r"^Contents/Config-(\d+)-ResolvedFeatures$")
@@ -490,7 +490,8 @@ class Feature:
     thread: dict = field(default_factory=dict)  # a thread's diameter, pitch, length (mm)
     pattern: dict = field(default_factory=dict)  # a pattern's kind, counts, spacings (mm) or angle (deg)
     sources: list = field(default_factory=list)  # features copied by a mirror or pattern
-    rib: dict = field(default_factory=dict)  # a rib's mid plane (origin, x, y; mm) and free-edge chain (2D points, mm)
+    rib: dict = field(default_factory=dict)  # a rib's "sides": the two ends of its thickness in the model (mm)
+    rib_unnamed: bool = False    # a rib whose record names no sketch read: it takes the one before it
     thin_mm: float | None = None  # a thin extrude's wall thickness
     alt_thin_mm: float | None = None  # alternative sheet thickness from a body rule
     k_factor: float | None = None  # sheet-metal bend K-factor
@@ -1140,10 +1141,11 @@ def read(sw) -> list[Feature] | None:
                 mm = _kw_length(d1.strip().lstrip("R"), b, r.offset, end, unit) if d1 is not None else None
                 rad = mm / 1000 if mm is not None else None
             tagged, alt_tagged = [], []
-            groups = _edge_refs(b, recs, k, end, fids, _fid(b, r), r.offset, tagged=tagged)
+            groups = _edge_refs(b, recs, k, end, fids, _fid(b, r), r.offset, tagged=tagged, own_faces_first=f.kind == "fillet")
             f.edges = [g[:2] for g in groups]
             f.edge_ends = [g[2:] for g in groups]
-            explicit = (_edge_refs(b, recs, k, end, fids, _fid(b, r), r.offset, explicit=True, tagged=alt_tagged)
+            explicit = (_edge_refs(b, recs, k, end, fids, _fid(b, r), r.offset, explicit=True, tagged=alt_tagged,
+                                   own_faces_first=f.kind == "fillet")
                         if b.find(_GROUP_HEAD, r.offset, end) >= 0 else [])
             if explicit and explicit != groups:
                 edges, ends = [g[:2] for g in explicit], [g[2:] for g in explicit]
@@ -1190,11 +1192,11 @@ def read(sw) -> list[Feature] | None:
                 f.hole["diameter"] = _hole_from_name(nm)
             if "diameter" not in f.hole:
                 f.kind, f.reason = "tbd", "hole's size not read"
-            if "langloch" in nm.lower() or "slot" in nm.lower():
-                slot = _slot_length(b[r.offset:stop])
-                if slot is not None:
-                    f.hole["slot_length"] = round(slot[0] * 1000, 9)
-                    f.hole["slot_after"] = [round(v * 1000, 9) for v in slot[1]]
+            # the hole's own data says whether it is a slot, whatever it is named
+            slot = _slot_length(b[r.offset:stop])
+            if slot is not None:
+                f.hole["slot_length"] = round(slot[0] * 1000, 9)
+                f.hole["slot_after"] = [round(v * 1000, 9) for v in slot[1]]
         elif r.cls == "moShell_c":
             # a shell: KeyWords' D1 its thickness; the face it opens named like a mirror's
             f = Feature("shell", nm, r.offset, r.cls)
@@ -1309,11 +1311,9 @@ def read(sw) -> list[Feature] | None:
             else:
                 f.rotation, f.translate = mv[0], tuple(x * 1000 for x in mv[1])
         elif r.cls == "moRib_c":
-            # a rib's wall is not decoded from its record; reconstructing it from the part's saved
-            # solid would be copying the answer, not decoding the feature. Left TBD until the
-            # record is genuinely decoded (the solid-evidence code is kept in solidevidence.py)
-            f = Feature("tbd", nm, r.offset, r.cls,
-                        reason="rib: its wall is only in the saved solid, not decoded from the record yet")
+            # its thickness, the side of its sketch the wall lies on and the sketch (ribs.py)
+            f = Feature("rib", nm, r.offset, r.cls)
+            ribs.read_rib(f, b, r.offset, end, sheetread.own_dims(kw, nm), out, last_sketch)
         elif r.cls == "moDome_c":
             # a dome: its height is KeyWords' D1 for it; the face it sits on is chosen in the rebuild
             f = Feature("dome", nm, r.offset, r.cls)
@@ -1508,10 +1508,11 @@ def read(sw) -> list[Feature] | None:
     from .patternread import read_pattern_records
     read_pattern_records(b, recs, out)
     out = _place_holes(out)
+    ribs.finish(out)
     # NOTE: the saved solid is used ONLY by the rebuild check (verify), never to source feature
     # geometry here. The former solid-evidence passes (_correct_repeated_sketches, _edge_lines,
-    # _hole_planes, _hole_point_axes, _final_planes, _ribs, _absorb_surface_inputs) reconstructed
-    # fillet/draft/hole/rib/surface geometry from the answer; they are no longer called, and the
+    # _hole_planes, _hole_point_axes, _final_planes, _absorb_surface_inputs) reconstructed
+    # fillet/draft/hole/surface geometry from the answer; they are no longer called, and the
     # features that needed them are TBD until decoded from the records. The code is kept in
     # solidevidence.py for that genuine decode.
     # An older standalone import may have only an unnamed partition. A partition also
@@ -1545,7 +1546,8 @@ def read(sw) -> list[Feature] | None:
             f.kind = "tbd"
         elif f.kind == "hole" and getattr(f, "points3d", None):
             f.kind, f.reason = "tbd", "3D-placed hole: its axis is only in the saved solid, not decoded from the record yet"
-    return out
+    from .extrudeends import annotate
+    return annotate(sw, out)
 
 
 def _final_planes(sw, feats) -> None:
@@ -1811,7 +1813,9 @@ def _hole_kw_sizes(kw: str, name: str) -> list:
 
 
 def _slot_length(b: bytes) -> tuple | None:
-    """Read a slot length only after the paired empty-string marker and count."""
+    """A Hole Wizard slot's length (metres) and the numbers in the 200 bytes after it: the first
+    double after two empty strings and a u32 of 1. A round hole has a 0 there, with an unused
+    default length after it."""
     mark = b"\xff\xfe\xff\0\xff\xfe\xff\0\x01\0\0\0"
     at = b.find(mark)
     while at >= 0 and at + len(mark) + 8 <= len(b):
@@ -1826,6 +1830,110 @@ def _slot_length(b: bytes) -> tuple | None:
             return length, after
         at = b.find(mark, at + 1)
     return None
+
+
+def _is_slot_name(name: str) -> bool:
+    return "langloch" in name.lower() or "slot" in name.lower()
+
+
+def _slot_holes(out: list) -> None:
+    """Hole Wizard slots become a cut of their outline: two lines and two half circles round each
+    slot's centre line, which stays as construction. The width is the hole's diameter. Where the
+    record gives the length, a slot is centred on each placement point, along the sketch entity
+    centred there (the length as drawn), else along the sketch's x axis. Without a length, a hole
+    named as a slot takes the lines standing alone in its sketch as centre lines."""
+    for f in out:
+        if f.kind != "hole" or not ("slot_length" in f.hole or _is_slot_name(f.name)):
+            continue
+        host = next((x for x in out if x.kind == "sketch" and x.name == f.profile), None)
+        w = f.hole.get("diameter")
+        if host is None or not w:
+            continue
+        sk = host.sketch
+        length = f.hole.get("slot_length")
+        half = None
+        if length is not None:
+            # end to end, unless the slots as built (after it) show the length itself between centres
+            shows = lambda v: any(abs(q - v) < 1e-6 for q in f.hole.get("slot_after", ()))  # noqa: E731,B023
+            half = length / 2000 if not shows(length - w) and shows(length) else (length - w) / 2000
+        made = None
+        if not (sk.circles or sk.ellipses or sk.conics or sk.splines):
+            made = _slot_lines(sk, half, length)
+        if not made:
+            if length is not None:
+                f.kind, f.reason = "tbd", "slot's place or direction not read"
+            continue
+        r = w / 2000
+        nxt = max(31_000_000, max(sk.points, default=0)) + 1
+        for n in made:
+            a, c = sk.lines[n]
+            pa, pc = sk.points[a], sk.points[c]
+            ln = math.dist(pa, pc)
+            nx, ny = -(pc[1] - pa[1]) / ln * r, (pc[0] - pa[0]) / ln * r
+            ids = [nxt, nxt + 1, nxt + 2, nxt + 3]
+            nxt += 4
+            for i, q in zip(ids, ((pa[0] + nx, pa[1] + ny), (pc[0] + nx, pc[1] + ny),
+                                  (pc[0] - nx, pc[1] - ny), (pa[0] - nx, pa[1] - ny))):
+                sk.points[i] = q
+            sk.construction.add(n)
+            sk.lines += [(ids[0], ids[1]), (ids[2], ids[3])]
+            sk.arcs += [(ids[1], ids[2], c), (ids[3], ids[0], a)]
+        f.kind = "cut"
+        f.depth_mm = f.hole.get("depth")
+        f.through_all = f.depth_mm is None
+        f.hole = {}
+
+
+def _slot_lines(sk, half, length) -> list:
+    """The indices of the slots' centre lines in the sketch, the rest of its curves made
+    construction; empty (and the sketch unchanged) where they can't be told."""
+    near = lambda p, q: math.dist(p, q) < 1e-9  # noqa: E731
+    drawn = [n for n in range(len(sk.lines)) if n not in sk.construction]
+    if half is None:
+        if sk.arcs:
+            return []
+        meets: dict = {}
+        for n in drawn:
+            for p in sk.lines[n]:
+                meets[p] = meets.get(p, 0) + 1
+        made = [n for n in drawn if all(meets[p] == 1 for p in sk.lines[n])
+                and not near(sk.points[sk.lines[n][0]], sk.points[sk.lines[n][1]])]
+        if made:
+            sk.construction.update(drawn)
+        return made
+    if half <= 1e-9:
+        return []
+    spans = [tuple(x) for x in sk.lines] + [tuple(a[:2]) for a in sk.arcs]
+    spans = [(a, c) for a, c in spans if a in sk.points and c in sk.points and not near(sk.points[a], sk.points[c])]
+    ends = {p for s in spans for p in s} | {a[2] for a in sk.arcs}
+    centres: list = []
+    # the points marked as placed by the user; without any, the flagged ones no curve uses
+    placed = [p for p in sk.placed_points if p in sk.points] or \
+        [p for p in sk.points if p not in ends and sk.point_flags.get(p, 0) != 0]
+    for p in placed:
+        if not any(near(sk.points[p], sk.points[q]) for q in centres):
+            centres.append(p)
+    if not centres:
+        return []
+    nxt = max(31_000_000, max(sk.points, default=0)) + 1
+    made = []
+    for p in centres:
+        c = sk.points[p]
+        along = [s for s in spans if near(c, tuple((u + v) / 2 for u, v in zip(sk.points[s[0]], sk.points[s[1]])))]
+        # the length as drawn, before another curve that happens to be centred there
+        along.sort(key=lambda s: abs(math.dist(sk.points[s[0]], sk.points[s[1]]) - length / 1000) > 1e-7)
+        d = (1.0, 0.0)
+        if along:
+            q0, q1 = (sk.points[q] for q in along[0])
+            d = tuple((v - u) / math.dist(q0, q1) for u, v in zip(q0, q1))
+        sk.points[nxt] = (c[0] - d[0] * half, c[1] - d[1] * half)
+        sk.points[nxt + 1] = (c[0] + d[0] * half, c[1] + d[1] * half)
+        sk.lines.append((nxt, nxt + 1))
+        made.append(len(sk.lines) - 1)
+        nxt += 2
+    sk.construction.update(drawn)
+    sk.arc_construction.update(range(len(sk.arcs)))
+    return made
 
 
 def _place_holes(feats: list) -> list:
@@ -1854,6 +1962,7 @@ def _place_holes(feats: list) -> list:
     # a frame read as a rotation from a plane reference: its transpose too, as a later candidate
     # A symmetric sketch can be ambiguous between the stored rotation and its transpose.
     placements = {f.profile for f in out if f.kind == "hole"}
+    _slot_holes(out)
     for f in out:
         if f.kind != "sketch":
             continue
@@ -1945,7 +2054,7 @@ from .planes import (_plane_record, _plane_frames, _standard_planes_by_name, _fa
 
 # the saved-solid evidence pass lives in solidevidence.py; imported here, after this module
 # is defined, so solidevidence.py can import the helpers above without a cycle
-from .solidevidence import (_absorb_surface_inputs, _cut_sheet, _ribs, _rib_from_faces, _face_points, _hole_planes, _hole_point_axes, _saved_circular_edges, _correct_sketch_from_saved, _select_boss_loops, _correct_repeated_sketches, _shared_sketches, _face_edge_points, _tagged_faces)  # noqa: E402
+from .solidevidence import (_absorb_surface_inputs, _cut_sheet, _face_points, _hole_planes, _hole_point_axes, _saved_circular_edges, _correct_sketch_from_saved, _select_boss_loops, _correct_repeated_sketches, _shared_sketches, _face_edge_points, _tagged_faces)  # noqa: E402
 
 
 # the sketch readers live in sketchread.py; imported here, after this module is defined, so

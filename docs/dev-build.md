@@ -1,4 +1,44 @@
-# Development verification, 2026-12-19
+# Development build verification, 2026-12-21
+
+The dev build includes the Priority 1 sketch and geometry recovery work,
+Python/Rust alignment, assembly placement checks and stricter delivered-tree
+verification. The reported up-to-next regression passed the actual SolidCraft
+host delivery check with all 21 decoded sketch dimensions linked. Eight supplied
+public parts passed the strict host audit. Further rebuild and feature-reading
+work remains open. See the [roadmap](../ROADMAP.md) and
+[working log](development-status.md) for scope and limitations.
+
+Install `sw2sc-dev.zip` from the rolling dev build in SolidCraft under
+Preferences, Plugins, Install plugin. This is a development build and may be
+unstable. When reporting results, include the import report, elapsed time and
+whether the feature tree was rebuilt or the imported solid was used.
+
+## Combined feature work, 2026-12-21 (development only)
+
+Adds the work on fillets, chamfers, holes, patterns, mirrors, drafts, 3D sketches, stored solids and
+extrude placement. It has known faults and is for testing, not for general use.
+
+Measured on this build with the Rust converter and SolidCraft 0.68.0, on the eleven public
+NIST 2018 parts:
+
+- Two parts deliver an editable tree that matches the saved solid by geometry: CTC 01 with 58 of 64
+  sketch dimensions and CTC 04 with 45 of 94. At `dfda6b0` only CTC 01 did. No match was lost.
+  CTC 04 has not passed the picture check, which draws a leftover sketch, so neither is a full pass.
+- The other nine fall back to the imported solid.
+- CTC 02 and CTC 05 now take about 300 s, up from under a minute, because the search gets further
+  before it gives up. CTC 04 takes about 340 s and FTC 08 about 390 s.
+- Python and Rust designs agree on the seven parts that can be compared. The readers agree on ten
+  of eleven parts; FTC 10 differs in one sketch's `used` flag.
+- Tests: 665 Python passed with 28 skipped; all Rust tests passed.
+
+The rule for fillets that list their own faces first is now used only where it finds at least as many
+edges as the older reading. Of the 92 fillets and chamfers that read differently from `dfda6b0` in a
+wider set, 70 match the saved solid better, 1 worse and 21 can't be judged fully. Ribs are now read:
+19 of 30 in that set. After these changes CTC 01 and CTC 04 still match by geometry.
+
+Known differences between Python and Rust: one sketch line in CTC 03 and one sketch plane in FTC 06.
+
+## Earlier verification, 2026-12-19
 
 The current Priority 1 work preserves open, straight split-tool chains in both
 converters. Three transformed SolidCraft 0.68.0 checks produced the expected

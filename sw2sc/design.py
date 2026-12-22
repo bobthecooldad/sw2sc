@@ -8,6 +8,7 @@ import json
 import math
 import re
 
+from . import ribs
 from .features import Feature, Sketch, TOL
 from .planes import _face_plane, _plane_from_ref, _plane_refs, _sketch_plane
 from .sketchread import (_arc_ends, _inside, _loops, _read_sketch, profile_loops,
@@ -2645,20 +2646,43 @@ def design(name: str, feats: list[Feature], choices: dict, planes: dict | None =
                         "operation": "join", "profiles": {"type": "curves", "loops": [["l1", "a1", "l2"]]},
                         "axis": {"type": "sketch_line", "curve": "l2"}, "angle": "360", "convention": "sketch_normal"})
         elif f.kind == "rib":
-            # its free-edge chain on its mid plane, then SolidCraft's rib (ported from cadkit-kernel
-            # crates/ck-swedit/src/rib.rs, MIT OR Apache-2.0): the wall fills from the chain to the
-            # body; which side, and whether the ends run on, is chosen in the rebuild (verify)
-            flip, extend = (fillets or {}).get("rib:" + f.name, (False, True))
-            ch = f.rib["chain"]
-            pts = [{"fixed": False, "id": f"p{k}", "pos": [round(u, 9), round(v, 9)]} for k, (u, v) in enumerate(ch)]
-            curves = [{"a": k, "b": k + 1, "construction": False, "id": f"l{k + 1}", "type": "line"} for k in range(len(ch) - 1)]
-            out.append({"id": nid, "name": f.name + " profile", "type": "sketch", "suppressed": False,
-                        "plane": {"type": "custom", "plane": {"origin": f.rib["origin"], "x_dir": f.rib["x"], "y_dir": f.rib["y"]}},
-                        "sketch": {"constraints": [], "curves": curves, "points": pts,
-                                   "counters": {"a": 0, "c": 0, "k": 0, "l": len(curves)}}})
-            nid += 1
-            g = {"id": nid, "name": f.name, "type": "rib", "sketch": nid - 1, "suppressed": False,
-                 "curves": [c["id"] for c in curves], "thickness": repr(round(f.thin_mm, 9))}
+            # a wall from its sketch's open chain to the body. Its side of the sketch is recorded
+            # (tried in the rebuild where it isn't); which way it fills, and whether its ends run
+            # on, is chosen in the rebuild (verify)
+            flip, extend, tried = (fillets or {}).get("rib:" + f.name, (False, True, None))
+            sk = sk_of[f.profile]
+            how = (("across", tried or 0) if tried is not None or not f.rib else
+                   ribs.wall_side(f.rib["sides"], f.thin_mm, sk.plane, sk))
+            if how is None:
+                d = pend_tail(out, nid)
+                skip(f.name, "a rib: its thickness doesn't fit the sketch plane tried")
+                d["pending"] = f.name
+                return d
+            pname, sid = param_name(f.name, "D1"), ids[f.profile]
+            chain = ribs.open_chain(sk)
+            if how[1]:
+                # SolidCraft's wall is always midway: its sketch stands half the thickness off, or
+                # its contour does within the sketch (a copy of it where another feature uses the
+                # sketch too)
+                n = next(k for k, g in enumerate(out) if g["id"] == sid)
+                if any(g is not f and f.profile in (g.profile, g.path) for g in feats):
+                    out.append(dict(json.loads(json.dumps(out[n])), id=nid, name=f.name + " profile"))
+                    n, sid = len(out) - 1, nid
+                    nid += 1
+                if how[0] == "along":
+                    chain = ribs.write_beside(out[n]["sketch"], chain, how[1], f.thin_mm / 2, pname + "_half", f"r{nid}_")
+                    if chain is None:
+                        d = pend_tail(out, nid)
+                        skip(f.name, "a rib beside a contour that isn't all lines")
+                        d["pending"] = f.name
+                        return d
+                else:
+                    out[n]["plane"] = {"type": "offset", "base": out[n]["plane"],
+                                       "distance": f"{'-' if how[1] < 0 else ''}{pname} / 2"}
+            g = {"id": nid, "name": f.name, "type": "rib", "sketch": sid, "suppressed": False,
+                 "curves": chain, "thickness": pname, "whole_curves": True}
+            if how[0] == "along":
+                g["normal"] = True
             if flip:
                 g["flip"] = True
             if extend:
@@ -2911,6 +2935,11 @@ def design_tail(name: str, feats: list[Feature], out: list, nid: int, fillets: d
                for f in feats if f.kind == "draft" and f.name in written and f.name in by_param]
     params += [{"name": param_name(f.name, "D1"), "expr": repr(round(f.move_mm, 9)), "model": True, "unit": "mm"}
                for f in feats if f.kind == "moveface" and f.name in written]
+    params += [{"name": param_name(f.name, "D1"), "expr": repr(round(f.thin_mm, 9)), "model": True, "unit": "mm"}
+               for f in feats if f.kind == "rib" and f.name in written]
+    halves = {c.get("param") for g in out if g.get("type") == "sketch" for c in g["sketch"]["constraints"]}
+    params += [{"name": half, "expr": param_name(f.name, "D1") + " / 2", "model": True, "unit": "mm"}
+               for f in feats if f.kind == "rib" and (half := param_name(f.name, "D1") + "_half") in halves]
     params += [{"name": param_name(f.name, "D2"), "expr": repr(round(f.chamfer_mm2, 9)), "model": True, "unit": "mm"}
                for f in feats if f.kind == "chamfer" and f.chamfer_mm2 is not None and f.name in written]
     params += [{"name": param_name(f.name, k), "expr": repr(v), "model": True, "unit": "mm"}

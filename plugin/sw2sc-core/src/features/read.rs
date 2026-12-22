@@ -978,13 +978,15 @@ fn variable_radius_points(b: &[u8], start: usize, end: usize, radii: &[(String, 
 /// `grouped`, else from the groups each edge is written in (`edge_groups`).
 #[allow(clippy::too_many_arguments)]
 fn edge_refs(b: &[u8], recs: &[Record], k: Option<usize>, end: usize, fids: &HashSet<u32>, own: u32, s0: usize, grouped: bool, explicit: bool) -> Vec<[FaceRef; 4]> {
-    edge_refs_tagged(b, recs, k, end, fids, own, s0, grouped, explicit).0
+    edge_refs_tagged(b, recs, k, end, fids, own, s0, grouped, explicit, true).0
 }
 
 /// `edge_refs`, with the references as read where the stream doesn't name the end-face class, for
 /// `resolve_end_faces` to tell the end faces apart by what the whole file says of each class tag.
+/// `own_faces_first`: look past a list of the fillet's own faces (`selected_edges`); a chamfer has
+/// not been seen to list its faces that way.
 #[allow(clippy::too_many_arguments)]
-fn edge_refs_tagged(b: &[u8], recs: &[Record], k: Option<usize>, end: usize, fids: &HashSet<u32>, own: u32, s0: usize, grouped: bool, explicit: bool) -> (Vec<[FaceRef; 4]>, Vec<RawRef>) {
+fn edge_refs_tagged(b: &[u8], recs: &[Record], k: Option<usize>, end: usize, fids: &HashSet<u32>, own: u32, s0: usize, grouped: bool, explicit: bool, own_faces_first: bool) -> (Vec<[FaceRef; 4]>, Vec<RawRef>) {
     let (mut raw, mut every): (Vec<RawRef>, Vec<RawRef>) = Default::default();
     let mut i = s0;
     while let Some(m) = face_ref_at(b, end, i) {
@@ -1060,7 +1062,12 @@ fn edge_refs_tagged(b: &[u8], recs: &[Record], k: Option<usize>, end: usize, fid
         // else the groups each edge is written in
         refs = edge_groups(b, &raw, s0, end);
     }
-    let selected = if grouped { selected_edges(b, &every, &refs) } else { vec![] };
+    let mut selected = if grouped && own_faces_first { selected_edges(b, &every, &refs) } else { vec![] };
+    if refs.len() % 4 == 0 && selected.len() < refs.len() {
+        // (never fewer edges than the reading it replaces: a list that breaks off early isn't the
+        // whole selection)
+        selected.clear();
+    }
     if grouped && explicit {
         let groups = edge_groups(b, &raw, s0, end);
         if !groups.is_empty() { refs = groups; }
@@ -2284,11 +2291,11 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
                 let d = kw_feature_own(&kw, nm).and_then(|i| kw_dims(&i).into_iter().find(|d| d.0 == "D1")).map(|d| unescape(&d.1));
                 rad = d.and_then(|t| kw_length(Some(t.trim().trim_start_matches('R')), b, r.offset, end, &mut unit)).map(|mm| mm / 1000.0);
             }
-            let (groups, mut tagged) = edge_refs_tagged(b, &recs, k, end, &fids, fid(b, r), r.offset, true, false);
+            let (groups, mut tagged) = edge_refs_tagged(b, &recs, k, end, &fids, fid(b, r), r.offset, true, false, f.kind == "fillet");
             f.edges = groups.iter().map(|g| (g[0], g[1])).collect();
             f.edge_ends = groups.iter().map(|g| (g[2], g[3])).collect();
             let (explicit, alt_tagged) = if find_in(b, &GROUP_HEAD, r.offset, end).is_some() {
-                edge_refs_tagged(b, &recs, k, end, &fids, fid(b, r), r.offset, true, true)
+                edge_refs_tagged(b, &recs, k, end, &fids, fid(b, r), r.offset, true, true, f.kind == "fillet")
             } else { Default::default() };
             if !explicit.is_empty() && explicit != groups {
                 let edges = explicit.iter().map(|g| (g[0], g[1])).collect();
@@ -2360,14 +2367,11 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
                 f.kind = "tbd".into();
                 f.reason = "hole's size not read".into();
             }
-            // a slot's length: in the Hole Wizard's data after its size's text, in metres, end to
-            // end or from centre to centre; each slot as built after it says which
-            let lower = nm.to_lowercase();
-            if lower.contains("langloch") || lower.contains("slot") {
-                if let Some((l, after)) = slot_length(&b[r.offset.min(b.len())..stop.min(b.len())]) {
-                    f.hole.insert("slot_length".into(), json!(py_round(l * 1000.0, 9)));
-                    f.hole.insert("slot_after".into(), json!(after.iter().map(|v| py_round(v * 1000.0, 9)).collect::<Vec<_>>()));
-                }
+            // the hole's own data says whether it is a slot, whatever it is named: its length is
+            // in metres, end to end or from centre to centre; each slot as built after it says which
+            if let Some((l, after)) = slot_length(&b[r.offset.min(b.len())..stop.min(b.len())]) {
+                f.hole.insert("slot_length".into(), json!(py_round(l * 1000.0, 9)));
+                f.hole.insert("slot_after".into(), json!(after.iter().map(|v| py_round(v * 1000.0, 9)).collect::<Vec<_>>()));
             }
         } else if cls == "moDraft_c" {
             // a draft: its angle (its angle parameter, or KeyWords' D1), the neutral face (the
@@ -2537,10 +2541,10 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
                 }
             }
         } else if cls == "moRib_c" {
-            // a rib's wall is only in the part's saved solid, not decoded from its record; copying
-            // it would be reconstructing the answer. Left TBD until genuinely decoded (see Python)
-            f = Feature::new("tbd", nm, r.offset, cls);
-            f.reason = "rib: its wall is only in the saved solid, not decoded from the record yet".into();
+            // its thickness, the side of its sketch the wall lies on and the sketch (ribs.rs)
+            f = Feature::new("rib", nm, r.offset, cls);
+            let dims: Vec<String> = kw_feature_own(&kw, nm).map(|i| kw_dims_any(&i)).unwrap_or_default().into_iter().map(|d| d.0).collect();
+            super::ribs::read_rib(&mut f, b, r.offset, end, &dims, &mut out, last_sketch);
         } else if cls == "moMoveFace_c" {
             // a move face (offset): KeyWords' D1 its distance. Which faces are found from the
             // part's own solid (search). (A draft is read above, from its records.)
@@ -2962,8 +2966,9 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
     super::sources::read_sources(b, &recs, &mut out);
     apply_end_faces(&mut out, &edge_tags);
     let mut out = place_holes(out);
+    super::ribs::finish(&mut out);
     // NOTE: the saved solid is used ONLY by the rebuild check, never to source feature geometry
-    // here. The former solid-evidence passes reconstructed fillet/draft/hole/rib/surface geometry
+    // here. The former solid-evidence passes reconstructed fillet/draft/hole/surface geometry
     // from the answer; they are no longer called, and the features that needed them are TBD until
     // decoded from the records. The code is kept for that genuine decode. See the Python.
     // A standalone import can be stored in the unnamed partition. A modified
@@ -4279,95 +4284,49 @@ fn shared_sketches(out: &mut Vec<Feature>) {
     }
 }
 
-/// Hole Wizard slots (`Ø8.5 (8.5) Diameter Slot1`, also in other languages): their placement
-/// sketch holds each slot's centre line (from one end's centre to the other's), the name its width.
-/// Each becomes a slot outline round its line (two lines and two half circles; the line itself
-/// construction), cut as deep as the hole is, or through.
+fn is_slot_name(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    lower.contains("langloch") || lower.contains("slot")
+}
+
+/// Hole Wizard slots become a cut of their outline: two lines and two half circles round each
+/// slot's centre line, which stays as construction. The width is the hole's diameter. Where the
+/// record gives the length, a slot is centred on each placement point, along the sketch entity
+/// centred there (the length as drawn), else along the sketch's x axis. Without a length, a hole
+/// named as a slot takes the lines standing alone in its sketch as centre lines.
 fn slot_holes(out: &mut [Feature]) {
-    static D: OnceLock<Regex> = OnceLock::new();
-    let width = D.get_or_init(|| Regex::new(r"^(?:Ø|&#216;)\s*(\d+(?:[.,]\d+)?)\s*(?:\(|mm|$)").unwrap());
     for i in 0..out.len() {
-        let lower = out[i].name.to_lowercase();
-        if out[i].kind != "hole" || !(lower.contains("langloch") || lower.contains("slot")) {
+        if out[i].kind != "hole" || !(out[i].hole.contains_key("slot_length") || is_slot_name(&out[i].name)) {
             continue;
         }
-        let Some(w) = width.captures(&out[i].name).and_then(|c| c[1].replace(',', ".").parse::<f64>().ok()) else { continue };
+        let Some(w) = out[i].hole.get("diameter").and_then(Value::as_f64).filter(|w| *w > 0.0) else { continue };
         let Some(prof) = out[i].profile.clone() else { continue };
         let Some(k) = out.iter().position(|x| x.kind == "sketch" && x.name == prof) else { continue };
-        // half the centre line: the length less the width where the slots as built say so, or
-        // say nothing; the length itself where they show it (a length from centre to centre)
+        let length = out[i].hole.get("slot_length").and_then(Value::as_f64);
+        // end to end, unless the slots as built (after it) show the length itself between centres
         let after: Vec<f64> = out[i].hole.get("slot_after").and_then(Value::as_array).map_or(vec![], |a| a.iter().filter_map(Value::as_f64).collect());
         let shows = |x: f64| after.iter().any(|v| (v - x).abs() < 1e-6);
-        let long = out[i]
-            .hole
-            .get("slot_length")
-            .and_then(Value::as_f64)
-            .map(|l| if !shows(l - w) && shows(l) { l / 2000.0 } else { (l - w) / 2000.0 })
-            .filter(|h| *h > 1e-9);
+        let half = length.map(|l| if !shows(l - w) && shows(l) { l / 2000.0 } else { (l - w) / 2000.0 });
         let sk = out[k].sketch.as_mut().unwrap();
-        let drawn: Vec<usize> = (0..sk.lines.len()).filter(|n| !sk.construction.contains(n)).collect();
-        // a slot's centre line stands alone; lines meeting others are helpers (a chain through
-        // the origin to place it), made construction
-        let mut meets: HashMap<u32, usize> = HashMap::new();
-        for &n in &drawn {
-            for p in [sk.lines[n].0, sk.lines[n].1] {
-                *meets.entry(p).or_default() += 1;
+        let made = if sk.circles.is_empty() && sk.ellipses.is_empty() && sk.conics.is_empty() && sk.splines.is_empty() {
+            slot_lines(sk, half.zip(length))
+        } else {
+            vec![]
+        };
+        if made.is_empty() {
+            if length.is_some() {
+                out[i].kind = "tbd".into();
+                out[i].reason = "slot's place or direction not read".into();
             }
-        }
-        let (mut lines, helpers): (Vec<usize>, Vec<usize>) = drawn.iter().partition(|&&n| meets[&sk.lines[n].0] == 1 && meets[&sk.lines[n].1] == 1);
-        if !sk.arcs.is_empty() || !sk.circles.is_empty() || !sk.splines.is_empty() {
             continue;
         }
         let r = w / 2000.0;
         let mut next = sk.points.keys().copied().max().unwrap_or(0).max(31_000_000) + 1;
-        // where the Hole Wizard gives the slot's length (end to end), a slot centred on each of
-        // its placement points (the flagged points no line ends on), along a line centred there
-        // or else the sketch's x axis; every line drawn is then a helper
-        if let Some(half) = long {
-            let ends: HashSet<u32> = sk.lines.iter().flat_map(|l| [l.0, l.1]).collect();
-            let mut centres: Vec<(f64, f64)> = Vec::new();
-            for (id, q) in &sk.points {
-                if !ends.contains(id) && sk.point_flags.get(id).is_some_and(|f| *f != 0) && !centres.iter().any(|c| (c.0 - q.0).hypot(c.1 - q.1) < 1e-9) {
-                    centres.push(*q);
-                }
-            }
-            if !centres.is_empty() {
-                let mut made = Vec::new();
-                for c in centres {
-                    let along = sk
-                        .lines
-                        .iter()
-                        .map(|l| (sk.points[&l.0], sk.points[&l.1]))
-                        .find(|(a, b)| ((a.0 + b.0) / 2.0 - c.0).hypot((a.1 + b.1) / 2.0 - c.1) < 1e-9 && (b.0 - a.0).hypot(b.1 - a.1) > 1e-9)
-                        .map_or((1.0, 0.0), |(a, b)| {
-                            let l = (b.0 - a.0).hypot(b.1 - a.1);
-                            ((b.0 - a.0) / l, (b.1 - a.1) / l)
-                        });
-                    let (a, b) = (next, next + 1);
-                    next += 2;
-                    sk.points.insert(a, (c.0 - along.0 * half, c.1 - along.1 * half));
-                    sk.points.insert(b, (c.0 + along.0 * half, c.1 + along.1 * half));
-                    sk.lines.push((a, b));
-                    made.push(sk.lines.len() - 1);
-                }
-                sk.construction.extend(drawn.iter().copied());
-                lines = made;
-            }
-        }
-        if lines.is_empty() {
-            continue;
-        }
-        sk.construction.extend(helpers);
-        let mut ok = true;
-        for n in lines {
+        for n in made {
             let (a, b) = sk.lines[n];
             let (pa, pb) = (sk.points[&a], sk.points[&b]);
             let (dx, dy) = (pb.0 - pa.0, pb.1 - pa.1);
             let l = dx.hypot(dy);
-            if l < 1e-9 {
-                ok = false;
-                break;
-            }
             let (nx, ny) = (-dy / l * r, dx / l * r);
             let ids = [next, next + 1, next + 2, next + 3];
             next += 4;
@@ -4381,15 +4340,92 @@ fn slot_holes(out: &mut [Feature]) {
             sk.arcs.push((ids[1], ids[2], b));
             sk.arcs.push((ids[3], ids[0], a));
         }
-        if !ok {
-            continue;
-        }
         let f = &mut out[i];
         f.kind = "cut".into();
         f.depth_mm = f.hole.get("depth").and_then(Value::as_f64);
         f.through_all = f.depth_mm.is_none();
         f.hole.clear();
     }
+}
+
+/// The indices of the slots' centre lines in the sketch, the rest of its curves made
+/// construction; empty (and the sketch unchanged) where they can't be told. `size`: half the
+/// length between the end centres (metres) and the recorded length (mm).
+fn slot_lines(sk: &mut Sketch, size: Option<(f64, f64)>) -> Vec<usize> {
+    let near = |p: (f64, f64), q: (f64, f64)| (p.0 - q.0).hypot(p.1 - q.1) < 1e-9;
+    let drawn: Vec<usize> = (0..sk.lines.len()).filter(|n| !sk.construction.contains(n)).collect();
+    let Some((half, length)) = size else {
+        if !sk.arcs.is_empty() {
+            return vec![];
+        }
+        let mut meets: HashMap<u32, usize> = HashMap::new();
+        for &n in &drawn {
+            for p in [sk.lines[n].0, sk.lines[n].1] {
+                *meets.entry(p).or_default() += 1;
+            }
+        }
+        let made: Vec<usize> = drawn
+            .iter()
+            .copied()
+            .filter(|&n| {
+                let (a, b) = sk.lines[n];
+                meets[&a] == 1 && meets[&b] == 1 && !near(sk.points[&a], sk.points[&b])
+            })
+            .collect();
+        if !made.is_empty() {
+            sk.construction.extend(drawn);
+        }
+        return made;
+    };
+    if half <= 1e-9 {
+        return vec![];
+    }
+    let spans: Vec<(u32, u32)> = sk
+        .lines
+        .iter()
+        .copied()
+        .chain(sk.arcs.iter().map(|a| (a.0, a.1)))
+        .filter(|(a, b)| matches!((sk.points.get(a), sk.points.get(b)), (Some(p), Some(q)) if !near(*p, *q)))
+        .collect();
+    let ends: HashSet<u32> = spans.iter().flat_map(|s| [s.0, s.1]).chain(sk.arcs.iter().map(|a| a.2)).collect();
+    // the points marked as placed by the user; without any, the flagged ones no curve uses
+    let mut placed: Vec<u32> = sk.placed_points.iter().copied().filter(|p| sk.points.contains_key(p)).collect();
+    if placed.is_empty() {
+        placed = sk.points.keys().copied().filter(|p| !ends.contains(p) && sk.point_flags.get(p).is_some_and(|f| *f != 0)).collect();
+    }
+    let mut centres: Vec<(f64, f64)> = Vec::new();
+    for p in placed {
+        let q = sk.points[&p];
+        if !centres.iter().any(|c| near(*c, q)) {
+            centres.push(q);
+        }
+    }
+    let mut next = sk.points.keys().copied().max().unwrap_or(0).max(31_000_000) + 1;
+    let mut made = Vec::new();
+    for c in centres {
+        let at = |s: &(u32, u32)| (sk.points[&s.0], sk.points[&s.1]);
+        let along: Vec<_> = spans.iter().map(at).filter(|(p, q)| near(c, ((p.0 + q.0) / 2.0, (p.1 + q.1) / 2.0))).collect();
+        // the length as drawn, before another curve that happens to be centred there
+        let d = along
+            .iter()
+            .find(|(p, q)| ((q.0 - p.0).hypot(q.1 - p.1) - length / 1000.0).abs() <= 1e-7)
+            .or(along.first())
+            .map_or((1.0, 0.0), |(p, q)| {
+                let l = (q.0 - p.0).hypot(q.1 - p.1);
+                ((q.0 - p.0) / l, (q.1 - p.1) / l)
+            });
+        sk.points.insert(next, (c.0 - d.0 * half, c.1 - d.1 * half));
+        sk.points.insert(next + 1, (c.0 + d.0 * half, c.1 + d.1 * half));
+        sk.lines.push((next, next + 1));
+        made.push(sk.lines.len() - 1);
+        next += 2;
+    }
+    if !made.is_empty() {
+        sk.construction.extend(drawn);
+        let arcs = sk.arcs.len();
+        sk.arc_construction.extend(0..arcs);
+    }
+    made
 }
 
 fn place_holes(mut out: Vec<Feature>) -> Vec<Feature> {
@@ -4423,8 +4459,8 @@ fn place_holes(mut out: Vec<Feature>) -> Vec<Feature> {
             out[after[1]].reason = String::new();
         }
     }
-    slot_holes(&mut out);
     let placements: HashSet<String> = out.iter().filter(|f| f.kind == "hole").filter_map(|f| f.profile.clone()).collect();
+    slot_holes(&mut out);
     for f in out.iter_mut() {
         if f.kind != "sketch" {
             continue;
@@ -4645,141 +4681,6 @@ fn face_points(part: &crate::parasolid::Partition, face: i64) -> Vec<[f64; 3]> {
         lp = l.p("next");
     }
     out
-}
-
-/// Each rib's wall from its own faces in the part's solid (as `_ribs`). Ported from cadkit-kernel
-/// crates/ck-swedit/src/rib.rs (`rebuild`), MIT OR Apache-2.0.
-#[allow(dead_code)] // kept for the genuine record-based decode; unused while no solid-sourcing
-fn ribs(sw: &SwFile, feats: &mut [Feature]) {
-    if !feats.iter().any(|f| f.kind == "rib") {
-        return;
-    }
-    let part = crate::step::parasolid_sources(sw).first().and_then(|(_n, d)| crate::parasolid::read(d).ok());
-    let tagged = part.as_ref().map(tagged_faces).unwrap_or_default();
-    for f in feats.iter_mut().filter(|f| f.kind == "rib") {
-        let mut faces: Vec<(String, [f64; 3], [f64; 3], Vec<[f64; 3]>)> = Vec::new();
-        if let Some(part) = part.as_ref() {
-            for ((_k, fid, _l), v) in &tagged {
-                if *fid != f.fid as i64 {
-                    continue;
-                }
-                for (s, face) in v {
-                    if let Some(n) = part.get(*s) {
-                        let (p, nn) = if n.name == "PLANE" { (n.v("pvec"), n.v("normal")) } else { ([0.0; 3], [0.0; 3]) };
-                        faces.push((n.name.clone(), p, nn, face_points(part, *face)));
-                    }
-                }
-            }
-        }
-        if let Err(why) = rib_from_faces(f, &faces) {
-            f.kind = "tbd".into();
-            f.reason = format!("rib: {why}");
-        }
-    }
-}
-
-/// Fills `f.rib` and `f.thin_mm` from the rib's faces (surface type, point, normal, vertices; m),
-/// as `_rib_from_faces`. Ported from cadkit-kernel crates/ck-swedit/src/rib.rs, MIT OR Apache-2.0.
-#[allow(dead_code)] // kept for the genuine record-based decode; unused while no solid-sourcing
-fn rib_from_faces(f: &mut Feature, faces: &[(String, [f64; 3], [f64; 3], Vec<[f64; 3]>)]) -> Result<(), &'static str> {
-    type V = [f64; 3];
-    let dot = |a: V, c: V| a[0] * c[0] + a[1] * c[1] + a[2] * c[2];
-    let sub = |a: V, c: V| [a[0] - c[0], a[1] - c[1], a[2] - c[2]];
-    let mm = |a: V| [a[0] * 1000.0, a[1] * 1000.0, a[2] * 1000.0];
-    if faces.is_empty() {
-        return Err("its faces aren't in the part's solid");
-    }
-    if faces.iter().any(|x| x.0 != "PLANE") {
-        return Err("a curved face");
-    }
-    let planes: Vec<(V, V, Vec<V>)> = faces.iter().map(|(_n, p, n, q)| (mm(*p), *n, q.iter().map(|x| mm(*x)).collect())).collect();
-    let mut best: Option<(f64, usize, usize)> = None;
-    for i in 0..planes.len() {
-        for j in i + 1..planes.len() {
-            let ((pi, ni, qi), (pj, nj, qj)) = (&planes[i], &planes[j]);
-            if (dot(*ni, *nj).abs() - 1.0).abs() > 1e-7 || dot(*ni, sub(*pj, *pi)).abs() < 1e-3 {
-                continue;
-            }
-            let pts: Vec<V> = qi.iter().chain(qj.iter()).cloned().collect();
-            if pts.is_empty() {
-                continue;
-            }
-            let lo: V = [0, 1, 2].map(|k| pts.iter().map(|p| p[k]).fold(f64::INFINITY, f64::min));
-            let hi: V = [0, 1, 2].map(|k| pts.iter().map(|p| p[k]).fold(f64::NEG_INFINITY, f64::max));
-            let d = sub(hi, lo);
-            let ext = dot(d, d).sqrt();
-            if best.map_or(true, |b| ext > b.0) {
-                best = Some((ext, i, j));
-            }
-        }
-    }
-    let Some((_e, i, j)) = best else { return Err("no two parallel side faces") };
-    let (nc, pi, pj) = (planes[i].1, planes[i].0, planes[j].0);
-    let t = dot(nc, sub(pj, pi)).abs();
-    let o: V = [0, 1, 2].map(|k| (pi[k] + pj[k]) / 2.0);
-    let axes: [V; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
-    // the world axis least along the normal (the first of equals, as Python's min)
-    let mut ax = axes[0];
-    for a in &axes[1..] {
-        if dot(*a, nc).abs() < dot(ax, nc).abs() {
-            ax = *a;
-        }
-    }
-    let x0 = sub(ax, [dot(ax, nc) * nc[0], dot(ax, nc) * nc[1], dot(ax, nc) * nc[2]]);
-    let lx = dot(x0, x0).sqrt();
-    let x = [x0[0] / lx, x0[1] / lx, x0[2] / lx];
-    let y = [nc[1] * x[2] - nc[2] * x[1], nc[2] * x[0] - nc[0] * x[2], nc[0] * x[1] - nc[1] * x[0]];
-    let xy = |p: V| (dot(sub(p, o), x), dot(sub(p, o), y));
-    let mut segs: Vec<([f64; 2], [f64; 2])> = Vec::new();
-    for k in 0..planes.len() {
-        if k == i || k == j {
-            continue;
-        }
-        let (_p, nk, pts) = &planes[k];
-        if dot(*nk, nc).abs() > 1e-7 {
-            return Err("a face neither a side nor on the free edge");
-        }
-        if pts.is_empty() {
-            return Err("a free-edge face without vertices");
-        }
-        let n2 = (dot(*nk, x), dot(*nk, y));
-        let ln = n2.0.hypot(n2.1);
-        let d = (-n2.1 / ln, n2.0 / ln);
-        let q: Vec<(f64, f64)> = pts.iter().map(|p| xy(*p)).collect();
-        let q0 = q[0];
-        let tt: Vec<f64> = q.iter().map(|(a, c)| (a - q0.0) * d.0 + (c - q0.1) * d.1).collect();
-        let lo = tt.iter().cloned().fold(f64::INFINITY, f64::min);
-        let hi = tt.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-        segs.push(([q0.0 + lo * d.0, q0.1 + lo * d.1], [q0.0 + hi * d.0, q0.1 + hi * d.1]));
-    }
-    if segs.is_empty() {
-        return Err("no free-edge face");
-    }
-    let dist = |a: [f64; 2], c: [f64; 2]| (a[0] - c[0]).hypot(a[1] - c[1]);
-    let scale = segs.iter().map(|s| dist(s.0, s.1)).fold(0.0, f64::max);
-    let near = |a: [f64; 2], c: [f64; 2]| dist(a, c) < 1e-4 * (1.0 + scale);
-    let mut chain = vec![segs.remove(0)];
-    while !segs.is_empty() {
-        let (head, tail) = (chain[0].0, chain[chain.len() - 1].1);
-        let Some(k) = (0..segs.len()).find(|&k| near(segs[k].0, tail) || near(segs[k].1, tail) || near(segs[k].0, head) || near(segs[k].1, head)) else {
-            return Err("its free-edge faces don't form one chain");
-        };
-        let s = segs.remove(k);
-        if near(s.0, tail) {
-            chain.push(s);
-        } else if near(s.1, tail) {
-            chain.push((s.1, s.0));
-        } else if near(s.1, head) {
-            chain.insert(0, s);
-        } else {
-            chain.insert(0, (s.1, s.0));
-        }
-    }
-    f.thin_mm = Some(t);
-    let mut pts = vec![chain[0].0];
-    pts.extend(chain.iter().map(|s| s.1));
-    f.rib = Some((o, x, y, pts));
-    Ok(())
 }
 
 /// Read a body move's rotation and translation in metres. A frame can precede
@@ -5192,6 +5093,13 @@ mod tests {
         assert_eq!(read(&data, true), want); // so no other selection is offered
         assert_eq!(read(&[&faces[..], &edges, &edge(3, 4, 7), &edge(8, 9, 8)].concat(), false), want);
         assert_eq!(read(&edges, false), want); // listed without faces: as before
+        // fewer edges than faces: not the whole selection, so the reading before stays
+        let numbered: Vec<u8> = (1..4).flat_map(|n| reference(0x8098, FILLET, n, 0)).collect();
+        let short = [&numbered[..], &faces, &edge(3, 4, 7), &edge(3, 4, 7)].concat();
+        assert_eq!(read(&short, false).len(), 3);
+        let chamfer = |b: &[u8]| edge_refs_tagged(b, &[], None, b.len(), &ids, FILLET, 0, true, false, false).0;
+        assert_ne!(chamfer(&data), want); // a chamfer's references are read as before
+        assert_eq!(chamfer(&edges), want);
     }
 
     #[test]
@@ -5902,6 +5810,7 @@ mod tests {
         s.sketch = Some(sk);
         let mut h = Feature::new("hole", "Ø8.5 (8.5) Diameter Slot1", 1, "moHoleWzd_c");
         h.profile = Some("S6".into());
+        h.hole.insert("diameter".into(), serde_json::json!(8.5));
         h.hole.insert("depth".into(), serde_json::json!(4.0));
         let mut out = vec![s, h];
         slot_holes(&mut out);
@@ -5949,8 +5858,10 @@ mod tests {
             sk.lines.extend([(3, 4), (5, 6), (6, 10)]);
             let mut s = Feature::new("sketch", "S7", 0, "moProfileFeature_c");
             s.sketch = Some(sk);
-            let mut h = Feature::new("hole", "Ø13.0 (13) Diameter Slot1", 1, "moHoleWzd_c");
+            // (its record says it is a slot; the name need not)
+            let mut h = Feature::new("hole", "Hole1", 1, "moHoleWzd_c");
             h.profile = Some("S7".into());
+            h.hole.insert("diameter".into(), serde_json::json!(13.0));
             h.hole.insert("depth".into(), serde_json::json!(6.0));
             h.hole.insert("slot_length".into(), serde_json::json!(length));
             h.hole.insert("slot_after".into(), serde_json::json!(after));
@@ -5967,6 +5878,44 @@ mod tests {
                 assert!((a.0 + 0.0585).abs() < 1e-12 && (b.0 - 0.0585).abs() < 1e-12 && (a.1 - y).abs() < 1e-12 && (b.1 - y).abs() < 1e-12);
             }
         }
+    }
+
+    #[test]
+    fn a_slot_drawn_along_an_arc_entry_or_not_placed() {
+        let slot = |sk: Sketch| {
+            let mut s = Feature::new("sketch", "S", 0, "moProfileFeature_c");
+            s.sketch = Some(sk);
+            let mut h = Feature::new("hole", "Hole1", 1, "moHoleWzd_c");
+            h.profile = Some("S".into());
+            for (k, v) in [("diameter", 13.0), ("depth", 6.0), ("slot_length", 20.0)] {
+                h.hole.insert(k.into(), serde_json::json!(v));
+            }
+            let mut out = vec![s, h];
+            slot_holes(&mut out);
+            out
+        };
+        // the length drawn (end to end) read as an arc about the placed point; the second along x
+        let mut sk = Sketch::new("S", 0);
+        for (k, q) in [(1, (0.0, 0.015)), (2, (0.0, 0.005)), (3, (0.0, 0.025)), (4, (0.04, 0.0))] {
+            sk.points.insert(k, q);
+        }
+        sk.placed_points = vec![1, 4];
+        sk.arcs.push((2, 3, 1));
+        let out = slot(sk);
+        assert_eq!((out[1].kind.as_str(), out[1].depth_mm, out[1].through_all), ("cut", Some(6.0), false));
+        let sk = out[0].sketch.as_ref().unwrap();
+        assert!(sk.arc_construction.contains(&0) && sk.arc_construction.len() == 1);
+        assert_eq!((sk.lines.len(), sk.arcs.len()), (6, 5));
+        for (arc, want) in sk.arcs[1..].iter().zip([(0.0, 0.0185), (0.0, 0.0115), (0.0435, 0.0), (0.0365, 0.0)]) {
+            let q = sk.points[&arc.2];
+            assert!((q.0 - want.0).hypot(q.1 - want.1) < 1e-12);
+        }
+        // no placed point: not written as a round hole
+        let mut sk = Sketch::new("S", 0);
+        sk.points.insert(1, (0.0, 0.0));
+        let out = slot(sk);
+        assert_eq!((out[1].kind.as_str(), out[1].reason.as_str()), ("tbd", "slot's place or direction not read"));
+        assert!(out[0].sketch.as_ref().unwrap().lines.is_empty());
     }
 
     #[test]

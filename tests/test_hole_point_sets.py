@@ -1,3 +1,4 @@
+import math
 import struct
 import types
 import unittest
@@ -130,6 +131,71 @@ class HoleWriting(unittest.TestCase):
     def test_a_hole_placed_at_the_origin_is_drilled_with_the_others(self):
         g = self.hole({"diameter": 5., "depth": 20.}, {1: (0., 0.), 2: (.01, 0.), 3: (.02, 0.)}, [1, 2])
         self.assertEqual(g["points"]["ids"], ["p2", "origin"])
+
+
+class HoleWizardSlots(unittest.TestCase):
+    def record(self, flag, length):
+        return b"U" * 5 + b"\xff\xfe\xff\0" * 2 + struct.pack("<Id", flag, length)
+
+    def test_the_record_says_whether_it_is_a_slot(self):
+        self.assertEqual(features._slot_length(self.record(1, 0.13))[0], 0.13)
+        # a round hole has a 0 there and an unused default length
+        self.assertIsNone(features._slot_length(self.record(0, 0.01)))
+
+    def slot(self, sk, **hole):
+        sketch = Feature("sketch", sk.name, 0, "moProfileFeature_c", sketch=sk)
+        f = Feature("hole", "Hole1", 1, "moHoleWzd_c", profile=sk.name)
+        f.hole = {"diameter": 13.0, "depth": 6.0, **hole}
+        features._slot_holes([sketch, f])
+        return f
+
+    def test_a_slot_is_centred_on_each_placed_point_along_its_drawn_length(self):
+        for drawn_as_arc in (False, True):
+            for length, after, half in ((20.0, [7.0], 3.5), (7.0, [7.0], 3.5)):
+                sk = Sketch("S", 0)
+                full = length / 2000
+                sk.points.update({1: (0.0, 0.015), 2: (0.0, 0.015 - full), 3: (0.0, 0.015 + full), 4: (0.04, 0.0)})
+                sk.placed_points[:] = [1, 4]
+                if drawn_as_arc:
+                    sk.arcs.append((2, 3, 1))
+                else:
+                    sk.lines.append((2, 3))
+                f = self.slot(sk, slot_length=length, slot_after=after)
+                self.assertEqual((f.kind, f.depth_mm, f.through_all, f.hole), ("cut", 6.0, False, {}))
+                lines = [n for n in range(len(sk.lines)) if n not in sk.construction]
+                arcs = [n for n in range(len(sk.arcs)) if n not in sk.arc_construction]
+                self.assertEqual((len(lines), len(arcs)), (4, 4))
+                got = [tuple(round(c * 1000, 6) for c in sk.points[sk.arcs[n][2]]) for n in arcs]
+                # the first along its drawn length, the second (nothing drawn there) along x
+                self.assertEqual(sorted(got), sorted([(0.0, 15 - half), (0.0, 15 + half), (40 - half, 0.0), (40 + half, 0.0)]))
+                for n in arcs:
+                    a, c, o = (sk.points[p] for p in sk.arcs[n])
+                    self.assertAlmostEqual(math.dist(a, o), 0.0065)
+                    self.assertAlmostEqual(math.dist(c, o), 0.0065)
+
+    def test_a_slot_that_cannot_be_placed_is_not_written_as_a_round_hole(self):
+        sk = Sketch("S", 0)
+        sk.points[1] = (0.0, 0.0)
+        f = self.slot(sk, slot_length=20.0, slot_after=[])
+        self.assertEqual((f.kind, f.reason), ("tbd", "slot's place or direction not read"))
+        self.assertEqual((sk.lines, sk.arcs), ([], []))
+
+    def test_a_round_hole_stays_a_hole(self):
+        sk = Sketch("S", 0)
+        sk.points[1] = (0.0, 0.0)
+        sk.placed_points.append(1)
+        self.assertEqual(self.slot(sk).kind, "hole")
+
+    def test_a_named_slot_without_a_length_uses_its_lone_centre_line(self):
+        sk = Sketch("S", 0)
+        sk.points.update({1: (0.0, 0.0), 2: (0.03, 0.0), 3: (0.03, 0.1), 8: (0.0, 0.11), 9: (0.0, 0.13)})
+        sk.lines += [(8, 9), (1, 2), (2, 3)]
+        sketch = Feature("sketch", "S", 0, "moProfileFeature_c", sketch=sk)
+        f = Feature("hole", "Diameter Slot1", 1, "moHoleWzd_c", profile="S")
+        f.hole = {"diameter": 8.5}
+        features._slot_holes([sketch, f])
+        self.assertEqual((f.kind, f.through_all, sk.construction), ("cut", True, {0, 1, 2}))
+        self.assertEqual((len(sk.lines), [a[2] for a in sk.arcs]), (5, [9, 8]))
 
 
 if __name__ == '__main__':
