@@ -134,6 +134,32 @@ class WriteTests(unittest.TestCase):
         ids = [g["id"] for g in d["features"]]
         self.assertEqual(len(ids), len(set(ids)))
 
+    def test_a_rib_without_separate_walls_is_not_a_web(self):
+        g = next(g for g in self.write(bracket(-3.0, 3.0))["features"] if g["type"] == "rib")
+        self.assertNotIn("web", g)
+
+    @unittest.skipUnless(verify.find_cli(), "needs the SolidCraft command line tool")
+    def test_separate_lines_are_one_wall_each(self):
+        # two uprights 20 mm apart on the 10 mm base, drawn 30 mm above it on a level plane
+        level = (((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)), (0.0, 0.0, 0.03), "test")
+        feats = bracket(-3.0, 3.0)
+        feats[2] = sketch("Sketch3", 7, [(0.01, -0.02), (0.01, 0.02), (0.03, -0.02), (0.03, 0.02)], [(1, 2), (3, 4)], (level,))
+        feats[3].rib, feats[3].rib_walls = {"sides": [[7.0, 0.0, 30.0], [13.0, 0.0, 30.0]]}, ["l1", "l2"]
+        got = []
+        for flip in (False, True):
+            d = features.design("part", feats, self.choices, {}, True, {"rib:Rib1": (flip, False, None)})
+            g = next(g for g in d["features"] if g["type"] == "rib")
+            self.assertEqual((g["curves"], g["web"]), (["l1", "l2"], True))
+            with tempfile.TemporaryDirectory() as tmp:
+                path = os.path.join(tmp, "web.solidcraft")
+                with open(path, "w", encoding="utf-8") as fh:
+                    json.dump(d, fh)
+                r = verify.evaluate(verify.find_cli(), path)
+            if r and not r["errors"]:
+                got.append(r["volume"])
+        self.assertEqual(len(got), 1)       # they fill towards the base one way only
+        self.assertAlmostEqual(got[0], 60 * (120 * 10 + 60 * 60) + 2 * 6 * 40 * 30, places=4)
+
     @unittest.skipUnless(verify.find_cli(), "needs the SolidCraft command line tool")
     def test_the_wall_lies_on_the_recorded_side_and_follows_its_thickness(self):
         for lo, hi in ((-3.0, 3.0), (0.0, 6.0), (-6.0, 0.0)):

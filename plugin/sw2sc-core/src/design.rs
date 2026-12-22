@@ -351,6 +351,38 @@ mod record_position_tests {
 }
 
 #[cfg(test)]
+mod rib_wall_tests {
+    use super::*;
+
+    #[test]
+    fn a_rib_of_separate_lines_is_a_web_of_walls() {
+        let mut prof = Feature::new("sketch", "Sketch1", 0, "test");
+        let mut sk = Sketch::new("Sketch1", 0);
+        sk.points.extend([(1, (0.0, 0.0)), (2, (0.04, 0.0)), (3, (0.0, 0.02)), (4, (0.04, 0.02))]);
+        sk.lines = vec![(1, 2), (3, 4)];
+        sk.add_plane(&(crate::features::FRONT, [0.0; 3]), "test", false);
+        prof.sketch = Some(sk);
+        let mut rib = Feature::new("rib", "Rib1", 0, "moRib_c");
+        rib.profile = Some("Sketch1".into());
+        rib.thin_mm = Some(6.0);
+        let write = |rib: &Feature| {
+            let d = design("part", &mut [prof.clone(), rib.clone()], &Choices::new(), &HashMap::new(), true, &Picks::new(), None);
+            d["features"].as_array().unwrap().iter().find(|g| g["type"] == "rib").unwrap().clone()
+        };
+        let plain = write(&rib);
+        assert!(plain.get("web").is_none());
+        rib.rib_walls = vec!["l1".into(), "l2".into()];
+        let web = write(&rib);
+        assert_eq!((&web["curves"], &web["web"]), (&json!(["l1", "l2"]), &json!(true)));
+        // nothing else differs
+        let mut rest = web.clone();
+        rest.as_object_mut().unwrap().remove("web");
+        rest["curves"] = plain["curves"].clone();
+        assert_eq!(rest, plain);
+    }
+}
+
+#[cfg(test)]
 mod param_name_tests {
     #[test]
     fn a_name_starting_with_a_digit_is_still_a_name() {
@@ -4143,7 +4175,7 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                 let Some(how) = how else {
                     return pending(name, feats, planes, choices, constraints, &selected, &face_of, loose_curves(out, &ids, &sk_of), nid, &feats[fi].name.clone());
                 };
-                let mut chain = ribs::open_chain(sk).unwrap_or_default();
+                let mut chain = if f.rib_walls.is_empty() { ribs::open_chain(sk).unwrap_or_default() } else { f.rib_walls.clone() };
                 let (pname, mut sid) = (param_name(&f.name, "D1"), ids[&prof]);
                 if let ribs::Wall::Across(side @ (1 | -1)) | ribs::Wall::Along(side @ (1 | -1)) = how {
                     // SolidCraft's wall is always midway: its sketch stands half the thickness off,
@@ -4173,6 +4205,9 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                     "curves": chain, "thickness": pname, "whole_curves": true});
                 if matches!(how, ribs::Wall::Along(_)) {
                     g["normal"] = json!(true);
+                }
+                if !f.rib_walls.is_empty() {
+                    g["web"] = json!(true);   // separate lines, one wall each
                 }
                 if flip {
                     g["flip"] = json!(true);

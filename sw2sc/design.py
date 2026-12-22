@@ -2694,7 +2694,7 @@ def design(name: str, feats: list[Feature], choices: dict, planes: dict | None =
                 d["pending"] = f.name
                 return d
             pname, sid = param_name(f.name, "D1"), ids[f.profile]
-            chain = ribs.open_chain(sk)
+            chain = f.rib_walls or ribs.open_chain(sk)
             if how[1]:
                 # SolidCraft's wall is always midway: its sketch stands half the thickness off, or
                 # its contour does within the sketch (a copy of it where another feature uses the
@@ -2718,6 +2718,8 @@ def design(name: str, feats: list[Feature], choices: dict, planes: dict | None =
                  "curves": chain, "thickness": pname, "whole_curves": True}
             if how[0] == "along":
                 g["normal"] = True
+            if f.rib_walls:
+                g["web"] = True      # separate lines, one wall each
             if flip:
                 g["flip"] = True
             if extend:

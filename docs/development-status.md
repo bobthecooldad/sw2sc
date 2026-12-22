@@ -28,6 +28,10 @@ record structure and behavior. Avoid file-specific tests, identifiers and expect
 - Unwritten dimensions in a second public part fell from 49 to 9 of 94, counted in the
   writer. Its changes have not been checked one by one yet. Files saved by 2015 or
   earlier gained nothing: most of their unwritten dimensions are read without handles.
+- The surfaces of that second part match within 0.0025 mm, but six of eleven pictures
+  differ by up to 0.09%. The cause is two source sketches no feature uses, a circle and
+  four lines, which SolidCraft draws over the part. Without them all eleven match. Whether
+  the source hides them is not read.
 - The free movement left in the sketches of the 11 public 2018 parts fell from 3501 to
   3164 degrees, with no sketch in conflict. Two sketches have one or two more: each lost
   a relation that had been given to a line the file does not name. Most sketches are

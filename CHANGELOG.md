@@ -12,6 +12,8 @@ Each release has a survey log in `logs/survey-<version>.md`.
 
 - Read ribs from their own records and write them as SolidCraft ribs on their own sketch, with
   the thickness as a parameter. Drafted ribs and ribs on several contours are still left out.
+- Both writers can write a rib of several separate lines as one wall for each line. No reader
+  sets those lines yet.
 
 ### Changed
 - Read more sketch dimensions and relations by the place of their points in the sketch's list of
