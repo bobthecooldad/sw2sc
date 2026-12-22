@@ -758,7 +758,7 @@ fn recorded_draft(b: &[u8], start: usize, end: usize) -> Option<DraftRecord> {
         sources.push(face_ref_at(b, hi, h.1)?.1);
     }
     let mut lists: Vec<Vec<[f64; 3]>> = Vec::new();
-    // the list's count follows 16 zero bytes, 12 in SolidWorks 2012 files
+    // the list's count follows 16 zero bytes, in some files 12 (all from SolidWorks 2012)
     for zeros in [16, 12] {
         let mut mark = vec![0u8; zeros];
         mark.extend((count as u32).to_le_bytes());

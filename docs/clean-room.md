@@ -924,7 +924,8 @@ A reference (handle) in files saved by SolidWorks 2012 is 8 bytes, class number,
 `FF FF FF FF`; later files add four zero bytes. It is the same in the operands of a dimension, in relations and
 in the list of curves through a point. All five older saves of the public test parts have it, and
 three other public files. No file tried mixes the two. In a draft, the count of its face points follows
-16 zero bytes, but 12 in those files where the last reference ends in a plain number.
+16 zero bytes, but 12 in those files where the last reference ends in a plain number. One later file
+has 12 as well; in all of them the list ends 6 zero bytes before the end of the record.
 
 A parameter record has `FF FF FF FF` and six zero bytes before its value (since 2015 with an empty text
 field among them), and two zero bytes in files saved by 2012. Then come three zero bytes and the

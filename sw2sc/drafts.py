@@ -218,7 +218,7 @@ def recorded_draft(b, start, end):
         if m is None:
             return None
         sources.append(struct.unpack("<I", m.group(3))[0])
-    for zeros in (16, 12):      # the list's count follows 16 zero bytes, 12 in SolidWorks 2012 files
+    for zeros in (16, 12):      # the list's count follows 16 zero bytes, in some files 12 (all from SolidWorks 2012)
         lists, mark, at = [], bytes(zeros) + struct.pack("<I", count), headers[-1].end()
         while (at := b.find(mark, at, end)) >= 0:
             p = at + len(mark)
