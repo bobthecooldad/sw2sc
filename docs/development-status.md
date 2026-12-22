@@ -5,6 +5,20 @@ lists open work and [clean-room notes](clean-room.md) describe the format eviden
 Keep detailed local diagnostics in the ignored working log. Describe inputs by their
 record structure and behavior. Avoid file-specific tests, identifiers and expectations.
 
+## 2026-12-22 — Cuts up to the next face, and full rounds
+
+- Regression, now fixed: since the "up to next" end condition is read, such a cut was only tried up
+  to level faces. Where the next face is round or slanted no length fits, so a part that was
+  delivered whole became a plain solid after the full search time. The search now also tries going
+  all the way through, after the level faces; the saved solid still decides. The part is delivered
+  whole again, with shape and dimensions verified, in 11 s (18 s before the regression).
+- Of 457 parts, 35 extrusions in all have this end condition, and 11 fully read parts have one.
+- Full round fillets have no size, only three lists of faces. Their edges are read from those, and
+  the radius is half the distance between the edges. 30 of the 73 unread fillets in 20 parts are
+  read this way, and 6 more parts are fully read. One of the six was rebuilt with its whole tree by
+  the Python search; its shape check has not been run. The others stop at other features.
+- Open: the radius is a number, so it does not follow a changed width.
+
 ## 2026-12-22 — Where the rebuild search spent its time
 
 - Problem: most public parts with every feature read used the whole search time and still
