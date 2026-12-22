@@ -1112,6 +1112,14 @@ Both readers retain it as a TBD when the fixed prefix and bounded nonzero
 ID agree. Later face references can use that ID. The TBD prevents a full
 feature-tree match from being claimed until the operation is resolved.
 
+### Boss or cut in the extrude's own record
+
+After an extrude's name come 4 zero bytes and a u16: 0x0140 is a boss, 0x01CA or 0x02CA a cut. Found by
+comparing the records of extrudes whose kind is known from another place in the file; it agreed in all
+753 checked. It goes before the class number, the type in the feature list and the name, because class
+numbers drift in some files and names can be changed or be in any language. Any other value leaves the
+kind as those give it.
+
 ### Overclaimed arc centres
 
 A point can be a valid centre for a circle and still be assigned to too many

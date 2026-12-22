@@ -27,6 +27,9 @@ Each release has a survey log in `logs/survey-<version>.md`.
   and an arc runs the way its record says. A choice that does not read whole is left as before. An
   outline picked whole is read whether one of its curves names it or all of them do. Both converters.
 
+- Read whether an extrude adds or removes material from its own record. Its class number, type or name,
+  used before, could say the wrong one. Both converters.
+
 ### Changed
 - The plugin rebuilds large parts in less time, so more of them arrive with their feature tree inside
   its 300 s. It no longer has SolidCraft build a design again only to ask something else about it, and
