@@ -328,18 +328,7 @@ fn extent(sk: &Sketch, region: &Region) -> [f64; 4] {
 /// outlines are picked besides.
 fn picked_regions(b: &[u8], source: &Sketch, start: usize, contours: &[Vec<Edge>], own: &Sketch, picked: &[u32]) -> Result<(Sketch, Vec<Region>), String> {
     let mut sk = own.clone();
-    let (records, numbers) = entities_numbered(b, start, source.end);
-    let mut points: Vec<Point> = Vec::new();
-    let mut by_number: HashMap<u32, Vec<Record>> = HashMap::new();
-    let mut numbers = numbers.into_iter();
-    for x in &records {
-        match x {
-            Ent::P(id, x, y, located) => points.push((*id, *x, *y, *located)),
-            Ent::S(_, a, c, _, tail) | Ent::E(a, c, tail) => if let Some((number, anticlockwise)) = numbers.next() {
-                by_number.entry(number).or_default().push((*a, *c, *tail, anticlockwise));
-            },
-        }
-    }
+    let (points, by_number) = numbered(b, start, source.end);
     let sides = side_classes(b, contours);
     let mut curves: BTreeMap<u32, (char, usize, bool)> = BTreeMap::new();
     for edge in contours.iter().flatten() {
@@ -357,10 +346,7 @@ fn picked_regions(b: &[u8], source: &Sketch, start: usize, contours: &[Vec<Edge>
                 sk.construction_arcs.remove(&got.1);
                 sk.arc_construction.remove(&got.1);
                 // the way round it is drawn
-                let from = points[if record.3 { record.0 } else { record.1 } as usize];
-                let (u, v, _) = sk.arcs[got.1];
-                let far = |pid: u32| dist(sk.points[&pid], (from.1, from.2));
-                let first = if far(v) < far(u) { v } else { u };
+                let first = arc_start(&sk, got.1, &record, &points);
                 sk.arc_starts.insert(got.1, first);
             }
         }
@@ -436,12 +422,78 @@ fn same_curves(a: &Sketch, b: &Sketch) -> bool {
         && a.construction == b.construction && a.construction_circles == b.construction_circles && drawn(a) == drawn(b)
 }
 
+/// A sketch's point records, and its curve records by segment number.
+fn numbered(b: &[u8], start: usize, end: usize) -> (Vec<Point>, HashMap<u32, Vec<Record>>) {
+    let (records, numbers) = entities_numbered(b, start, end);
+    let mut points: Vec<Point> = Vec::new();
+    let mut by_number: HashMap<u32, Vec<Record>> = HashMap::new();
+    let mut numbers = numbers.into_iter();
+    for x in &records {
+        match x {
+            Ent::P(id, x, y, located) => points.push((*id, *x, *y, *located)),
+            Ent::S(_, a, c, _, tail) | Ent::E(a, c, tail) => if let Some((number, anticlockwise)) = numbers.next() {
+                by_number.entry(number).or_default().push((*a, *c, *tail, anticlockwise));
+            },
+        }
+    }
+    (points, by_number)
+}
+
+/// The end of arc n it is drawn from anticlockwise, as its curve record says.
+fn arc_start(sk: &Sketch, n: usize, record: &Record, points: &[Point]) -> u32 {
+    let from = points[if record.3 { record.0 } else { record.1 } as usize];
+    let (u, v, _) = sk.arcs[n];
+    let far = |pid: u32| dist(sk.points[&pid], (from.1, from.2));
+    if far(v) < far(u) { v } else { u }
+}
+
+/// The sketch's curves its chain record names, in order (`Sketch::chain`), where each runs on from
+/// the one before; empty where one is not in the sketch, or they do not join. The arcs among them
+/// then run the way their records say.
+fn chain_curves(b: &[u8], sk: &mut Sketch, start: usize) -> Vec<String> {
+    if sk.chain.is_empty() {
+        return Vec::new();
+    }
+    let (points, by_number) = numbered(b, start, sk.end);
+    let (mut trial, mut starts) = (sk.clone(), Vec::new());
+    let (mut out, mut before): (Vec<String>, Option<[(f64, f64); 2]>) = (Vec::new(), None);
+    for number in &sk.chain {
+        let Some([record]) = by_number.get(number).filter(|_| *number != 0).map(Vec::as_slice) else { return Vec::new() };
+        let Some((kind, n, _)) = curve(&mut trial, record, &points) else { return Vec::new() };
+        let id = format!("{kind}{}", n + 1);
+        let ends = [record.0, record.1].map(|n| (points[n as usize].1, points[n as usize].2));
+        if out.contains(&id) || before.is_some_and(|x| !x.iter().any(|p| ends.iter().any(|q| dist(*p, *q) < 1e-7))) {
+            return Vec::new();
+        }
+        before = Some(ends);
+        out.push(id);
+        if kind == 'a' {
+            starts.push((n, arc_start(&trial, n, record, &points)));
+        }
+    }
+    let drawn = |s: &Sketch| (s.lines.len(), s.arcs.len(), s.circles.len());
+    if drawn(&trial) != drawn(sk) {
+        return Vec::new();
+    }
+    sk.arc_starts.extend(starts);
+    out
+}
+
 /// Give each extrude the regions its record picks (`Feature::regions`).
 pub(super) fn read(b: &[u8], feats: &mut [Feature]) {
     let sketches: BTreeMap<u32, usize> = feats.iter().enumerate().filter(|(_, f)| f.kind == "sketch" && f.sketch.is_some())
         .map(|(n, f)| (f.fid, n)).collect();
     let ids: BTreeSet<u32> = sketches.keys().copied().collect();
     for k in 0..feats.len() {
+        if matches!(feats[k].kind.as_str(), "sweep" | "sweepcut") {
+            for name in [feats[k].profile.clone(), feats[k].path.clone()].into_iter().flatten() {
+                let Some(n) = feats.iter().rposition(|g| g.kind == "sketch" && g.sketch.is_some() && g.name == name) else { continue };
+                let start = feats[n].offset;
+                let sk = feats[n].sketch.as_mut().unwrap();
+                sk.chain_curves = chain_curves(b, sk, start);
+            }
+            continue;
+        }
         let f = &feats[k];
         if !matches!(f.kind.as_str(), "boss" | "cut") || f.thin_mm.is_some() || f.selected_loops.is_some() {
             continue;
@@ -696,6 +748,33 @@ mod tests {
         assert_eq!(design::arc_ends(&sk, 2, 3, 1), (3, 2));
         assert!(design::short_arcs(&sk).is_empty());
         assert_eq!(boss.regions, region(&[("l1", "left"), ("a1", "inside")]));
+    }
+
+    #[test]
+    fn a_sweep_runs_along_the_chain_of_its_path_sketch() {
+        // an L whose sketch also holds a line from the origin; the chain names two of the three
+        let mut b = vec![0u8; 16];
+        for (n, p) in [(0.0, 0.0), (0.0, 0.02), (0.01, 0.0), (0.01, 0.01), (0.03, 0.01)].into_iter().enumerate() {
+            b.extend(point(n as u32 + 1, p));
+        }
+        for (number, a, c) in [(1, 0, 1), (4, 2, 3), (6, 3, 4)] {
+            b.extend(drawn(number, a, c, None, 1, false, 1));
+        }
+        let mut sk = Sketch::new("Sketch1", 16);
+        sk.end = b.len();
+        sk.points = [(1, (0.0, 0.0)), (2, (0.0, 0.02)), (3, (0.01, 0.0)), (4, (0.01, 0.01)), (5, (0.03, 0.01))].into_iter().collect();
+        sk.lines = vec![(1, 2), (3, 4), (4, 5)];
+        b.extend([0; 40]);
+        for (chain, want) in [(vec![6, 4], vec!["l3", "l2"]), (vec![4, 1], vec![]), (vec![4, 5], vec![]), (vec![], vec![])] {
+            let mut f = Feature::new("sketch", "Sketch1", 16, "");
+            sk.chain = chain;
+            (f.fid, f.sketch) = (SKETCH, Some(sk.clone()));
+            let mut sweep = Feature::new("sweep", "Sweep1", b.len(), "");
+            sweep.path = Some("Sketch1".into());
+            let mut feats = [f, sweep];
+            read(&b, &mut feats);
+            assert_eq!(feats[0].sketch.as_ref().unwrap().chain_curves, want);
+        }
     }
 
     #[test]

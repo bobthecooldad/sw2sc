@@ -3438,6 +3438,10 @@ mod profile_line_tests {
 
 /// Write recorded sweep path curves, including a sole full circle.
 fn sweep_path_curves(sk: &Sketch) -> Vec<String> {
+    // (the sketch's own chain is the path where it reads: a sketch can hold other curves besides)
+    if !sk.chain_curves.is_empty() {
+        return sk.chain_curves.clone();
+    }
     let mut curves: Vec<String> = (0..sk.lines.len()).filter(|n| !sk.construction.contains(n)).map(|n| format!("l{}", n + 1)).collect();
     curves.extend((0..sk.arcs.len()).filter(|n| !construction_arc(sk, *n)).map(|n| format!("a{}", n + 1)));
     curves.extend((0..sk.splines.len()).map(|n| format!("s{}", n + 1)));
