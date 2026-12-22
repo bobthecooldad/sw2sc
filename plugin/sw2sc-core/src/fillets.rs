@@ -140,14 +140,6 @@ pub fn faces(name: &str) -> Option<ScPair> {
 fn faces_typed(name: &str, type_of: &dyn Fn(i64) -> Option<String>) -> Option<ScPair> {
     let mut out = Vec::new();
     for part in split(unnumbered(name)) {
-        static COPIED: OnceLock<Regex> = OnceLock::new();
-        let copied = COPIED.get_or_init(|| Regex::new(r"^(F\d+:[^@|]+)@F(\d+)\.(\d+)(?:#\d+)?$").unwrap());
-        if let Some(m) = copied.captures(&part) {
-            // a face a mirror or pattern copied: SolidWorks numbers it as a face of the mirror or
-            // pattern, not of what it copies
-            out.push(("side", m[2].parse().ok()?, format!("{}@{}", &m[1], &m[3])));
-            continue;
-        }
         static NUMBERED: OnceLock<Regex> = OnceLock::new();
         let numbered = NUMBERED.get_or_init(|| Regex::new(r"^F(\d+):face:(\d+)(?:#\[[^\]]*\])?(?:#\d+)?$").unwrap());
         if let Some(m) = numbered.captures(&part) {
@@ -358,8 +350,6 @@ fn solve_skipping(
         face: &'a ScFace,
         /// A side face that a side reference to its feature can be.
         in_pool: bool,
-        /// One a mirror or pattern copied.
-        copied: bool,
         /// How many SolidWorks entities it can stand for.
         hosts: usize,
     }
@@ -381,7 +371,6 @@ fn solve_skipping(
             faces.push(Face {
                 face: f,
                 in_pool: f.0 == (if blend.is_some() { "blend" } else { "side" }) && pool.contains(&f.2),
-                copied: f.0 == "side" && f.2.contains('@'),
                 hosts: split_n.get(&(f.1, f.2.clone())).copied().unwrap_or(1),
             });
             faces.len() - 1
@@ -395,9 +384,6 @@ fn solve_skipping(
         let f = &faces[face];
         if !design_id.get(&r.fid)?.contains(&f.face.1) {
             return None;
-        }
-        if r.side && r.v & 0x8000 != 0 && f.copied {
-            return Some(None); // a copied face's number: copies of several faces can share one
         }
         if let Some(have) = get(r, bound) {
             return (have == face).then_some(None);
@@ -920,16 +906,9 @@ fn merged_face_edges(prefix: &Value, feats: &[Feature], sc: &[ScEdge], faces: &[
     };
     let mut sweeps: Vec<(i64, String, V, V, V, V, f64, f64)> = vec![];
     let mut caps: Vec<(i64, String, Vec<V>, V, V)> = vec![];
-    let asked: HashSet<i64> = feats.iter().filter(|f| wanted.contains(&f.fid)).filter_map(|f| by_name(&f.name)?["id"].as_i64()).collect();
-    let mirrors: Vec<(i64, HashSet<i64>, &Value)> = features.iter()
-        .filter(|g| g["type"] == "mirror" && g["plane"]["type"] == "custom")
-        .filter_map(|g| Some((g["id"].as_i64().filter(|i| asked.contains(i))?,
-                              g["features"].as_array()?.iter().filter_map(Value::as_i64).collect(), &g["plane"]["plane"])))
-        .collect();
-    for f in feats {
+    for f in feats.iter().filter(|f| wanted.contains(&f.fid) && f.kind == "boss") {
         let Some(g) = by_name(&f.name) else { continue };
-        if !wanted.contains(&f.fid) && !g["id"].as_i64().is_some_and(|i| mirrors.iter().any(|m| m.1.contains(&i))) { continue; }
-        if g["type"] != "extrude" || !matches!((f.kind.as_str(), g["operation"].as_str()), ("boss", Some("join")) | ("cut", Some("cut"))) || !g["thin"].is_null() || g["profiles"]["type"] != "curves" { continue; }
+        if g["type"] != "extrude" || g["operation"] != "join" || !g["thin"].is_null() || g["profiles"]["type"] != "curves" { continue; }
         let e = &g["extent"];
         if e["convention"] != "total_distance" || e["through_all"] == true || !e["to"].is_null() || !e["distance2"].is_null() { continue; }
         let (Some(depth), Some(start)) = (number(&e["distance"]), if e["start_offset"].is_null() { Some(0.0) } else { number(&e["start_offset"]) }) else { continue };
@@ -1000,20 +979,6 @@ fn merged_face_edges(prefix: &Value, feats: &[Feature], sc: &[ScEdge], faces: &[
             }
         }
     }
-    // a mirror's copies of those sides are the mirror's own faces, named as the design names them
-    let mut reflected = vec![];
-    for (id, of, p) in &mirrors {
-        let (Some(o), Some(x), Some(y)) = (vec3(&p["origin"]), vec3(&p["x_dir"]), vec3(&p["y_dir"])) else { continue };
-        let Some(n) = unit(cross(x, y)) else { continue };
-        let flip = |v: V| [0, 1, 2].map(|k| v[k] - 2.0 * dot(v, n) * n[k]);
-        for (fid, curve, a, line, m, sn, lo, hi) in sweeps.iter().filter(|s| of.contains(&s.0)) {
-            let far = flip(sub(*a, o));
-            reflected.push((*id, format!("F{fid}:side:{curve}@1"), [0, 1, 2].map(|k| o[k] + far[k]), flip(*line), flip(*m), flip(*sn), *lo, *hi));
-        }
-    }
-    sweeps.extend(reflected);
-    sweeps.retain(|s| asked.contains(&s.0));
-    caps.retain(|c| asked.contains(&c.0));
     let mut planes: HashMap<ScFace, (V, V)> = HashMap::new();
     for face in faces {
         let (Some(name), Some(n), Some(p)) = (face["name"].as_str(), vec3(&face["plane_normal"]), vec3(&face["point"])) else { continue };
@@ -1107,22 +1072,19 @@ fn candidates_with(prefix: &Value, fillet: &Feature, feats: &[Feature], ev: &mut
         }
     }
     // a sheet metal plate's numbered faces stand for curves of its sketch too, and an imported
-    // body's for the curves it has none of; a mirror's or pattern's copied faces are its own
-    for f in &feats_json {
-        let numbered = f["type"].as_str().is_some_and(|t| t.starts_with("sheet_") || t == "import");
+    // body's for the curves it has none of
+    for f in feats_json.iter().filter(|f| f["type"].as_str().is_some_and(|t| t.starts_with("sheet_") || t == "import")) {
         let id = f["id"].as_i64().unwrap_or(0);
         let mut extra: Vec<String> = Vec::new();
         for e in &sc {
             for fc in [&e.0 .0, &e.0 .1] {
-                let own = fc.2.contains('@') || numbered && (fc.2.starts_with("face:") || (matches!(f["type"].as_str(), Some("sheet_flange" | "sheet_tab")) && fc.0 == "side") || fc.2.starts_with("far:") || fc.2.starts_with("near:"));
-                if fc.0 == "side" && fc.1 == id && own && !extra.contains(&fc.2) {
+                let own = fc.2.starts_with("face:") || (matches!(f["type"].as_str(), Some("sheet_flange" | "sheet_tab")) && fc.0 == "side") || fc.2.starts_with("far:") || fc.2.starts_with("near:");
+                if fc.1 == id && own && !extra.contains(&fc.2) {
                     extra.push(fc.2.clone());
                 }
             }
         }
-        if !extra.is_empty() {
-            curves.entry(id).or_default().extend(extra);
-        }
+        curves.entry(id).or_default().extend(extra);
     }
     let blends: HashMap<i64, Vec<String>> = feats_json
         .iter()
@@ -1131,36 +1093,15 @@ fn candidates_with(prefix: &Value, fillet: &Feature, feats: &[Feature], ev: &mut
         .collect();
     if !less_one {
         let mut out = solve_skipping(&fillet.edges, &sc, &design_id, &curves, known, &blends, &fillet.edge_ends, &every, 0, distinct);
-        let mut wanted: HashSet<u32> = fillet.edges.iter().flat_map(|e| [e.0, e.1]).map(|r| r.fid).collect();
-        if !out.is_empty() {
-            // (a cut's side in the plane of an earlier face: only where nothing else fits)
-            let mirror = |f: &Feature| by_name.get(f.name.as_str()).is_some_and(|g| g["type"] == "mirror");
-            for f in feats.iter().filter(|f| f.kind == "cut" || mirror(f)) { wanted.remove(&f.fid); }
-        }
-        let joined = feats.iter().any(|f| wanted.contains(&f.fid) &&
-            by_name.get(f.name.as_str()).is_some_and(|g| matches!((f.kind.as_str(), g["operation"].as_str()), ("boss", Some("join")) | ("cut", Some("cut")))
-                || out.is_empty() && g["type"] == "mirror"));
+        let wanted: HashSet<u32> = fillet.edges.iter().flat_map(|e| [e.0, e.1]).map(|r| r.fid).collect();
+        let joined = feats.iter().any(|f| wanted.contains(&f.fid) && f.kind == "boss" &&
+            by_name.get(f.name.as_str()).is_some_and(|g| g["operation"] == "join"));
         if joined {
             let aliases = merged_face_edges(prefix, feats, &sc, &body_faces(prefix, ev), &wanted, &records);
             if !aliases.is_empty() {
                 let augmented: Vec<ScEdge> = aliases.iter().chain(sc.iter()).cloned().collect();
                 let all: Vec<ScEdge> = every.iter().chain(aliases.iter()).cloned().collect();
-                let mut extra = solve_skipping(&fillet.edges, &augmented, &design_id, &curves, known, &blends, &fillet.edge_ends, &all, 0, distinct);
-                if out.is_empty() && extra.is_empty() {
-                    // a neighbour can meet the shared plane beyond the later feature's own part of it
-                    let own: HashMap<&str, &ScPair> = sc.iter().map(|e| (e.2.as_str(), &e.0)).collect();
-                    let stands: HashSet<(&ScFace, &ScFace)> = aliases.iter()
-                        .filter_map(|e| own.get(e.2.as_str()).map(|o| [(&o.0, &e.0 .0), (&o.1, &e.0 .1)]))
-                        .flatten().filter(|(old, new)| old != new).collect();
-                    let mut wider = all.clone();
-                    for (fc, mid, name) in &every {
-                        for (face, other) in [(&fc.0, &fc.1), (&fc.1, &fc.0)] {
-                            wider.extend(stands.iter().filter(|(old, _)| *old == face)
-                                .map(|(_, new)| (((*new).clone(), other.clone()), mid.clone(), name.clone())));
-                        }
-                    }
-                    extra = solve_skipping(&fillet.edges, &augmented, &design_id, &curves, known, &blends, &fillet.edge_ends, &wider, 0, distinct);
-                }
+                let extra = solve_skipping(&fillet.edges, &augmented, &design_id, &curves, known, &blends, &fillet.edge_ends, &all, 0, distinct);
                 for s in extra {
                     let names = |x: &Solution| x.0.iter().map(|p| p.1.clone()).collect::<BTreeSet<_>>();
                     if !out.iter().any(|o| names(o) == names(&s)) { out.push(s); }
@@ -1392,60 +1333,6 @@ mod tests {
         assert_eq!(round_between(&circle(20.0, 0.0), &circle(20.0, 6.0), &[]), Some(3.0)); // a disc's rim
         assert_eq!(round_between(&circle(20.0, 6.0), &circle(12.0, 6.0), &[]), Some(4.0)); // a tube's end
         assert_eq!(round_between(&circle(20.0, 0.0), &circle(12.0, 6.0), &[]), None);
-    }
-
-    /// A generated plate, a notch cut down to the plate's top, and the notch's mirror image. The
-    /// notch's side 1 lies in the plate's top, which keeps the plate's name, and the mirror gives
-    /// the copies of the notch's sides 1 and 2 one number.
-    #[test]
-    fn edges_of_a_mirrored_notch_are_offered() {
-        use crate::features::{FaceRef, Feature};
-        struct Body(Vec<serde_json::Value>, f64);
-        impl crate::verify::Evaluator for Body {
-            fn evaluate(&mut self, _: &serde_json::Value) -> Option<crate::verify::Eval> { None }
-            fn edges(&mut self, _: &serde_json::Value) -> Option<serde_json::Value> { Some(json!(self.0)) }
-            fn faces(&mut self, _: &serde_json::Value) -> Option<serde_json::Value> {
-                Some(json!([{"name": "F2:top", "plane_normal": [0, 0, 1], "point": [0, 1, self.1]}]))
-            }
-            fn difference_volume(&mut self, _: &serde_json::Value, _: &serde_json::Value) -> Option<f64> { None }
-            fn now(&self) -> f64 { 0.0 }
-        }
-        let plane = |x: i64| json!({"type": "custom", "plane": {"origin": [x, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}});
-        let design = json!({"params": [], "features": [
-            {"id": 2, "name": "Plate", "type": "extrude", "operation": "new_body"},
-            {"id": 5, "name": "Sketch2", "type": "sketch", "plane": plane(10), "sketch": {
-                "points": [{"pos": [-1, 10]}, {"pos": [5, 10]}, {"pos": [5, 21]}, {"pos": [-1, 21]}],
-                "curves": (0..4).map(|k| json!({"id": format!("l{}", k + 1), "type": "line", "a": k, "b": (k + 1) % 4})).collect::<Vec<_>>()}},
-            {"id": 6, "name": "Notch", "type": "extrude", "operation": "cut", "sketch": 5,
-                "profiles": {"type": "curves", "loops": [["l1", "l2", "l3", "l4"]]},
-                "extent": {"convention": "total_distance", "direction": "negative", "distance": "4"}},
-            {"id": 7, "name": "Mirror", "type": "mirror", "features": [6], "plane": plane(0)}]});
-        assert_eq!(faces_in("F6:side:l2@F7.1|F2:top", &design), Some((("side", 7, "F6:side:l2@1".into()), ("end", 2, "top".into()))));
-        let edges = [
-            ("F2:top|F6:bottom", [6., 0., 10.], [6., 5., 10.]), ("F2:top|F6:side:l2", [6., 5., 10.], [10., 5., 10.]),
-            ("F2:top|F6:bottom@F7.1", [-6., 0., 10.], [-6., 5., 10.]), ("F2:top|F6:side:l2@F7.1", [-6., 5., 10.], [-10., 5., 10.]),
-            ("F6:bottom|F6:side:l2", [6., 5., 10.], [6., 5., 20.]), ("F6:bottom@F7.1|F6:side:l2@F7.1", [-6., 5., 10.], [-6., 5., 20.]),
-        ];
-        let records: Vec<serde_json::Value> = edges.iter().map(|(name, a, b)| {
-            let mid = [0, 1, 2].map(|k| (a[k] + b[k]) / 2.0);
-            let length = (0..3).map(|k: usize| f64::abs(a[k] - b[k])).sum::<f64>();
-            json!({"name": name, "start": a, "end": b, "mid": mid, "length": length})
-        }).collect();
-        let feature = |kind: &str, name: &str, fid| { let mut f = Feature::new(kind, name, 0, ""); f.fid = fid; f };
-        let feats = [feature("boss", "Plate", 30), feature("cut", "Notch", 31), feature("mirror", "Mirror", 32)];
-        let side = |fid, v| FaceRef { side: true, fid, v };
-        let notch = vec![(side(31, 2), side(31, 1)), (FaceRef { side: false, fid: 31, v: 1 }, side(31, 1))];
-        let copy = vec![(side(32, 0x80A0), side(32, 0x80A0)), (side(32, 0x80A0), side(32, 0x8041))];
-        let offered = |refs: Vec<(FaceRef, FaceRef)>, height: f64| -> Vec<HashSet<String>> {
-            let mut chamfer = feature("chamfer", "Chamfer", 33);
-            chamfer.edges = refs;
-            candidates_with(&design, &chamfer, &feats, &mut Body(records.clone(), height), None, false)
-                .into_iter().map(|s| s.0.into_iter().map(|e| e.1).collect()).collect()
-        };
-        let set = |n: usize| -> HashSet<String> { edges[..n].iter().map(|e| e.0.to_string()).collect() };
-        assert!(offered(notch.clone(), 10.0).contains(&set(2)));
-        assert!(!offered(notch.clone(), 11.0).contains(&set(2)));
-        assert!(offered([notch, copy].concat(), 10.0).contains(&set(4)));
     }
 
     struct Edges(Vec<serde_json::Value>);
