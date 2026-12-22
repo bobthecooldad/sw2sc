@@ -5,6 +5,21 @@ lists open work and [clean-room notes](clean-room.md) describe the format eviden
 Keep detailed local diagnostics in the ignored working log. Describe inputs by their
 record structure and behavior. Avoid file-specific tests, identifiers and expectations.
 
+## 2026-12-22 — Edges where two surfaces cross
+
+- Problem: one part that the plugin of pull request 19 delivers with its whole tree came back as a
+  plain solid.
+- Cause: an edge fitted to the line where two surfaces cross was accepted when its samples lay within
+  0.00001 mm of it. That is also SolidCraft's limit, and between the samples three edges lay up to
+  0.000019 mm off. SolidCraft then refuses to cut with the solid, so the plugin cannot measure both
+  differences between the saved and the rebuilt shape, and it rightly does not call them the same.
+  The command line compares the faces in that case, so it did deliver the part.
+- Change: in both converters the samples must lie within 0.000001 mm. The first samples also no longer
+  fall on the very points the edge was fitted through, where no error can show. The check is unchanged.
+- Result: the plugin delivers the part again. Of 59 sample solids SolidCraft refuses to model with 4,
+  before 5, and it takes every one it took before. One more has fewer edges off their surfaces (13,
+  before 21). Another has 4, before 2: its largest gap, 0.65 mm, is the same as before and not explained.
+
 ## 2026-12-22 — The command line is not the plugin
 
 - `convert_one` can finish a comparison it has begun after 300 s; the plugin stops for good there.
@@ -18,6 +33,21 @@ record structure and behavior. Avoid file-specific tests, identifiers and expect
 - Of 457 parts, 344 are read fully (325 on the release branch) and none is lost. 62 fillets and
   chamfers read better and 19 score lower: 14 full rounds, which this cannot judge, one that is right
   by its geometry, and 4 chamfers along a split that isn't read.
+## 2026-12-22 — Picked sketch regions
+
+- Problem: an extrude of part of a sketch was tried with the whole sketch and a few guessed loops, so a
+  fully read part could still end as a plain solid.
+- Change: the regions and outlines picked are read from the extrude's own record (layout in the
+  clean-room notes) and given to SolidCraft by their curves and the side of each. The search then
+  tries no other loops for that extrude.
+- Measured on a sample of 30 parts, with the Rust converter: two more parts get their tree. One
+  is verified against the saved solid. The other's surfaces lie within 0.0025 mm, but two of its eleven
+  pictures differ by a column of pixels at the outline, so it is not verified. The 15 parts of the
+  samples that had a tree before still have one; the two that failed the picture check still fail it.
+- Not done: 117 of the 199 extrudes with picked regions are not read, 81 of them for a curve that is not
+  found. Regions cut off by an edge of the model have no counterpart in the sketch. A hole
+  that a sketch line crosses is filled when its region is written. Revolves are not looked at.
+- The regions add curves and settle arc directions only in the sketches of extrudes that pick them.
 
 ## 2026-12-22 — Hidden sketches
 

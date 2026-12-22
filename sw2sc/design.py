@@ -2420,9 +2420,9 @@ FLIP_SQUARE = 10000.0   # mm: half the side of the square a flipped cut takes fr
 
 
 def extrude_feature(f: Feature, fid: int, sketch_id: int, direction: str, operation: str,
-                    loops: list | None = None, to: list | None = None) -> dict:
+                    loops: list | dict | None = None, to: list | None = None) -> dict:
     direction = "symmetric" if f.mid_plane else direction
-    prof = {"type": "curves", "loops": loops} if loops else {"type": "all"}
+    prof = loops if isinstance(loops, dict) else {"type": "curves", "loops": loops} if loops else {"type": "all"}
     if to is not None:    # up to a face (SolidWorks' up to next / up to surface): a point on it
         distance = repr(round(f.depth_mm or 0, 9)) if f.end_type == 5 and f.depth_mm is not None else "0"
         return {"id": fid, "name": f.name, "type": "extrude", "sketch": sketch_id, "suppressed": False,
@@ -2566,7 +2566,10 @@ def design(name: str, feats: list[Feature], choices: dict, planes: dict | None =
             profiles = profile_loops(sk_of[f.profile], drop_loops,
                                      outer=bool((fillets or {}).get("outer:" + f.name)))
             region = (fillets or {}).get("line_region:" + f.profile)
-            if region is not None:
+            if f.regions:       # the record says which parts of the sketch
+                from .regions import profiles as region_profiles
+                profiles = region_profiles(sk_of[f.profile], f.regions)
+            elif region is not None:
                 from .line_regions import line_regions
                 plan = line_regions(sk_of[f.profile])
                 if plan and 0 <= region < len(plan[1]):

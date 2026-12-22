@@ -927,9 +927,27 @@ double -1.0 eight bytes after the first end. The ends are places in the list of 
 for other curves. In files saved by 2018 a line handle of a dimension is the line's place in this
 list: 89 of 113 distances between lines measure exactly right that way, against 72 by the
 numbers the curves carry. Older files mostly number them otherwise (12 of 42), so the place
-is used only where more of a sketch's distances fit it than not. The list can hold a line twice, once
+is used only where more of a sketch's distances fit it than not. Streams without the eight zero bytes
+before a record's values leave them out here too: 1.0 is followed by the first end at once. The list can hold a line twice, once
 with flag 0 (construction) and once with 1. A distance named to the first of the two in a turned
 profile is a diameter: exactly twice what it measures, three of three in one file.
+
+Circles and arcs are numbered by themselves, in the order of their own records. In 65 public files,
+181 of 183 radius and diameter dimensions fit the circle at that place, against 44 for the
+place in the whole list. A distance (`sgPntPntDist`) whose two handles are circles with one centre is
+the gap between them, the difference of their radii; one of them can lie on a model edge, where
+its record names the centre and one point on the circle. Other circles in a distance stand for their centres.
+
+### Number of copies in a sketch pattern
+
+The number of copies (`sgCircularPattCntDim`, `sgLinearPattCntDim`) is a parameter record like a
+size (`moIntegerParameter_c`), with a u32 and three zero bytes where a size has its double. The
+original is counted. The sketch holds one relation of type 57 for each curve of the pattern and
+each of its copies, in turn, naming the first and the copy, and one from the last copy to the first
+copy. So the number is one more than the copies each curve has, and in a full circle the copies are
+the first curve turned by equal steps about a point of the sketch. The number is the one KeyWords
+shows in all nine listed cases of seven public files. Two of them are full circles, and fit; the
+others are linear or not told, and are not written yet.
 
 ### Missing construction operands
 
@@ -1201,6 +1219,39 @@ still has to pass the shape comparison.
   pattern (which way round it is not settled: one public example). The edge or axis named is stored after `C7 CF FF FF`
   twice, four zero bytes, the code 7000 and 16 bytes: length, point, direction. Found by comparing
   the frames with the hole positions of public parts.
+
+### Picked sketch regions
+
+An extrude of part of a sketch records what was picked between the sketch's record and its own:
+class `moContourChooser_c`, a u16 count of regions, and one `moOneContour_c` per region: a u16 count
+of edges, then an edge reference (`moEdgeRef_c`) for each edge round the region.
+
+- **An edge reference:** class, u32 1 to 3, u32 0 or 1, u32 4 or 5, a u8, a u8 up to 7, 6 zero bytes,
+  16 bytes, and `00 00` or a vertex that ends `02 00*11`. Then four references: the region's face, the
+  curve before, the curve after and the edge's own curve. Each is a class, `00 00`, class `moFR_c`, and
+  ends u32 sketch id, u32 stamp and, for a curve, u32 segment number and 4 zero bytes. The first is
+  written out in full.
+- **Segment number:** the u32 before a curve record's own id in the sketch.
+- **Side:** the class of the edge's own reference. Going along the curve as its record does,
+  `moSegmLeftTrimEdgeIdRep_c` has the region on the right and `moSegmRightTrimEdgeIdRep_c` on the left.
+  An arc or circle with the i32 sense -1 is drawn clockwise, which turns the side round. The sense also
+  says which of its two ways an arc runs.
+- **Neighbours:** a missing one is 0. An outline can be written with its holes as one run; its edges
+  then lack a neighbour on one side at least.
+- **The sketch's own list:** the sketch keeps a list of its regions in the same layout, each with a
+  u32 from 100000 where the choice has its class and count. It is not a choice.
+- **Outlines picked by a curve:** these follow the regions: class, `01 00`, u32 segment number,
+  `01 00`, u32 place in the list, u32 1, 12 bytes of FF. A number whose curve is gone picks nothing.
+
+Found by comparing files. In 457 parts, 199 extrudes of 96 parts pick regions; 82 of them are read, and
+69 of those differ from what the whole sketch would give. In 81 a region has a curve that is not found
+among the sketch's records, often because the number is of no curve record there. In one public sketch
+the missing one belongs to an edge from outside it. Outlines picked by a curve are in 38
+extrudes of 31 parts, and in 33 of them every number is of a curve record.
+Checked against saved solids: two public parts take their right shape with the regions read and not without. In
+one of them four circles are picked as regions and two by a curve, and the solid has all six holes.
+In a third the three regions add up to the saved volume, but SolidCraft fills two holes that a line
+crosses, so it is not rebuilt.
 
 ### Display states
 

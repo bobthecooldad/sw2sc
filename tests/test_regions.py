@@ -1,0 +1,172 @@
+"""The regions of a sketch an extrude takes, read from its own record."""
+import struct
+import unittest
+
+from sw2sc import regions
+from sw2sc.features import Feature, Sketch
+from sw2sc.sketchread import _arc_ends
+
+LEFT, RIGHT = "moSegmRightTrimEdgeIdRep_c", "moSegmLeftTrimEdgeIdRep_c"    # the side the region is on
+SKETCH, STAMP = 7, 0x5A000001
+F03F = b"\xf0\x3f"
+
+
+def head(number, own, styled=False):
+    style = b"\xff" * 4 + b"\x05\x00\xff\xff" if styled else b"\xff" * 8
+    return (struct.pack("<II", number, own) + b"\xff\xff\x01\x00\x01" + style + b"\x00\x00\x80\xbf" + bytes(16) +
+            b"\x80\xbf\x00\x00" + F03F)
+
+
+def point(own, x, y):
+    return head(0, own) + b"\x1e\x00" + struct.pack("<dd", x, y) + bytes(12)
+
+
+def curve(number, a, c, centre=None, sense=1, styled=False, flag=1):
+    tail = (centre, 0xFFFE, 0, 0, 0, 0) if centre is not None else (0,) * 6
+    return head(number, 100 + number, styled) + struct.pack("<HHH", a, c, flag) + bytes(10) + struct.pack("<i6H", sense, *tail) + bytes(8)
+
+
+def declared(name):
+    return b"\xff\xff\x01\x00" + struct.pack("<H", len(name)) + name.encode()
+
+
+class Record:
+    """Writes a region choice: each class is declared once, then given by its number."""
+    def __init__(self):
+        self.seen = {}
+
+    def cls(self, name):
+        if name in self.seen:
+            return struct.pack("<H", self.seen[name])
+        self.seen[name] = 0x8001 + len(self.seen)
+        return declared(name)
+
+    def ref(self, name, number):
+        return (self.cls(name) + b"\0\0" + self.cls("moFR_c") + b"\0\0" + struct.pack("<II", SKETCH, STAMP) +
+                (struct.pack("<II", number, 0) if number else bytes(6)))
+
+    def choice(self, picked, listed=(), vertex=False):
+        """picked: for each region its edges (before, after, own, class). listed: a region the sketch
+        lists before it. vertex: each edge carries one."""
+        out = b""
+        if listed:
+            out += struct.pack("<I", 100001) + self.regions([listed], False)
+        return out + self.cls("moContourChooser_c") + struct.pack("<H", len(picked)) + self.regions(picked, vertex)
+
+    def regions(self, picked, vertex):
+        out = b""
+        for edges in picked:
+            out += self.cls("moOneContour_c") + struct.pack("<H", len(edges))
+            for before, after, own, side in edges:
+                out += (self.cls("moEdgeRef_c") + b"\x01" + bytes(7) + struct.pack("<I", 4) + b"\x03\x00\0\0" + bytes(4) + b"\x11" * 16 +
+                        (self.cls("moVertexRef_c") + b"\xff" * 8 + b"\x22" * 30 + b"\x02" + bytes(11) if vertex else b"\0\0") + self.ref("moFaceRep_c", 0) + self.ref(side, before) + self.ref(side, after) + self.ref(side, own))
+        return out
+
+
+def part(points, curves, picked, lines=(), arcs=(), circles=(), cut=0, outlines=(), **how):
+    """(The stream, its features): a sketch with these records, and a boss that picks regions of it."""
+    b = bytes(16) + b"".join(point(n + 1, *p) for n, p in enumerate(points)) + b"".join(curves)
+    sk = Sketch("Sketch1", 16, end=len(b))
+    sk.points = {n + 1: p for n, p in enumerate(points)}
+    sk.lines, sk.arcs, sk.circles = list(lines), list(arcs), list(circles)
+    f = Feature("sketch", "Sketch1", 16, "", sketch=sk)
+    f.fid = SKETCH
+    record = Record().choice(picked, **how)
+    for n, number in enumerate(outlines):       # outlines picked by a curve
+        record += b"\x10\x90\x01\x00" + struct.pack("<IHII", number, 1, n, 1) + b"\xff" * 12 + struct.pack("<II", 5, 5)
+    b += bytes(8) + (record[:-cut] if cut else record) + bytes(40)
+    boss = Feature("boss", "Boss1", len(b), "", profile="Sketch1")
+    return b + bytes(16), [f, boss]
+
+
+def alone(own, side):
+    return [(own, own, own, side)]
+
+
+# two circles of radius 10 that cross, and the points on their rims
+CROSSED = [(0.0, 0.0), (0.01, 0.0), (0.012, 0.0), (0.022, 0.0)]
+
+
+def crossed(sense=1):
+    return [curve(1, 1, 1, 0, sense), curve(2, 3, 3, 2, sense)]
+
+
+class RegionTests(unittest.TestCase):
+    def read(self, *args, **kw):
+        b, feats = part(*args, **kw)
+        regions.read(b, feats)
+        return feats[0].sketch, feats[1]
+
+    def test_the_part_of_one_circle_outside_the_other(self):
+        edges = [(2, 2, 1, LEFT), (1, 1, 2, RIGHT)]
+        sk, boss = self.read(CROSSED, crossed(), [edges], circles=[(1, 0.01), (3, 0.01)])
+        self.assertEqual(boss.regions, [[("c1", "inside"), ("c2", "outside")]])
+        self.assertEqual(regions.profiles(sk, boss.regions), {"type": "sided_curves", "loops": [
+            [{"curve": "c1", "side": "inside"}, {"curve": "c2", "side": "outside"}]]})
+
+    def test_a_clockwise_circle_has_its_inside_on_the_right(self):
+        edges = [(2, 2, 1, RIGHT), (1, 1, 2, LEFT)]
+        _sk, boss = self.read(CROSSED, crossed(-1), [edges], circles=[(1, 0.01), (3, 0.01)])
+        self.assertEqual(boss.regions, [[("c1", "inside"), ("c2", "outside")]])
+
+    def test_a_whole_loop_goes_by_its_curves(self):
+        points = [(0.0, 0.0), (0.01, 0.0), (0.05, 0.0), (0.06, 0.0)]
+        sk, boss = self.read(points, crossed(), [alone(2, LEFT)], circles=[(1, 0.01), (3, 0.01)])
+        self.assertEqual(regions.profiles(sk, boss.regions), {"type": "curves", "loops": [["c2"]]})
+
+    def test_a_curve_only_the_record_has_is_added(self):
+        # half a disc: its arc is drawn clockwise in a line style of its own, and read as construction
+        points = [(0.0, 0.0), (0.01, 0.0), (-0.01, 0.0)]
+        curves = [curve(1, 1, 2), curve(2, 1, 2, 0, -1, styled=True, flag=0)]
+        # along the line leftwards the lower half is on the left, and the arc runs 2 -> 1 anticlockwise
+        edges = [(2, 2, 1, LEFT), (1, 1, 2, RIGHT)]
+        sk, boss = self.read(points, curves, [edges], lines=[(2, 3)])
+        self.assertEqual(sk.arcs, [(2, 3, 1)])
+        self.assertEqual(sk.arc_starts, {0: 3})
+        self.assertEqual(_arc_ends(sk, 2, 3, 1, 0), (3, 2))
+        self.assertEqual(boss.regions, [[("l1", "left"), ("a1", "inside")]])
+
+    def test_what_does_not_read_leaves_the_feature_as_it_was(self):
+        circles = [(1, 0.01), (3, 0.01)]
+        for picked, cut in (([alone(9, LEFT)], 0), ([alone(1, LEFT)], 30), ([[(2, 2, 1, LEFT)]], 0)):
+            sk, boss = self.read(CROSSED, crossed(), picked, circles=circles, cut=cut)
+            self.assertIsNone(boss.regions)
+            self.assertTrue(boss.regions_unread)
+            self.assertEqual((sk.circles, sk.problems), (circles, []))
+
+    def test_an_edge_with_a_vertex(self):
+        edges = [(2, 2, 1, LEFT), (1, 1, 2, RIGHT)]
+        _sk, boss = self.read(CROSSED, crossed(), [edges], circles=[(1, 0.01), (3, 0.01)], vertex=True)
+        self.assertEqual(boss.regions, [[("c1", "inside"), ("c2", "outside")]])
+
+    def test_the_sketchs_own_list_of_regions_is_no_choice(self):
+        circles = [(1, 0.01), (3, 0.01)]
+        _sk, boss = self.read(CROSSED, crossed(), [], circles=circles, listed=alone(1, LEFT))
+        self.assertEqual((boss.regions, boss.regions_unread), (None, ""))
+        _sk, boss = self.read(CROSSED, crossed(), [alone(2, LEFT)], circles=circles, listed=alone(1, LEFT))
+        self.assertEqual(boss.regions, [[("c2", "inside")]])
+
+    def test_an_outline_and_its_hole_in_one_run(self):
+        points = [(0.0, 0.0), (0.01, 0.0), (0.001, 0.0), (0.003, 0.0)]
+        edges = [(None, None, 1, LEFT), (None, 1, 2, RIGHT), (None, None, 2, RIGHT), (None, 2, 1, LEFT)]
+        _sk, boss = self.read(points, crossed(), [edges], circles=[(1, 0.01), (3, 0.002)])
+        self.assertEqual(boss.regions, [[("c1", "inside")]])
+
+    def test_outlines_picked_by_a_curve_go_with_the_regions(self):
+        points = [(0.0, 0.0), (0.01, 0.0), (0.05, 0.0), (0.06, 0.0)]
+        circles = [(1, 0.01), (3, 0.01)]
+        c1, c2 = [("c1", "inside")], [("c2", "inside")]
+        # (curve 9 is no longer in the sketch)
+        for picked, outlines, want in (([alone(2, LEFT)], (1, 9), [c2, c1]), ([], (1,), [c1]), ([], (9,), None)):
+            _sk, boss = self.read(points, crossed(), picked, circles=circles, outlines=outlines)
+            self.assertEqual(boss.regions, want)
+            self.assertEqual(bool(boss.regions_unread), want is None)
+
+    def test_no_choice_is_no_region(self):
+        b, feats = part(CROSSED, crossed(), [], circles=[(1, 0.01), (3, 0.01)])
+        regions.read(b, feats)
+        self.assertEqual((feats[1].regions, feats[1].regions_unread), (None, ""))
+
+
+if __name__ == "__main__":
+    unittest.main()

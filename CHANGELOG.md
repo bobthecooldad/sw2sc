@@ -22,6 +22,11 @@ Each release has a survey log in `logs/survey-<version>.md`.
 - Hide the sketches SolidWorks hides, read from the part's display states. A sketch hidden in only
   some of them stays shown, and so does every sketch where no state is recorded. Both converters.
 
+- Extrude the regions of a sketch that were picked, read from the extrude's own record, where the whole
+  sketch or guessed loops were tried before. Curves that only the record gives are added to the sketch,
+  and an arc runs the way its record says. A choice that does not read whole is left as before. Both
+  converters.
+
 ### Changed
 - Do not take a curve record for a point where the curve starts at the 31st point of its sketch. It
   moved the point with its number to the origin, and the curve was lost. Both converters.
@@ -36,12 +41,18 @@ Each release has a survey log in `logs/survey-<version>.md`.
   point records, where two or more of the sketch's own dimensions measure right that way. A
   distance stored under the wrong direction is written along the direction its value fits.
 - Read the sketch curves that lie on a model edge, and measure a distance from the line it names by
-  its place in the sketch's list of curves, a model edge too. A distance is no longer given to a
+  its place in the sketch's list of curves, a model edge too, in older files as well. A distance is no longer given to a
   line that another dimension or relation names. Both converters.
 - Read the current state of each sketch dimension. Newer files keep its earlier states under the
   same name, and an earlier one was often read, or none. Both converters.
 - Attach a distance to the points and lines its current record names, before searching for others
   that lie as far apart. Both converters.
+- Read the gap between two circles with one centre as a dimension, one of them on a model edge too, and
+  a distance to a circle's centre by the circle's place among the sketch's circles. Both converters.
+- Write a circular sketch pattern as a SolidCraft pattern with its number of copies as a parameter,
+  and extrude such a sketch as the area drawn, so that added copies count. Partial circles, linear
+  patterns and copies that share a corner are still separate curves. Both converters.
+- `check_dimensions` changes a number of copies by one, and expects each one the file lists.
 - `check_dimensions` compares the reading with the list of dimensions the file itself holds, and
   fails where one was not read or was read with another value. It used to leave those out.
 - Read a distance of twice what it measures to a sketch's construction line, named by its place in
@@ -58,6 +69,9 @@ Each release has a survey log in `logs/survey-<version>.md`.
   can match it. Both converters.
 - Let a partial build reach past the part's box in the second pass of the Python search where a later
   round or chamfer can trim it, as the Rust search does.
+- Fit the saved solid's edges ten times closer to the line where their two surfaces cross. Some lay just
+  past the distance SolidCraft allows, it then refused to cut with the solid, and the plugin could not
+  check the rebuilt part against it and kept the plain solid. Both converters.
 - Find the edges of a fillet or chamfer that lie between two faces of an imported body. Both converters.
 - Go past all sketch plane choices a stopped rebuild rules out in one step, in both searches. They
   were passed over one by one, which could use up the whole time limit.
@@ -372,6 +386,8 @@ Each release has a survey log in `logs/survey-<version>.md`.
   feature SolidCraft refused most often as not supported yet, and how often.
 
 ### Fixed
+- Work with SolidCraft 0.69: it now notes that a cut removes all of a body, which the plugin took
+  for a failed check, so every part arrived as its plain solid.
 
 - Require geometric evidence for rebuilt solids after metric agreement. Rank ambiguous sketch
   frames by reference edges and try recorded hole placements before singleton point sets.

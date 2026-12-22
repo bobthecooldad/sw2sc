@@ -37,7 +37,7 @@ fn feature(f: &Feature) -> Value {
     });
     let mut j = json!({
         "kind": f.kind, "name": f.name, "offset": f.offset, "cls": f.cls, "sketch": sk,
-        "depth_mm": f.depth_mm, "profile": f.profile, "selected_loops": f.selected_loops, "split_chain": f.split_chain, "reason": f.reason, "frame": f.frame.as_ref().map(frame),
+        "depth_mm": f.depth_mm, "profile": f.profile, "selected_loops": f.selected_loops, "regions": f.regions, "regions_unread": f.regions_unread, "split_chain": f.split_chain, "reason": f.reason, "frame": f.frame.as_ref().map(frame),
         "end_type": f.end_type, "end_plane": f.end_plane.as_ref().map(frame), "end_point": f.end_point,
         "through_all": f.through_all, "mid_plane": f.mid_plane, "both_ways": f.both_ways, "depth_sides_mm": f.depth_sides_mm, "angle_deg": f.angle_deg, "fid": f.fid, "radius_mm": f.radius_mm, "full_round": f.full_round,
         "chamfer_deg": f.chamfer_deg, "chamfer_mm2": f.chamfer_mm2, "hole": f.hole, "alt_kind": f.alt_kind, "from_face": f.from_face,

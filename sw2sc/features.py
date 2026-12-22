@@ -394,6 +394,7 @@ class Sketch:
     arc_construction: set = field(default_factory=set)  # indices of arcs flagged by segment records
     construction_arcs: set = field(default_factory=set)    # indices into arcs retained as references
     construction_circles: set = field(default_factory=set) # indices into circles retained as references
+    arc_starts: dict = field(default_factory=dict)    # arc index -> the end its record starts at, anticlockwise
     alt_centres: dict = field(default_factory=dict)   # arc index -> the other centre it may have (x, y)
     dropped: list = field(default_factory=list)       # curves left out (a line with one end read)
     fixed_points: set = field(default_factory=set)    # points of the model a 3D sketch's dimensions are taken from
@@ -471,6 +472,8 @@ class Feature:
     depth_mm: float | None = None
     profile: str | None = None   # name of the sketch an extrude uses
     selected_loops: list | None = None  # contours this feature uses, confirmed by its saved faces
+    regions: list | None = None  # the parts of its sketch the record says it takes (see regions.read)
+    regions_unread: str = ""     # why a choice of regions in its record could not be used
     split_chain: bool = False  # an explicitly referenced open sketch chain is the split tool
     reason: str = ""
     frame: tuple | None = None   # a plane feature's placement
@@ -1548,6 +1551,8 @@ def read(sw) -> list[Feature] | None:
     read_pattern_records(b, recs, out)
     out = _place_holes(out)
     ribs.finish(out, b)
+    from . import regions
+    regions.read(b, out)
     # NOTE: the saved solid is used ONLY by the rebuild check (verify), never to source feature
     # geometry here. The former solid-evidence passes (_correct_repeated_sketches, _edge_lines,
     # _hole_planes, _hole_point_axes, _final_planes, _absorb_surface_inputs) reconstructed

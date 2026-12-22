@@ -3038,6 +3038,7 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
     apply_end_faces(&mut out, &edge_tags);
     let mut out = place_holes(out);
     super::ribs::finish(&mut out, b);
+    super::regions::read(b, &mut out);
     // NOTE: the saved solid is used ONLY by the rebuild check, never to source feature geometry
     // here. The former solid-evidence passes reconstructed fillet/draft/hole/surface geometry
     // from the answer; they are no longer called, and the features that needed them are TBD until

@@ -3250,6 +3250,9 @@ pub fn arc_ends(sk: &Sketch, a: u32, c: u32, ctr: u32) -> (u32, u32) {
     let mut matching = sk.arcs.iter().enumerate().filter(|(_, &(x, y, q))|
         q == ctr && ((x == a && y == c) || (x == c && y == a))).map(|(n, _)| n);
     let index = matching.next().filter(|_| matching.next().is_none());
+    if let Some(start) = index.and_then(|n| sk.arc_starts.get(&n)) {
+        return if *start == a { (a, c) } else { (c, a) };   // its record says which way it is drawn
+    }
     let (ends, along) = arc_turn(sk, a, c, ctr);
     let long = !along && index.is_some_and(|n| sk.long_arcs.contains(&n));
     if long { (ends.1, ends.0) } else { ends }
@@ -3257,6 +3260,9 @@ pub fn arc_ends(sk: &Sketch, a: u32, c: u32, ctr: u32) -> (u32, u32) {
 
 pub(crate) fn arc_ends_at(sk: &Sketch, n: usize) -> (u32, u32) {
     let (a, c, ctr) = sk.arcs[n];
+    if let Some(start) = sk.arc_starts.get(&n) {
+        return if *start == a { (a, c) } else { (c, a) };
+    }
     let (ends, along) = arc_turn(sk, a, c, ctr);
     if !along && sk.long_arcs.contains(&n) { (ends.1, ends.0) } else { ends }
 }
@@ -3267,7 +3273,7 @@ pub fn short_arcs(sk: &Sketch) -> Vec<usize> {
     sk.arcs
         .iter()
         .enumerate()
-        .filter(|(n, x)| !construction_arc(sk, *n) && key9(sk.points[&x.0]) != key9(sk.points[&x.1]) &&!arc_turn(sk, x.0, x.1, x.2).1)
+        .filter(|(n, x)| !construction_arc(sk, *n) && !sk.arc_starts.contains_key(n) && key9(sk.points[&x.0]) != key9(sk.points[&x.1]) &&!arc_turn(sk, x.0, x.1, x.2).1)
         .map(|(n, _)| n)
         .collect()
 }
@@ -4143,6 +4149,9 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                 let to = pick(&format!("to:{}", f.name));
                 let all = to.is_some_and(|t| t.as_str() == Some("all"));
                 let mut g = extrude_feature(f, nid, ids[&prof], &d, &op, &profiles, to.filter(|_| !all));
+                if let Some(regions) = &f.regions {     // the record says which parts of the sketch
+                    g["profiles"] = crate::features::regions::profiles(sk, regions);
+                }
                 if all {
                     g["extent"] = json!({"convention": "total_distance", "direction": d, "distance": "0", "through_all": true});
                 }

@@ -2062,6 +2062,9 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
         # The exterior candidate can be larger than the loops the ordinary
         # reader found at a junction. Keep the pruning bound above both.
         area = max(loop_area(features._loops(sk)), loop_area(_outer_line_loops(sk) or []))
+        if f.regions:
+            from . import regions
+            area = max(area, regions.area(sk, f.regions) * 1e6)
         P = sk.points
         area += sum(_m.pi * (_m.dist(P[a], P[c]) * 1000) ** 2 / 2 for a, _b, c in sk.arcs)
         area += sum(_m.pi * (r * 1000) ** 2 for _c, r in sk.circles)
@@ -2172,7 +2175,7 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
         if (f.kind in ("boss", "cut") and not f.from_face and f.thin_mm is None and f.profile
                 and "line_regions_tried:" + f.profile not in picked
                 and not any(k.startswith("line_region:") for k in picked)
-                and sum(g.profile == f.profile for g in feats) == 1 and f.selected_loops is None):
+                and sum(g.profile == f.profile for g in feats) == 1 and f.selected_loops is None and not f.regions):
             from .line_regions import line_regions
             sk = next((g.sketch for g in feats if g.name == f.profile), None)
             plan = line_regions(sk) if sk else None
@@ -2191,7 +2194,7 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                 yield from step(i, choices, p2, vol, planes)
         if (f.kind in ("boss", "cut", "revolve", "revcut") and not getattr(f, "thin_mm", None)
                 and f.profile and "profile_lines:" + f.profile not in picked
-                and "line_region:" + f.profile not in picked
+                and "line_region:" + f.profile not in picked and not getattr(f, "regions", None)
                 and not any(g.profile == f.profile and g.selected_loops is not None for g in feats)):
             from .profile_candidates import recoverable_profile_lines
             sk = next((g.sketch for g in feats if g.name == f.profile), None)
@@ -2312,7 +2315,7 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
             # a boss can't reach past the part: loops of its sketch that do (a stray circle read
             # with the outline) are also tried left out, all together
             drops = [None]
-            if f.kind == "boss" and not getattr(f, "thin_mm", None):
+            if f.kind == "boss" and not getattr(f, "thin_mm", None) and not f.regions:
                 sk_f = next((x for x in feats if x.name == f.profile), None)
                 if sk_f and sk_f.sketch.planes:
                     pl = sk_f.sketch.planes[min((planes or {}).get(sk_f.name, 0), len(sk_f.sketch.planes) - 1)]
@@ -2320,7 +2323,7 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                     if out_ids and any(not set(ids) & set(out_ids) for ids, _p in features._loops(sk_f.sketch)):
                         drops.append(out_ids)
             # Saved contour selections take precedence, including on shared sketches.
-            if (f.kind in ("boss", "cut") and not getattr(f, "thin_mm", None) and f.profile
+            if (f.kind in ("boss", "cut") and not getattr(f, "thin_mm", None) and f.profile and not f.regions
                     and not any(g.profile == f.profile and g.selected_loops is not None for g in feats)):
                 sk_f = next((x for x in feats if x.name == f.profile), None)
                 if sk_f and sk_f.sketch:
@@ -2337,7 +2340,7 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
             sides = ["center", "inside", "outside"] if getattr(f, "thin_mm", None) else [None]
             from .sketchread import _outer_line_loops, unsettled_arcs
             sk_f = next((x for x in feats if x.name == f.profile), None)
-            outlines = [True, False] if sk_f and sk_f.sketch and _outer_line_loops(sk_f.sketch) is not None else [False]
+            outlines = [True, False] if sk_f and sk_f.sketch and not f.regions and _outer_line_loops(sk_f.sketch) is not None else [False]
             # a cut may keep its profile and take the rest (SolidWorks' flip side to cut): tried last
             flips = [False, True] if f.kind == "cut" and not first and not getattr(f, "thin_mm", None) else [False]
             directions = ("positive", "negative", "symmetric")

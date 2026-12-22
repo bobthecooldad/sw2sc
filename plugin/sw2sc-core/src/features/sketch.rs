@@ -451,7 +451,7 @@ fn read_sketch_once(
             }
         }
         sk.srec_geom = srec_geom;
-        let on_edges = entities_on(b, s, e, true);
+        let on_edges = entities_on(b, s, e, true, None);
         sk.record_lines = record_lines(&on_edges, &sk.raw_point_ids, &sk.points);
         sk.record_circles = record_circles(&on_edges, &sk.raw_point_ids, &sk.points);
     }
@@ -3796,14 +3796,27 @@ fn record_circles(ents: &[Ent], raw_ids: &[Option<u32>], points: &IndexMap<u32, 
 /// A sketch's point and curve records in order (see the Python `_entities`).
 /// Ported from cadkit-kernel crates/ck-sldprt/src/sketch.rs `entities`, MIT OR Apache-2.0.
 pub(super) fn entities(b: &[u8], s: usize, e: usize) -> Vec<Ent> {
-    entities_on(b, s, e, false)
+    entities_on(b, s, e, false, None)
+}
+
+/// `entities`, with each curve's segment number, the u32 before its id, which the region records
+/// name it by, and whether an arc or circle runs anticlockwise (the i32 sense is 1, else -1). A
+/// record drawn in a line style of its own (`FF*4 <u16> FF FF` for the FF*8) is then read too.
+pub(super) fn entities_numbered(b: &[u8], s: usize, e: usize) -> (Vec<Ent>, Vec<(u32, bool)>) {
+    let mut numbers = Vec::new();
+    (entities_on(b, s, e, true, Some(&mut numbers)), numbers)
+}
+
+/// (segment number, whether it runs anticlockwise) of the curve record with its head at h.
+fn segment(b: &[u8], h: usize, k: usize) -> (u32, bool) {
+    (if h >= 8 { u32_at(b, h - 8) } else { 0 }, u32_at(b, k + 16) != u32::MAX)
 }
 
 /// A curve on a model edge refers to that edge as a point on something outside does, with its ends
 /// further on: past an `F0 3F` (and 8 zero bytes in newer streams), a zero flag and a -1.0 eight
 /// bytes on, as in a plain construction curve. It counts as a point not located, unless `edges` asks for it.
-/// In some records the third pair of the header's FF*8 holds a small number: with `edges` only.
-fn entities_on(b: &[u8], s: usize, e: usize, edges: bool) -> Vec<Ent> {
+/// A record drawn in a line style of its own (a small number in the header's third FF pair) too.
+fn entities_on(b: &[u8], s: usize, e: usize, edges: bool, mut numbers: Option<&mut Vec<(u32, bool)>>) -> Vec<Ent> {
     let e = e.min(b.len());
     let mut heads = Vec::new();
     let mut i = s.max(4);
@@ -3812,7 +3825,7 @@ fn entities_on(b: &[u8], s: usize, e: usize, edges: bool) -> Vec<Ent> {
             break;
         }
         if b[j + 2] <= 0x40 && b[j + 3] == 0 && (1..=8).contains(&b[j + 4]) && b[j + 5..j + 9] == [0xff; 4] && b[j + 11..j + 13] == [0xff; 2]
-            && (b[j + 9..j + 11] == [0xff; 2] || edges && b[j + 10] == 0) {
+            && (b[j + 9..j + 11] == [0xff; 2] || (edges || numbers.is_some()) && b[j + 10] == 0) {
             heads.push(j);
             i = j + 13;
         } else {
@@ -3857,6 +3870,9 @@ fn entities_on(b: &[u8], s: usize, e: usize, edges: bool) -> Vec<Ent> {
                 while let Some(q) = find_in(b, mark, o, end) {
                     let k = q + mark.len();
                     if k + 32 <= b.len() && b[k + 4..k + 6] == [0; 2] && b[k + 8..k + 16] == (-1.0f64).to_le_bytes() {
+                        if let Some(numbers) = numbers.as_deref_mut() {
+                            numbers.push(segment(b, h, k));
+                        }
                         edge = Some(Ent::E(u16_at(b, k), u16_at(b, k + 2), std::array::from_fn(|t| u16_at(b, k + 20 + 2 * t))));
                         break;
                     }
@@ -3890,6 +3906,9 @@ fn entities_on(b: &[u8], s: usize, e: usize, edges: bool) -> Vec<Ent> {
         } else if k + 32 <= b.len() {
             let tail: [u16; 6] = std::array::from_fn(|t| u16_at(b, k + 20 + 2 * t));
             out.push(Ent::S(pid, u16_at(b, k), u16_at(b, k + 2), u16_at(b, k + 4), tail));
+            if let Some(numbers) = numbers.as_deref_mut() {
+                numbers.push(segment(b, h, k));
+            }
         }
     }
     out
@@ -4201,7 +4220,7 @@ mod tests {
         assert!(sk.origin_external);
     }
 
-    fn parameter(name: &str, value: f64) -> Vec<u8> {
+    pub(super) fn parameter(name: &str, value: f64) -> Vec<u8> {
         let mut out = vec![0xff, 0xfe, 0xff, name.len() as u8];
         out.extend(name.encode_utf16().flat_map(u16::to_le_bytes));
         out.extend([0; 8]);
@@ -4739,6 +4758,7 @@ mod tests {
 #[cfg(test)]
 mod segment_tests {
     // F-039: segment records number their end points by file age (see the Python test_segments).
+    use super::tests::parameter;
     use super::*;
 
     /// One segment record: u32 curve id, `FF FF 1F 00`, `F0 3F`, then the two references, the flag
@@ -4874,13 +4894,13 @@ mod segment_tests {
             }
             b.extend(record(9, true, &curve(2, 0, flag, minus)));
             b.extend(record(1, false, &curve(0, 1, 1, -1.0)));
-            assert_eq!(record_lines(&entities_on(&b, 0, b.len(), true), &raw, &points), want);
+            assert_eq!(record_lines(&entities_on(&b, 0, b.len(), true, None), &raw, &points), want);
             // a line whose header holds a small number among the FF counts too, asked for only
             let mut odd = record(2, false, &curve(1, 2, 0, -1.0));
             odd[13..15].copy_from_slice(&[4, 0]);
             let with: Vec<u8> = [&b[..], &odd].concat();
             let more: Vec<_> = want.iter().copied().chain([Some((20, 30, false, true))]).collect();
-            assert_eq!(record_lines(&entities_on(&with, 0, with.len(), true), &raw, &points), more);
+            assert_eq!(record_lines(&entities_on(&with, 0, with.len(), true, None), &raw, &points), more);
             assert_eq!(entities(&with, 0, with.len()).len(), entities(&b, 0, b.len()).len());
             // not asked for, it is the unlocated point it always was
             let located: Vec<bool> = entities(&b, 0, b.len()).iter().filter_map(|x| if let Ent::P(_, _, _, at) = x { Some(*at) } else { None }).collect();
@@ -4925,7 +4945,7 @@ mod segment_tests {
             b.extend(record(id, refers, &body));
         }
         let raw = [Some(10), Some(20), Some(30), Some(40)];
-        let ents = entities_on(&b, 0, b.len(), true);
+        let ents = entities_on(&b, 0, b.len(), true, None);
         assert_eq!(record_circles(&ents, &raw, &points), [Some((10, 30, false)), None, Some((10, 40, true))]); // the second no arc
         assert_eq!(record_lines(&ents, &raw, &points), [Some((20, 30, false, false)), None, None, None]);
         let located: Vec<bool> = entities(&b, 0, b.len()).iter().filter_map(|x| if let Ent::P(_, _, _, at) = x { Some(*at) } else { None }).collect();
@@ -4974,7 +4994,7 @@ mod segment_tests {
         };
         let raw = [number("D1", 6, true), number("D2", 24, false), number("D1", 7, true), parameter("D3", 0.25), number("D4", 1, true),
                    number("D5", 501, true)].concat();
-        assert_eq!(whole_numbers(&raw, 0, raw.len()), [("D2".to_string(), 24), ("D1".to_string(), 7)].into_iter().collect());
+        assert_eq!(whole_numbers(&raw, 0, raw.len()), IndexMap::from([("D2".to_string(), 24), ("D1".to_string(), 7)]));
     }
 
     #[test]
