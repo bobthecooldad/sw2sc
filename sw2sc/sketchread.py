@@ -634,8 +634,8 @@ def _read_sketch_once(b: bytes, tags: dict, sk: Sketch, s: int, e: int, learned:
             if pid not in sk.points:
                 sk.points[pid] = (x, y)
                 raw_added.add(pid)
-    _current_dimensions(b, tags, sk, s, e)
     sk.counts = _whole_numbers(b, s, e)
+    _current_dimensions(b, tags, sk, s, e)
     sk.origin_external = b.find("Point1@Origin".encode("utf-16le"), s, e) >= 0
     _recover_dimension_lines(sk)
     _recover_dimension_circles(sk)
@@ -3083,9 +3083,11 @@ def _current_dimensions(b: bytes, tags: dict, sk: Sketch, s: int, e: int) -> Non
     """Newer files keep a dimension's earlier states: a run of parameter records under one name,
     each with the two handles it had, the last one current. The class number before a record is not
     always known, so what the last one measures tells its class. Only for a sketch where more of
-    them measure exactly than not; there one that does not is kept, unread, over an earlier state."""
+    them measure exactly than not; there one that does not is kept, unread, over an earlier state.
+    A number of copies has the same record: read as a size it is next to nothing, and could seem to
+    measure two points in line."""
     parameters = _parameter_records(b, s, e)
-    last = {nm: n for n, (_j, nm) in enumerate(parameters)}
+    last = {nm: n for n, (_j, nm) in enumerate(parameters) if nm not in sk.counts}
     read, right, measured = {}, 0, {}
     for nm, n in last.items():
         j = parameters[n][0]

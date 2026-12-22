@@ -515,8 +515,8 @@ fn read_sketch_once(
             raw_added.insert(pid);
         }
     }
-    current_dimensions(b, &tags, sk, s, e);
     sk.counts = whole_numbers(b, s, e);
+    current_dimensions(b, &tags, sk, s, e);
     sk.origin_external = find_in(b, ORIGIN_NAME, s, e).is_some();
     recover_dimension_lines(sk);
     recover_dimension_circles(sk);
@@ -3294,11 +3294,13 @@ fn circles_apart(sk: &Sketch, operands: &[Handle], v: f64) -> Option<Vec<Handle>
 /// with the two handles it had, the last one current. The class number before a record is not
 /// always known, so what the last one measures tells its class. Only for a sketch where more of
 /// them measure exactly than not; there one that does not is kept, unread, over an earlier state.
+/// A number of copies has the same record: read as a size it is next to nothing, and could seem to
+/// measure two points in line.
 fn current_dimensions(b: &[u8], tags: &Tags, sk: &mut Sketch, s: usize, e: usize) {
     let e = e.min(b.len());
     let parameters = parameter_records(b, s, e);
     let mut last: IndexMap<&str, usize> = IndexMap::new();
-    for (n, (_, nm)) in parameters.iter().enumerate() { last.insert(nm, n); }
+    for (n, (_, nm)) in parameters.iter().enumerate().filter(|(_, p)| !sk.counts.contains_key(&p.1)) { last.insert(nm, n); }
     let (mut read, mut right, mut measured) = (Vec::new(), 0, Vec::new());
     for (nm, n) in last {
         let j = parameters[n].0;
@@ -5044,6 +5046,18 @@ mod segment_tests {
         // nothing tells, or another number does: as before
         assert_eq!(read(&both), ["HorDist"]);
         assert_eq!(read(&[both, state("D2", &pad(V + 1), 0.02, [0, 2])].concat()), ["HorDist", "VertDist"]);
+        // a number of copies is no size, though its bytes read as one are nearly 0, as these points measure
+        let copies = f64::from_le_bytes([3, 0, 0, 0, 0, 0, 0, 0x1a]);
+        let count = |known: bool| {
+            let raw = [state("D1", &pad(V), 0.02, [0, 2]), state("D2", &pad(V), copies, [0, 3])].concat();
+            let mut sk = Sketch::new("S", 0);
+            sk.points.extend([(1, (0.0, 0.0)), (3, (0.05, 0.02)), (4, (0.05, 0.0))]);
+            sk.raw_point_ids = vec![Some(1), None, Some(3), Some(4)];
+            if known { sk.counts = whole_numbers(&raw, 0, raw.len()); }
+            current_dimensions(&raw, &Tags::new(), &mut sk, 0, raw.len());
+            (sk.counts.get("D2").copied(), sk.dims.len())
+        };
+        assert_eq!((count(false), count(true)), ((None, 2), (Some(3), 1)));
         // the first of a class declares its name
         assert_eq!(read(&state("D1", b"\0\0\0\0\0\0\0\0sgPntPntVertDist", 0.03, [0, 1])), ["VertDist"]);
     }

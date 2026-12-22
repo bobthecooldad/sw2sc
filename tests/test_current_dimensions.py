@@ -68,3 +68,19 @@ def test_a_distance_that_fits_both_axes_runs_along_the_one_its_class_names():
     assert axes(both + record("D2", b"\x56\x80", .02, 0, 2)) == ["HorDist", "VertDist"]
     # the first of a class declares its name
     assert axes(record("D1", b"sgPntPntVertDist", .03, 0, 1)) == ["VertDist"]
+
+
+def test_a_number_of_copies_is_not_a_size():
+    copies = struct.unpack("<d", b"\3" + bytes(6) + b"\x1a")[0]
+    raw = state("D1", .1, (P, 0), (P, 1)) + state("D2", copies, (P, 0), (P, 3))
+
+    def names(counts):
+        sk = features.Sketch("S", 0)
+        sk.points = {10: (0., 0.), 20: (.1, 0.), 40: (0., .04)}
+        sk.raw_point_ids = [10, 20, 30, 40]
+        sk.counts = counts
+        sketchread._current_dimensions(raw, {}, sk, 0, len(raw))
+        return [d[0] for d in sk.dims]
+    counts = sketchread._whole_numbers(raw, 0, len(raw))
+    assert counts == {"D2": 3}
+    assert names({}) == ["D1", "D2"] and names(counts) == ["D1"]
