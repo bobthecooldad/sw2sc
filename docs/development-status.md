@@ -76,6 +76,19 @@ record structure and behavior. Avoid file-specific tests, identifiers and expect
 - Of 457 parts, 344 are read fully (325 on the release branch) and none is lost. 62 fillets and
   chamfers read better and 19 score lower: 14 full rounds, which this cannot judge, one that is right
   by its geometry, and 4 chamfers along a split that isn't read.
+## 2026-12-22 — Points with another mark
+
+- Problem: curves name their ends by place in the sketch's list of points. Some point records have
+  another mark before x and y and were taken for curves, so every later place was off by one or more.
+- Change: a point is told from a curve by the layout of the record (clean-room notes), in both
+  converters.
+- Measured on 457 parts with the Python reader: 1,087 such records in 385 flat sketches of 80 parts,
+  sketches absorbed by other features included. In those sketches, arcs whose two ends lie equally far
+  from their centre go from 148 to 279, arcs where they do not from 94 to 9, and arcs with an end that
+  is not read from 55 to 9. No sketch gets worse. The 9 arcs left are not explained.
+- The readings of these 80 parts change. No part that was fully read is lost and none gains a problem.
+  In one part 45 features that were unknown are now named.
+
 ## 2026-12-22 — Sweep path from the sketch's chain
 
 - Problem: a sweep was given every curve of its path sketch, so one more line in it broke the path.

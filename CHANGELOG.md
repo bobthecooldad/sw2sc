@@ -38,6 +38,8 @@ Each release has a survey log in `logs/survey-<version>.md`.
   it does not ask about, the search goes on once from each solid that different ways to make a cut
   come to, and a build is given up when the holes still to come cannot take away what is too much.
   Both converters.
+- Read sketch points whose record has another mark before the coordinates. They were taken for curves,
+  and every curve that names its ends by a later place in the list got the wrong points. Both converters.
 - Do not take a curve record for a point where the curve starts at the 31st point of its sketch. It
   moved the point with its number to the origin, and the curve was lost. Both converters.
 - `check_shape.py` draws matched bodies under one name. SolidCraft hatches a cut face by the body's
