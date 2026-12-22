@@ -32,8 +32,6 @@ Each release has a survey log in `logs/survey-<version>.md`.
   origin to the origin. Such sketches floated, and a changed dimension moved the whole profile.
 - Write an angle that is stored under a distance's class.
 - Leave out a sketch relation whose curve was not read, instead of giving it to the next curve.
-- Rebuild a cut that ends at the next face where that face is round or slanted. Only level faces were
-  tried since the end condition is read, so such a part fell back to a plain solid. Both converters.
 - Go past all sketch plane choices a stopped rebuild rules out in one step, in both searches. They
   were passed over one by one, which could use up the whole time limit.
 - Give up at once on an extrusion whose profile does not close however it is drawn, in both
