@@ -5,6 +5,28 @@ lists open work and [clean-room notes](clean-room.md) describe the format eviden
 Keep detailed local diagnostics in the ignored working log. Describe inputs by their
 record structure and behavior. Avoid file-specific tests, identifiers and expectations.
 
+## 2026-12-22 — A curve record read as a point
+
+- Problem: some sketch points were read at the origin, with coordinates below 1e-300.
+- Cause: a curve record gives its first end as a position in the sketch's point list. Position 30 is
+  written `1E 00`, the mark a point's coordinates follow. The curve then replaced the point that has
+  its number, and the curve itself was lost.
+- Change: a record is a curve when, after `1E 00`, its second number (the flag) is 0 or 1, two zero
+  bytes follow, and then a double of exactly 1 or -1, the curve's direction. In 104 files all records
+  with such coordinates had this layout, and none of about 13,000 real points did.
+- Result: 27 of 762 sketches in 116 files change, 12 of them in the 19 public parts, and each change
+  comes from such a record. One public part that never matched is delivered with its whole tree.
+- Its surfaces lie within 0.0025 mm of the original's. Its pictures differ only by sketch curves
+  that stay visible. The dimension check fails: 23 of 57 source dimensions are missing, wrong, have
+  no effect or stop the rebuild when changed.
+- Open: this conversion takes 726 s. The matching design is built after 106 s, comparing it with the
+  saved solid takes until 396 s, and what the rest goes to has not been measured.
+- Open: an older file of the same part builds a solid with the right volume, but its centre of mass
+  is 0.07 mm off and it is refused. Three of its linear patterns are read with another direction or
+  spacing than in the newer file.
+- Open: one of 119 files was not compared. Finding ellipse handles took over 70 s in one of its
+  sketches, also without this change, because every pair of points is tried as an axis.
+
 ## 2026-12-22 — Cuts up to the next face, and full rounds
 
 - Regression, now fixed: since the "up to next" end condition is read, such a cut was only tried up
@@ -43,10 +65,6 @@ record structure and behavior. Avoid file-specific tests, identifiers and expect
   are missing or break a later fillet when changed.
 - On 62 other parts with a 60 s search, before and after give the same designs: 13 with a feature
   tree, 45 as a plain solid, 4 without a result. No part got much slower.
-- Open, sketch points: in 12 of 4562 sketch points of the 19 parts, a later record with the same
-  number and no coordinates replaces the point by one at the origin (values below 1e-300). With
-  that one point put right by hand, the first whole design of a part that never matched has the
-  original's volume within 1e-7 mm³.
 - Open: one part records extrusions whose first end point lies on another sketch's curves than
   the one they are given, so two sketches or their uses are read the wrong way round. That end
   point lies on the given sketch's curves in 55 of the 59 extrusions it could be tested on. In

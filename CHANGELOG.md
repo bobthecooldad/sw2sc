@@ -19,6 +19,8 @@ Each release has a survey log in `logs/survey-<version>.md`.
 ### Changed
 - Rebuild a cut that ends at the next face where that face is round or slanted. Only level faces were
   tried since the end condition is read, so such a part fell back to a plain solid. Both converters.
+- Do not take a curve record for a point where the curve starts at the 31st point of its sketch. It
+  moved the point with its number to the origin, and the curve was lost. Both converters.
 - Go past all sketch plane choices a stopped rebuild rules out in one step, in both searches. They
   were passed over one by one, which could use up the whole time limit.
 - Give up at once on an extrusion whose profile does not close however it is drawn, in both
