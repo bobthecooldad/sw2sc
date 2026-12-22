@@ -7,7 +7,7 @@ record structure and behavior. Avoid file-specific tests, identifiers and expect
 
 ## 2026-12-22 — More room inside the plugin's 300 s
 
-- Problem: the two public parts of 43 and 49 features needed 273 s and 237 s of the plugin's 300 s.
+- Problem: the two public parts of 43 and 49 features needed most of the plugin's 300 s, up to 273 s.
 - The shape was compared twice, once in the search's own form and once as delivered. Now only the
   delivered form is compared. If anything in it changes after that, the whole comparison runs again.
 - The search for a fillet's edges ran once for each of up to 40 ways earlier fillets left open, though
@@ -19,10 +19,10 @@ record structure and behavior. Avoid file-specific tests, identifiers and expect
   first search must have run to its end. A tree with a mirror, pattern or sheet metal still to come is
   searched as before.
 - A build is given up where only holes are left and they cannot take away what is too much.
-- Result from the plugin with SolidCraft 0.69.1, one part at a time: 185 s and 191 s, shape and
-  pictures verified for both. A third, smaller part takes 18 s, before 75 s. The computer was in use for
-  other work as well, so the times vary. 16 parts that had a tree have the same design as without
-  these changes, apart from the metadata.
+- Result from the plugin with SolidCraft 0.69.1, with and without these changes within the same hour:
+  185 s instead of 211 s and 191 s instead of 265 s, shape and pictures verified for both. The computer
+  was in use for other work as well, so the times vary from run to run. These two and 17 more parts have
+  the same design as without these changes, apart from the metadata.
 - Check that a wrong model is still refused: in a test copy of the plugin the last sketch was moved by
   0.3 mm after the search had accepted the design. 15 of 16 parts came back as plain solids. In the
   16th that cut reaches past the part, so its solid stays the same, and it was rightly accepted.
