@@ -15,13 +15,26 @@ Each release has a survey log in `logs/survey-<version>.md`.
 - Read whether a combine adds or subtracts, and which bodies it takes. Combines are still left
   out, as their bodies are not yet matched to those of the design. Common volumes and combines
   in older files are not read.
+- Read a rib drawn as several separate lines and write it as one wall for each line. Both converters.
 - Read full round fillets, which have no size, from their three lists of faces, and write each with
   half the distance between its edges as the radius. The radius is a number, so it does not follow
   a later change of width. Both converters.
 
 ### Changed
-- Rebuild a cut that ends at the next face where that face is round or slanted. Only level faces were
-  tried since the end condition is read, so such a part fell back to a plain solid. Both converters.
+- Rebuild a cut that ends at the next face, or up to a surface, where that face is round or slanted or
+  is not found. Only faces it could name were tried since the end condition is read, so such a part
+  fell back to a plain solid. Both converters.
+- Tell an extrude's end faces from its sides in fillet and chamfer selections by the class that names
+  its face 0, whatever else that class's references carry. Both converters.
+- Read more sketch dimensions and relations by the place of their points in the sketch's list of
+  point records, where two or more of the sketch's own dimensions measure right that way. A
+  distance stored under the wrong direction is written along the direction its value fits.
+- Put the point that stands for the model origin at the origin where its record keeps another
+  place, when the distances that name it all measure from the origin.
+- Hold sketch points that stand for something outside the sketch, and tie the one at the model
+  origin to the origin. Such sketches floated, and a changed dimension moved the whole profile.
+- Write an angle that is stored under a distance's class.
+- Leave out a sketch relation whose curve was not read, instead of giving it to the next curve.
 - Go past all sketch plane choices a stopped rebuild rules out in one step, in both searches. They
   were passed over one by one, which could use up the whole time limit.
 - Give up at once on an extrusion whose profile does not close however it is drawn, in both

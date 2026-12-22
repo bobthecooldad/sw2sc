@@ -16,7 +16,7 @@ _PROFILE = 163       # from the end of the feature's name to its sketch's id
 _NESTED = 24         # from the end of the feature's name to its sketch, where the record holds that itself
 _CHOSEN = re.compile(rb"(?=\x01\x00\x00\x00\xff\xff\xff\xff(.{4})(.{4})\x01\x00\x00\x00\x05\x00\x00\x00\xff\xfe\xff)", re.S)
 _NO_THICKNESS = "rib: its thickness isn't read"
-WRITES_WALLS = False  # whether design.py writes a rib's `rib_walls`; until then such a rib is left out
+WRITES_WALLS = True   # whether design.py writes a rib's `rib_walls`; without it such a rib is left out
 TOL = 1e-4           # mm
 
 

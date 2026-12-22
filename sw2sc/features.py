@@ -106,14 +106,20 @@ def _has_thin_extrude_record(recs, index, end, previous):
                takewhile(lambda r: r.offset < end, recs[index + 1:]))
 
 
-def _apply_end_faces(edge_tags, blends) -> None:
+def _unread_ids(edge_tags, feats) -> set:
+    """The feature ids the fillets' and chamfers' references name that no read feature has."""
+    read_ids = {f.fid for f in feats if f.kind != "tbd"}
+    return {fd for _f, tagged, alt in edge_tags for refs in (tagged, alt) for _t, fd, *_r in refs} - read_ids
+
+
+def _apply_end_faces(edge_tags, blends, extrudes=frozenset(), unread=frozenset()) -> None:
     """Tell end faces from sides in every fillet and chamfer by the whole file's class tags."""
     from .sketchread import resolve_end_faces
     parts = [refs for _f, tagged, alt in edge_tags for refs in (tagged, alt)]
-    named = resolve_end_faces(parts, blends)
+    named = resolve_end_faces(parts, blends, extrudes, unread)
     for n, (f, tagged, alt) in enumerate(edge_tags):
         def groups(refs, ends):
-            faces = [("end" if t in ends else "side", fd, v) for t, fd, v, _n in refs]
+            faces = [("end" if t in ends and v < 2 else "side", fd, v) for t, fd, v, _n in refs]
             return [tuple(faces[i:i + 2]) for i in range(0, len(faces), 4)], \
                    [tuple(faces[i + 2:i + 4]) for i in range(0, len(faces), 4)]
         if tagged:
@@ -1525,7 +1531,8 @@ def read(sw) -> list[Feature] | None:
                 origin = tuple(sum(offset[j] * axes[j][k] for j in range(3)) for k in range(3))
                 sk.add_plane((axes, origin), how + ", its offset in the plane's axes")
     sheetread.finalize(out)
-    _apply_end_faces(edge_tags, {f.fid for f in out if f.kind in ("fillet", "chamfer") or f.cls == "VarFillet_c"})
+    _apply_end_faces(edge_tags, {f.fid for f in out if f.kind in ("fillet", "chamfer") or f.cls == "VarFillet_c"},
+                     {f.fid for f in out if f.kind in ("boss", "cut")}, _unread_ids(edge_tags, out))
     from .patternread import read_pattern_records
     read_pattern_records(b, recs, out)
     out = _place_holes(out)

@@ -5,6 +5,42 @@ lists open work and [clean-room notes](clean-room.md) describe the format eviden
 Keep detailed local diagnostics in the ignored working log. Describe inputs by their
 record structure and behavior. Avoid file-specific tests, identifiers and expectations.
 
+## 2026-12-22 — Dimensions named by record position
+
+- Problem: on the public part with the fullest feature tree, 6 of 77 dimensions were
+  missing, 19 made the model fail when changed and 6 did nothing. The profile sketch
+  floated: its origin record was written as a loose point, so a change moved every
+  point. One relation whose curve was not read was given to the next curve, where it
+  happened to hold, and conflicted with four dimensions.
+- Change: point handles are also read by record position where the sketch's own
+  distances establish it, the stored value decides the direction of a mislabeled
+  distance, points standing for outside geometry are fixed and the one at the origin
+  is the origin, and a relation read at an outvoted curve number is left out.
+  Python and Rust changed together and write the same sketches on the parts compared.
+- Measured on that part: 62 of 77 dimensions respond (46 before), 7 make the model
+  fail (19), 4 do nothing (6) and 3 are missing (6). One more is an angle stored as a
+  distance, which also responds. `check_dimensions.py` refused it, and would have refused
+  any angle, because SolidCraft reports angles in radians. It now converts them, and knows
+  an angle kept as a distance by its two lines. Three generated models test this. The converted shape stays within 0.0025 mm and all eleven pictures match.
+- One dimension that responded now makes a fillet fail. It places the outline from the
+  origin. Before, the outline stayed and the holes moved instead. All 7 failures are the
+  same fillet, whose edges lie where two separately dimensioned sketches meet. Whether
+  the original also fails there was not checked.
+- Unwritten dimensions in a second public part fell from 49 to 9 of 94, counted in the
+  writer. Files saved by 2015 or earlier gained nothing: most of their unwritten
+  dimensions are read without handles.
+- Each of the second part's 126 dimensions was changed once, when 14 were still unwritten:
+  95 respond, 13 do nothing, 4 fail and 14 are missing. There is no such count from
+  before the change.
+- The surfaces of that second part match within 0.0025 mm, but six of eleven pictures
+  differ by up to 0.09%. The cause is two source sketches no feature uses, a circle and
+  four lines, which SolidCraft draws over the part. Without them all eleven match. Whether
+  the source hides them is not read.
+- The free movement left in the sketches of the 11 public 2018 parts fell from 3501 to
+  3164 degrees, with no sketch in conflict. Two sketches have one or two more: each lost
+  a relation that had been given to a line the file does not name. Most sketches are
+  still free, chiefly because about half of the relations are read but not resolved.
+
 ## 2026-12-22 — Cuts up to the next face, and full rounds
 
 - Regression, now fixed: since the "up to next" end condition is read, such a cut was only tried up
@@ -13,6 +49,15 @@ record structure and behavior. Avoid file-specific tests, identifiers and expect
   all the way through, after the level faces; the saved solid still decides. The part is delivered
   whole again, with shape and dimensions verified, in 11 s (18 s before the regression).
 - Of 457 parts, 35 extrusions in all have this end condition, and 11 fully read parts have one.
+- Cuts up to a surface that is not found had the same fault: they were left out, where going all the
+  way through, from one side or both, had matched before. A second part is delivered whole again.
+- Fillet selections: in the saved solids kinds 40 and 74 are the end and side faces of the first
+  extrusion only; every later boss or cut has 81 and 83. Shown on 103 public parts by geometry: 362 of
+  371 extrusions have only flat faces square to their sketch under 40 and 81, and the other 9 are in
+  one part whose sketch planes look misread. An earlier count of improved and worse fillets was made
+  without this and is withdrawn. Counted again, against the release branch: 62 fillets and chamfers
+  read better and 20 score lower. Of those, 14 are full rounds, which this cannot judge, one is right by
+  its geometry, and 5 are in one part where one class number names both ends and fillet faces.
 - Full round fillets have no size, only three lists of faces. Their edges are read from those, and
   the radius is half the distance between the edges. 30 of the 73 unread fillets in 20 parts are
   read this way, and 6 more parts are fully read. One of the six was rebuilt with its whole tree by
@@ -58,7 +103,9 @@ record structure and behavior. Avoid file-specific tests, identifiers and expect
   positions, before and after a thickness change.
 - Checked on 13 other parts with 30 ribs: 19 are read, and all 19 lie on the right side against the
   saved solid. One of them is a wall beside its line in the sketch plane, which is written on lines
-  set over by half the thickness. Still unread: drafted ribs and ribs drawn as several lines.
+  set over by half the thickness. Still unread: drafted ribs. Ribs drawn as several separate
+  lines are now read and written as one wall for each line; generated ones build with the right
+  volume, but no part with one has been rebuilt yet.
 - A rib whose record holds a copy of its sketch is now read, in Python and Rust. In the one design
   that has it the thickness equals the one in KeyWords and lies midway on the one line the copy
   selects. The saved solid has no flat walls there, so it neither confirms nor refutes the reading.

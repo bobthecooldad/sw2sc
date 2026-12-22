@@ -31,7 +31,8 @@ def test_a_model_that_was_not_checked_is_not_a_rejection():
 
 
 def test_a_right_model_is_delivered_as_the_original():
-    for name in ("good_plate", "good_two_bodies", "good_large_plate", "good_fillet", "good_pitch_circle", "good_small_hole"):
+    for name in ("good_plate", "good_two_bodies", "good_large_plate", "good_fillet", "good_pitch_circle", "good_small_hole",
+                 "good_angle", "good_angle_kept_as_distance"):
         assert CASES[name]["original"] == CASES[name]["delivered"]
 
 
@@ -39,6 +40,15 @@ def test_every_source_dimension_is_expected_in_the_delivery():
     names = [d[0] for d in check_dimensions.source_dimensions(CASES["good_plate"]["source"])]
     params = [p["name"] for p in CASES["good_plate"]["delivered"]["params"]]
     assert sorted(names) == sorted(params)
+
+
+def test_an_angle_under_a_distance_class_is_told_by_its_lines():
+    sketch = CASES["good_angle_kept_as_distance"]["source"][0]["sketch"]
+    d3 = next(d for d in sketch["dims"] if d[0] == "D3")
+    assert check_dimensions.angle_kept_as_distance(sketch, d3)
+    # another value, or two parallel lines, is no angle
+    assert not check_dimensions.angle_kept_as_distance(sketch, [*d3[:2], d3[2] + 1e-6, d3[3]])
+    assert not check_dimensions.angle_kept_as_distance(sketch, [*d3[:3], [["sgLineHandle", 1], ["sgLineHandle", 3]]])
 
 
 def test_a_dimension_tied_to_no_profile_is_told_apart():

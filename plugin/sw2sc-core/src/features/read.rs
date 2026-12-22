@@ -628,11 +628,16 @@ fn end_face_tags(refs: &[RawRef], tags: &Tags) -> HashSet<u16> {
 /// A class tag stands for one kind of face throughout a file. An end face is numbered 0 or 1, so a
 /// tag with a higher number in any fillet or chamfer names sketch entities in all of them, and one
 /// that names a face of a fillet or chamfer (`blends`, their ids) is no extrude's end either.
-fn resolve_end_faces(selections: &[&[RawRef]], blends: &HashSet<u32>) -> Vec<HashSet<u16>> {
+/// `extrudes`: the ids of the bosses and cuts; a tag that names face 0 of one names ends, whatever
+/// its trailing words. `unread`: ids of features that aren't read, which may number other faces of
+/// that class higher (see the Python).
+fn resolve_end_faces(selections: &[&[RawRef]], blends: &HashSet<u32>, extrudes: &HashSet<u32>, unread: &HashSet<u32>) -> Vec<HashSet<u16>> {
     let every = || selections.iter().flat_map(|refs| refs.iter());
-    let sides: HashSet<u16> = every().filter(|r| r.2 > 1 || blends.contains(&r.1)).map(|r| r.0).collect();
+    let known: HashSet<u16> = every().filter(|r| blends.contains(&r.1) || r.2 > 1 && !unread.contains(&r.1)).map(|r| r.0).collect();
+    let zero: HashSet<u16> = every().filter(|r| r.2 == 0 && extrudes.contains(&r.1)).map(|r| r.0).filter(|t| !known.contains(t)).collect();
+    let sides: HashSet<u16> = every().filter(|r| known.contains(&r.0) || r.2 > 1).map(|r| r.0).filter(|t| !zero.contains(t)).collect();
     // (an entity's trailing word is a number of its own, an end face's next to nothing)
-    let wordy: HashSet<u16> = every().filter(|r| r.3 >= 16).map(|r| r.0).collect();
+    let wordy: HashSet<u16> = every().filter(|r| r.3 >= 16 && !zero.contains(&r.0)).map(|r| r.0).collect();
     selections
         .iter()
         .map(|refs| {
@@ -650,9 +655,12 @@ type EdgeTags = (usize, Vec<RawRef>, Vec<RawRef>);
 fn apply_end_faces(out: &mut [Feature], edge_tags: &[EdgeTags]) {
     let blends: HashSet<u32> = out.iter().filter(|f| f.kind == "fillet" || f.kind == "chamfer" || f.cls == "VarFillet_c").map(|f| f.fid).collect();
     let parts: Vec<&[RawRef]> = edge_tags.iter().flat_map(|(_, a, b)| [a.as_slice(), b.as_slice()]).collect();
-    let named = resolve_end_faces(&parts, &blends);
+    let extrudes: HashSet<u32> = out.iter().filter(|f| f.kind == "boss" || f.kind == "cut").map(|f| f.fid).collect();
+    let read: HashSet<u32> = out.iter().filter(|f| f.kind != "tbd").map(|f| f.fid).collect();
+    let unread: HashSet<u32> = parts.iter().flat_map(|p| p.iter()).map(|r| r.1).filter(|fd| !read.contains(fd)).collect();
+    let named = resolve_end_faces(&parts, &blends, &extrudes, &unread);
     let groups = |refs: &[RawRef], ends: &HashSet<u16>| -> (Vec<Edge>, Vec<Edge>) {
-        let face = |r: &RawRef| FaceRef { side: !ends.contains(&r.0), fid: r.1, v: r.2 };
+        let face = |r: &RawRef| FaceRef { side: r.2 > 1 || !ends.contains(&r.0), fid: r.1, v: r.2 };
         refs.chunks_exact(4).map(|c| ((face(&c[0]), face(&c[1])), (face(&c[2]), face(&c[3])))).unzip()
     };
     for (n, (offset, tagged, alt)) in edge_tags.iter().enumerate() {
@@ -5245,12 +5253,19 @@ mod tests {
         let first = refs(&[(10, 1, 1, 0), (20, 1, 5, 40), (20, 1, 1, 0), (20, 1, 6, 40)]);
         let second = refs(&[(10, 1, 0, 0), (30, 7, 1, 0), (20, 1, 1, 0), (20, 1, 1, 0)]);
         let end: HashSet<u16> = [10].into_iter().collect();
-        assert_eq!(resolve_end_faces(&[&first, &second], &HashSet::from([7])), vec![end.clone(), end]);
+        assert_eq!(resolve_end_faces(&[&first, &second], &HashSet::from([7]), &HashSet::new(), &HashSet::new()), vec![end.clone(), end]);
         // two end-face tags are both kept, an entity without a higher number is not
         let two = refs(&[(10, 1, 0, 0), (11, 2, 1, 1), (20, 1, 1, 77), (20, 1, 1, 90)]);
-        assert_eq!(resolve_end_faces(&[&two], &HashSet::new()), vec![[10, 11].into_iter().collect()]);
+        assert_eq!(resolve_end_faces(&[&two], &HashSet::new(), &HashSet::new(), &HashSet::new()), vec![[10, 11].into_iter().collect()]);
         let none = refs(&[(20, 1, 3, 77); 4]);
-        assert_eq!(resolve_end_faces(&[&none, &[]], &HashSet::new()), vec![HashSet::new(), HashSet::new()]);
+        assert_eq!(resolve_end_faces(&[&none, &[]], &HashSet::new(), &HashSet::new(), &HashSet::new()), vec![HashSet::new(), HashSet::new()]);
+        // face 0 of extrude 3 makes tag 10 an end class, despite its trailing words and the higher
+        // number it has on feature 9, which isn't read; on a feature that is read it stays a side
+        let mixed = refs(&[(10, 3, 0, 500), (10, 3, 1, 600), (10, 9, 8, 0), (20, 3, 4, 700)]);
+        let (ex, none) = (HashSet::from([3]), HashSet::new());
+        assert_eq!(resolve_end_faces(&[&mixed], &none, &ex, &HashSet::from([9])), vec![HashSet::from([10])]);
+        assert_eq!(resolve_end_faces(&[&mixed], &none, &ex, &none), vec![HashSet::new()]);
+        assert_eq!(resolve_end_faces(&[&mixed], &HashSet::from([9]), &ex, &HashSet::from([9])), vec![HashSet::new()]);
     }
 
     #[test]

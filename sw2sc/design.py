@@ -22,10 +22,49 @@ def _origin_point(sk):
     return pid if uv is not None and abs(uv[0]) < 1e-12 and abs(uv[1]) < 1e-12 else None
 
 
+def _reference_points(sk):
+    """The points standing for something outside the sketch (a model vertex, the origin). Such a
+    record names the other object where a point drawn in the sketch has its flags, so it is known
+    by its place among the point records and has no flag. The sketch cannot move it."""
+    return {pid for pid in sk.raw_point_ids if pid in sk.points and pid not in sk.point_flags}
+
+
+def _settle_origin(sk):
+    """Put the point standing for the model's origin at the origin. Its record can keep another
+    place. It is the origin where the sketch declares it, no other point stands for outside
+    geometry, and two or more distances of different values that name the point by record position
+    all measure exactly from the origin and none from the place kept."""
+    refs = _reference_points(sk)
+    if not getattr(sk, "origin_external", False) or len(refs) != 1:
+        return
+    pid, = refs
+    drawn = {q for ends in (*sk.lines, *sk.arcs) for q in ends} | {c[0] for c in sk.circles}
+    if pid in drawn or max(abs(v) for v in sk.points[pid]) < 1e-9:
+        return
+    h = sk.raw_point_ids.index(pid)
+    kept, moved = {0: (0.0, 0.0), **sk.points}, {0: (0.0, 0.0), **sk.points, pid: (0.0, 0.0)}
+    values = set()
+    for _nm, cls, val, handles in sk.dims:
+        if cls not in _DISTANCES or not math.isfinite(val) or abs(val) < 1e-9 or ("sgPointHandle", h) not in handles:
+            continue
+        got = _record_operands(sk, moved, handles, 0)
+        if not got:
+            continue
+        if not _measured_class(sk, moved, cls, val, *got) or _measured_class(sk, kept, cls, val, *got) is not None:
+            return
+        values.add(round(abs(val) * 1e9))
+    if len(values) > 1:
+        sk.points = {**sk.points, pid: (0.0, 0.0)}
+
+
 def _external_origin_alias(sk):
-    """Resolve a detached origin only when the relation and both record orders agree."""
+    """The point standing for the model's origin: the one reference point lying there, or else a
+    detached point for which the relation and both record orders agree."""
     if not sk.origin_external:
         return None
+    here = [p for p in _reference_points(sk) if all(abs(v) < 1e-12 for v in sk.points[p])]
+    if len(here) == 1:
+        return here[0]
     geometry = {p for line in sk.lines for p in line} | {p for arc in sk.arcs for p in arc}
     geometry.update(c for c, _ in sk.circles)
     geometry.update(p for c, m, _ in sk.ellipses for p in (c, m))
@@ -359,6 +398,7 @@ def sketch_feature(sk: Sketch, fid: int, constraints: bool = True) -> dict:
     """A SolidCraft sketch feature: the sketch on a custom plane (origin, x and y directions in
     model space, mm), its points and curves."""
     sk.ensure_implicit_origin()
+    _settle_origin(sk)
     if sk.plane is None:
         # the plane reference is undecoded: the sketch still carries its curves, dimensions and
         # relations, which live in the plane's own 2-D space, so it is written on the default
@@ -371,6 +411,7 @@ def sketch_feature(sk: Sketch, fid: int, constraints: bool = True) -> dict:
     pts = [{"fixed": True, "id": "origin", "pos": [0.0, 0.0]}]
     index = {}
     origin_alias = _external_origin_alias(sk)
+    held = sk.fixed_points | _reference_points(sk)
 
     def pt(pid):
         if pid not in index:
@@ -379,7 +420,7 @@ def sketch_feature(sk: Sketch, fid: int, constraints: bool = True) -> dict:
                 index[pid] = 0          # SolidWorks' point 1 is the sketch origin: SolidCraft's fixed origin
                 return 0
             index[pid] = len(pts)
-            pts.append({"fixed": pid in sk.fixed_points, "id": f"p{pid}", "pos": [u * 1000, v * 1000]})
+            pts.append({"fixed": pid in held, "id": f"p{pid}", "pos": [u * 1000, v * 1000]})
         return index[pid]
 
     curves = []
@@ -588,6 +629,113 @@ def _prefer_raw_dimension_points(sk: Sketch, P: dict, origin: list) -> bool:
     return raw_preferred
 
 
+_DISTANCES = ("sgPntPntDist", "sgPntPntHorDist", "sgPntPntVertDist", "sgPntLineDist", "sgLLDist")
+
+
+def _skew(u, v):
+    return abs(u[0] * v[1] - u[1] * v[0]) > 1e-9 * math.hypot(*u) * math.hypot(*v)
+
+
+def _record_operands(sk: Sketch, P: dict, handles: list, step: int, raw: bool = True) -> tuple | None:
+    """The points and lines a dimension's handles name, points by record position (or, not `raw`,
+    by id) and line numbers `step` off the reader's: ([point ids], [curve ids]), or None when a
+    handle names nothing read."""
+    points, lines = [], []
+    for c, h in dict.fromkeys((c, h) for c, h in handles):
+        if c == "sgPointHandle":
+            pid = (sk.raw_point_ids[h] if 0 <= h < len(sk.raw_point_ids) else None) if raw else h + 1 + getattr(sk, "handle_shift", 0)
+            if pid not in P:
+                return None
+            points.append(pid)
+        elif c == "sgLineHandle":
+            cid = sk.curve_of.get(("line", h + step))
+            if not cid or not cid.startswith("l") or not 0 < int(cid[1:]) <= len(sk.lines):
+                return None
+            lines.append(cid)
+        else:
+            return None
+    return (points, lines) if len(points) + len(lines) == 2 and len(set(lines)) == len(lines) else None
+
+
+def _measured_class(sk: Sketch, P: dict, cls: str, val: float, points: list, lines: list) -> str | None:
+    """The class the operands measure exactly the value as, "" when more than one does, None when
+    none does."""
+    val = abs(val)
+    ends = [[P[q] for q in sk.lines[int(cid[1:]) - 1]] for cid in lines]
+    ways = [(b[0] - a[0], b[1] - a[1]) for a, b in ends]
+    if any(math.hypot(*w) < 1e-9 for w in ways):
+        return None
+    if not lines:
+        dx, dy = (abs(P[points[0]][i] - P[points[1]][i]) for i in (0, 1))
+        by = {"sgPntPntDist": math.hypot(dx, dy), "sgPntPntHorDist": dx, "sgPntPntVertDist": dy}
+        hits = [k for k, m in by.items() if abs(m - val) < 1e-9]
+        if cls in hits:
+            return cls
+        # a run along an axis is its own axis distance too
+        axis = [k for k in hits if k != "sgPntPntDist"]
+        return axis[0] if len(axis) == 1 else hits[0] if len(hits) == 1 else "" if hits else None
+    if len(lines) == 2 and _skew(*ways):
+        return None
+    (x, y), (dx, dy) = ends[-1][0], ways[-1]
+    p = P[points[0]] if points else ends[0][0]
+    return cls if abs(abs((p[0] - x) * dy - (p[1] - y) * dx) / math.hypot(dx, dy) - val) < 1e-9 else None
+
+
+def _survey_operands(sk: Sketch, P: dict, step: int, pointed: bool, unwritten=(), raw: bool = True) -> tuple:
+    """Under one numbering, (how many of the sketch's distances with or without points measure
+    right, how many unwritten ones measure wrong, how many different values are right)."""
+    good, wrong = set(), 0
+    for nm, cls, val, handles in sk.dims:
+        if cls not in _DISTANCES or not math.isfinite(val) or pointed != any(c == "sgPointHandle" for c, _h in handles):
+            continue
+        got = _record_operands(sk, P, handles, step, raw)
+        kind = _measured_class(sk, P, cls, val, *got) if got else None
+        if kind and abs(val) > 1e-9:
+            good.add((tuple(sorted(set(handles))), round(val * 1e9)))
+        elif got and kind is None and nm in unwritten:
+            wrong += 1
+    return len(good), wrong, len({v for _h, v in good})
+
+
+def _points_by_position(sk: Sketch, P: dict) -> bool:
+    """Whether the sketch's point handles are positions in its list of point records rather than
+    point ids, by which its own distances measure right more often."""
+    def best(raw):
+        surveys = (_survey_operands(sk, P, step, True, (), raw) for step in (0, 1, -1))
+        return max(good if values > 1 else 0 for good, _w, values in surveys)
+    by = {raw: best(raw) for raw in (True, False)}
+    return by[True] >= 2 and by[True] > by[False]
+
+
+def _record_position_dimensions(sk: Sketch, P: dict, remaining: list) -> dict:
+    """Readings of unwritten dimensions by the position of the points in the sketch's own list of
+    point records, the numbering the curve records use for their end points. A line's handle is its
+    curve record's number, for the whole sketch the same step off the reader's. The class a distance
+    is stored under does not always say along what it is measured, so its value decides, when it
+    fits one way only. Read only where the sketch bears it out: two or more of its dimensions measure
+    exactly their value this way, and no unwritten one measures something else. One value alone
+    proves nothing, unless some measure wrong at every other step.
+    Gives name -> (class as measured, point ids, curve ids)."""
+    names = {nm for nm, _c, _v, _h in remaining}
+    out = {}
+    for pointed in (True, False):
+        # the step most dimensions agree on; the reader's own where they don't say
+        votes = {step: _survey_operands(sk, P, step, pointed, names) for step in (0, 1, -1)}
+        step = max(votes, key=lambda s: (votes[s][0], -votes[s][1], -abs(s), s))
+        good, wrong, values = votes[step]
+        alone = all(v[1] for s, v in votes.items() if s != step)
+        if good < 2 or wrong or values < 2 and not alone:
+            continue
+        for nm, cls, val, handles in remaining:
+            if cls not in _DISTANCES or not math.isfinite(val) or pointed != any(c == "sgPointHandle" for c, _h in handles):
+                continue
+            got = _record_operands(sk, P, handles, step)
+            kind = _measured_class(sk, P, cls, val, *got) if got else None
+            if kind and not (len(got[0]) == 2 and (got[0][0] == got[0][1] or _are_arc_endpoints(sk, *got[0]))):
+                out[nm] = (kind, *got)
+    return out
+
+
 def sketch_constraints(sk: Sketch, index: dict, curves: list) -> tuple[list, list]:
     """The sketch's dimensions as SolidCraft driving dimensions, each with a model parameter
     named after the SolidWorks one. A dimension whose stored value doesn't match a reading of its
@@ -681,6 +829,20 @@ def sketch_constraints(sk: Sketch, index: dict, curves: list) -> tuple[list, lis
             return {"type": "distance", "p": pi, "q": qi}
         return None
 
+    def _stored_as_distance(crv, val):
+        """Whether two lines not parallel, so with no distance, lie at exactly this angle (rad)."""
+        ways = []
+        for c in crv:
+            cid = sk.curve_of.get(c)
+            if c[0] != "line" or not cid or not cid.startswith("l"):
+                return False
+            a, b = sk.lines[int(cid[1:]) - 1]
+            ways.append((P[b][0] - P[a][0], P[b][1] - P[a][1]))
+        if not _skew(*ways) or not 0 < val < math.pi:
+            return False
+        turn = math.atan2(ways[1][1], ways[1][0]) - math.atan2(ways[0][1], ways[0][0])
+        return any(abs(math.remainder(s * turn - val, math.pi)) < 1e-9 for s in (1, -1))
+
     def write_dim(nm, cls, val, handles, phase2=False):
         """One dimension written as constraints and a parameter; False when nothing
         validated. Phase 2 retries a dimension whose curve handles number the curve
@@ -695,6 +857,8 @@ def sketch_constraints(sk: Sketch, index: dict, curves: list) -> tuple[list, lis
                 k = ("line", h) if ("line", h) in sk.curve_of else ("arc", h)
                 if k not in crv:
                     crv.append(k)
+        if cls in _DISTANCES and not pts and len(crv) == 2 and _stored_as_distance(crv, val):
+            cls = "sgAnglDim"
         mm = val * 1000
         con = None
         shifts = _curve_shifts(sk)
@@ -1086,6 +1250,7 @@ def sketch_constraints(sk: Sketch, index: dict, curves: list) -> tuple[list, lis
             remaining.append((nm, cls, val, handles))
     # A raw-position reading is the last resort. Earlier searches can resolve
     # the same distance to a different pair, and their results must be kept.
+    by_position = _record_position_dimensions(sk, P, remaining)
     for nm, cls, val, handles in remaining:
         con = None
         if (raw_preferred and cls in ("sgPntPntDist", "sgPntPntHorDist", "sgPntPntVertDist")
@@ -1093,6 +1258,16 @@ def sketch_constraints(sk: Sketch, index: dict, curves: list) -> tuple[list, lis
             pts = point_options(handles, "rawpos")
             if len(pts) == 2 and all(pts) and not _are_arc_endpoints(sk, pts[0][0], pts[1][0]):
                 con = point_distance(cls, pts[0][0], pts[1][0])
+        if con is None and nm in by_position:
+            kind, points, lines = by_position[nm]
+            if not lines:
+                con = point_distance(kind, *points)
+            else:
+                pid = points[0] if points else sk.lines[int(lines[0][1:]) - 1][0]
+                if pidx(pid) is not None and all(cid in cindex for cid in lines):
+                    if not points:
+                        cons.append({"type": "parallel", "a": cindex[lines[0]], "b": cindex[lines[1]], "id": f"k{len(cons) + 1}"})
+                    con = {"type": "point_line_distance", "p": pidx(pid), "l": cindex[lines[-1]]}
         if con is not None:
             pname = param_name(sk.name, nm)
             con.update({"id": f"k{len(cons) + 1}", "param": pname, "value": round(val * 1000, 9)})
@@ -1677,8 +1852,11 @@ def _tol_tiers(kind: int) -> tuple:
     return (1e-9, 5e-5)
 
 
+_POINT_MODES = ("offset", "direct", "position", "position1", "rawpos")
+
+
 def _unique_reading(sk: "Sketch", index: dict, curves: list, kind: int, group: list,
-                    cdelta: int) -> list | None:
+                    cdelta: int, modes: tuple = _POINT_MODES) -> list | None:
     """The one constraint reading a relation group validates at one curve-numbering shift, or
     None when no reading holds and a sentinel when several do (the file is ambiguous there).
     The main search's own tiers (exact first, 0.05 mm only when nothing holds exactly; the
@@ -1686,13 +1864,13 @@ def _unique_reading(sk: "Sketch", index: dict, curves: list, kind: int, group: l
     import copy
     matches = {}
     for tol in _tol_tiers(kind):
-        for mode in ("offset", "direct", "position", "position1", "rawpos"):
+        for mode in modes:
             trial = copy.copy(sk)
             trial.relations = [(kind, [group])]
             got = _relation_constraints_mode(trial, index, curves, mode, tol, cdelta, False)
             if got:
                 matches[json.dumps(got, sort_keys=True)] = got
-                if mode == "offset":
+                if mode == modes[0]:
                     break
         if len(matches) == 1:
             return next(iter(matches.values()))
@@ -1702,8 +1880,8 @@ def _unique_reading(sk: "Sketch", index: dict, curves: list, kind: int, group: l
 
 
 def _retry_shifted(sk: "Sketch", index: dict, curves: list, kind: int, group: list,
-                   geo_retry: list, window: int = 10):
-    """(constraints | None, reason, amb) for one relation the main search dropped as 'geometry',
+                   geo_retry: list, window: int = 10, modes: tuple = _POINT_MODES):
+    """(constraints | None, reason, amb, shift) for one relation the main search dropped as 'geometry',
     re-tried at shifted curve numbering. The file's curve-handle numbering can drift WITHIN a
     sketch (measured on the Idea parts: their horiz/vert groups hold exactly at cdelta +2/-4,
     shifts the sketch's own resolve-votes never rank top), so each retrying group is read at
@@ -1715,7 +1893,7 @@ def _retry_shifted(sk: "Sketch", index: dict, curves: list, kind: int, group: li
     per = {}
     for cd in [c for c in range(-window, window + 1) if c != 0]:
         for k2, g2 in geo_retry:
-            got = _unique_reading(sk, index, curves, k2, g2, cd)
+            got = _unique_reading(sk, index, curves, k2, g2, cd, modes)
             if got is None:
                 continue
             per.setdefault((k2, key(g2)), {})[cd] = got
@@ -1725,17 +1903,17 @@ def _retry_shifted(sk: "Sketch", index: dict, curves: list, kind: int, group: li
             support[cd] += 1
     readings = per.get((kind, key(group))) or {}
     if not readings:
-        return None, "geometry", 0
+        return None, "geometry", 0, 0
     cd = min(readings, key=lambda c: (-support[c], abs(c), c))
     got = readings[cd]
     if not got:
-        return None, "ambiguous", 2
-    return got, "written", 0
+        return None, "ambiguous", 2, 0
+    return got, "written", 0, cd
 
 
 def relation_constraints(sk: Sketch, index: dict, curves: list) -> list:
     import copy
-    out = []
+    out = []        # (constraints, kind, group, the shift their curve handles were read at)
     skipped = 0
     geo_retry = []
     sk.relations_written = 0
@@ -1771,10 +1949,12 @@ def relation_constraints(sk: Sketch, index: dict, curves: list) -> list:
     # Dimension and relation recovery above may have resolved previously missing
     # handles. Rank shifts again using the current record table.
     sk._curve_shift_cache = None
+    # a relation numbers its points as the sketch's dimensions do, where those say
+    modes = ("rawpos",) + _POINT_MODES[:-1] if _points_by_position(sk, sk.points) else _POINT_MODES
     import itertools
     for kind, groups in sk.relations:
         for group in itertools.chain.from_iterable(_relation_subgroups(kind, g) for g in groups):
-            cons = None
+            cons, shift = None, 0
             amb = 0   # how many readings validated at one tier: >1 means the file is ambiguous
             for stable in (False, True):
                 # the point handles' curve ids first; the curve records' own ids only when
@@ -1789,16 +1969,16 @@ def relation_constraints(sk: Sketch, index: dict, curves: list) -> list:
                         # are the file's own — the residual only corroborates the operand resolution
                         # (wrong operands miss by millimetres); the rebuild check gates the solid.
                         matches = {}
-                        for mode in ("offset", "direct", "position", "position1", "rawpos"):
+                        for mode in modes:
                             trial = copy.copy(sk)
                             trial.relations = [(kind, [group])]
                             got = _relation_constraints_mode(trial, index, curves, mode, tol, cdelta, stable)
                             if got:
                                 matches[json.dumps(got, sort_keys=True)] = got
-                                if mode == "offset":
+                                if mode == modes[0]:
                                     break
                         if len(matches) == 1:
-                            cons = next(iter(matches.values()))
+                            cons, shift = next(iter(matches.values())), cdelta
                             break
                         if matches:
                             amb = max(amb, len(matches))
@@ -1825,13 +2005,13 @@ def relation_constraints(sk: Sketch, index: dict, curves: list) -> list:
                             smap = {kh: u for kh, u in zip(cvs, combo)}
                             for tol in _tol_tiers(kind):
                                 mm = {}
-                                for mode in ("offset", "direct", "position", "position1", "rawpos"):
+                                for mode in modes:
                                     trial = copy.copy(sk)
                                     trial.relations = [(kind, [group])]
                                     got = _relation_constraints_mode(trial, index, curves, mode, tol, 0, False, smap)
                                     if got:
                                         mm[json.dumps(got, sort_keys=True)] = got
-                                        if mode == "offset":
+                                        if mode == modes[0]:
                                             break
                                 if mm:
                                     mixed.extend(mm.values())
@@ -1842,7 +2022,7 @@ def relation_constraints(sk: Sketch, index: dict, curves: list) -> list:
                         elif len(uniq) > 1:
                             amb = max(amb, len(uniq))
             if cons is not None:
-                out.extend(cons)
+                out.append((cons, kind, group, shift))
                 sk.relations_written += 1
                 continue
             # why it was not written, measured on its own: 'handle' an operand names nothing
@@ -1873,17 +2053,30 @@ def relation_constraints(sk: Sketch, index: dict, curves: list) -> list:
             dropped[(kind, reason)] += 1
             _record_relation_failure(sk, kind, group, reason, amb)
     for kind, group in geo_retry:
-        cons, reason, amb = _retry_shifted(sk, index, curves, kind, group, geo_retry)
+        cons, reason, amb, shift = _retry_shifted(sk, index, curves, kind, group, geo_retry, modes=modes)
         if cons is not None:
-            out.extend(cons)
+            out.append((cons, kind, group, shift))
             sk.relations_written += 1
         else:
             skipped += 1
             dropped[(kind, reason)] += 1
             _record_relation_failure(sk, kind, group, reason, amb)
+    # A handle whose curve was not read can still land on some curve one number along where the
+    # relation happens to hold. Where nearly all of the sketch reads at the file's own numbers,
+    # such a reading names the wrong curve.
+    support = collections.Counter(shift for _c, _k, group, shift in out if any(k != "point" for k, _h in group))
+    kept = []
+    for cons, kind, group, shift in out:
+        if shift and support[0] >= max(5, 4 * support[shift]):
+            sk.relations_written -= 1
+            skipped += 1
+            dropped[(kind, "shift")] += 1
+            _record_relation_failure(sk, kind, group, "shift", 0)
+            continue
+        kept.extend(cons)
     sk.relations_skipped = skipped
     seen, uniq = set(), []
-    for con in out:
+    for con in kept:
         key = tuple(sorted(con.items()))
         if key not in seen:
             seen.add(key)
@@ -2144,7 +2337,7 @@ def design(name: str, feats: list[Feature], choices: dict, planes: dict | None =
                 g["profiles"] = {"type": "curves", "loops": [[f"l{nl + n + 1}" for n in range(4)]]}
             if span is not None:
                 g["extent"] = {"convention": "total_distance", "direction": d, "distance": repr(round(span, 9))}
-                if f.kind == "cut" and f.end_type == 2 and span == 0:   # up to next, by going all the way
+                if f.kind == "cut" and f.end_type in (2, 3, 4, 5) and span == 0:   # up to a face, by going all the way
                     g["extent"].update(distance="0", through_all=True)
             start = (fillets or {}).get("start:" + f.name)
             if start is not None:   # starting at a face of the body so far (verify)
@@ -2504,7 +2697,7 @@ def design(name: str, feats: list[Feature], choices: dict, planes: dict | None =
                 d["pending"] = f.name
                 return d
             pname, sid = param_name(f.name, "D1"), ids[f.profile]
-            chain = ribs.open_chain(sk)
+            chain = f.rib_walls or ribs.open_chain(sk)
             if how[1]:
                 # SolidCraft's wall is always midway: its sketch stands half the thickness off, or
                 # its contour does within the sketch (a copy of it where another feature uses the
@@ -2528,6 +2721,8 @@ def design(name: str, feats: list[Feature], choices: dict, planes: dict | None =
                  "curves": chain, "thickness": pname, "whole_curves": True}
             if how[0] == "along":
                 g["normal"] = True
+            if f.rib_walls:
+                g["web"] = True      # separate lines, one wall each
             if flip:
                 g["flip"] = True
             if extend:

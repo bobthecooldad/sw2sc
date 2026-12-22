@@ -178,6 +178,43 @@ class WriteTests(unittest.TestCase):
         ids = [g["id"] for g in d["features"]]
         self.assertEqual(len(ids), len(set(ids)))
 
+    def test_a_rib_without_separate_walls_is_not_a_web(self):
+        g = next(g for g in self.write(bracket(-3.0, 3.0))["features"] if g["type"] == "rib")
+        self.assertNotIn("web", g)
+
+    @unittest.skipUnless(verify.find_cli(), "needs the SolidCraft command line tool")
+    def test_separate_lines_are_one_wall_each(self):
+        # two uprights 20 mm apart on the 10 mm base, drawn 30 mm above it on a level plane
+        level = (((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)), (0.0, 0.0, 0.03), "test")
+        feats = bracket(-3.0, 3.0)
+        feats[2] = sketch("Sketch3", 7, [(0.01, -0.02), (0.01, 0.02), (0.03, -0.02), (0.03, 0.02)], [(1, 2), (3, 4)], (level,))
+        # the rib from its record, which selects the first two of three lines
+        prof = feats[2].sketch
+        prof.points.update({5: (0.05, -0.02), 6: (0.05, 0.02)})
+        prof.lines.append((5, 6))
+        b = b"".join(b"\x01\x00\x00\x00\xff\xff\xff\xff" + struct.pack("<2I", *pq) + b"\x01\x00\x00\x00\x05\x00\x00\x00\xff\xfe\xff\x00"
+                     for pq in ((2, 1), (3, 4)))
+        start = len(b)
+        b += record(7, 0.006, (0.007, 0.0, 0.03, 0.013, 0.0, 0.03))
+        feats[3] = Feature("rib", "Rib1", start, "moRib_c")
+        ribs.read_rib(feats[3], b, start, len(b), [("D1", "")], feats[2:3], None)
+        ribs.finish(feats, b)
+        self.assertEqual((feats[3].kind, feats[3].rib_walls), ("rib", ["l1", "l2"]), feats[3].reason)
+        got = []
+        for flip in (False, True):
+            d = features.design("part", feats, self.choices, {}, True, {"rib:Rib1": (flip, False, None)})
+            g = next(g for g in d["features"] if g["type"] == "rib")
+            self.assertEqual((g["curves"], g["web"]), (["l1", "l2"], True))
+            with tempfile.TemporaryDirectory() as tmp:
+                path = os.path.join(tmp, "web.solidcraft")
+                with open(path, "w", encoding="utf-8") as fh:
+                    json.dump(d, fh)
+                r = verify.evaluate(verify.find_cli(), path)
+            if r and not r["errors"]:
+                got.append(r["volume"])
+        self.assertEqual(len(got), 1)       # they fill towards the base one way only
+        self.assertAlmostEqual(got[0], 60 * (120 * 10 + 60 * 60) + 2 * 6 * 40 * 30, places=4)
+
     @unittest.skipUnless(verify.find_cli(), "needs the SolidCraft command line tool")
     def test_the_wall_lies_on_the_recorded_side_and_follows_its_thickness(self):
         for lo, hi in ((-3.0, 3.0), (0.0, 6.0), (-6.0, 0.0)):

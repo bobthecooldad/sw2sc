@@ -20,6 +20,7 @@ import contextlib
 import copy
 import io
 import json
+import math
 import os
 from pathlib import Path
 import subprocess
@@ -63,8 +64,9 @@ class Model:
                             "cls": CLASSES[kind], "fid": fid, **source})
         return fid
 
-    def _param(self, name, value):
-        self.params.append({"name": name, "expr": repr(float(value)), "model": True, "unit": "mm"})
+    def _param(self, name, value, unit="mm"):
+        expr = repr(float(value)) + (" deg" if unit == "deg" else "")
+        self.params.append({"name": name, "expr": expr, "model": True, "unit": unit})
         return name
 
     def sketch(self, name, z, points, lines=(), circles=(), constraints=(), dims=()):
@@ -171,6 +173,26 @@ def two_bodies(gap=20.0):
     return m
 
 
+def slanted(degrees=60.0, delivered=None, cls="sgAnglDim"):
+    """A plate whose left side leans at a dimensioned angle, kept under the class given."""
+    lean, m = math.radians(delivered or degrees), Model()
+    points = [(0.0, 0.0), (100.0, 0.0), (100.0, 50.0), (50.0 / math.tan(lean), 50.0)]
+    s = m.sketch("Sketch1", 0.0, points, lines=[(1, 2), (2, 3), (3, 4), (4, 1)], constraints=[
+        {"type": "coincident", "p": 1, "q": 0}, {"type": "horizontal", "l": 0}, {"type": "vertical", "l": 1},
+        {"type": "horizontal", "l": 2}], dims=[
+            ("D1", "sgPntPntDist", 100.0, {"type": "distance", "p": 1, "q": 2}),
+            ("D2", "sgPntPntDist", 50.0, {"type": "distance", "p": 2, "q": 3})])
+    m.feature("Sketch1")["sketch"]["constraints"].append(
+        {"type": "angle", "a": 0, "b": 3, "flip": True, "param": m._param("Sketch1_D3", delivered or degrees, "deg"),
+         "value": lean, "id": "k9"})
+    source = m.source[0]["sketch"]
+    source["curve_of"] = [["line", i, f"l{i}"] for i in range(1, 5)]
+    source["points"][3][1] = 0.05 / math.tan(math.radians(degrees))
+    source["dims"].append(["D3", cls, math.radians(degrees), [["sgLineHandle", 1], ["sgLineHandle", 4]]])
+    m.extrude("Boss-Extrude1", s, 10.0, BOX, new=True)
+    return m
+
+
 def pitch_circle(tied=True, delivered_d=40.0):
     """A hole whose centre lies on a dimensioned reference circle. Untied, the circle is spare."""
     m = plate(pocket=None)
@@ -245,6 +267,9 @@ def cases():
     add("good_fillet", None, "a plate with two rounded corners", rounded(), rounded())
     add("good_pitch_circle", None, "a reference circle whose diameter places a hole", pitch_circle(), pitch_circle())
     add("good_small_hole", None, "a plate with a 0.24 mm hole", with_hole(plate(), 80, 45, 0.24, 10), with_hole(plate(), 80, 45, 0.24, 10))
+    add("good_angle", None, "a plate with one side at a dimensioned angle", slanted(), slanted())
+    add("good_angle_kept_as_distance", None, "the same, the angle stored under a distance's class",
+        slanted(cls="sgLLDist"), slanted(cls="sgLLDist"))
     add("good_rounding", None, "a pocket out of place by 0.000001 mm, which is rounding", plate(), plate(pocket=(20.000001, 15.0)))
 
     # one source tree throughout: the converter's reading is right and what it wrote is wrong
@@ -267,6 +292,7 @@ def cases():
         plate(), unlinked(plate(), "Boss-Extrude1", 10.0))
     add("wrong_depth_value", "dimension", "the depth's dimension says 12 but the extrude is 10",
         plate(), wrong_value(unlinked(plate(), "Boss-Extrude1", 10.0), "Boss_Extrude1_D1", 12.0))
+    add("wrong_angle_value", "dimension", "the side leans at 61 degrees instead of 60", slanted(), slanted(delivered=61.0))
     add("locked_dimension", "dimension", "two dimensions on one length: it opens, but editing fails", conflicting(), conflicting())
     add("missing_dimension", "dimension", "a sketch dimension was dropped", plate(), dropped(plate(), "Sketch2", "Sketch2_D3"))
 
