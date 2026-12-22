@@ -3362,7 +3362,25 @@ def _recover(b: bytes, named: list, kw: str) -> list:
                     out.insert(place, (None, archive.Record(i - 4, -1, SKETCH, False), nm))
                     break
             i = b.find(needle, i + 1)
+    # what an extrude's own record says goes before its tag, its type and its name
+    for n, (k, r, nm) in enumerate(out):
+        kind = extrude_kind(b, r) if r.cls in (BOSS, CUT, "") else None
+        if kind:
+            out[n] = (k, archive.Record(r.offset, r.number, BOSS if kind == "boss" else CUT, r.new_class), nm)
     return out
+
+
+def extrude_kind(b: bytes, r: archive.Record) -> str | None:
+    """Whether an extrude adds or removes material, from its record: 4 zero bytes after its name, a
+    u16 is 0x0140 for a boss and 0x01CA or 0x02CA for a cut, whatever the language and the name.
+    None where it is something else (a feature made another way)."""
+    s = _data_start(b, r)
+    if b[s + 2:s + 5] != b"\xff\xfe\xff" or s + 6 > len(b):
+        return None
+    i = s + 6 + 2 * b[s + 5]
+    if b[i:i + 4] != bytes(4):
+        return None
+    return {b"\x40\x01": "boss", b"\xca\x01": "cut", b"\xca\x02": "cut"}.get(b[i + 4:i + 6])
 
 
 def _untyped_extrusion_id(b: bytes, name_at: int) -> int | None:

@@ -1069,7 +1069,10 @@ def read(sw) -> list[Feature] | None:
             f.mid_plane = f.end_type == 6
             # where the stream's numbering drifts, a boss can read as a cut: a default name that
             # says the other kind is tried too (names can be changed, so it doesn't decide)
-            if f.kind == "cut" and re.match(r"(Boss|Бобышка)", nm):
+            # unless its record says which it is
+            if extrude_kind(b, r):
+                pass
+            elif f.kind == "cut" and re.match(r"(Boss|Бобышка)", nm):
                 f.alt_kind = "boss"
             elif f.kind == "boss" and re.match(r"(Cut|Вырез|Enl)", nm):
                 f.alt_kind = "cut"
@@ -2171,7 +2174,7 @@ from .solidevidence import (_absorb_surface_inputs, _cut_sheet, _face_points, _h
 
 # the sketch readers live in sketchread.py; imported here, after this module is defined, so
 # sketchread.py can import the classes and helpers above without a cycle
-from .sketchread import (_BOSS_TYPES, _CUT_TYPES, _DIM_CLASSES, _FACE_REF, _GROUP_HEAD, _HANDLE, _KW_TYPES, _ORIGIN_NAMES, _REL_HEAD, _RESULT, _SEGMENT, _UNITS, _alternative_centres, _attachment_lines, _centres_from_relations, _chain_points, _class_tags, _curves_from_records, _depth, _dimension_handles, _dimensioned_circles, _edge_groups, _edge_refs, _end_type, _entities, _fid, _handle_tags_file, _kw_angle, _kw_features, _kw_length, _kw_sketch_dimensions, _param_value, _parameter_records, _read_dimensions, _read_relations, _read_segments, _read_sketch, _read_sketch_once, _recover, _recover_attachment_lines, _recover_axis_operands, _recover_dimension_circles, _recover_dimension_lines, _recover_radius_dimensions, _recover_relation_lines, _region_curves, _settle_axes, _sketch_unit, _tangent_centres, select_sketch_loops, with_centres, profile_loops, revolve_axes, revolve_axis_options, _loops, _arc_ends, _inside)  # noqa: E402,F401
+from .sketchread import (_BOSS_TYPES, _CUT_TYPES, _DIM_CLASSES, _FACE_REF, _GROUP_HEAD, _HANDLE, _KW_TYPES, _ORIGIN_NAMES, _REL_HEAD, _RESULT, _SEGMENT, _UNITS, _alternative_centres, _attachment_lines, _centres_from_relations, _chain_points, _class_tags, _curves_from_records, _depth, _dimension_handles, _dimensioned_circles, _edge_groups, _edge_refs, _end_type, _entities, _fid, _handle_tags_file, _kw_angle, _kw_features, _kw_length, _kw_sketch_dimensions, _param_value, _parameter_records, _read_dimensions, _read_relations, _read_segments, _read_sketch, _read_sketch_once, _recover, _recover_attachment_lines, _recover_axis_operands, _recover_dimension_circles, _recover_dimension_lines, _recover_radius_dimensions, _recover_relation_lines, _region_curves, _settle_axes, _sketch_unit, _tangent_centres, select_sketch_loops, with_centres, profile_loops, revolve_axes, revolve_axis_options, _loops, _arc_ends, _inside, extrude_kind)  # noqa: E402,F401
 
 
 # the design writer lives in design.py; imported last, after the reader modules it

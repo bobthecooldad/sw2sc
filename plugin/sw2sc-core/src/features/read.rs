@@ -575,7 +575,36 @@ fn recover(b: &[u8], named: Vec<Named>, kw: &str) -> Vec<Named> {
             i = crate::swfile::find(b, &needle, at + 1);
         }
     }
+    // what an extrude's own record says goes before its tag, its type and its name
+    for (_, r, _) in &mut all {
+        if r.cls == BOSS || r.cls == CUT || r.cls.is_empty() {
+            match extrude_kind(b, r) {
+                Some("boss") => r.cls = BOSS.into(),
+                Some(_) => r.cls = CUT.into(),
+                None => {}
+            }
+        }
+    }
     all
+}
+
+/// Whether an extrude adds or removes material, from its record: 4 zero bytes after its name, a
+/// u16 is 0x0140 for a boss and 0x01CA or 0x02CA for a cut, whatever the language and the name.
+/// None where it is something else (a feature made another way).
+fn extrude_kind(b: &[u8], r: &Record) -> Option<&'static str> {
+    let s = planes::data_start(b, r);
+    if b.get(s + 2..s + 5)? != [0xff, 0xfe, 0xff] {
+        return None;
+    }
+    let i = s + 6 + 2 * *b.get(s + 5)? as usize;
+    if b.get(i..i + 4)? != [0; 4] {
+        return None;
+    }
+    match u16_at(b.get(i..i + 6)?, 4) {
+        0x0140 => Some("boss"),
+        0x01ca | 0x02ca => Some("cut"),
+        _ => None,
+    }
 }
 
 /// The ID after a named object's fixed prefix. An incomplete or malformed record cannot
@@ -2204,7 +2233,9 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
             // (or one in another language whose name says boss and not cut)
             // (and one found by its name alone that names neither: see `recover`)
             let found_by_name = r.number == -1 && !says_boss(nm) && !says_cut(nm);
-            if f.kind == "cut" && (nm.starts_with("Boss") || nm.starts_with("Бобышка") || (says_boss(nm) && !says_cut(nm)) || found_by_name) {
+            // unless its record says which it is
+            if extrude_kind(b, r).is_some() {
+            } else if f.kind == "cut" && (nm.starts_with("Boss") || nm.starts_with("Бобышка") || (says_boss(nm) && !says_cut(nm)) || found_by_name) {
                 f.alt_kind = Some("boss".into());
             } else if f.kind == "boss" && (nm.starts_with("Cut") || nm.starts_with("Вырез") || nm.starts_with("Enl")) {
                 f.alt_kind = Some("cut".into());
@@ -4886,6 +4917,33 @@ mod tests {
         let mut duplicate = b.clone();
         duplicate.extend(text("D4"));
         assert_eq!(helix_dimensions(&duplicate, 0, duplicate.len(), kw), Some(None));
+    }
+    #[test]
+    fn an_extrudes_record_says_whether_it_adds_or_removes() {
+        use super::*;
+        let read = |name: &str, mark: [u8; 2], cls: &str, kw: &str| {
+            let mut b = vec![5, 0x80, 7, 0x80, 0xff, 0xfe, 0xff, name.encode_utf16().count() as u8];
+            b.extend(name.encode_utf16().flat_map(|u| u.to_le_bytes()));
+            b.extend([0; 4]);
+            b.extend(mark);
+            b.extend([0, 0xc0]);
+            b.extend([0; 24]);
+            let r = Record { offset: 0, number: 1, cls: cls.into(), new_class: false };
+            let kind = extrude_kind(&b, &r);
+            (recover(&b, vec![(Some(0), r, name.into())], kw).remove(0).1.cls, kind)
+        };
+        for name in ["Rib plate", "Cut-Extrude1", "Yükseklik1"] {
+            assert_eq!(read(name, [0x40, 1], CUT, ""), (BOSS.to_string(), Some("boss")));
+            assert_eq!(read(name, [0xca, 1], BOSS, ""), (CUT.to_string(), Some("cut")));
+            assert_eq!(read(name, [0xca, 2], "", ""), (CUT.to_string(), Some("cut")));
+        }
+        let kw = r#"<Extrusion id="9" Name="A1" Type="Cut-Extrude">"#;
+        assert_eq!(read("A1", [0x40, 1], CUT, kw).0, BOSS);
+        for mark in [[0, 0], [4, 0], [0x40, 0]] {
+            assert_eq!(read("A1", mark, CUT, ""), (CUT.to_string(), None));
+            assert_eq!(read("A1", mark, BOSS, ""), (BOSS.to_string(), None));
+        }
+        assert_eq!(read("Fillet1", [0x40, 1], FILLET, "").0, FILLET);
     }
     #[test]
     fn combine_with_unknown_operation_remains_tbd() {
