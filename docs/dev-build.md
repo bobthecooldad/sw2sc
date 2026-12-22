@@ -27,12 +27,11 @@ NIST 2018 parts:
   still arrive as imported solids.
 - The other eight fall back to the imported solid.
 - Some parts that fall back take up to about 380 s, because the search gets further before it stops.
-- Known fault: in the plugin, one part of a wider set that `dfda6b0` delivers with its tree now
-  arrives as an imported solid. Its reference solid misses SolidCraft's accuracy limit slightly
-  where two cylinders cross. A fix is being tested.
+- Fixed since the last dev build: a part that `dfda6b0` delivers with its tree arrived as an imported
+  solid in the plugin. It arrives with its tree again.
 - Python and Rust designs agree on the eight parts that can be compared. The readers agree on ten
   of eleven parts; FTC 10 differs in one sketch's `used` flag.
-- Tests: 752 Python passed with 29 skipped; all Rust tests passed.
+- Tests: 753 Python passed with 29 skipped; all Rust tests passed.
 
 The rule for fillets that list their own faces first is now used only where it finds at least as many
 edges as the older reading. Correction: an earlier version of this page said 70 changed fillets and
