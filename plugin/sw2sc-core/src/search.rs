@@ -2983,6 +2983,9 @@ fn sequential(ctx: &mut Ctx, choices: &Choices, sink: &mut Sink) -> bool {
         }).sum() };
         // An exterior at a junction can be larger than the ordinary loops.
         let mut area = loop_area(design::loops(sk)).max(loop_area(design::outer_line_loops(sk).unwrap_or_default()));
+        if let Some(regions) = &f.regions {
+            area = area.max(crate::features::regions::area(sk, regions) * 1e6);
+        }
         let p = &sk.points;
         area += sk.arcs.iter().map(|(a, _b, c)| PI * ((p[a].0 - p[c].0).hypot(p[a].1 - p[c].1) * 1000.0).powi(2) / 2.0).sum::<f64>();
         area += sk.circles.iter().map(|(_c, r)| PI * (r * 1000.0).powi(2)).sum::<f64>();
@@ -3790,7 +3793,7 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
             let tried = format!("line_regions_tried:{profile}");
             if picks.get(&tried).is_none() && !picks.v.keys().any(|k| k.starts_with("line_region:"))
                 && ctx.feats.iter().filter(|g| g.profile.as_deref() == Some(profile)).count() == 1
-                && f.selected_loops.is_none() {
+                && f.selected_loops.is_none() && f.regions.is_none() {
                 if let Some((_, outlines)) = ctx.by_fname(profile).and_then(|g| g.sketch.as_ref()).and_then(crate::line_regions::line_regions) {
                     let base = picks.with(&tried, json!(true));
                     if step(ctx, sh, i, choices, &base, vol, sink) { return true; }
@@ -3818,7 +3821,7 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
     if matches!(f.kind.as_str(), "boss" | "cut" | "revolve" | "revcut") && !f.thin_mm.is_some_and(|t| t != 0.0) {
         if let Some(profile) = f.profile.as_deref() {
             let key = format!("profile_lines:{profile}");
-            if picks.get(&key).is_none() && picks.get(&format!("line_region:{profile}")).is_none()
+            if picks.get(&key).is_none() && picks.get(&format!("line_region:{profile}")).is_none() && f.regions.is_none()
                 && !ctx.feats.iter().any(|g| g.profile.as_deref() == Some(profile) && g.selected_loops.is_some()) {
                 let lines = ctx.by_fname(profile).and_then(|g| g.sketch.as_ref()).map(design::recoverable_profile_lines).unwrap_or_default();
                 if !lines.is_empty() {
@@ -4035,7 +4038,7 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
             // a boss can't reach past the part: loops of its sketch that do (a stray circle read
             // with the outline) are also tried left out, all together
             let mut drops: Vec<Option<Vec<String>>> = vec![None];
-            if f.kind == "boss" && !f.thin_mm.is_some_and(|t| t != 0.0) {
+            if f.kind == "boss" && f.regions.is_none() && !f.thin_mm.is_some_and(|t| t != 0.0) {
                 if let Some(sk_f) = ctx.by_fname(f.profile.as_deref().unwrap_or("")).cloned() {
                     let sk = sk_f.sketch.as_ref().unwrap();
                     if !sk.planes.is_empty() {
@@ -4050,7 +4053,7 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
             // Saved contour selections take precedence, including selections by another
             // feature sharing this sketch. Otherwise try the inner concentric disks.
             if matches!(f.kind.as_str(), "boss" | "cut") && !f.thin_mm.is_some_and(|t| t != 0.0)
-                && f.profile.is_some()
+                && f.profile.is_some() && f.regions.is_none()
                 && !ctx.feats.iter().any(|g| g.profile == f.profile && g.selected_loops.is_some()) {
                 if ctx.ref_edges.is_none() && ctx.by_fname(f.profile.as_deref().unwrap_or(""))
                     .and_then(|g| g.sketch.as_ref()).is_some_and(|sk| !overlapping_circle_drops(sk).is_empty()) {

@@ -721,20 +721,21 @@ def _record_line_dimensions(sk: Sketch, P: dict) -> dict:
     by the lines' and points' positions in the sketch's own lists of records. The value must be
     exactly what they measure, and more of the sketch's such distances must fit that way than not:
     older files number their lines otherwise.
-    Gives name -> ([point id], [(first end, last end, on an edge)])."""
+    Gives name -> ([point id], [(first end, last end, on an edge, construction)], a diameter)."""
     out, wrong, right = {}, 0, 0
     for nm, cls, val, handles in sk.dims:
         got = _record_line_reading(sk, P, cls, val, handles)
         right += bool(got)
         wrong += got is False
-        if got and got[2]:
-            out[nm] = got[:2]
+        if got and got[3]:
+            out[nm] = got[:3]
     return out if right > wrong else {}
 
 
 def _record_line_reading(sk: Sketch, P: dict, cls: str, val: float, handles: list) -> tuple | bool | None:
-    """One distance read so, and whether a line of it needs the reading; False where it measures
-    something else, None where it names anything not read."""
+    """One distance read so, whether it is a diameter, and whether a line of it needs the reading;
+    False where it measures something else, None where it names anything not read. A diameter is
+    twice the distance to a construction line, the axis."""
     hs = list(dict.fromkeys(tuple(h) for h in handles))
     named = [h for c, h in hs if c == "sgLineHandle"]
     if sorted(c for c, _h in hs) != {"sgLLDist": ["sgLineHandle"] * 2,
@@ -746,16 +747,20 @@ def _record_line_reading(sk: Sketch, P: dict, cls: str, val: float, handles: lis
     if None in lines or any(q not in P for q in points):
         return None
     needed = any(ln[2] or ("line", h) not in sk.curve_of for ln, h in zip(lines, named))
-    lines.sort(key=lambda ln: ln[2])        # measured to the one on an edge
+    lines.sort(key=lambda ln: ln[2:])       # measured to the one on an edge, or else the axis
     (ax, ay), (bx, by) = (P[q] for q in lines[-1][:2])
     length = math.hypot(bx - ax, by - ay)
     if length < 1e-9 or len(lines) == 2 and lines[0][2]:
         return None                         # nothing here the sketch could move
     # a line is as far off only where both its ends are, on one side
     off = [((P[q][0] - ax) * (by - ay) - (P[q][1] - ay) * (bx - ax)) / length for q in points or lines[0][:2]]
-    if any(abs(abs(v) - abs(val)) > 1e-9 or v * off[0] < 0 for v in off):
+    if any(v * off[0] < 0 for v in off):
         return False
-    return points, lines, needed
+    axis = lines[-1][3] and not lines[-1][2] and not (len(lines) == 2 and lines[0][3])
+    for times in (1, 2) if axis else (1,):
+        if all(abs(times * abs(v) - abs(val)) <= 1e-9 for v in off):
+            return points, lines, times == 2, needed
+    return False
 
 
 def _record_position_dimensions(sk: Sketch, P: dict, remaining: list) -> dict:
@@ -935,7 +940,7 @@ def sketch_constraints(sk: Sketch, index: dict, curves: list) -> tuple[list, lis
         pi = pidx(got[0][0] if got[0] else got[1][0][0]) if got else None
         if pi is not None:
             at = []
-            for a, b, edge in got[1]:
+            for a, b, edge, _axis in got[1]:
                 n = None if edge else next((n for n, ends in enumerate(sk.lines) if set(ends) == {a, b}), None)
                 cid = f"l{n + 1}" if n is not None else _recovered_line(sk, curves, index, a, b)
                 at.append(next(n for n, c in enumerate(curves) if c["id"] == cid))
@@ -944,9 +949,12 @@ def sketch_constraints(sk: Sketch, index: dict, curves: list) -> tuple[list, lis
             if len(at) == 2:
                 cons.append({"type": "parallel", "a": at[0], "b": at[1], "id": f"k{len(cons) + 1}"})
             pname = param_name(sk.name, nm)
-            cons.append({"type": "point_line_distance", "p": pi, "l": at[-1],
-                         "id": f"k{len(cons) + 1}", "param": pname, "value": round(mm, 9)})
+            radial = pname + "_radial" if got[2] else pname
+            cons.append({"type": "point_line_distance", "p": pi, "l": at[-1], "id": f"k{len(cons) + 1}",
+                         "param": radial, "value": round(mm / 2 if got[2] else mm, 9)})
             params.append({"name": pname, "expr": repr(round(mm, 9)), "model": True, "unit": "mm"})
+            if got[2]:
+                params.append({"name": radial, "expr": f"{pname} / 2", "model": True, "unit": "mm"})
             return True
 
         # a line that has a number of its own is no reading of a handle that names none
@@ -2238,9 +2246,9 @@ FLIP_SQUARE = 10000.0   # mm: half the side of the square a flipped cut takes fr
 
 
 def extrude_feature(f: Feature, fid: int, sketch_id: int, direction: str, operation: str,
-                    loops: list | None = None, to: list | None = None) -> dict:
+                    loops: list | dict | None = None, to: list | None = None) -> dict:
     direction = "symmetric" if f.mid_plane else direction
-    prof = {"type": "curves", "loops": loops} if loops else {"type": "all"}
+    prof = loops if isinstance(loops, dict) else {"type": "curves", "loops": loops} if loops else {"type": "all"}
     if to is not None:    # up to a face (SolidWorks' up to next / up to surface): a point on it
         distance = repr(round(f.depth_mm or 0, 9)) if f.end_type == 5 and f.depth_mm is not None else "0"
         return {"id": fid, "name": f.name, "type": "extrude", "sketch": sketch_id, "suppressed": False,
@@ -2384,7 +2392,10 @@ def design(name: str, feats: list[Feature], choices: dict, planes: dict | None =
             profiles = profile_loops(sk_of[f.profile], drop_loops,
                                      outer=bool((fillets or {}).get("outer:" + f.name)))
             region = (fillets or {}).get("line_region:" + f.profile)
-            if region is not None:
+            if f.regions:       # the record says which parts of the sketch
+                from .regions import profiles as region_profiles
+                profiles = region_profiles(sk_of[f.profile], f.regions)
+            elif region is not None:
                 from .line_regions import line_regions
                 plan = line_regions(sk_of[f.profile])
                 if plan and 0 <= region < len(plan[1]):

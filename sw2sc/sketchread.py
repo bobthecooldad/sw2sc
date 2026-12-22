@@ -607,6 +607,7 @@ def _read_sketch_once(b: bytes, tags: dict, sk: Sketch, s: int, e: int, learned:
             if pid not in sk.points:
                 sk.points[pid] = (x, y)
                 raw_added.add(pid)
+    _current_dimensions(b, tags, sk, s, e)
     sk.origin_external = b.find("Point1@Origin".encode("utf-16le"), s, e) >= 0
     _recover_dimension_lines(sk)
     _recover_dimension_circles(sk)
@@ -1672,7 +1673,7 @@ def unsettled_arcs(sk: Sketch) -> list[int]:
     key = lambda pid: (round(P[pid][0], 9), round(P[pid][1], 9))  # noqa: E731
     out = []
     for n, (a, c, ctr) in enumerate(sk.arcs):
-        if n in sk.construction_arcs or n in sk.arc_construction or key(a) == key(c):
+        if n in sk.construction_arcs or n in sk.arc_construction or key(a) == key(c) or n in sk.arc_starts:
             continue
         cx, cy = P[ctr]
         tangent = False
@@ -1693,17 +1694,22 @@ def unsettled_arcs(sk: Sketch) -> list[int]:
 
 def _record_lines(ents: list, raw_ids: list, points: dict) -> list:
     """The line at each position of the sketch's list of curve records, by which newer files name
-    lines in dimensions: (first end, last end, whether it lies on a model edge), None for a curve
-    that is no line read."""
+    lines in dimensions: (first end, last end, whether it lies on a model edge, whether it is
+    construction), None for a curve that is no line read."""
     out = []
-    for tag, _cid, a, c, _flag, tail in (x for x in ents if x[0] in "SE"):
+    for tag, _cid, a, c, flag, tail in (x for x in ents if x[0] in "SE"):
         pa, pc = (raw_ids[k] if k < len(raw_ids) else None for k in (a, c))
         read = tail[1] != 0xFFFE and None not in (pa, pc) and pa != pc and pa in points and pc in points
-        out.append((pa, pc, tag == "E") if read else None)
+        out.append((pa, pc, tag == "E", flag == 0) if read else None)
     return out
 
 
-def _entities(b: bytes, s: int, e: int, edges: bool = False) -> list:
+def _segment(b: bytes, h: int, k: int) -> tuple:
+    """(segment number, whether it runs anticlockwise) of the curve record with its head at h."""
+    return struct.unpack_from("<I", b, h - 8)[0] if h >= 8 else 0, struct.unpack_from("<i", b, k + 16)[0] != -1
+
+
+def _entities(b: bytes, s: int, e: int, edges: bool = False, numbers: list | None = None) -> list:
     """A sketch's point and curve records in order. Ported from cadkit-kernel
     crates/ck-sldprt/src/sketch.rs `entities` (MIT OR Apache-2.0). Each record is a u32 id, then
     `FF FF <schema u8 <= 40> 00 <version 1..8> FF*8`, `00 00 80 BF` and, 20 bytes on, `80 BF`; then
@@ -1716,14 +1722,19 @@ def _entities(b: bytes, s: int, e: int, edges: bool = False) -> list:
     A curve on a model edge refers to that edge in the same way, with its ends further on: past an
     `F0 3F` and 8 zero bytes, a zero flag and a -1.0 eight bytes on, as in a plain construction
     curve. Such a record counts as a point not located, unless `edges` asks for it as "E".
-    Returns ("P", id, x, y, located) and ("S" or "E", id, a, c, flag, tail) tuples."""
+    Returns ("P", id, x, y, located) and ("S" or "E", id, a, c, flag, tail) tuples. `numbers` is given
+    each such curve's segment number, the u32 before its id, which the region records name it by, and
+    whether an arc or circle runs anticlockwise (the i32 sense is 1, else -1); a record drawn in a line
+    style of its own (`FF*4 <u16> FF FF` for the FF*8) is then read too."""
     heads = []
     i = max(s, 4)
     while True:
         i = b.find(b"\xff\xff", i, e)
         if i < 0 or i + 13 > e:
             break
-        if b[i + 2] <= 0x40 and b[i + 3] == 0 and 1 <= b[i + 4] <= 8 and b[i + 5:i + 13] == b"\xff" * 8:
+        if b[i + 2] <= 0x40 and b[i + 3] == 0 and 1 <= b[i + 4] <= 8 and (
+                b[i + 5:i + 13] == b"\xff" * 8 or numbers is not None and b[i + 5:i + 9] == b"\xff" * 4
+                and b[i + 10] == 0 and b[i + 11:i + 13] == b"\xff\xff"):
             heads.append(i)
             i += 13
         else:
@@ -1761,6 +1772,8 @@ def _entities(b: bytes, s: int, e: int, edges: bool = False) -> list:
                 k = r + 10
                 if k + 32 <= len(b) and b[k + 4:k + 6] == bytes(2) and b[k + 8:k + 16] == struct.pack("<d", -1.0):
                     out.append(("E", pid, *struct.unpack_from("<HHH", b, k), struct.unpack_from("<6H", b, k + 20)))
+                    if numbers is not None:
+                        numbers.append(_segment(b, h, k))
                     break
                 r += 2
             if r < 0:
@@ -1783,6 +1796,8 @@ def _entities(b: bytes, s: int, e: int, edges: bool = False) -> list:
         elif k + 32 <= len(b):
             a, c, flag = struct.unpack_from("<HHH", b, k)
             out.append(("S", pid, a, c, flag, struct.unpack_from("<6H", b, k + 20)))
+            if numbers is not None:
+                numbers.append(_segment(b, h, k))
     return out
 
 
@@ -2960,6 +2975,86 @@ def _read_dimensions(b: bytes, tags: dict, sk: Sketch, s: int, e: int, declared:
     sk.dims = [(nm, cls, v, h) for nm, (cls, v, h) in found.items()]
 
 
+def _two_handles(b: bytes, j: int, end: int) -> list:
+    """The first run of 12-byte handles from j, (class tag, number), where it is a run of two."""
+    out, k = [], j
+    while k <= end - 12:
+        if b[k + 1] & 0x80 and b[k + 4:k + 12] == b"\xff\xff\xff\xff\0\0\0\0":
+            out.append(struct.unpack_from("<HH", b, k))
+            k += 12
+        elif out:
+            break
+        else:
+            k += 1
+    return out if len(out) == 2 else []
+
+
+def _measured_as(sk: Sketch, kinds: list, numbers: list, v: float) -> str | None:
+    """The class of distance or angle that is exactly v between the points and lines at these
+    places in the sketch's own lists of records."""
+    ends = []
+    for kind, h in zip(kinds, numbers):
+        if kind == "sgLineHandle":
+            line = sk.record_lines[h] if h < len(sk.record_lines) else None
+            if line is None or math.dist(sk.points[line[0]], sk.points[line[1]]) < 1e-9:
+                return None
+            ends.append((sk.points[line[0]], sk.points[line[1]], line[3]))
+        else:
+            pid = sk.raw_point_ids[h] if h < len(sk.raw_point_ids) else None
+            if pid not in sk.points:
+                return None
+            ends.append((sk.points[pid],))
+    v = abs(v)
+
+    def off(point, line):
+        (ax, ay), (bx, by), axis = line
+        d = abs((point[0] - ax) * (by - ay) - (point[1] - ay) * (bx - ax)) / math.hypot(bx - ax, by - ay)
+        return abs(d - v) < 1e-9 or axis and abs(2 * d - v) < 1e-9
+    if kinds == ["sgPointHandle"] * 2:
+        dx, dy = (abs(p - q) for p, q in zip(ends[0][0], ends[1][0]))
+        return next((cls for cls, d in (("sgPntPntDist", math.hypot(dx, dy)), ("sgPntPntHorDist", dx),
+                                        ("sgPntPntVertDist", dy)) if abs(d - v) < 1e-9), None)
+    if kinds == ["sgPointHandle", "sgLineHandle"]:
+        return "sgPntLineDist" if off(ends[0][0], ends[1]) else None
+    one, two = ends
+    if all(off(p, two) for p in one[:2]) or all(off(p, one) for p in two[:2]):
+        return "sgLLDist"
+    turn = math.atan2(one[1][1] - one[0][1], one[1][0] - one[0][0]) - math.atan2(two[1][1] - two[0][1], two[1][0] - two[0][0])
+    return "sgAnglDim" if any(abs(math.remainder(s * turn - v, math.pi)) < 1e-9 for s in (1, -1)) else None
+
+
+def _current_dimensions(b: bytes, tags: dict, sk: Sketch, s: int, e: int) -> None:
+    """Newer files keep a dimension's earlier states: a run of parameter records under one name,
+    each with the two handles it had, the last one current. The class number before a record is not
+    always known, so what the last one measures tells its class. Only for a sketch where more of
+    them measure exactly than not; there one that does not is kept, unread, over an earlier state."""
+    parameters = _parameter_records(b, s, e)
+    last = {nm: n for n, (_j, nm) in enumerate(parameters)}
+    read, right = {}, 0
+    for nm, n in last.items():
+        j = parameters[n][0]
+        end = min(parameters[n + 1][0] if n + 1 < len(parameters) else e, j + 400)
+        v = _param_value(b, max(0, j - 2))
+        handles = _two_handles(b, j, end)
+        if j < s + 10 or b[j - 8:j - 4] != bytes(4) or not handles or not v or not math.isfinite(v):
+            continue
+        kinds = [k if (k := tags.get(tag, "")) in ("sgLineHandle", "sgArcHandle") else "sgPointHandle" for tag, _h in handles]
+        operands = sorted(zip(kinds, (h for _tag, h in handles)), key=lambda x: x[0] == "sgLineHandle")
+        kinds, numbers = [k for k, _h in operands], [h for _k, h in operands]
+        cls = None if "sgArcHandle" in kinds else _measured_as(sk, kinds, numbers, v)
+        right += bool(cls)
+        guess = ("sgPntPntDist", "sgPntLineDist", "sgLLDist")[kinds.count("sgLineHandle")]
+        read[nm] = (nm, cls or guess, v, operands)
+    if right <= len(read) - right:
+        return
+    known = {d[0]: n for n, d in enumerate(sk.dims)}
+    for nm, dim in read.items():
+        if nm not in known:
+            sk.dims.append(dim)
+        elif abs(abs(sk.dims[known[nm]][2]) - abs(dim[2])) > 1e-9:
+            sk.dims[known[nm]] = dim
+
+
 _REL_HEAD = re.compile(rb"([\x00-\xff])\x00\x00\x00\x02\x00\x00\x00(?:\x00\x00){1,2}\xfe\xff\x00\x00", re.S)
 _HANDLE = re.compile(rb"([\x00-\xff][\x80-\xff])([\x00-\xff]{2})\xff\xff\xff\xff\x00\x00\x00\x00", re.S)
 
@@ -3681,6 +3776,8 @@ def _arc_ends(sk: Sketch, a: int, c: int, ctr: int, index: int | None = None) ->
         matches = [n for n, (x, y, q) in enumerate(sk.arcs) if q == ctr and
                    ((x == a and y == c) or (x == c and y == a))]
         index = matches[0] if len(matches) == 1 else None
+    if index in sk.arc_starts:      # its record says which way it is drawn
+        return (a, c) if sk.arc_starts[index] == a else (c, a)
     return ends[::-1] if index is not None and index in getattr(sk, "_sweep_flips", ()) else ends
 
 

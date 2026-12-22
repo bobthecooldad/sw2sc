@@ -45,6 +45,18 @@ fn unplaced_part(d: &Value) -> bool {
     })
 }
 
+/// Whether the note SolidCraft puts on a cut leaves its result usable. Since 0.69 a cut that leaves
+/// nothing says "the cut removes all of `Body`": what a perfect match should give, so it is taken
+/// where no body is left. Any other note means the cut may not be what was asked for.
+fn cut_note_allows(note: Option<&Value>, nothing_left: bool) -> bool {
+    match note {
+        None | Some(Value::Null) => true,
+        Some(Value::String(note)) => note.is_empty() || nothing_left && note.strip_prefix("the cut removes all of `")
+            .and_then(|rest| rest.strip_suffix('`')).is_some_and(|name| !name.is_empty() && !name.contains('`')),
+        Some(_) => false,
+    }
+}
+
 /// Make an inspection-only design that cuts one independently evaluated body from another.
 /// One side must be a self-contained imported reference and both sides must be single parts.
 fn difference_design(target: &Value, tool: &Value, target_name: &str, tool_name: &str) -> Option<(Value, u64)> {
@@ -345,7 +357,6 @@ impl Evaluator for HostEvaluator {
         // An empty result is meaningful only after the cut actually completed. An error,
         // suppressed cut, missing timeline, or ambiguous body count cannot prove equality.
         if cut["type"] != "CombineFeature" || cut["suppressed"] == true || cut["rolled_back"] == true
-            || cut.get("warning").is_some_and(|w| !w.is_null() && w.as_str() != Some(""))
             || timeline.iter().any(|f| f.get("error").is_some_and(|e| !e.is_null() && e.as_str() != Some("")))
         {
             return None;
@@ -356,6 +367,7 @@ impl Evaluator for HostEvaluator {
         let volume = total["volume_mm3"].as_f64()?;
         if !volume.is_finite() || volume < 0.0 || body_count > 1 || body_count != bodies.len() as u64
             || (bodies.is_empty() && volume != 0.0) || (!bodies.is_empty() && volume == 0.0)
+            || !cut_note_allows(cut.get("warning"), bodies.is_empty())
         {
             return None;
         }
@@ -629,6 +641,19 @@ mod comparison_tests {
             assert_eq!(fs[2]["component"], 7);
             assert!(fs[1]["id"].as_u64().unwrap() > 10);
         }
+    }
+
+    #[test]
+    fn a_cut_that_leaves_nothing_may_say_so() {
+        let allows = |note: &str, nothing_left| cut_note_allows(Some(&json!(note)), nothing_left);
+        assert!(cut_note_allows(None, false) && cut_note_allows(Some(&Value::Null), false) && allows("", false));
+        assert!(allows("the cut removes all of `Body1`", true));
+        // but not where a body is left, with a second note, or for anything else
+        assert!(!allows("the cut removes all of `Body1`", false));
+        assert!(!allows("the cut removes all of `Body1`; `Body2` does not overlap `Body1`", true));
+        assert!(!allows("the cut removes all of `Body1`; the cut removes all of `Body2`", true));
+        assert!(!allows("the tool does not overlap the body", true));
+        assert!(!cut_note_allows(Some(&json!(1)), true));
     }
 
     #[test]

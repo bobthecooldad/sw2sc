@@ -70,6 +70,42 @@ def test_a_parameter_counts_as_used_through_another():
     assert check_dimensions.users(design) == {"D", "R"}
 
 
+KEYWORDS = """<KW><Extrusion id="9" Name="Boss"><Dimension Name="D1">9</Dimension></Extrusion>
+<Sketch id="1" Name="Origin &amp; edge" Dissectable="true"><Dimension Name="D1">1.83</Dimension><Dimension Name="D2">&lt;MOD-DIAM&gt;0.5</Dimension>
+<Dimension Name="D3">45°</Dimension><Dimension Name="D4">4X R0.2</Dimension></Sketch>
+<Sketch id="2" Name="Empty" Dissectable="true"/><Sketch id="3" Name="S" Dissectable="true"><Dimension Name="D1">2</Dimension></Sketch></KW>"""
+
+
+def test_the_files_own_list_shows_what_the_reader_missed():
+    listed = check_dimensions.listed_dimensions(KEYWORDS)
+    assert listed == {"Origin___edge_D1": "1.83", "Origin___edge_D2": "<MOD-DIAM>0.5", "Origin___edge_D3": "45°",
+                      "Origin___edge_D4": "4X R0.2", "S_D1": "2"}
+    assert check_dimensions.listed_dimensions(None) is None
+    # shown in inches, rounded; read in mm
+    read = {"Origin___edge_D1": (46.355, "mm"), "Origin___edge_D2": (12.7, "mm"), "Origin___edge_D3": (45., "deg"),
+            "Origin___edge_D4": (5.08, "mm"), "S_D1": (50.8, "mm")}
+
+    def found(**other):
+        rows = [(n, *v, "sketch", None) for n, v in {**read, **other}.items() if v]
+        return {n: outcome for n, (outcome, _note) in check_dimensions.misread(rows, listed).items()}
+    assert found() == {}
+    assert found(Origin___edge_D1=(53.086, "mm")) == {"Origin___edge_D1": "outdated"}   # an earlier state
+    assert found(S_D1=None) == {"S_D1": "unread"}
+    assert found(Origin___edge_D4=(4 * 25.4, "mm")) == {"Origin___edge_D4": "outdated"}  # a count is no size
+
+
+@pytest.mark.skipif(not CLI, reason="needs solidcraft-cli")
+def test_a_dimension_the_reader_missed_fails_the_check(tmp_path):
+    case = CASES["good_plate"]
+    tester_cases.prepare(case, tmp_path, CLI)
+    design = json.loads((tmp_path / "delivered.solidcraft").read_text(encoding="utf-8"))
+    own = {n: f"{value:g}" for n, value, _unit, sketch, _dim in check_dimensions.source_dimensions(case["source"]) if sketch}
+    assert own and check_dimensions.check(CLI, tmp_path, case["source"], design, listed=own)["status"] == "verified"
+    result = check_dimensions.check(CLI, tmp_path, case["source"], design, listed=dict(own, Sketch9_D9="7"))
+    assert result["status"] == "failed" and result["dimensions"]["Sketch9_D9"] == "unread"
+    assert result["expected"] == len(result["dimensions"])
+
+
 @pytest.mark.skipif(not CLI, reason="needs solidcraft-cli")
 @pytest.mark.parametrize("name", [n for n, c in CASES.items() if c["fault"] != "shape"])
 def test_dimension_check_judges_the_case(name, tmp_path):
@@ -127,3 +163,13 @@ def test_matched_bodies_are_drawn_under_one_name():
     assert named["features"][0]["body_names"] == ["Boss-Extrude2", "Boss-Extrude1"]
     assert "body_names" not in saved["features"][0]
     assert check_shape.named_alike(saved, [body("a", 20)], ours) is saved     # a body is missing: nothing to match
+
+
+def test_a_saved_design_keeps_its_imported_solid(tmp_path):
+    import delivery_common
+    import zipfile
+    saved = tmp_path / "saved.solidcraft"
+    with zipfile.ZipFile(saved, "w") as archive:
+        archive.writestr("blobs/a.step", "ISO-10303-21;")
+        archive.writestr("document.json", json.dumps({"features": [{"type": "import", "step_blob": "blobs/a.step"}, {"type": "box"}]}))
+    assert delivery_common.read_design(saved)["features"] == [{"type": "import", "step": "ISO-10303-21;"}, {"type": "box"}]

@@ -68,7 +68,12 @@ def read_design(path):
     """Read a host-exported SolidCraft document or plain design JSON."""
     if zipfile.is_zipfile(path):
         with zipfile.ZipFile(path) as archive:
-            return json.loads(archive.read("document.json"))
+            design = json.loads(archive.read("document.json"))
+            # (an imported solid is a file of its own there, named by the feature)
+            for feature in design.get("design", design).get("features", []):
+                if "step_blob" in feature:
+                    feature["step"] = archive.read(feature.pop("step_blob")).decode("utf-8")
+            return design
     return json.loads(Path(path).read_text(encoding="utf-8"))
 
 

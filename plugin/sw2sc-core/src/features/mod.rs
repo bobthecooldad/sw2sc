@@ -14,6 +14,7 @@ mod patterns;
 pub mod extrudeends;
 pub mod planes;
 pub mod read;
+pub mod regions;
 pub mod ribs;
 pub mod sketch;
 pub mod splines;
@@ -22,7 +23,7 @@ pub mod spatial;
 
 
 use indexmap::IndexMap;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// The part's features in order, each extrusion with the direction its file records.
 pub fn read(sw: &crate::swfile::SwFile) -> Option<Vec<Feature>> {
@@ -279,8 +280,8 @@ pub struct Sketch {
     /// curve was read through them (where the sketch lies is judged without them).
     pub raw_only: HashSet<u32>,
     pub srec_geom: HashMap<(String, u16), (u32, u32, Option<u32>)>,
-    /// (first end, last end, on a model edge) at each curve-record position; None for no line read.
-    pub record_lines: Vec<Option<(u32, u32, bool)>>,
+    /// (first end, last end, on a model edge, construction) at each curve-record position; None for no line read.
+    pub record_lines: Vec<Option<(u32, u32, bool, bool)>>,
     /// Ends of model edges its dimensions measure from.
     pub outside_points: HashSet<u32>,
     pub srec_of: HashMap<(String, u16), String>,
@@ -302,6 +303,8 @@ pub struct Sketch {
     /// Arcs (indices into arcs) turned the long way round: an arc with no line along it at
     /// either end runs the shorter way, unless the search picks the other.
     pub long_arcs: BTreeSet<usize>,
+    /// Arc index -> the end its record starts at, going anticlockwise.
+    pub arc_starts: BTreeMap<usize, u32>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -411,6 +414,10 @@ pub struct Feature {
     pub profile: Option<String>,
     /// Contours this feature uses, confirmed by its saved faces.
     pub selected_loops: Option<Vec<Vec<String>>>,
+    /// The parts of its sketch the record says it takes (see `regions`).
+    pub regions: Option<Vec<regions::Region>>,
+    /// Why a choice of regions in its record could not be used.
+    pub regions_unread: String,
     /// The split uses a complete, explicitly referenced open chain of sketch lines.
     pub split_chain: bool,
     pub reason: String,

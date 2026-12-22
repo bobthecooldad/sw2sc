@@ -69,7 +69,7 @@ def on_an_edge():
     sk = sketch({1: (0., .02), 2: (.05, .02), 3: (.05, .04), 4: (0., .04), 5: (-.03, 0.), 6: (.08, 0.)}, [5, 1, 2, 3, 4, 6])
     sk.lines = [(1, 2), (2, 3), (3, 4), (4, 1)]
     sk.curve_of = {("line", n): f"l{n}" for n in range(1, 5)}
-    sk.record_lines = [(5, 6, True), (1, 2, False), (2, 3, False), (3, 4, False), (4, 1, False)]
+    sk.record_lines = [(5, 6, True, True), *((a, b, False, False) for a, b in sk.lines)]
     sk.relations = [(4, [[("line", 1)]])]
     return sk
 
@@ -95,6 +95,31 @@ def test_a_distance_from_a_model_edge_is_measured_to_that_edge():
     assert written(sk)[1] == {"S_D1": ("point_line_distance", "p5", "l1")}
 
 
+def turned(value, axis=True, handles=((L, 2), (L, 0))):
+    """A turned profile on its axis, which is record 0 as construction and record 4 as an outline."""
+    sk = sketch({1: (0., 0.), 2: (.1, 0.), 3: (.1, .04), 4: (0., .04)}, [1, 2, 3, 4])
+    sk.lines = [(1, 2), (2, 3), (3, 4), (4, 1)]
+    sk.curve_of = {("line", 1): "l2", ("line", 2): "l3", ("line", 3): "l4", ("line", 4): "l1"}
+    sk.record_lines = [(1, 2, False, axis), *((a, b, False, False) for a, b in sk.lines[1:]), (1, 2, False, False)]
+    sk.relations = [(4, [[("line", 2)]])]
+    sk.dims = [("D1", "sgLLDist" if handles[0][0] == L else "sgPntLineDist", value, list(handles))]
+    return sk
+
+
+def test_twice_the_distance_to_an_axis_is_a_diameter():
+    for handles, point in ((((L, 2), (L, 0)), "p3"), (((P, 3), (L, 0)), "p4")):
+        doc, by = written(turned(.08, handles=handles))
+        assert by == {"S_D1_radial": ("point_line_distance", point, "l1")}
+        assert next(c["value"] for c in doc["constraints"] if c.get("param")) == 40.
+        # once the distance is no diameter
+        assert written(turned(.04, handles=handles))[1] == {"S_D1": ("point_line_distance", point, "l1")}
+        # twice it is nothing where the line is no axis
+        assert written(turned(.08, axis=False, handles=handles))[1] == {}
+    sk = turned(.08)
+    design.sketch_feature(sk, 1)
+    assert [(p["name"], p["expr"]) for p in sk.params] == [("S_D1", "80.0"), ("S_D1_radial", "S_D1 / 2")]
+
+
 def test_a_curve_on_a_model_edge_is_read_at_its_place_among_the_curves():
     def record(cid, body, refers=False):
         head = struct.pack("<I", cid) + b"\xff\xff\x1f\0\3" + b"\xff" * 8 + b"\0\0\x80\xbf" + bytes(16) + b"\x80\xbf"
@@ -105,7 +130,8 @@ def test_a_curve_on_a_model_edge_is_read_at_its_place_among_the_curves():
     pts = {10: (0., 0.), 20: (1., 0.), 30: (0., 1.)}
     points = b"".join(record(pid, b"\x1e\0" + struct.pack("<dd", *uv) + bytes(20)) for pid, uv in pts.items())
     plain = record(1, curve(0, 1, 1))
-    for flag, minus, want in ((0, -1., [(30, 10, True), (10, 20, False)]), (1, -1., [(10, 20, False)]), (0, 1., [(10, 20, False)])):
+    for flag, minus, want in ((0, -1., [(30, 10, True, True), (10, 20, False, False)]), (1, -1., [(10, 20, False, False)]),
+                              (0, 1., [(10, 20, False, False)])):
         b = points + record(9, curve(2, 0, flag, minus), refers=True) + plain
         assert sketchread._record_lines(sketchread._entities(b, 0, len(b), edges=True), list(pts), pts) == want
         # not asked for, it is the unlocated point it always was

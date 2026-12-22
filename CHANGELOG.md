@@ -22,6 +22,11 @@ Each release has a survey log in `logs/survey-<version>.md`.
 - Hide the sketches SolidWorks hides, read from the part's display states. A sketch hidden in only
   some of them stays shown, and so does every sketch where no state is recorded. Both converters.
 
+- Extrude the regions of a sketch that were picked, read from the extrude's own record, where the whole
+  sketch or guessed loops were tried before. Curves that only the record gives are added to the sketch,
+  and an arc runs the way its record says. A choice that does not read whole is left as before. Both
+  converters.
+
 ### Changed
 - The plugin rebuilds large parts in less time, so more of them arrive with their feature tree inside
   its 300 s. It no longer has SolidCraft build a design again only to ask something else about it, and
@@ -41,6 +46,12 @@ Each release has a survey log in `logs/survey-<version>.md`.
 - Read the sketch curves that lie on a model edge, and measure a distance from the line it names by
   its place in the sketch's list of curves, a model edge too. A distance is no longer given to a
   line that another dimension or relation names. Both converters.
+- Read the current state of each sketch dimension. Newer files keep its earlier states under the
+  same name, and an earlier one was often read, or none. Both converters.
+- `check_dimensions` compares the reading with the list of dimensions the file itself holds, and
+  fails where one was not read or was read with another value. It used to leave those out.
+- Read a distance of twice what it measures to a sketch's construction line, named by its place in
+  the list of curves, as a diameter about that axis. Both converters.
 - End an extrude at the sketch point its feature names, so that it follows the dimension placing
   that point. Its length was a fixed number. Both converters.
 - Put the point that stands for the model origin at the origin where its record keeps another
@@ -370,6 +381,8 @@ Each release has a survey log in `logs/survey-<version>.md`.
   feature SolidCraft refused most often as not supported yet, and how often.
 
 ### Fixed
+- Work with SolidCraft 0.69: it now notes that a cut removes all of a body, which the plugin took
+  for a failed check, so every part arrived as its plain solid.
 
 - Require geometric evidence for rebuilt solids after metric agreement. Rank ambiguous sketch
   frames by reference edges and try recorded hole placements before singleton point sets.
