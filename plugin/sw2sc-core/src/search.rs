@@ -248,6 +248,29 @@ struct Ctx<'a> {
     /// that once a cut was so refused.
     deep_at: f64,
     patience: f64,
+    /// Profiles the kernel found no closed region in (`profile_key`), in this constraint mode.
+    unclosed: HashSet<String>,
+    /// The extrusions some way of whose profile did not fail so, in this constraint mode.
+    closed: HashSet<String>,
+    /// An extrusion no way of whose profile closes, whatever was built before it: this constraint
+    /// mode can't make the part.
+    hopeless: Option<String>,
+}
+
+/// The sketch an extrusion's profile comes from as these choices draw it. Whether it closes
+/// depends on nothing else: not on its plane, its direction, its ends or the solid before it.
+fn profile_key(f: &Feature, choices: &Choices, picks: &Picks) -> String {
+    let profile = format!(":{}", f.profile.as_deref().unwrap_or(""));
+    let own = ["drop", "thin", "outer"].map(|k| format!("{k}:{}", f.name));
+    let mut parts: Vec<String> = picks.v.iter().filter(|(k, _)| k.ends_with(&profile) || own.contains(k)).map(|(k, v)| format!("{k}={v}")).collect();
+    parts.extend(choices.iter().filter(|(k, _)| k.starts_with("arcs:") && k.ends_with(&profile)).map(|(k, v)| format!("{k}={v}")));
+    parts.sort();
+    format!("{}{profile}|{}", f.name, parts.join("|"))
+}
+
+/// Whether SolidCraft found no closed region in this profile.
+fn never_closes(f: &Feature, r: &Eval) -> bool {
+    f.profile.as_ref().is_some_and(|p| r.errors.iter().any(|e| e.starts_with(&format!("{p} has no closed profiles"))))
 }
 
 /// Python's `round(x, 6)` as a key part.
@@ -303,7 +326,7 @@ fn geometry_key(r: &Eval) -> GeoKey {
 
 impl Ctx<'_> {
     fn late(&mut self) -> bool {
-        if self.out.gave_up.is_some() {
+        if self.out.gave_up.is_some() || self.hopeless.is_some() {
             return true;
         }
         let late = self.ev.now() > self.deadline.get() || self.first_over();
@@ -350,7 +373,7 @@ impl Ctx<'_> {
 
     fn prefix(&mut self, choices: &Choices, picks: &Picks, upto: &str) -> (Value, Option<Eval>) {
         let d = self.design(choices, picks, Some(upto));
-        if self.out.gave_up.is_some() || self.first_over() {
+        if self.out.gave_up.is_some() || self.hopeless.is_some() || self.first_over() {
             return (d, None);
         }
         let r = self.ev.evaluate(&d);
@@ -407,6 +430,13 @@ impl Ctx<'_> {
     fn judge(&mut self, d: &Value) -> bool {
         let r = self.ev.evaluate(d);
         self.out.tries += 1;
+        // `SW2SC_TRACE_DESIGNS=FOLDER`: every whole design the search made, by number
+        if let Some(dir) = std::env::var_os("SW2SC_TRACE_DESIGNS") {
+            let to = std::path::Path::new(&dir).join(format!("{}.solidcraft", self.out.tries));
+            let _ = std::fs::write(to, d.to_string());
+            eprintln!("trace: whole design {}: volume {:?} area {:?} com {:?} errors {:?}", self.out.tries, r.as_ref().and_then(|e| e.volume),
+                r.as_ref().and_then(|e| e.area), r.as_ref().and_then(|e| e.com), r.as_ref().and_then(|e| e.errors.first()));
+        }
         if let (Some(r), Some(rf)) = (&r, &self.rf) {
             if self.out.closest.as_ref().is_none_or(|c| gap(r, rf) < gap(c, rf)) {
                 self.out.closest = Some(r.clone());
@@ -436,12 +466,33 @@ type Sink<'s> = dyn FnMut(&mut Ctx, Value) -> bool + 's;
 struct Product {
     sizes: Vec<usize>,
     next: Option<Vec<usize>>,
+    last: Vec<usize>,
 }
 
 impl Product {
     fn new(sizes: Vec<usize>) -> Self {
         let next = (!sizes.contains(&0)).then(|| vec![0; sizes.len()]);
-        Product { sizes, next }
+        Product { sizes, next, last: Vec::new() }
+    }
+
+    /// Go on past every combination that starts as the last one did, up to index `k` (None: past
+    /// all of them).
+    fn skip_past(&mut self, k: Option<usize>) {
+        self.next = k.and_then(|k| self.after(&self.last, k));
+    }
+
+    /// The combination after all those that start as `cur` does, up to index `k`.
+    fn after(&self, cur: &[usize], k: usize) -> Option<Vec<usize>> {
+        let mut n = cur.to_vec();
+        n.iter_mut().skip(k + 1).for_each(|v| *v = 0);
+        for j in (0..=k).rev() {
+            n[j] += 1;
+            if n[j] < self.sizes[j] {
+                return Some(n);
+            }
+            n[j] = 0;
+        }
+        None
     }
 }
 
@@ -449,47 +500,109 @@ impl Iterator for Product {
     type Item = Vec<usize>;
     fn next(&mut self) -> Option<Vec<usize>> {
         let cur = self.next.take()?;
-        let mut n = cur.clone();
         // the last index runs fastest
-        for k in (0..n.len()).rev() {
-            n[k] += 1;
-            if n[k] < self.sizes[k] {
-                self.next = Some(n);
-                return Some(cur);
-            }
-            n[k] = 0;
-        }
+        self.next = cur.len().checked_sub(1).and_then(|k| self.after(&cur, k));
+        self.last.clone_from(&cur);
         Some(cur)
     }
 }
 
-/// Try recent sketch frame changes before the full Cartesian product.
-fn plane_sets(orders: &[Vec<usize>]) -> impl Iterator<Item = Vec<usize>> {
-    let mut early = Vec::new();
-    let mut seen = HashSet::new();
-    let base: Option<Vec<usize>> = orders.iter().map(|o| o.first().copied()).collect();
-    if let Some(base) = base {
-        // The frame order already ranks the evidence. Try the best complete assignment first,
-        // then the next-ranked alternatives of recent sketches before less likely frames.
-        let changes: Vec<_> = orders.iter().enumerate().rev()
-            .flat_map(|(i, o)| o.iter().skip(1).map(move |&k| (i, k))).take(64).collect();
-        if seen.insert(base.clone()) { early.push(base.clone()); }
-        for &(i, k) in &changes {
-            let mut pc = base.clone(); pc[i] = k;
-            if seen.insert(pc.clone()) { early.push(pc); }
+/// A frame for each sketch, one set at a time: the full Cartesian product of their orders, with
+/// recent sketch frame changes tried before it where `guided`.
+struct PlaneSets {
+    orders: Vec<Vec<usize>>,
+    early: std::vec::IntoIter<Vec<usize>>,
+    seen: HashSet<Vec<usize>>,
+    product: Product,
+    in_product: bool,
+}
+
+impl PlaneSets {
+    fn new(orders: &[Vec<usize>], guided: bool) -> Self {
+        let mut early = Vec::new();
+        let mut seen = HashSet::new();
+        let base: Option<Vec<usize>> = orders.iter().map(|o| o.first().copied()).collect();
+        if let Some(base) = base.filter(|_| guided) {
+            // The frame order already ranks the evidence. Try the best complete assignment first,
+            // then the next-ranked alternatives of recent sketches before less likely frames.
+            let changes: Vec<_> = orders.iter().enumerate().rev()
+                .flat_map(|(i, o)| o.iter().skip(1).map(move |&k| (i, k))).take(64).collect();
+            if seen.insert(base.clone()) { early.push(base.clone()); }
+            for &(i, k) in &changes {
+                let mut pc = base.clone(); pc[i] = k;
+                if seen.insert(pc.clone()) { early.push(pc); }
+            }
+            for (i, k, j, v) in changes.iter().enumerate().flat_map(|(a, &(i, k))| {
+                changes.iter().skip(a + 1).filter(move |&&(j, _)| i != j).map(move |&(j, v)| (i, k, j, v))
+            }).take(32) {
+                let mut pc = base.clone(); pc[i] = k; pc[j] = v;
+                if seen.insert(pc.clone()) { early.push(pc); }
+            }
         }
-        for (i, k, j, v) in changes.iter().enumerate().flat_map(|(a, &(i, k))| {
-            changes.iter().skip(a + 1).filter(move |&&(j, _)| i != j).map(move |&(j, v)| (i, k, j, v))
-        }).take(32) {
-            let mut pc = base.clone(); pc[i] = k; pc[j] = v;
-            if seen.insert(pc.clone()) { early.push(pc); }
+        PlaneSets {
+            orders: orders.to_vec(),
+            early: early.into_iter(),
+            seen,
+            product: Product::new(orders.iter().map(Vec::len).collect()),
+            in_product: false,
         }
     }
-    let orders = orders.to_vec();
-    let product = Product::new(orders.iter().map(Vec::len).collect::<Vec<_>>());
-    early.into_iter().chain(product.map(move |pc| {
-        pc.iter().enumerate().map(|(j, &k)| orders[j][k]).collect::<Vec<_>>()
-    }).filter(move |pc| !seen.contains(pc)))
+
+    /// Go on past every set with the last one's frames for the sketches up to `k` (None: for none
+    /// of them, so past all sets). With many sketches after them those are billions of sets, which
+    /// skipped one by one used up the whole time.
+    fn skip_past(&mut self, k: Option<usize>) {
+        if self.in_product {
+            self.product.skip_past(k);
+        } else if k.is_none() {
+            self.early = Vec::new().into_iter();
+            self.product.next = None;
+        }
+    }
+}
+
+impl Iterator for PlaneSets {
+    type Item = Vec<usize>;
+    fn next(&mut self) -> Option<Vec<usize>> {
+        if let Some(pc) = self.early.next() {
+            return Some(pc);
+        }
+        self.in_product = true;
+        loop {
+            let pc: Vec<usize> = self.product.next()?.iter().zip(&self.orders).map(|(&k, o)| o[k]).collect();
+            if !self.seen.contains(&pc) {
+                return Some(pc);
+            }
+        }
+    }
+}
+
+/// The choices a search stopped short with: each arc choice, frame and revolve choice made before
+/// the feature it stopped at. What is built up to there depends only on those, so whatever is
+/// chosen later stops there too.
+struct Stuck {
+    arcs: Vec<(String, Option<Vec<usize>>)>,
+    frames: Vec<(usize, usize)>,
+    revolves: Vec<(usize, usize)>,
+}
+
+type ArcChoice = [(String, Vec<usize>)];
+
+fn arcs_of<'a>(ac: &'a ArcChoice, key: &str) -> Option<&'a Vec<usize>> {
+    ac.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+}
+
+impl Stuck {
+    fn holds(&self, pc: &[usize], ac: &ArcChoice, rc: &[usize]) -> bool {
+        self.frames.iter().all(|&(j, v)| pc[j] == v)
+            && self.revolves.iter().all(|&(j, v)| rc[j] == v)
+            && self.arcs.iter().all(|(k, v)| arcs_of(ac, k) == v.as_ref())
+    }
+
+    /// The last sketch whose frame it depends on.
+    fn last_frame(&self) -> Option<usize> {
+        self.frames.iter().map(|x| x.0).max()
+    }
 }
 
 fn plane_source_rank(source: &str) -> usize {
@@ -618,16 +731,6 @@ fn temporary_box_matches_record(feats: &[Feature], planes: &HashMap<String, usiz
     first_extrude_plane_matches(feats, profile, frame)
 }
 
-fn plane_choices(orders: &[Vec<usize>], guided: bool) -> Box<dyn Iterator<Item = Vec<usize>>> {
-    if guided {
-        Box::new(plane_sets(orders))
-    } else {
-        let orders = orders.to_vec();
-        let product = Product::new(orders.iter().map(Vec::len).collect::<Vec<_>>());
-        Box::new(product.map(move |pc| pc.iter().enumerate().map(|(j, &k)| orders[j][k]).collect()))
-    }
-}
-
 fn helix_needs_solid_reference(feats: &[Feature], rf: &Eval) -> bool {
     // A coil is a solid. An open reference cannot pass the solid/volume gate.
     let sketch = |name: &Option<String>| name.as_ref().and_then(|n| feats.iter()
@@ -676,6 +779,7 @@ pub fn rebuild(feats: &mut Vec<Feature>, reference: &Value, name: &str, ev: &mut
         reference: reference.clone(),
         ref_planes: None, missed: HashMap::new(), ref_edges: None, ref_edge_lengths: Vec::new(),
         solid: false, solid_wanted: false, first_until: deadline - 0.6 * budget, deep_at: deadline - budget, patience: 0.1 * budget,
+        unclosed: HashSet::new(), closed: HashSet::new(), hopeless: None,
     };
     // a part with a surface cut discards pieces the box check can't foresee: the relaxed pass
     // (which admits them) goes first (a body delete alone keeps the usual order: `deletebody`)
@@ -695,6 +799,9 @@ pub fn rebuild(feats: &mut Vec<Feature>, reference: &Value, name: &str, ev: &mut
             // Preserve dimensions when geometric relations alone prevent a matching build.
             ctx.constraints = constraints;
             ctx.dimensions_only = dimensions_only;
+            ctx.unclosed.clear();
+            ctx.closed.clear();
+            ctx.hopeless = None;
             if relax_first {
                 ctx.relax_box = true;
                 let found = search(&mut ctx, false);
@@ -707,7 +814,7 @@ pub fn rebuild(feats: &mut Vec<Feature>, reference: &Value, name: &str, ev: &mut
                 if let Some(d) = search(&mut ctx, conflicting_extrude && !relax_first) {
                 return (Some(sheet_again(&mut ctx, d)), ctx.out);
             }
-            if ctx.box_blocked && !relax_first {
+            if ctx.box_blocked && !relax_first && ctx.hopeless.is_none() {
                 ctx.relax_box = true;
                 let found = search(&mut ctx, false);
                 ctx.relax_box = false;
@@ -1184,10 +1291,7 @@ fn search(ctx: &mut Ctx, guided: bool) -> Option<Value> {
     let options = ["positive", "negative", "symmetric"];
     let mut tries = 0usize;
     let mut done: HashSet<String> = HashSet::new();
-    // plane sets whose sequence stopped short: (arc and revolve choices, the planes of the
-    // sketches before the feature it got stuck at). What is built up to there depends only on
-    // those, so a later set with the same planes for them stops there too and is skipped
-    let mut stuck: Vec<(String, Vec<(usize, usize)>)> = Vec::new();
+    let mut stuck: Vec<Stuck> = Vec::new();
     // each sketch's planes, those that put its points inside the part's box first (a sketch on a
     // face of the part lies on the part; a cut's outline may reach past it, so it only orders)
     let rbox = ctx.rf.as_ref().and_then(|r| r.lo.zip(r.hi));
@@ -1336,22 +1440,25 @@ fn search(ctx: &mut Ctx, guided: bool) -> Option<Value> {
             let unsupported = |k: usize| next_sketches.contains(name) && ctx.ref_planes.as_ref().is_some_and(|planes|
                 !planes.is_empty() && !plane_has_reference_support(&sk.planes[k].0, planes));
             // the ends of an extrusion's own depth say which plane it starts from
-            let unrecorded = |k: usize| !extrudeends::fits_depth(ctx.feats, name, &sk.planes[k].0);
+            let unrecorded = |k: usize| extrudeends::depth_misfit(ctx.feats, name, &sk.planes[k].0);
             ks.sort_by_cached_key(|k| ((unrecorded(*k), unsupported(*k)), turned(*k), on_fold(*k), center_rank(*k), end_face_plane_rank(ctx.feats, name, &sk.planes[*k].1), on_edges(*k), outside(*k), off_edges(*k), off_face(*k), aligned(*k),
                 if guided { plane_source_rank(&sk.planes[*k].1) } else { 0 })); // stable
             ks
         })
         .collect();
-    let plane_sets = plane_choices(&plane_orders, guided);
+    let mut plane_sets = PlaneSets::new(&plane_orders, guided);
     let rev_sizes: Vec<usize> = rev_opts.iter().map(|o| o.len()).collect();
 
     // built in sequence, each extrude's direction is chosen as it is built: one set is enough
     let dir_sets: Vec<Vec<usize>> = if seq { vec![vec![0; extr.len()]] } else { Product::new(vec![3; extr.len()]).collect() };
-    for pc in plane_sets {
+    while let Some(pc) = plane_sets.next() {
         let pc = &pc;
-
+        // the last sketch whose frame has to change for any of the arc and revolve choices to get
+        // further than these did; None where one got through
+        let mut all_stuck = Some(None::<usize>);
         for ac in &arc_opts {
-            for rc in Product::new(rev_sizes.clone()) {
+            let mut revolve_sets = Product::new(rev_sizes.clone());
+            while let Some(rc) = revolve_sets.next() {
                 let rc = &rc;
                 for dc in &dir_sets {
                     if ctx.late() {
@@ -1361,8 +1468,9 @@ fn search(ctx: &mut Ctx, guided: bool) -> Option<Value> {
                     if seq && done.contains(&key) {
                         continue; // directions are chosen in sequence: once per plane/arc/revolve choice
                     }
-                    let rest = format!("{ac:?}|{rc:?}");
-                    if seq && stuck.iter().any(|(k0, fixed)| *k0 == rest && fixed.iter().all(|(j, v)| pc[*j] == *v)) {
+                    if let Some(s) = stuck.iter().find(|s| s.holds(pc, ac, rc)) {
+                        all_stuck = all_stuck.map(|k| k.max(s.last_frame()));
+                        revolve_sets.skip_past(s.revolves.last().map(|x| x.0));
                         continue;
                     }
                     tries += 1;
@@ -1396,12 +1504,24 @@ fn search(ctx: &mut Ctx, guided: bool) -> Option<Value> {
                         ctx.reach = None;
                         sequential(ctx, &choices, &mut sink);
                         let reached = ctx.reach.take();
-                        if let Some(at) = reached.filter(|&at| at < ctx.feats.len()) {
-                            if !ctx.late() {
-                                let before: HashSet<&str> = ctx.feats[..at].iter().map(|x| x.name.as_str()).collect();
-                                let fixed = sk_list.iter().enumerate().filter(|(_, s)| before.contains(s.0.as_str())).map(|(j, _)| (j, pc[j])).collect();
-                                stuck.push((rest, fixed));
+                        match reached.filter(|&at| at < ctx.feats.len()) {
+                            Some(at) if !ctx.late() => {
+                                // (its own profile's frame and its own axis with those before it)
+                                let before: HashSet<&str> = ctx.feats[..=at].iter().map(|x| x.name.as_str()).collect();
+                                let s = Stuck {
+                                    arcs: alts.iter().filter(|s| before.contains(s.0.as_str())).map(|s| {
+                                        let key = format!("arcs:{}", s.0);
+                                        let turned = arcs_of(ac, &key).cloned();
+                                        (key, turned)
+                                    }).collect(),
+                                    frames: sk_list.iter().enumerate().filter(|(_, s)| before.contains(s.0.as_str())).map(|(j, _)| (j, pc[j])).collect(),
+                                    revolves: revs.iter().enumerate().filter(|(_, r)| before.contains(r.as_str())).map(|(j, _)| (j, rc[j])).collect(),
+                                };
+                                all_stuck = all_stuck.map(|k| k.max(s.last_frame()));
+                                revolve_sets.skip_past(s.revolves.last().map(|x| x.0));
+                                stuck.push(s);
                             }
+                            _ => all_stuck = None,
                         }
                     } else {
                         with_fillets(ctx, &choices, &Picks::new(), &mut sink);
@@ -1415,6 +1535,9 @@ fn search(ctx: &mut Ctx, guided: bool) -> Option<Value> {
                     }
                 }
             }
+        }
+        if let Some(k) = all_stuck {
+            plane_sets.skip_past(k);
         }
     }
     None
@@ -2872,7 +2995,8 @@ fn sequential(ctx: &mut Ctx, choices: &Choices, sink: &mut Sink) -> bool {
         let at = ctx.feats.iter().position(|x| x.name == f.name).unwrap_or(0);
         only_takes_away(&ctx.feats[at + 1..])
     }).collect();
-    let shared = Shared { flat, order, adds, takes, first_scale, cut_after, add_after, fold_after, takes_only };
+    let move_after: Vec<bool> = order.iter().map(|f| moved_after(ctx.feats, &f.name)).collect();
+    let shared = Shared { flat, order, adds, takes, first_scale, cut_after, add_after, fold_after, takes_only, move_after };
     step(ctx, &shared, 0, choices, &Picks::new(), None, sink)
 }
 
@@ -2882,6 +3006,7 @@ struct Shared {
     first_scale: usize,
     /// Whether every feature after each step can only take material away.
     takes_only: Vec<bool>,
+    move_after: Vec<bool>,
     cut_after: Vec<bool>,
     add_after: Vec<bool>,
     fold_after: Vec<bool>,
@@ -2899,6 +3024,7 @@ impl Shared {
         if self.first_scale != self.order.len()
             || (relax && self.cut_after[i])
             || self.flat[i]
+            || self.move_after[i]
             || self.order.get(i + 1..).is_some_and(|r| r.iter().any(|x| ["split", "surfcut"].contains(&x.kind.as_str())))
         {
             None
@@ -2926,6 +3052,13 @@ impl Shared {
         }
         true
     }
+}
+
+/// Whether a feature after this one moves a body: until then the body lies elsewhere than in the
+/// part, and its box says nothing.
+fn moved_after(feats: &[Feature], name: &str) -> bool {
+    let at = feats.iter().position(|x| x.name == name).map_or(0, |k| k + 1);
+    feats[at..].iter().any(|x| x.kind == "move")
 }
 
 /// Whether these features can only take material away. A fillet or chamfer fills an inside corner,
@@ -2966,7 +3099,7 @@ fn ok_at(ctx: &mut Ctx, sh: &Shared, r: &Option<Eval>, i: usize) -> bool {
         // become the part (a boss read as a cut: the part goes on past it)
         if let (Some(rf), Some(r)) = (rf.as_ref(), r.as_ref()) {
             if let (Some(rlo), Some(rhi), Some(lo), Some(hi)) = (rf.lo, rf.hi, r.lo, r.hi) {
-                if sh.first_scale == sh.order.len() && !sh.add_after[i] && !sh.flat[i] {
+                if sh.first_scale == sh.order.len() && !sh.add_after[i] && !sh.flat[i] && !sh.move_after[i] {
                     let tol = REL * (0..3).map(|k| rhi[k] - rlo[k]).fold(f64::NEG_INFINITY, f64::max).max(1.0);
                     if (0..3).any(|k| lo[k] > rlo[k] + tol || hi[k] < rhi[k] - tol) {
                         return false;
@@ -3947,10 +4080,16 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
                     }
                 }
             }
-            let normal = f.profile.as_ref().and_then(|name| {
+            let own_frame = f.profile.as_ref().and_then(|name| {
                 let k = ctx.planes.get(name).copied().unwrap_or(0);
-                ctx.by_fname(name)?.sketch.as_ref()?.planes.get(k).map(|p| p.0 .0[2])
+                ctx.by_fname(name)?.sketch.as_ref()?.planes.get(k).map(|p| p.0)
             });
+            let normal = own_frame.map(|p| p.0[2]);
+            let own_start = own_frame.and_then(|p| extrudeends::recorded_start(&f, &p));
+            if let Some(start) = own_start {
+                starts.retain(|v| (v - start).abs() > 1e-6);
+                starts.insert(0, start);
+            }
             let order = if first {
                 let frame = f.profile.as_ref().and_then(|name| {
                     let k = ctx.planes.get(name).copied().unwrap_or(0);
@@ -3977,7 +4116,7 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
                                 turns.extend(std::iter::once(None).chain(starts.iter().map(|s| Some(*s))).map(|st| (opt, sp, st)));
                             }
                         }
-                        extrudeends::order_ways(&f, *op, &mut turns, normal);
+                        extrudeends::order_ways(&f, *op, &mut turns, normal, own_start);
                         for (opt, sp, st) in turns {
                             for dr in &drops {
                                 if to.is_some() && (dr.is_some() || sp.is_some() || opt == "symmetric") || st.is_some() && (to.is_some() || sp.is_some()) {
@@ -4094,7 +4233,18 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
                 if nth >= unflipped {
                     p_to = p_to.with(&format!("flipside:{}", f.name), json!(true));
                 }
+                // (a profile that doesn't close fails every way: once is enough, and what is left
+                // of its other side is no profile either)
+                let drawn = profile_key(&f, &c2, &p_to);
+                if ctx.unclosed.contains(&drawn) {
+                    continue;
+                }
                 let (_d, r) = ctx.prefix(&c2, &p_to, &f.name);
+                if r.as_ref().is_some_and(|r| never_closes(&f, r)) {
+                    ctx.unclosed.insert(drawn);
+                    continue;
+                }
+                ctx.closed.insert(f.name.clone());
                 if nth < unflipped {
                     if let Some(p3) = on_solid(ctx, &f, &p_to, &r) {
                         solid_later.push((c2.clone(), p3));
@@ -4210,6 +4360,13 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
                 if let Some((c2, p_to, v)) = unchanged {
                     return step(ctx, sh, i + 1, &c2, &p_to, v, sink);
                 }
+            }
+            // (no way its profile is drawn closes, on any frame and after any other choice)
+            if seen.is_empty() && !ctx.closed.contains(&f.name) && ctx.unclosed.iter().any(|k| k.starts_with(&format!("{}:", f.name)))
+                && picks.get(&format!("line_regions_tried:{open_sk}")).is_none()
+                && ctx.by_fname(&open_sk).and_then(|x| x.sketch.as_ref()).is_some_and(|sk| sk.alt_centres.is_empty()) && !picks.v.contains_key(&format!("profile_lines:{open_sk}")) {
+                ctx.hopeless = Some(f.name.clone());
+                return false;
             }
             // A failed cut can be on another recorded parallel frame. Retry
             // that profile locally before the outer Cartesian plane search.
@@ -6079,6 +6236,7 @@ mod rebuild_tests {
             unsupported: HashMap::new(), reach: None, deepest: 0, fails: HashMap::new(),
             reference: json!({}), ref_planes: None, missed: HashMap::new(), ref_edges: None, ref_edge_lengths: Vec::new(),
             solid: false, solid_wanted: false, first_until: 0.0, deep_at: 0.0, patience: 0.0,
+            unclosed: HashSet::new(), closed: HashSet::new(), hopeless: None,
         };
         split_face_tools(&mut ctx, &split, &Choices::new(), &Picks::new())
     }
@@ -6216,6 +6374,7 @@ mod rebuild_tests {
             unsupported: HashMap::new(), reach: None, deepest: 0, fails: HashMap::new(),
             reference, ref_planes: None, missed: HashMap::new(), ref_edges: None, ref_edge_lengths: Vec::new(),
             solid: false, solid_wanted: false, first_until: 0.0, deep_at: 0.0, patience: 0.0,
+            unclosed: HashSet::new(), closed: HashSet::new(), hopeless: None,
         };
         ctx.judge(&json!({"id": "candidate"}))
     }
@@ -6416,21 +6575,96 @@ mod both_ways_spans_tests {
 
     #[test]
     fn single_and_paired_frame_changes_precede_the_product() {
-        let pcs: Vec<_> = plane_sets(&[vec![2, 0], vec![1, 0], vec![3, 2, 0]]).collect();
+        let pcs: Vec<_> = PlaneSets::new(&[vec![2, 0], vec![1, 0], vec![3, 2, 0]], true).collect();
         assert_eq!(&pcs[..6], &[vec![2, 1, 3], vec![2, 1, 2], vec![2, 1, 0],
                                 vec![2, 0, 3], vec![0, 1, 3], vec![2, 0, 2]]);
         assert_eq!(pcs.len(), 12);
         assert_eq!(pcs.iter().collect::<HashSet<_>>().len(), 12);
-        assert_eq!(plane_sets(&[]).collect::<Vec<_>>(), vec![Vec::<usize>::new()]);
-        assert_eq!(plane_sets(&[vec![0], vec![]]).count(), 0);
+        assert_eq!(PlaneSets::new(&[], true).collect::<Vec<_>>(), vec![Vec::<usize>::new()]);
+        assert_eq!(PlaneSets::new(&[vec![0], vec![]], true).count(), 0);
+    }
+
+    /// The sets tried where every one with the first sketch's first frame, then every one with its
+    /// second and the second sketch's first, is known to stop short.
+    #[test]
+    fn frames_that_change_nothing_are_passed_over_together() {
+        for guided in [false, true] {
+            // far more sets than could be skipped one by one
+            let orders = vec![vec![1, 0]; 60];
+            let mut sets = PlaneSets::new(&orders, guided);
+            let mut tried = Vec::new();
+            while let Some(pc) = sets.next() {
+                if pc[0] == 1 {
+                    sets.skip_past(Some(0));
+                    continue;
+                }
+                if pc[1] == 1 {
+                    sets.skip_past(Some(1));
+                    continue;
+                }
+                tried.push(pc);
+                if tried.len() == 2 {
+                    break;
+                }
+            }
+            let mut first = vec![1; 60];
+            (first[0], first[1]) = (0, 0);
+            assert!(tried.contains(&first), "guided {guided}");
+            // nothing any frame could change: no set is left
+            sets.skip_past(None);
+            assert_eq!(sets.next(), None);
+        }
+    }
+
+    #[test]
+    fn whether_a_profile_closes_depends_on_how_it_is_drawn_alone() {
+        let f = Feature { profile: Some("Sketch2".into()), ..Feature::new("cut", "Cut1", 0, "") };
+        let (mut a, mut b): (Choices, Choices) = (HashMap::new(), HashMap::new());
+        a.insert("Cut1".into(), json!(["positive", null]));
+        b.insert("Cut1".into(), json!(["negative", null]));
+        let p = Picks::new();
+        let key = profile_key(&f, &a, &p);
+        assert_eq!(key, profile_key(&f, &b, &p.with("start:Cut1", json!(5.0)).with("flipside:Cut1", json!(true)).with("drop:Cut0", json!(["c1"]))));
+        for way in ["drop:Cut1", "thin:Cut1", "outer:Cut1", "long:Sketch2", "profile_lines:Sketch2"] {
+            assert_ne!(key, profile_key(&f, &a, &p.with(way, json!(["c1"]))), "{way}");
+        }
+        let failed = |m: &str| Eval { errors: vec![m.into()], ..Eval::default() };
+        assert!(never_closes(&f, &failed("Sketch2 has no closed profiles: 2 ends of its curves touch no other curve")));
+        assert!(!never_closes(&f, &failed("Sketch1 has no closed profiles: 2 ends of its curves touch no other curve")));
+        assert!(!never_closes(&f, &failed("through all needs a body to cut")));
+    }
+
+    #[test]
+    fn a_body_still_to_be_moved_is_not_held_to_the_parts_box() {
+        let feats = [Feature::new("boss", "B", 0, ""), Feature::new("move", "M", 0, ""), Feature::new("cut", "C", 0, "")];
+        assert!(moved_after(&feats, "B"));
+        assert!(!moved_after(&feats, "C"));
+        let order = vec![feats[0].clone(), feats[2].clone()];
+        let no = || vec![false; 2];
+        let sh = Shared { flat: no(), order, adds: vec![], takes: vec![], first_scale: 2, cut_after: no(), add_after: no(),
+            fold_after: no(), takes_only: no(), move_after: vec![true, false] };
+        let rf = Eval::default();
+        assert!(sh.box_rf(Some(&rf), 0, false).is_none());
+        assert!(sh.box_rf(Some(&rf), 1, false).is_some());
+    }
+
+    #[test]
+    fn a_dead_end_holds_whatever_is_chosen_after_it() {
+        let s = Stuck { arcs: vec![("arcs:A".into(), None)], frames: vec![(0, 2), (1, 0)], revolves: vec![(0, 1)] };
+        let arcs = |k: &str| vec![(k.to_string(), vec![3])];
+        assert!(s.holds(&[2, 0, 5], &arcs("arcs:Later"), &[1, 7]));
+        assert!(!s.holds(&[2, 0, 5], &arcs("arcs:A"), &[1, 7]));
+        assert!(!s.holds(&[2, 1, 5], &[], &[1, 7]));
+        assert!(!s.holds(&[2, 0, 5], &[], &[0, 7]));
+        assert_eq!(s.last_frame(), Some(1));
     }
 
     #[test]
     fn ordinary_parts_keep_cartesian_plane_order() {
         let orders = vec![vec![2, 0], vec![1, 0], vec![3, 2]];
-        assert_eq!(plane_choices(&orders, false).take(4).collect::<Vec<_>>(),
+        assert_eq!(PlaneSets::new(&orders, false).take(4).collect::<Vec<_>>(),
                    vec![vec![2,1,3], vec![2,1,2], vec![2,0,3], vec![2,0,2]]);
-        assert_eq!(plane_choices(&orders, true).take(2).collect::<Vec<_>>(),
+        assert_eq!(PlaneSets::new(&orders, true).take(2).collect::<Vec<_>>(),
                    vec![vec![2,1,3], vec![2,1,2]]);
     }
 
@@ -6556,6 +6790,18 @@ mod tests {
         // an arc where it has the same middle, its chord not
         assert_eq!(on_edges(&([20.0, 0.0, 0.0], [40.0, 0.0, 0.0], [30.0, 10.0, 0.0]), 31.4, &part), 31.4);
         assert_eq!(on_edges(&([20.0, 0.0, 0.0], [40.0, 0.0, 0.0], [30.0, 0.0, 0.0]), 20.0, &part), 0.0);
+    }
+
+    #[test]
+    fn passing_over_keeps_the_order_of_the_rest() {
+        let sizes = vec![2, 3, 2, 2];
+        let dead = |pc: &[usize]| pc[1] == 1 || pc[..2] == [0, 0];
+        let mut p = Product::new(sizes.clone());
+        let mut got = Vec::new();
+        while let Some(pc) = p.next() {
+            if dead(&pc) { p.skip_past(Some(1)); } else { got.push(pc); }
+        }
+        assert_eq!(got, product(&sizes).into_iter().filter(|pc| !dead(pc)).collect::<Vec<_>>());
     }
 
     #[test]

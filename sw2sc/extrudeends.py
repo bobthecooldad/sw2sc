@@ -96,11 +96,27 @@ def _along(f, normal) -> bool:
     return abs(abs(_dot(f.depth_end[1], normal)) - depth) <= 1e-6 * max(depth, 1e-3)
 
 
+def recorded_start(f, frame) -> float | None:
+    """How far over this (axes, origin) frame of its sketch (mm along the normal) the file records
+    that an extrusion starts: none for one that starts on it, or whose depth runs another way. Two
+    extrusions of one shared sketch can start at different heights."""
+    if not getattr(f, "depth_end", None) or not _along(f, frame[0][2]):
+        return None
+    up = _dot([p - q for p, q in zip(f.depth_end[0], frame[1])], frame[0][2])
+    return up * 1000 if abs(up) > 1e-6 else None
+
+
+def depth_misfit(feats: list, sketch: str, frame) -> int:
+    """How badly this (axes, origin) frame of a sketch agrees with the depths its extrusions
+    record: 0 where it does with all, one for each that starts off it, and much more for each that
+    runs another way."""
+    known = [f for f in feats if getattr(f, "depth_end", None) and f.profile == sketch]
+    return sum(1000 if not _along(f, frame[0][2]) else int(recorded_start(f, frame) is not None) for f in known)
+
+
 def fits_depth(feats: list, sketch: str, frame) -> bool:
     """Does this (axes, origin) frame of a sketch agree with every depth its extrusions record?"""
-    known = [f for f in feats if getattr(f, "depth_end", None) and f.profile == sketch]
-    return all(_along(f, frame[0][2]) and abs(_dot([p - q for p, q in zip(f.depth_end[0], frame[1])], frame[0][2])) <= 1e-6
-               for f in known)
+    return depth_misfit(feats, sketch, frame) == 0
 
 
 def _add_recorded_planes(f, sketch) -> None:
@@ -125,6 +141,17 @@ def _add_recorded_planes(f, sketch) -> None:
         if frame not in kept:
             kept.append(frame)
     sketch.planes = [(frame, o, "the base point of its extrusion's depth") for frame, o in kept] + list(sketch.planes)
+
+
+def _own_offsets(feats: list) -> list:
+    """Where each feature's own bytes start. A further use of a shared sketch (`Sketch2<3>`) is
+    written inside the feature that brings it in, so it ends nothing."""
+    names = {f.name for f in feats if f.kind == "sketch"}
+
+    def further(f):
+        base, sep, number = f.name.rpartition("<")
+        return f.kind == "sketch" and sep and number[-1:] == ">" and number[:-1].isdigit() and base in names
+    return sorted({f.offset for f in feats if not further(f)})
 
 
 def _annotate_depths(b: bytes, feats: list, offsets: list) -> None:
@@ -176,7 +203,7 @@ def annotate(sw, feats: list | None) -> list | None:
     b = sw.streams.get(stream) if stream else None
     if not b:
         return feats
-    offsets = sorted({f.offset for f in feats})
+    offsets = _own_offsets(feats)
     found = []
     for f in feats:
         if f.kind in ("boss", "cut"):
@@ -223,11 +250,12 @@ def recorded_direction(f, operation: str | None = None, normal=None) -> str | No
     return "positive" if reverse == cut else "negative"
 
 
-def order_ways(f, operation: str | None, ways: list, normal=None) -> list:
+def order_ways(f, operation: str | None, ways: list, normal=None, start=None) -> list:
     """An extrusion's (direction, span, start) choices in the order to try them. The recorded
     direction comes before the others, except that a symmetric choice already put first (two
     recorded sides, for one) stays first. A start inferred from the solid built so far stands in
-    for a sketch plane the file didn't give, so it comes after those on the sketch's own plane."""
+    for a sketch plane the file didn't give, so it comes after those on the sketch's own plane;
+    the `start` the file records comes before them."""
     side = recorded_direction(f, operation, normal)
     first = {side, "symmetric"} if ways and ways[0][0] == "symmetric" else {side}
-    return sorted(ways, key=lambda w: (side is not None and w[0] not in first, w[2] is not None))
+    return sorted(ways, key=lambda w: (side is not None and w[0] not in first, w[2] != start, w[2] is not None))

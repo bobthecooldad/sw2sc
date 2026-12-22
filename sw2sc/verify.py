@@ -47,6 +47,10 @@ def prune(name: str, why: str) -> None:
 # part's box when a cut still to come could trim it, only where the first pass found nothing and
 # that check stopped such a build (an imported blank wider than the part)
 _box = {"relax": False, "blocked": False}
+# profiles the kernel found no closed region in (`_profile_key`), the extrusions some way of whose
+# profile did not fail so, and one no way of whose profile closes: that constraint mode can't make
+# the part, whatever is built before it
+_shut = {"unclosed": set(), "closed": set(), "hopeless": None}
 
 
 def find_cli() -> str | None:
@@ -723,7 +727,7 @@ def rebuild(feats: list, reference: dict, name: str, cli: str | None = None) -> 
         # A conflicting extrude can justify trying alternative sketch frames.
         conflicting_extrude = any(getattr(f, "alt_kind", None) for f in extr)
         for constraints in (True, "dimensions", False):  # preserve dimensions if relations prevent a match
-            tries = 0
+            _shut.update(unclosed=set(), closed=set(), hopeless=None)
             if relax_first:
                 _box["relax"] = True
                 found = _search(name, feats, extr, revs, sk_list, options, rev_opts, path, cli, ref, constraints, ref_path)
@@ -739,7 +743,7 @@ def rebuild(feats: list, reference: dict, name: str, cli: str | None = None) -> 
                 import sys
                 sys.stderr.write(f"{name}: rebuild() stopped after {len(feats)} features (max {_max_rebuild_iterations} searches) to prevent infinite loop\n")
                 return None
-            if _box["blocked"] and not relax_first:
+            if _box["blocked"] and not relax_first and not _shut["hopeless"]:
                 _box["relax"] = True
                 found = _search(name, feats, extr, revs, sk_list, options, rev_opts, path, cli, ref, constraints, ref_path)
                 _box.update(relax=False, blocked=False)
@@ -751,7 +755,61 @@ def rebuild(feats: list, reference: dict, name: str, cli: str | None = None) -> 
         _deadline[0] = float("inf")
 
 
-def _plane_sets(orders):
+class _Product:
+    """itertools.product of `options`, able to go on past every combination that starts as the
+    last one did."""
+    def __init__(self, options):
+        self.options = [list(o) for o in options]
+        self.next = [0] * len(self.options) if all(self.options) else None
+        self.last = None
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        if self.next is None:
+            raise StopIteration
+        self.last = self.next
+        self.skip_past(len(self.last) - 1)
+        return tuple(o[k] for o, k in zip(self.options, self.last))
+
+    def skip_past(self, k):
+        """Past all that start as the last one did, up to index `k` (-1: past all of them)."""
+        n = self.last[:k + 1] + [0] * (len(self.last) - k - 1)
+        while k >= 0:
+            n[k] += 1
+            if n[k] < len(self.options[k]):
+                self.next = n
+                return
+            n[k] = 0
+            k -= 1
+        self.next = None
+
+
+class _PlaneChoices:
+    """A frame for each sketch, one set at a time: the full product of their orders, with nearby
+    alternatives of the best set before it where `guided`."""
+    def __init__(self, orders, guided):
+        self.product = _Product(orders)
+        self.sets = _plane_sets(orders, self.product) if guided else self.product
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        return next(self.sets)
+
+    def skip_past(self, k):
+        """Go on past every set with the last one's frames for the sketches up to `k` (-1: past
+        all). With many sketches after them those are billions of sets, which skipped one by one
+        used up the whole time."""
+        if k < 0:
+            self.sets = iter(())
+        elif self.product.last is not None:
+            self.product.skip_past(k)
+
+
+def _plane_sets(orders, product=None):
     """Try the best complete assignment, then nearby alternatives and the full product."""
     if any(not order for order in orders):
         return
@@ -773,7 +831,7 @@ def _plane_sets(orders):
         if candidate not in seen:
             seen.add(candidate)
             yield candidate
-    for candidate in itertools.product(*orders):
+    for candidate in itertools.product(*orders) if product is None else product:
         if candidate not in seen:
             yield candidate
 
@@ -915,9 +973,11 @@ def _plane_source_rank(source):
     return 1 if source.startswith("plane reference before it:") else 0
 
 
-def _plane_choices(orders, guided):
-    # Preserve the usual product order when there is no conflicting extrude.
-    return _plane_sets(orders) if guided else itertools.product(*orders)
+def _dead_end(stuck, pc, ac, rc):
+    """The recorded dead end these choices run into, if any."""
+    return next((s for s in stuck if all(pc[j] == v for j, v in s["frames"])
+                 and all(rc[j] == v for j, v in s["revolves"])
+                 and all(ac.get(k) == v for k, v in s["arcs"])), None)
 
 
 def _turned_arcs(sk, plane, unsettled, edges):
@@ -1001,14 +1061,29 @@ def _sweep_options(sk_list, shown=None):
     return unique
 
 
+def _profile_key(f, choices, picked) -> tuple:
+    """The sketch an extrusion's profile comes from as these choices draw it. Whether it closes
+    depends on nothing else: not on its plane, its direction, its ends or the solid before it."""
+    profile = f":{f.profile}"
+    own = ("drop:" + f.name, "thin:" + f.name, "outer:" + f.name)
+    parts = [(k, repr(v)) for k, v in picked.items() if k.endswith(profile) or k in own]
+    parts += [(k, repr(sorted(v))) for k, v in choices.items() if k.endswith(profile) and k.startswith(("arcs:", "sweeps:"))]
+    return f.name, tuple(sorted(parts))
+
+
+def _never_closes(f, r) -> bool:
+    """Whether SolidCraft found no closed region in this profile."""
+    return bool(f.profile and r and any(str(e).startswith(f"{f.profile} has no closed profiles") for e in r.get("errors") or []))
+
+
 def _search(name, feats, extr, revs, sk_list, options, rev_opts, path, cli, ref, constraints, ref_path, guided=False):
     """Try the candidates the file leaves open (sketch planes, revolve axes and sides, extrude
     directions); the first design whose rebuild matches `ref`, or None."""
     tries = 0
     done = set()
-    # plane sets whose sequence stopped short: (arc and revolve choices, the planes of the
-    # sketches before the feature it got stuck at). What is built up to there depends only on
-    # those, so a later set with the same planes for them stops there too and is skipped
+    # the choices a search stopped short with: each arc choice, frame and revolve choice made
+    # before the feature it stopped at. What is built up to there depends only on those, so
+    # whatever is chosen later stops there too
     stuck: list = []
     # arcs whose centre the file leaves open: none turned first, then each sketch's alone, then all
     alts = [f for f in sk_list if f.sketch.alt_centres]
@@ -1021,13 +1096,8 @@ def _search(name, feats, extr, revs, sk_list, options, rev_opts, path, cli, ref,
     if len(alts) > 1:
         arc_opts.append({"arcs:" + f.name: frozenset(f.sketch.alt_centres) for f in alts})
     # every part is built in sequence: each extrude tried every way it changes the solid, as a
-    # boss or a cut where its kind is open, from a face of the body so far, without a stray loop.
-    # (Plain extrude-and-cut parts used to try direction sets only, and missed all of those.)
-    seq = True
-    # built in sequence, each extrude's direction is chosen as it is built: one set of directions
-    # is enough here. (Every other set was skipped one by one: 3 ** extrudes turns of the loop,
-    # billions for a part with 20 extrudes, which spun until the time budget ran out.)
-    one_set = [tuple(options[0] for _ in extr)]
+    # boss or a cut where its kind is open, from a face of the body so far, without a stray loop,
+    # its direction chosen as it is built
     # each sketch's planes, those that put its points inside the part's box first (a sketch on a
     # face of the part lies on the part; a cut's outline may reach past it, so it only orders)
     def outside(f, k):
@@ -1040,7 +1110,7 @@ def _search(name, feats, extr, revs, sk_list, options, rev_opts, path, cli, ref,
             w = [(t[i] + u * x[i] + v * y[i]) * 1000 for i in range(3)]
             n_out += any(w[i] < ref["lo"][i] - tol or w[i] > ref["hi"][i] + tol for i in range(3))
         return n_out
-    from .extrudeends import fits_depth
+    from .extrudeends import depth_misfit
     from .profile_candidates import overlapping_circle_drops
     from .sketchread import unsettled_arcs
     next_sketches = {f.profile for f in feats if f.kind in ('boss', 'cut') and f.end_type == 2}
@@ -1067,35 +1137,35 @@ def _search(name, feats, extr, revs, sk_list, options, rev_opts, path, cli, ref,
         unsupported = (not _plane_has_reference_support(frame, reference_planes)
                        if f.name in next_sketches and reference_planes else False)
         # the ends of an extrusion's own depth say which plane it starts from
-        unrecorded = not fits_depth(feats, f.name, frame)
+        unrecorded = depth_misfit(feats, f.name, frame)
         return (unrecorded, unsupported, center_rank, _end_face_plane_rank(feats, f.name, f.sketch.planes[k][2]), on_edges, outside(f, k), aligned,
                 _plane_source_rank(f.sketch.planes[k][2]) if guided else 0)
     plane_orders = [sorted(range(len(f.sketch.planes)), key=lambda k, f=f: frame_rank(f, k)) for f in sk_list]
     shown = {"sweeps:" + f.name: frozenset(turned) for f, order in zip(sk_list, plane_orders) if order and edges
              for turned in [_turned_arcs(f.sketch, f.sketch.planes[order[0]], unsettled_arcs(f.sketch), edges)] if turned}
     sweep_opts = _sweep_options(sk_list, shown)
-    for pc, rc, ac, dc in ((pc, rc, ac, dc)
-                           for pc in _plane_choices(plane_orders, guided)
-                           for centres in arc_opts
-                           for sweeps in sweep_opts
-                           for ac in ({**centres, **sweeps},)
-                           for rc in itertools.product(*rev_opts)
-                           for dc in (one_set if seq else itertools.product(options, repeat=len(extr)))):
-            if __import__("time").time() > _deadline[0]:
-                return None
-            if True:
-                key = (pc, tuple(sorted((k, tuple(sorted(v))) for k, v in ac.items())), rc)
-                if seq and key in done:
-                    continue          # directions are chosen in _sequential: once per plane/arc/revolve choice
-                if seq and any(k0 == key[1:] and all(pc[j] == v for j, v in fixed) for k0, fixed in stuck):
-                    continue
-                tries += 1
-                if tries > MAX_TRIES:
+    plane_sets = _PlaneChoices(plane_orders, guided)
+    turns = [{**centres, **sweeps} for centres in arc_opts for sweeps in sweep_opts]
+    for pc in plane_sets:
+        # the last sketch whose frame has to change for any of the arc and revolve choices to get
+        # further than these did; None where one got through
+        all_stuck = -1
+        for ac in turns:
+            revolve_sets = _Product(rev_opts)
+            for rc in revolve_sets:
+                if __import__("time").time() > _deadline[0] or _shut["hopeless"]:
                     return None
-                choices = dict(ac, **{f.name: (c, None) for f, c in zip(extr, dc)})
-                choices.update({f.name: c for f, c in zip(revs, rc)})
-                planes = {f.name: i for f, i in zip(sk_list, pc)}
-                if seq:
+                key = (pc, tuple(sorted((k, tuple(sorted(v))) for k, v in ac.items())), rc)
+                if key in done:
+                    continue          # directions are chosen in _sequential: once per plane/arc/revolve choice
+                dead = _dead_end(stuck, pc, ac, rc)
+                if dead is None:
+                    tries += 1
+                    if tries > MAX_TRIES:
+                        return None
+                    choices = dict(ac, **{f.name: (options[0], None) for f in extr})
+                    choices.update({f.name: c for f, c in zip(revs, rc)})
+                    planes = {f.name: i for f, i in zip(sk_list, pc)}
                     done.add(key)
                     # features in order: each extrude only the ways it changes the solid, each
                     # fillet or chamfer on the edges that fit (one pass, not every combination)
@@ -1108,18 +1178,20 @@ def _search(name, feats, extr, revs, sk_list, options, rev_opts, path, cli, ref,
                         tries += 1
                         if tries > MAX_TRIES:
                             return None
-                    if 0 <= reach[0] < len(feats) and __import__("time").time() <= _deadline[0]:
-                        before = {x.name for x in feats[:reach[0]]}
-                        stuck.append((key[1:], tuple((j, pc[j]) for j, f in enumerate(sk_list) if f.name in before)))
-                    continue
-                for d in _with_fillets(name, feats, choices, planes, constraints, cli, os.path.dirname(path), {}):
-                    with open(path, "w", encoding="utf-8") as fh:
-                        json.dump(d, fh)
-                    if _judge(cli, path, ref) and same_shape(cli, ref_path, path):
-                        return d
-                    tries += 1
-                    if tries > MAX_TRIES:
-                        return None
+                    if not 0 <= reach[0] < len(feats) or __import__("time").time() > _deadline[0]:
+                        all_stuck = None
+                        continue
+                    # (its own profile's frame and its own axis with those before it)
+                    before = {x.name for x in feats[:reach[0] + 1]}
+                    dead = {"frames": [(j, pc[j]) for j, f in enumerate(sk_list) if f.name in before],
+                            "revolves": [(j, rc[j]) for j, f in enumerate(revs) if f.name in before],
+                            "arcs": [(k, ac.get(k)) for k in sorted({k for t in turns for k in t}) if k.split(":", 1)[1] in before]}
+                    stuck.append(dead)
+                if all_stuck is not None:
+                    all_stuck = max([all_stuck] + [j for j, _k in dead["frames"]])
+                revolve_sets.skip_past(max([j for j, _c in dead["revolves"]], default=-1))
+        if all_stuck is not None:
+            plane_sets.skip_past(all_stuck)
     return None
 
 
@@ -1673,11 +1745,16 @@ def _prefix(name, feats, choices, planes, constraints, picked, upto, cli, tmp):
             prefix = [*prefix, rule]
     d = features.design(name, prefix, choices, planes, constraints, picked, upto)
     d.pop("pending", None)
-    return d, _evaluate_design(cli, d, tmp)
+    return d, _evaluate_design(cli, d, tmp) if not _shut["hopeless"] else None
 
 
 _EVALS: dict = {}
 _FACES: dict = {}
+
+
+def _moved_after(feats, f) -> bool:
+    """Whether a feature after `f` moves a body."""
+    return any(x.kind == "move" for x in feats[feats.index(f) + 1:])
 
 
 def _only_takes_away(rest) -> bool:
@@ -2020,6 +2097,8 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                      or getattr(x, "alt_kind", None) == "boss" for x in feats[feats.index(f) + 1:]) for f in order]
 
     takes_only = [_only_takes_away(feats[feats.index(f) + 1:]) for f in order]
+    # a body still to be moved lies elsewhere than in the part: its box says nothing yet
+    move_after = [_moved_after(feats, f) for f in order]
 
     def ok(r, i, active_planes):
         """A partial build that can still become the part: it built, and it lies inside the
@@ -2029,7 +2108,8 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
         if not r or r["errors"] or not r["volume"]:
             prune(nm, "the body built so far did not build (a kernel error, or no volume)")
             return False
-        if ref and ref.get("lo") and r.get("lo") and first_scale == len(order) and not (_box["relax"] and cut_after[i])                 and not split_after[i]:
+        if ref and ref.get("lo") and r.get("lo") and first_scale == len(order) and not (_box["relax"] and cut_after[i]) \
+                and not split_after[i] and not move_after[i]:
             size = max(max(h - lo for lo, h in zip(ref["lo"], ref["hi"])), 1.0)
             tol = REL * size
             outside = any(a < b - tol for a, b in zip(r["lo"], ref["lo"])) or any(a > b + tol for a, b in zip(r["hi"], ref["hi"]))
@@ -2046,7 +2126,8 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
             return False
         # with nothing left that adds material, a build that falls short of the part's box can't
         # become the part (a boss read as a cut: the part goes on past it)
-        if ref and ref.get("lo") and r.get("lo") and first_scale == len(order) and not add_after[i] and not split_after[i]:
+        if ref and ref.get("lo") and r.get("lo") and first_scale == len(order) and not add_after[i] and not split_after[i] \
+                and not move_after[i]:
             tol = REL * max(max(h - lo for lo, h in zip(ref["lo"], ref["hi"])), 1.0)
             if any(a > b + tol for a, b in zip(r["lo"], ref["lo"])) or any(a < b - tol for a, b in zip(r["hi"], ref["hi"])):
                 prune(nm, "the body built so far falls short of the part's box and nothing left adds material")
@@ -2057,7 +2138,7 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
         def advance(c, p, v, next_planes=None):
             yield from step(i + 1, c, p, v, planes if next_planes is None else next_planes)
 
-        if __import__("time").time() > _deadline[0]:
+        if __import__("time").time() > _deadline[0] or _shut["hopeless"]:
             return
         if progress is not None:
             progress[0] = max(progress[0], feats.index(order[i]) if i < len(order) else len(feats))
@@ -2229,7 +2310,7 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                         if preferred is not None:
                             drops = [preferred] + [d for d in drops if d != preferred]
             sides = ["center", "inside", "outside"] if getattr(f, "thin_mm", None) else [None]
-            from .sketchread import _outer_line_loops
+            from .sketchread import _outer_line_loops, unsettled_arcs
             sk_f = next((x for x in feats if x.name == f.profile), None)
             outlines = [True, False] if sk_f and sk_f.sketch and _outer_line_loops(sk_f.sketch) is not None else [False]
             # a cut may keep its profile and take the rest (SolidWorks' flip side to cut): tried last
@@ -2239,10 +2320,13 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                 pl = sk_f.sketch.planes[min((planes or {}).get(sk_f.name, 0), len(sk_f.sketch.planes) - 1)]
                 directions = _first_extrude_directions(feats, sk_f.name, (pl[0], pl[1]))
             directions = _extrude_order(f, directions)
-            from .extrudeends import order_ways
-            normal = None
+            from .extrudeends import order_ways, recorded_start
+            normal = own_start = None
             if sk_f and sk_f.sketch and sk_f.sketch.planes:
-                normal = sk_f.sketch.planes[min((planes or {}).get(sk_f.name, 0), len(sk_f.sketch.planes) - 1)][0][2]
+                pl = sk_f.sketch.planes[min((planes or {}).get(sk_f.name, 0), len(sk_f.sketch.planes) - 1)]
+                normal, own_start = pl[0][2], recorded_start(f, pl)
+            if own_start is not None:
+                starts = [own_start] + [v for v in starts if abs(v - own_start) > 1e-6]
             unchanged = None
             mirrored = []
             center_later = []
@@ -2269,7 +2353,7 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                                                   for off in ([None, f.depth_mm, -f.depth_mm] if t is not None and f.end_type == 5 and f.depth_mm else [None]) for p in ops
                                                   for o, s_, s2 in order_ways(f, p, [
                                                       (o, s_, s2) for o in (("symmetric",) if f.mid_plane else directions)
-                                                      for s_ in _extrude_spans(f, o, end_spans, spans) for s2 in [None] + starts], normal)
+                                                      for s_ in _extrude_spans(f, o, end_spans, spans) for s2 in [None] + starts], normal, own_start)
                                                   for d2 in drops for outer in outlines)
             for opt, op, to, off, side, sp, st, dr, fl, outer in _extrude_attempts(
                     f, named_spans, named_pairs, ops, sides, drops, outlines, attempts, prefer_pair):
@@ -2289,7 +2373,16 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                     p_to = dict(p_to, **{"thin:" + f.name: side})
                 if fl:
                     p_to = dict(p_to, **{"flipside:" + f.name: True})
+                # (a profile that doesn't close fails every way: once is enough, and what is left of
+                # its other side is no profile either)
+                drawn = _profile_key(f, c2, p_to)
+                if drawn in _shut["unclosed"]:
+                    continue
                 _d, r = _prefix(name, feats, c2, planes, constraints, p_to, f.name, cli, tmp)
+                if _never_closes(f, r):
+                    _shut["unclosed"].add(drawn)
+                    continue
+                _shut["closed"].add(f.name)
                 if not ok(r, i, planes):
                     continue
                 if vol is not None and _extrude_unchanged(vol, r["volume"], f.kind, op):
@@ -2333,6 +2426,14 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
             # adds nothing, and the rest goes on from the solid as it was
             if not seen and unchanged is not None:
                 yield from advance(*unchanged)
+            # (no way its profile is drawn closes, on any frame and after any other choice)
+            if (not seen and f.name not in _shut["closed"] and any(k[0] == f.name for k in _shut["unclosed"])
+                    and "line_regions_tried:" + f.profile not in picked and "profile_lines:" + f.profile not in picked
+                    and not any(k.startswith(("arcs:", "sweeps:")) and k.endswith(":" + f.profile) for k in choices)
+                    and sk_f and not sk_f.sketch.alt_centres and not unsettled_arcs(sk_f.sketch)):
+                _shut["hopeless"] = f.name
+                stop(f.name, f"{f.profile} never closes")
+                return
             if not seen and unchanged is None:
                 # Retry the failing feature's recorded frames before varying
                 # unrelated sketches in the outer plane search.
@@ -2774,25 +2875,6 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                 yield from advance(choices, p2, r["volume"])
 
     yield from step(0, choices, {}, None, planes)
-
-
-def _with_fillets(name, feats, choices, planes, constraints, cli, tmp, picked):
-    """Every complete design for these choices: each fillet's edges found in the design built
-    up to it (sw2sc.fillets), trying the edge sets that fit (a few at most), in order."""
-    d = features.design(name, feats, choices, planes, constraints, picked)
-    pending = d.pop("pending", None)
-    if pending is None:
-        yield d
-        return
-    from . import fillets
-    f = next(x for x in feats if x.name == pending)
-    known = picked.get("")   # the assignments of SolidWorks faces earlier fillets left open
-    # a chamfer whose two sides differ (an angle other than 45, two distances) is tried both ways
-    flips = [False, True] if f.kind == "chamfer" and (f.chamfer_mm2 is not None or abs(f.chamfer_deg - 45) > 1e-9) else [False]
-    for edges, amaps in fillets.candidates(d, f, feats, cli, tmp, known)[:fillets.choice_limit(f)]:
-        for flip in flips:
-            yield from _with_fillets(name, feats, choices, planes, constraints, cli, tmp,
-                                     dict(picked, **{pending: edges, "": amaps, "flip:" + pending: flip}))
 
 
 def tree_summary(feats: list | None) -> list[dict]:
