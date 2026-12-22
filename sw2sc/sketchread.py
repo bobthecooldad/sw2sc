@@ -635,6 +635,8 @@ def _read_sketch_once(b: bytes, tags: dict, sk: Sketch, s: int, e: int, learned:
                 sk.points[pid] = (x, y)
                 raw_added.add(pid)
     sk.counts = _whole_numbers(b, s, e)
+    # a size under the name of a number of copies is what the name stood for earlier
+    sk.dims = [d for d in sk.dims if d[0] not in sk.counts]
     _current_dimensions(b, tags, sk, s, e)
     sk.origin_external = b.find("Point1@Origin".encode("utf-16le"), s, e) >= 0
     _recover_dimension_lines(sk)

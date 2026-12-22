@@ -516,6 +516,9 @@ fn read_sketch_once(
         }
     }
     sk.counts = whole_numbers(b, s, e);
+    // a size under the name of a number of copies is what the name stood for earlier
+    let counts = &sk.counts;
+    sk.dims.retain(|d| !counts.contains_key(&d.name));
     current_dimensions(b, &tags, sk, s, e);
     sk.origin_external = find_in(b, ORIGIN_NAME, s, e).is_some();
     recover_dimension_lines(sk);
@@ -4264,6 +4267,27 @@ mod tests {
         out.extend([0xff, 0xfe, 0xff, 0, 0, 0]);
         out.extend(value.to_le_bytes());
         out
+    }
+
+    #[test]
+    fn an_earlier_size_under_the_name_of_a_number_of_copies_is_dropped() {
+        let read = |records: &[Vec<u8>]| {
+            let raw = [b"\xff\xff\x01\0\x0c\0sgPntPntDist\0\0\0\0\x88\x88\x04\x80".to_vec(), records.concat()].concat();
+            let mut sk = Sketch::new("S", 0);
+            sk.end = raw.len();
+            read_sketch(&raw, &Tags::new(), &mut sk, 0, raw.len(), None, false);
+            (sk.dims.iter().map(|d| (d.name.clone(), d.value)).collect::<Vec<_>>(), sk.counts.get("D1").copied())
+        };
+        let mut size = parameter("D1", 0.016);
+        for id in [0u16, 1] {
+            size.extend([0x10, 0x80]);
+            size.extend(id.to_le_bytes());
+            size.extend([0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0]);
+        }
+        let copies = [vec![0x99, 0x87, 0, 0, 0, 0, 0x88, 0x88, 4, 0x80], parameter("D1", f64::from_le_bytes([5, 0, 0, 0, 0, 0, 0, 0x37]))].concat();
+        assert_eq!(read(&[size.clone()]), (vec![("D1".to_string(), 0.016)], None));
+        assert_eq!(read(&[size.clone(), copies.clone()]), (vec![], Some(5)));
+        assert_eq!(read(&[copies, size]).1, None); // the last record is the current one
     }
 
     #[test]

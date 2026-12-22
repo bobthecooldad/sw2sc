@@ -84,3 +84,16 @@ def test_a_number_of_copies_is_not_a_size():
     counts = sketchread._whole_numbers(raw, 0, len(raw))
     assert counts == {"D2": 3}
     assert names({}) == ["D1", "D2"] and names(counts) == ["D1"]
+
+
+def test_an_earlier_size_under_the_name_of_a_number_of_copies_is_dropped():
+    def read(*records):
+        raw = b"\xff\xff\1\0\x0c\0sgPntPntDist" + bytes(4) + b"\x88\x88\4\x80" + b"".join(records)
+        sk = features.Sketch("S", 0, len(raw))
+        sketchread._read_sketch_once(raw, {}, sk, 0, len(raw))
+        return [(d[0], d[2]) for d in sk.dims], sk.counts
+    copies = struct.unpack("<d", struct.pack("<I", 5) + bytes(3) + b"\x37")[0]
+    size = state("D1", .016, (P, 0), (P, 1))[10:]
+    assert read(size) == ([("D1", .016)], {})
+    assert read(size, state("D1", copies)) == ([], {"D1": 5})
+    assert read(state("D1", copies), size)[1] == {}    # the last record is the current one
