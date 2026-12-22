@@ -5,6 +5,25 @@ lists open work and [clean-room notes](clean-room.md) describe the format eviden
 Keep detailed local diagnostics in the ignored working log. Describe inputs by their
 record structure and behavior. Avoid file-specific tests, identifiers and expectations.
 
+## 2026-12-22 — Where the plugin's 300 s go
+
+- Problem: two public parts of 43 and 49 features have their whole tree from `convert_one` and came
+  back as plain solids from the plugin, at its limit of 300 s.
+- Cause, from a log of every call: SolidCraft built the same solid several times. The design was staged
+  again to list its edges or faces, with every later sketch in it, and again for each comparison. On
+  the second part the search for the edges of one fillet alone took 81 s inside the plugin.
+- Change, in the Rust converter: the plugin keeps the last four designs it measured and does not stage
+  one that is staged already. Designs count as the same only when all their bytes are. Edges and faces
+  are asked of a design built just before when the new one has only sketches more. The edge matching
+  works on numbers instead of names; on 40,000 random cases it gave the same answers as before. The
+  Python converter starts SolidCraft for each question, so it has nothing to keep.
+- Result with SolidCraft 0.68.0, no other conversion beside it on its cores: both parts arrive with
+  their tree, in 248 s and 244 s. With 0.69.1 and the note on empty cuts accepted: 238 s and 270 s.
+  Shape and pictures are verified with both. Each still has 22 dimension problems; on the second these are the same as in
+  the tree from `convert_one` before the change. A slower computer can still run into the limit.
+- With 0.68.0, 16 parts that had a tree before have the same design after, apart from the metadata. The slowest of
+  them took 55 s, before 150 s (three parts ran side by side).
+
 ## 2026-12-22 — Edges where two surfaces cross
 
 - Problem: one part that the plugin of pull request 19 delivers with its whole tree came back as a

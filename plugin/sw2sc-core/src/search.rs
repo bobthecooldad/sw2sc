@@ -131,6 +131,8 @@ struct Timed<'a> {
     /// the same partial design again for every way of the features after it.
     seen: HashMap<(u8, u64), Option<Value>>,
     evals: HashMap<u64, Option<Eval>>,
+    /// The designs built last without an error, the newest at the end (`built`).
+    built: Vec<Value>,
     hits: usize,
     misses: usize,
 }
@@ -142,7 +144,17 @@ fn key_of(design: &Value) -> u64 {
     h.finish()
 }
 
+/// How many of the designs built last are kept for `Timed::built`.
+const BUILT: usize = 8;
+
 impl Timed<'_> {
+    /// The design to ask for `design`'s edges and faces: one built just before that has the same
+    /// solid, `design` having only sketches more. (With every later sketch in it, as a design
+    /// waiting for a feature's edges is written, SolidCraft would build that solid once more.)
+    fn built(&self, design: &Value) -> Value {
+        self.built.iter().rev().find(|b| only_sketches_more(b, design)).unwrap_or(design).clone()
+    }
+
     fn cached(&mut self, what: u8, design: &Value, f: impl FnOnce(&mut dyn Evaluator, &Value) -> Option<Value>) -> Option<Value> {
         if self.inner.now() > self.deadline.get() {
             return None;
@@ -171,14 +183,20 @@ impl Evaluator for Timed<'_> {
         }
         self.misses += 1;
         let e = self.inner.evaluate(design);
+        if e.as_ref().is_some_and(|e| e.errors.is_empty()) {
+            if self.built.len() == BUILT { self.built.remove(0); }
+            self.built.push(design.clone());
+        }
         self.evals.insert(k, e.clone());
         e
     }
     fn edges(&mut self, design: &Value) -> Option<Value> {
-        self.cached(1, design, |ev, d| ev.edges(d))
+        let design = self.built(design);
+        self.cached(1, &design, |ev, d| ev.edges(d))
     }
     fn faces(&mut self, design: &Value) -> Option<Value> {
-        self.cached(2, design, |ev, d| ev.faces(d))
+        let design = self.built(design);
+        self.cached(2, &design, |ev, d| ev.faces(d))
     }
     fn difference_volume(&mut self, target: &Value, tool: &Value) -> Option<f64> {
         if self.inner.now() > self.deadline.get() { None } else { self.inner.difference_volume(target, tool) }
@@ -796,7 +814,7 @@ pub fn rebuild(feats: &mut Vec<Feature>, reference: &Value, name: &str, ev: &mut
         half_turned_planes(feats, lo, hi);
     }
     let until = std::rc::Rc::new(std::cell::Cell::new(deadline));
-    let mut timed = Timed { inner: ev, deadline: until.clone(), seen: HashMap::new(), evals: HashMap::new(), hits: 0, misses: 0 };
+    let mut timed = Timed { inner: ev, deadline: until.clone(), seen: HashMap::new(), evals: HashMap::new(), built: vec![], hits: 0, misses: 0 };
     let mut ctx = Ctx {
         name: name.into(), feats, planes: HashMap::new(), constraints: true, dimensions_only: false, ev: &mut timed, rf: Some(rf), deadline: until, last_deadline: deadline + budget, out: outcome,
         relax_box: false, box_blocked: false, reach: None, unsupported: HashMap::new(), deepest: 0, fails: HashMap::new(),
@@ -2230,6 +2248,22 @@ fn sheet_close_pairs(ctx: &mut Ctx, d: &Value) -> Vec<(String, String)> {
     }
     pairs.sort_by(|x, y| x.0.total_cmp(&y.0));
     pairs.into_iter().map(|(_, a, b)| (a, b)).collect()
+}
+
+/// Whether `longer` is `design` with nothing more than sketches after it, which make no solid.
+fn only_sketches_more(design: &Value, longer: &Value) -> bool {
+    let list = |d: &'_ Value, k: &str| d[k].as_array().cloned().unwrap_or_default();
+    let (own, all) = (list(design, "features"), list(longer, "features"));
+    let (params, more) = (list(design, "params"), list(longer, "params"));
+    let rest = |d: &Value| {
+        let mut d = d.clone();
+        if let Some(o) = d.as_object_mut() {
+            o.retain(|k, _| !matches!(k.as_str(), "features" | "params" | "next_id" | "pending"));
+        }
+        d
+    };
+    !own.is_empty() && all.starts_with(&own) && all[own.len()..].iter().all(|f| f["type"] == "sketch")
+        && params.iter().all(|p| more.contains(p)) && rest(design) == rest(longer)
 }
 
 fn edges_value(edges: &[(Value, String)]) -> Value {
@@ -6043,6 +6077,59 @@ mod rebuild_tests {
     }
 
     #[test]
+    fn a_design_with_only_more_sketches_has_the_same_solid() {
+        let design = |features: &[(i64, &str)], params: &[(&str, &str)]| json!({"format": "solidcraft/55", "name": "Part", "next_id": features.len(),
+            "features": features.iter().map(|(id, t)| json!({"id": id, "type": t})).collect::<Vec<_>>(),
+            "params": params.iter().map(|(n, e)| json!({"name": n, "expr": e})).collect::<Vec<_>>()});
+        let own = design(&[(1, "sketch"), (2, "extrude")], &[("D1", "5")]);
+        assert!(only_sketches_more(&own, &design(&[(1, "sketch"), (2, "extrude"), (3, "sketch")], &[("D1", "5"), ("D2", "7")])));
+        for other in [
+            design(&[(1, "sketch"), (2, "extrude"), (3, "fillet")], &[("D1", "5")]),
+            design(&[(1, "sketch"), (3, "extrude"), (4, "sketch")], &[("D1", "5")]),
+            design(&[(1, "sketch")], &[("D1", "5")]),
+            design(&[(1, "sketch"), (2, "extrude"), (3, "sketch")], &[("D1", "6")]),
+        ] {
+            assert!(!only_sketches_more(&own, &other));
+        }
+        let mut flat = design(&[(1, "sketch"), (2, "extrude"), (3, "sketch")], &[("D1", "5")]);
+        flat["sheet"] = json!({"thickness": "1"});
+        assert!(!only_sketches_more(&own, &flat));
+        assert!(!only_sketches_more(&design(&[], &[]), &design(&[(1, "sketch")], &[])));
+
+        // and is asked for its edges and faces as the design built already, once that built
+        struct Host(Vec<usize>);
+        impl Evaluator for Host {
+            fn evaluate(&mut self, design: &Value) -> Option<Eval> {
+                let bad = design["name"] == "Bad";
+                Some(Eval { errors: if bad { vec!["no".into()] } else { vec![] }, ..Default::default() })
+            }
+            fn edges(&mut self, design: &Value) -> Option<Value> {
+                self.0.push(design["features"].as_array().unwrap().len());
+                Some(json!([]))
+            }
+            fn faces(&mut self, design: &Value) -> Option<Value> { self.edges(design) }
+            fn difference_volume(&mut self, _: &Value, _: &Value) -> Option<f64> { None }
+            fn now(&self) -> f64 { 0.0 }
+        }
+        let longer = design(&[(1, "sketch"), (2, "extrude"), (3, "sketch")], &[("D1", "5")]);
+        let longest = design(&[(1, "sketch"), (2, "extrude"), (3, "sketch"), (4, "sketch")], &[("D1", "5")]);
+        let mut host = Host(vec![]);
+        let mut timed = Timed { inner: &mut host, deadline: Rc::new(std::cell::Cell::new(10.0)), seen: HashMap::new(), evals: HashMap::new(), built: vec![], hits: 0, misses: 0 };
+        timed.edges(&longer);
+        timed.evaluate(&own);
+        timed.edges(&longest);
+        timed.edges(&own);
+        timed.faces(&longest);
+        let (mut bad, mut bad_longer) = (own.clone(), longer.clone());
+        bad["name"] = json!("Bad");
+        bad_longer["name"] = json!("Bad");
+        timed.evaluate(&bad);
+        timed.faces(&bad_longer);
+        drop(timed);
+        assert_eq!(host.0, [3, 2, 2, 3]);
+    }
+
+    #[test]
     fn prefix_center_is_a_preference_only_with_valid_bounds() {
         let mut f = Feature::new("cut", "feature", 0, "test");
         f.bbox_center_mm = Some([0.0, 1.5, 0.0]);
@@ -6487,7 +6574,7 @@ mod rebuild_tests {
     #[test]
     fn timed_evaluator_forwards_the_hosts_shape_check() {
         let mut inner = AcceptInspectedShape;
-        let mut timed = Timed { inner: &mut inner, deadline: Rc::new(std::cell::Cell::new(10.0)), seen: HashMap::new(), evals: HashMap::new(), hits: 0, misses: 0 };
+        let mut timed = Timed { inner: &mut inner, deadline: Rc::new(std::cell::Cell::new(10.0)), seen: HashMap::new(), evals: HashMap::new(), built: vec![], hits: 0, misses: 0 };
         assert!(timed.shape_matches(&json!({}), &json!({})));
     }
 

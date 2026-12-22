@@ -345,49 +345,72 @@ fn solve_skipping(
         }
     }
     let split_n: HashMap<(i64, String), usize> = pieces.into_iter().map(|(k, v)| (k, v.len())).collect();
-    let no_borders = HashSet::new();
-    let fits = |r: &FaceRef, face: &ScFace, amap: &Amap| -> Option<Amap> {
-        if !design_id.get(&r.fid)?.contains(&face.1) {
+    // Faces and edge names as numbers: the search below looks at each a great many times.
+    struct Face<'a> {
+        face: &'a ScFace,
+        /// A side face that a side reference to its feature can be.
+        in_pool: bool,
+        /// How many SolidWorks entities it can stand for.
+        hosts: usize,
+    }
+    struct PoolEdge<'a> {
+        edge: &'a ScEdge,
+        name: usize,
+        faces: (usize, usize),
+        end_pieces: usize,
+    }
+    /// The faces bound so far, in the order they were bound.
+    type Bound = Vec<(FaceRef, usize)>;
+    let known_faces = known.into_iter().flatten().flat_map(|m| m.values());
+    let mut number: HashMap<&ScFace, usize> = HashMap::new();
+    let mut faces: Vec<Face> = Vec::new();
+    for f in sc_edges.iter().flat_map(|e| [&e.0 .0, &e.0 .1]).chain(known_faces) {
+        number.entry(f).or_insert_with(|| {
+            let blend = blends.get(&f.1);
+            let pool = blend.or_else(|| sketch_curves.get(&f.1)).map_or(&[][..], |v| v.as_slice());
+            faces.push(Face {
+                face: f,
+                in_pool: f.0 == (if blend.is_some() { "blend" } else { "side" }) && pool.contains(&f.2),
+                hosts: split_n.get(&(f.1, f.2.clone())).copied().unwrap_or(1),
+            });
+            faces.len() - 1
+        });
+    }
+    let touching: HashSet<(usize, usize)> = touching.iter()
+        .filter_map(|(a, b)| Some((*number.get(a)?, *number.get(b)?))).flat_map(|(a, b)| [(a, b), (b, a)]).collect();
+    let get = |r: &FaceRef, bound: &Bound| bound.iter().find(|x| x.0 == *r).map(|x| x.1);
+    // whether `r` can be `face`: what that binds (nothing where it is bound so already)
+    let fits = |r: &FaceRef, face: usize, bound: &Bound| -> Option<Option<(FaceRef, usize)>> {
+        let f = &faces[face];
+        if !design_id.get(&r.fid)?.contains(&f.face.1) {
             return None;
         }
-        let d = face.1;
-        if let Some(have) = amap.get(r) {
-            return if have == face { Some(Amap::new()) } else { None };
+        if let Some(have) = get(r, bound) {
+            return (have == face).then_some(None);
         }
         if r.side {
-            let is_blend = blends.contains_key(&d);
-            let want = if is_blend { "blend" } else { "side" };
-            let pool: &[String] = if is_blend { &blends[&d] } else { sketch_curves.get(&d).map_or(&[][..], |v| v.as_slice()) };
-            if face.0 != want || !pool.contains(&face.2) {
+            if !f.in_pool {
                 return None;
             }
-            let bs = borders.get(r).unwrap_or(&no_borders);
-            for nb in bs {
-                if let Some(other) = amap.get(nb) {
-                    if other != face && !touching.contains(&key_pair(face, other)) {
-                        return None; // SolidWorks says these faces meet; these SolidCraft faces don't
-                    }
-                }
+            let bs = borders.get(r);
+            let beside = |x: &FaceRef| bs.is_some_and(|b| b.contains(x));
+            if bound.iter().any(|(nb, other)| *other != face && beside(nb) && !touching.contains(&(face, *other))) {
+                return None; // SolidWorks says these faces meet; these SolidCraft faces don't
             }
-            let sharers: Vec<&FaceRef> = amap.iter().filter(|(r2, val)| *r2 != r && r2.side && r2.fid == r.fid && *val == face).map(|(r2, _)| r2).collect();
-            let cap = split_n.get(&(face.1, face.2.clone())).copied().unwrap_or(1);
-            if sharers.len() >= cap && !sharers.iter().all(|x| bs.contains(*x)) {
+            let sharers = || bound.iter().filter(|(r2, val)| *val == face && r2 != r && r2.side && r2.fid == r.fid);
+            if sharers().count() >= f.hosts && !sharers().all(|(x, _)| beside(x)) {
                 return None; // other entities have that curve already
             }
-            let mut m = Amap::new();
-            m.insert(*r, face.clone());
-            return Some(m);
+            return Some(Some((*r, face)));
         }
-        if face.0 != "end" {
+        if f.face.0 != "end" {
             return None;
         }
-        let other = amap.get(&FaceRef { side: false, fid: r.fid, v: 1u32.wrapping_sub(r.v) });
-        if other.is_some_and(|o| o.2 == face.2) {
+        let other = get(&FaceRef { side: false, fid: r.fid, v: 1u32.wrapping_sub(r.v) }, bound);
+        if other.is_some_and(|o| faces[o].face.2 == f.face.2) {
             return None; // start and end are two faces
         }
-        let mut m = Amap::new();
-        m.insert(*r, face.clone());
-        Some(m)
+        Some(Some((*r, face)))
     };
     let kinds_fit = |r: &FaceRef, face: &ScFace| -> bool {
         if !design_id.get(&r.fid).is_some_and(|ds| ds.contains(&face.1)) {
@@ -399,84 +422,95 @@ fn solve_skipping(
         }
         face.0 == if blends.contains_key(&d) { "blend" } else { "side" }
     };
+    // edges on a flange's whole end go before those on a numbered piece of it (`F10:end1:…#2`):
+    // the walls a cut through the flange's far edge leaves, which SolidCraft numbers as pieces of
+    // its end
+    static PIECE_OF_END: OnceLock<Regex> = OnceLock::new();
+    let piece_of_end = PIECE_OF_END.get_or_init(|| Regex::new(r"^F\d+:end[01](?::[^#|]*)?#\d+$").unwrap());
+    let mut names: HashMap<&str, usize> = HashMap::new();
+    let numbered: Vec<PoolEdge> = sc_edges.iter().map(|e| {
+        let n = names.len();
+        PoolEdge {
+            edge: e,
+            name: *names.entry(e.2.as_str()).or_insert(n),
+            faces: (number[&e.0 .0], number[&e.0 .1]),
+            end_pieces: split(&e.2).iter().filter(|p| piece_of_end.is_match(p)).count(),
+        }
+    }).collect();
     // each SolidWorks edge's possible SolidCraft edges, by kind and feature alone
-    let pool: Vec<Vec<&ScEdge>> = sw_edges
+    let pool: Vec<Vec<&PoolEdge>> = sw_edges
         .iter()
         // (an edge SolidWorks gives as one face twice, a cylinder's rim: any edge of that face)
         .map(|(a, b)| {
-            sc_edges
+            numbered
                 .iter()
                 .filter(|e| {
-                    (kinds_fit(a, &e.0 .0) && kinds_fit(b, &e.0 .1))
-                        || (kinds_fit(a, &e.0 .1) && kinds_fit(b, &e.0 .0))
-                        || (a == b && (kinds_fit(a, &e.0 .0) || kinds_fit(a, &e.0 .1)))
+                    let (f1, f2) = (&e.edge.0 .0, &e.edge.0 .1);
+                    (kinds_fit(a, f1) && kinds_fit(b, f2))
+                        || (kinds_fit(a, f2) && kinds_fit(b, f1))
+                        || (a == b && (kinds_fit(a, f1) || kinds_fit(a, f2)))
                 })
                 .collect()
         })
         .collect();
 
     struct Ctx<'a> {
-        solutions: Vec<(Vec<(Value, String)>, Amap)>,
+        solutions: Vec<(Vec<&'a PoolEdge<'a>>, Bound)>,
         work: usize,
-        sw_edges: &'a [Edge],
+        edges: usize,
     }
-    type Opt = ((Value, String), Amap);
-    let matches = |ctx: &mut Ctx, i: usize, amap: &Amap, used: &BTreeSet<String>| -> Vec<Opt> {
-        let (a, b) = ctx.sw_edges[i];
-        let mut out: Vec<Opt> = Vec::new();
-        for (fc, mid, name) in &pool[i] {
-            ctx.work += 1;
-            for (f1, f2) in [(&fc.0, &fc.1), (&fc.1, &fc.0)] {
-                let Some(b1) = fits(&a, f1, amap) else { continue };
+    /// An edge that can be taken, and the faces that binds.
+    type Opt<'a> = (&'a PoolEdge<'a>, [Option<(FaceRef, usize)>; 2]);
+    let matches = |work: &mut usize, i: usize, bound: &mut Bound, used: &[usize]| -> Vec<Opt> {
+        let (a, b) = sw_edges[i];
+        let mut out: Vec<(usize, Opt)> = Vec::new();
+        for &e in &pool[i] {
+            *work += 1;
+            for (f1, f2) in [e.faces, (e.faces.1, e.faces.0)] {
+                let Some(b1) = fits(&a, f1, bound) else { continue };
                 let b2 = if a == b {
                     // SolidWorks gives one face for it (a cylinder's rim between its end and its
                     // side): an edge of that face, the other face left open
-                    Default::default()
+                    None
                 } else {
-                    let mut m2 = amap.clone();
-                    m2.extend(b1.iter().map(|(k, v)| (*k, v.clone())));
-                    let Some(b2) = fits(&b, f2, &m2) else { continue };
+                    let n = bound.len();
+                    bound.extend(b1);
+                    let b2 = fits(&b, f2, bound);
+                    bound.truncate(n);
+                    let Some(b2) = b2 else { continue };
                     b2
                 };
-                if used.contains(name) {
+                if used.contains(&e.name) {
                     if distinct {
                         continue; // (each SolidWorks edge its own: a solid's bends)
                     }
                     // an edge already taken: only by an entity sharing its curve with a neighbour
-                    let shared = [(&a, f1), (&b, f2)].iter().any(|(r, fb)| r.side && amap.iter().any(|(r2, v)| r2 != *r && v == *fb));
+                    let shared = [(&a, f1), (&b, f2)].iter().any(|(r, f)| r.side && bound.iter().any(|(r2, v)| r2 != *r && v == f));
                     if !shared {
                         continue;
                     }
                 }
-                let mut binds = b1.clone();
-                binds.extend(b2);
-                out.push(((mid.clone(), name.clone()), binds));
+                let taken = [b1, b2].iter().flatten().filter(|(_, f)| bound.iter().any(|(_, v)| v == f)).count();
+                out.push((taken, (e, [b1, b2])));
             }
         }
-        // faces no other entity has first: sharing a split curve is the exception. Then edges on
-        // a flange's whole end before those on a numbered piece of it (`F10:end1:…#2`): the walls
-        // a cut through the flange's far edge leaves, which SolidCraft numbers as pieces of its end
-        let vals: Vec<&ScFace> = amap.values().collect();
-        static PIECE_OF_END: OnceLock<Regex> = OnceLock::new();
-        let piece_of_end = PIECE_OF_END.get_or_init(|| Regex::new(r"^F\d+:end[01](?::[^#|]*)?#\d+$").unwrap());
-        out.sort_by_key(|o| (o.1.values().filter(|fc| vals.contains(fc)).count(), split(&o.0 .1).iter().filter(|p| piece_of_end.is_match(p)).count()));
-        out
+        // faces no other entity has first: sharing a split curve is the exception
+        out.sort_by_key(|(taken, o)| (*taken, o.0.end_pieces)); // stable
+        out.into_iter().map(|o| o.1).collect()
     };
-    fn walk(
-        ctx: &mut Ctx, left: Vec<usize>, amap: Amap, used: BTreeSet<String>, picked: HashMap<usize, (Value, String)>,
-        matches: &dyn Fn(&mut Ctx, usize, &Amap, &BTreeSet<String>) -> Vec<Opt>,
-    ) {
+    type Matches<'a, 'b> = &'b dyn Fn(&mut usize, usize, &mut Bound, &[usize]) -> Vec<Opt<'a>>;
+    fn walk<'a>(ctx: &mut Ctx<'a>, left: &[usize], bound: &mut Bound, used: &mut Vec<usize>, picked: &mut Vec<(usize, &'a PoolEdge<'a>)>, matches: Matches<'a, '_>) {
         if ctx.solutions.len() >= MAX_SOLUTIONS || ctx.work > BUDGET {
             return;
         }
         if left.is_empty() {
-            let n = ctx.sw_edges.len();
-            ctx.solutions.push(((0..n).filter_map(|i| picked.get(&i).cloned()).collect(), amap));
+            let found = (0..ctx.edges).filter_map(|i| picked.iter().find(|p| p.0 == i).map(|p| p.1)).collect();
+            ctx.solutions.push((found, bound.clone()));
             return;
         }
         let mut best: Option<(usize, Vec<Opt>)> = None;
-        for &i in &left {
-            let opts = matches(ctx, i, &amap, &used);
+        for &i in left {
+            let opts = matches(&mut ctx.work, i, bound, used);
             if opts.is_empty() {
                 return; // this branch can't name that edge
             }
@@ -487,16 +521,17 @@ fn solve_skipping(
         let (i, opts) = best.unwrap();
         let rest: Vec<usize> = left.iter().copied().filter(|j| *j != i).collect();
         for (e, binds) in opts {
-            let mut m = amap.clone();
-            m.extend(binds);
-            let mut u = used.clone();
-            u.insert(e.1.clone());
-            let mut p = picked.clone();
-            p.insert(i, e);
-            walk(ctx, rest.clone(), m, u, p, matches);
+            let n = bound.len();
+            bound.extend(binds.into_iter().flatten());
+            used.push(e.name);
+            picked.push((i, e));
+            walk(ctx, &rest, bound, used, picked, matches);
+            picked.pop();
+            used.pop();
+            bound.truncate(n);
         }
     }
-    let mut ctx = Ctx { solutions: Vec::new(), work: 0, sw_edges };
+    let mut ctx = Ctx { solutions: Vec::new(), work: 0, edges: sw_edges.len() };
     // restarts: each way of placing the most constrained edge is searched on its own budget
     let every: Vec<usize> = (0..sw_edges.len()).collect();
     let empty = [Amap::new()];
@@ -505,30 +540,33 @@ fn solve_skipping(
         _ => &empty,
     };
     for k in starts {
-        let firsts: Vec<(usize, Vec<Opt>)> = every.iter().map(|&i| (i, matches(&mut ctx, i, k, &BTreeSet::new()))).collect();
+        let mut bound: Bound = k.iter().map(|(r, f)| (*r, number[f])).collect();
+        let firsts: Vec<(usize, Vec<Opt>)> = every.iter().map(|&i| (i, matches(&mut ctx.work, i, &mut bound, &[]))).collect();
         let dead = firsts.iter().filter(|(_, o)| o.is_empty()).count();
         if dead > max_skip || dead == firsts.len() {
             continue;
         }
         let live: Vec<usize> = firsts.iter().filter(|(_, o)| !o.is_empty()).map(|(i, _)| *i).collect();
         let (i0, opts) = firsts.into_iter().filter(|(_, o)| !o.is_empty()).min_by_key(|x| x.1.len()).unwrap();
+        let rest: Vec<usize> = live.into_iter().filter(|j| *j != i0).collect();
         for (e, binds) in opts {
             ctx.work = 0;
-            let mut m = k.clone();
-            m.extend(binds);
-            let mut used = BTreeSet::new();
-            used.insert(e.1.clone());
-            let mut p = HashMap::new();
-            p.insert(i0, e);
-            walk(&mut ctx, live.iter().copied().filter(|j| *j != i0).collect(), m, used, p, &matches);
+            let n = bound.len();
+            bound.extend(binds.into_iter().flatten());
+            walk(&mut ctx, &rest, &mut bound, &mut vec![e.name], &mut vec![(i0, e)], &matches);
+            bound.truncate(n);
             if ctx.solutions.len() >= MAX_SOLUTIONS {
                 break;
             }
         }
     }
+    let solutions: Vec<(Vec<(Value, String)>, Amap)> = ctx.solutions.into_iter().map(|(found, bound)| {
+        (found.into_iter().map(|e| (e.edge.1.clone(), e.edge.2.clone())).collect(),
+         bound.into_iter().map(|(r, f)| (r, faces[f].face.clone())).collect())
+    }).collect();
     // the same edges reached by different assignments are one answer, keeping the assignments
     let mut groups: Vec<(BTreeSet<String>, Solution)> = Vec::new();
-    for (s, amap) in ctx.solutions {
+    for (s, amap) in solutions {
         let key: BTreeSet<String> = s.iter().map(|x| x.1.clone()).collect();
         let g = match groups.iter().position(|g| g.0 == key) {
             Some(i) => i,

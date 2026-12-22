@@ -119,7 +119,53 @@ fn difference_design(target: &Value, tool: &Value, target_name: &str, tool_name:
     Some((result, cut_id))
 }
 
+/// What SolidCraft was last given and what it measured, so it does not build a design again only
+/// to be asked something else about it (a large part takes ten seconds and more to build). Designs
+/// are compared by all their bytes: only the very same design is answered from here.
+#[derive(Default)]
+struct Memory {
+    /// The design staged now.
+    staged: Option<Vec<u8>>,
+    measured: Vec<Measured>,
+}
+
+struct Measured {
+    design: Vec<u8>,
+    eval: Eval,
+    /// The name of its only body, once that is checked.
+    only_body: Option<String>,
+}
+
+impl Memory {
+    const DESIGNS: usize = 4;
+    /// Larger ones (assemblies) aren't kept.
+    const BYTES: usize = 16 << 20;
+
+    fn is_staged(&self, design: &[u8]) -> bool {
+        self.staged.as_deref() == Some(design)
+    }
+
+    fn set_staged(&mut self, design: Vec<u8>) {
+        self.staged = (design.len() <= Self::BYTES).then_some(design);
+    }
+
+    fn find(&self, design: &[u8]) -> Option<&Measured> {
+        self.measured.iter().find(|m| m.design == design)
+    }
+
+    fn keep(&mut self, design: Vec<u8>, eval: Eval) {
+        if design.len() > Self::BYTES || self.find(&design).is_some() { return; }
+        if self.measured.len() == Self::DESIGNS { self.measured.remove(0); }
+        self.measured.push(Measured { design, eval, only_body: None });
+    }
+
+    fn set_only_body(&mut self, design: &[u8], name: &str) {
+        if let Some(m) = self.measured.iter_mut().find(|m| m.design == design) { m.only_body = Some(name.into()); }
+    }
+}
+
 struct HostEvaluator {
+    memory: Memory,
     /// SolidCraft's clock returns Unix seconds. Zero means the clock was not granted.
     start_seconds: u64,
     /// Used as a conservative fallback only when the clock was not granted.
@@ -157,35 +203,58 @@ impl HostEvaluator {
     /// Stage a design and run commands on it, one reply per command (None for a failed one).
     fn run(&mut self, d: &Value, commands: &[(&str, Value)]) -> Option<Vec<Value>> {
         if !self.now().is_finite() { return None; }
-        self.evals.set(self.evals.get() + 1);
-        let n = self.evals.get();
-        if n % 5 == 1 {
-            // the search can take minutes: say what it's doing (its budget is 300 s)
-            let f = (self.now() / sw2sc_core::verify::TIME_BUDGET).min(1.0) as f32;
-            control::progress(0.15 + 0.8 * f, &format!("Rebuilding the feature tree: {n} designs tried"));
-        }
-        evaluate::reset();
         let bytes = serde_json::to_vec(d).ok()?;
         // (the host refuses a staged design over 256 MiB, and stops the import with it)
         if bytes.len() > sw2sc_core::assembly::EVAL_LIMIT {
             self.fail(&format!("evaluate: a design of {} MB is more than SolidCraft stages", bytes.len() >> 20));
             return None;
         }
-        for chunk in bytes.chunks(CHUNK) {
-            if !self.now().is_finite() { return None; }
-            if let Err(e) = evaluate::stage(chunk) {
-                self.fail(&format!("evaluate: staging failed: {e:?}"));
-                return None;
+        if !self.memory.is_staged(&bytes) {
+            self.evals.set(self.evals.get() + 1);
+            let n = self.evals.get();
+            if n % 5 == 1 {
+                // the search can take minutes: say what it's doing (its budget is 300 s)
+                let f = (self.now() / sw2sc_core::verify::TIME_BUDGET).min(1.0) as f32;
+                control::progress(0.15 + 0.8 * f, &format!("Rebuilding the feature tree: {n} designs tried"));
             }
+            self.memory.staged = None;
+            evaluate::reset();
+            for chunk in bytes.chunks(CHUNK) {
+                if !self.now().is_finite() { return None; }
+                if let Err(e) = evaluate::stage(chunk) {
+                    self.fail(&format!("evaluate: staging failed: {e:?}"));
+                    return None;
+                }
+            }
+            self.memory.set_staged(bytes);
         }
         let mut out = Vec::new();
         for (cmd, args) in commands {
             match self.command(cmd, args) {
                 Ok(v) => out.push(v),
-                Err(e) => { self.fail(&e); return None; }
+                Err(e) => { self.fail(&e); self.memory.staged = None; return None; }
             }
         }
         Some(out)
+    }
+
+    /// The name of the design's only body, `e` being what the design measured; none where it has
+    /// another number of bodies, an error or no volume.
+    fn only_body(&mut self, d: &Value, e: &Eval) -> Option<String> {
+        if !e.errors.is_empty() || e.names.len() != 1 || !e.volume.is_some_and(|v| v.is_finite() && v > 0.0) {
+            return None;
+        }
+        let design = serde_json::to_vec(d).ok()?;
+        if let Some(name) = self.memory.find(&design).and_then(|m| m.only_body.clone()) { return Some(name); }
+        // A body that could not be measured may be absent from the totals. Check the
+        // unfiltered count as well so an omitted body cannot make a part look single-body.
+        let names = self.run(d, &[("inspect.measure", json!({"names_only": true}))])?.remove(0);
+        let bodies = names["bodies"].as_array()?;
+        if names["body_count"].as_u64()? != 1 || bodies.len() != 1 || bodies[0]["name"] != e.names[0] {
+            return None;
+        }
+        self.memory.set_only_body(&design, &e.names[0]);
+        Some(e.names[0].clone())
     }
 
     /// Every body of the staged design measured, and their total volume and area: at once, or,
@@ -251,10 +320,18 @@ impl Evaluator for HostEvaluator {
     fn evaluate(&mut self, d: &Value) -> Option<Eval> {
         // (the timeline as a summary, each feature's error where it has one: an assembly's whole
         // timeline is more than the 1 MiB a reply may be)
+        // (past the time limit nothing is answered, not from memory either)
+        if !self.now().is_finite() { return None; }
+        let design = serde_json::to_vec(d).ok()?;
+        if let Some(m) = self.memory.find(&design) { return Some(m.eval.clone()); }
         let r = self.run(d, &[("document.inspect", json!({"timeline": "summary", "bodies": false}))])?;
         let timeline = r[0]["timeline"].clone();
         let (bodies, total) = self.measure_all()?;
-        Some(eval_from(&json!({"bodies": bodies, "total": total, "timeline": timeline})))
+        let eval = eval_from(&json!({"bodies": bodies, "total": total, "timeline": timeline}));
+        self.memory.keep(design, eval.clone());
+        // (which body it is, asked while the design is still there: a comparison needs it)
+        if eval.names.len() == 1 { self.only_body(d, &eval); }
+        Some(eval)
     }
 
     fn edges(&mut self, d: &Value) -> Option<Value> {
@@ -268,17 +345,7 @@ impl Evaluator for HostEvaluator {
     fn difference_volume(&mut self, target: &Value, tool: &Value) -> Option<f64> {
         let single_body = |ev: &mut Self, d: &Value| -> Option<String> {
             let e = ev.evaluate(d)?;
-            if !e.errors.is_empty() || e.names.len() != 1 || !e.volume.is_some_and(|v| v.is_finite() && v > 0.0) {
-                return None;
-            }
-            // A body that could not be measured may be absent from the totals. Check the
-            // unfiltered count as well so an omitted body cannot make a part look single-body.
-            let names = ev.command("inspect.measure", &json!({"names_only": true})).ok()?;
-            let bodies = names["bodies"].as_array()?;
-            if names["body_count"].as_u64()? != 1 || bodies.len() != 1 || bodies[0]["name"] != e.names[0] {
-                return None;
-            }
-            Some(e.names[0].clone())
+            ev.only_body(d, &e)
         };
         let target_name = single_body(self, target)?;
         let tool_name = single_body(self, tool)?;
@@ -438,7 +505,7 @@ impl Guest for Importer {
         }
         .map_err(|e| invalid("file", e.0))?;
         drop(bytes);
-        let mut ev = HostEvaluator { start_seconds: clock::now(), evals: std::cell::Cell::new(0), shape_failure: None, shape_note: None, last_error: Default::default() };
+        let mut ev = HostEvaluator { memory: Memory::default(), start_seconds: clock::now(), evals: std::cell::Cell::new(0), shape_failure: None, shape_note: None, last_error: Default::default() };
         let (d, mut report) = if sw.streams.contains_key("swXmlContents/COMPINSTANCETREE") {
             open_assembly(&sw, &name, &mut ev)?
         } else {
@@ -473,6 +540,31 @@ mod comparison_tests {
         assert!(elapsed_seconds(0, 0, 300).is_infinite());
         assert!(elapsed_seconds(1_000, 0, 0).is_infinite());
         assert!(elapsed_seconds(1_000, 999, 0).is_infinite());
+    }
+
+    #[test]
+    fn only_the_very_same_design_is_answered_from_memory() {
+        let text = |d: &Value| serde_json::to_vec(d).unwrap();
+        let (a, moved) = (text(&block("Body", 0.0)), text(&block("Body", 1e-9)));
+        let eval = |volume: f64| Eval { volume: Some(volume), ..Default::default() };
+        let mut m = Memory::default();
+        assert!(!m.is_staged(&a) && m.find(&a).is_none());
+        m.set_staged(a.clone());
+        assert!(m.is_staged(&a) && !m.is_staged(&moved));
+        m.keep(a.clone(), eval(1000.0));
+        assert_eq!(m.find(&a).unwrap().eval, eval(1000.0));
+        assert!(m.find(&moved).is_none());
+        // which body it has is known only once that was checked
+        assert!(m.find(&a).unwrap().only_body.is_none());
+        m.set_only_body(&moved, "Other");
+        assert!(m.find(&a).unwrap().only_body.is_none());
+        m.set_only_body(&a, "Body");
+        assert_eq!(m.find(&a).unwrap().only_body.as_deref(), Some("Body"));
+        // the oldest goes first, and a design too large to keep is staged again each time
+        for k in 0..Memory::DESIGNS { m.keep(vec![k as u8], eval(k as f64)); }
+        assert!(m.find(&a).is_none() && m.measured.len() == Memory::DESIGNS);
+        m.set_staged(vec![0; Memory::BYTES + 1]);
+        assert!(m.staged.is_none());
     }
 
     fn block(name: &str, x: f64) -> Value {
