@@ -15,8 +15,13 @@ Each release has a survey log in `logs/survey-<version>.md`.
 - Read whether a combine adds or subtracts, and which bodies it takes. Combines are still left
   out, as their bodies are not yet matched to those of the design. Common volumes and combines
   in older files are not read.
+- Read full round fillets, which have no size, from their three lists of faces, and write each with
+  half the distance between its edges as the radius. The radius is a number, so it does not follow
+  a later change of width. Both converters.
 
 ### Changed
+- Rebuild a cut that ends at the next face where that face is round or slanted. Only level faces were
+  tried since the end condition is read, so such a part fell back to a plain solid. Both converters.
 - Go past all sketch plane choices a stopped rebuild rules out in one step, in both searches. They
   were passed over one by one, which could use up the whole time limit.
 - Give up at once on an extrusion whose profile does not close however it is drawn, in both

@@ -978,7 +978,7 @@ fn variable_radius_points(b: &[u8], start: usize, end: usize, radii: &[(String, 
 /// `grouped`, else from the groups each edge is written in (`edge_groups`).
 #[allow(clippy::too_many_arguments)]
 fn edge_refs(b: &[u8], recs: &[Record], k: Option<usize>, end: usize, fids: &HashSet<u32>, own: u32, s0: usize, grouped: bool, explicit: bool) -> Vec<[FaceRef; 4]> {
-    edge_refs_tagged(b, recs, k, end, fids, own, s0, grouped, explicit, true).0
+    edge_refs_tagged(b, recs, k, end, fids, own, s0, grouped, explicit, true, false).0
 }
 
 /// `edge_refs`, with the references as read where the stream doesn't name the end-face class, for
@@ -986,7 +986,7 @@ fn edge_refs(b: &[u8], recs: &[Record], k: Option<usize>, end: usize, fids: &Has
 /// `own_faces_first`: look past a list of the fillet's own faces (`selected_edges`); a chamfer has
 /// not been seen to list its faces that way.
 #[allow(clippy::too_many_arguments)]
-fn edge_refs_tagged(b: &[u8], recs: &[Record], k: Option<usize>, end: usize, fids: &HashSet<u32>, own: u32, s0: usize, grouped: bool, explicit: bool, own_faces_first: bool) -> (Vec<[FaceRef; 4]>, Vec<RawRef>) {
+fn edge_refs_tagged(b: &[u8], recs: &[Record], k: Option<usize>, end: usize, fids: &HashSet<u32>, own: u32, s0: usize, grouped: bool, explicit: bool, own_faces_first: bool, full_round: bool) -> (Vec<[FaceRef; 4]>, Vec<RawRef>) {
     let (mut raw, mut every): (Vec<RawRef>, Vec<RawRef>) = Default::default();
     let mut i = s0;
     while let Some(m) = face_ref_at(b, end, i) {
@@ -1075,6 +1075,9 @@ fn edge_refs_tagged(b: &[u8], recs: &[Record], k: Option<usize>, end: usize, fid
     if !selected.is_empty() {
         refs = selected;
     }
+    if full_round {
+        refs = full_round_refs(b, &every);
+    }
     if refs.is_empty() || refs.len() % 4 != 0 {
         return (vec![], vec![]);
     }
@@ -1137,6 +1140,33 @@ fn selected_edges(b: &[u8], every: &[RawRef], refs: &[RawRef]) -> Vec<RawRef> {
         out.extend(g.iter().copied());
     }
     out
+}
+
+/// The two edges a full round takes away, each as four references like any fillet's edge. Such a
+/// fillet has no size: it lists three faces, one side, the other side and the face between them
+/// that it replaces, each headed by how many words of it follow (`06 00 00 00 00 03 00 00`) and
+/// then the faces around it in order. Empty where there are not exactly three such lists, or the
+/// third does not border both others.
+fn full_round_refs(b: &[u8], every: &[RawRef]) -> Vec<RawRef> {
+    let mut lists: Vec<&[RawRef]> = Vec::new();
+    for (n, r) in every.iter().enumerate() {
+        let Some(h) = r.4.checked_sub(LIST_HEAD_AT).map(|at| &b[at..at + 8]) else { continue };
+        if h[0] < 4 || h[1..] != [0, 0, 0, 0, 3, 0, 0] {
+            continue;
+        }
+        let Some(g) = every.get(n..n + h[0] as usize - 1).filter(|g| g.len() >= 5 && g.windows(2).all(|w| w[1].4 - w[0].4 <= 72)) else { return vec![] };
+        lists.push(g);
+    }
+    let [one, two, last] = lists[..] else { return vec![] };
+    let face = |r: &RawRef| (r.0, r.1, r.2);
+    let (middle, around) = (last[0], &last[1..]);
+    let mut out = Vec::new();
+    for side in [one[0], two[0]] {
+        let at: Vec<usize> = (0..around.len()).filter(|&n| face(&around[n]) == face(&side)).collect();
+        let [at] = at[..] else { return vec![] };
+        out.extend([middle, side, around[(at + around.len() - 1) % around.len()], around[(at + 1) % around.len()]]);
+    }
+    if face(&one[0]) == face(&two[0]) { vec![] } else { out }
 }
 
 /// A fillet's or chamfer's edges where its own faces aren't numbered 1…N in order: each edge a
@@ -2291,17 +2321,29 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
                 let d = kw_feature_own(&kw, nm).and_then(|i| kw_dims(&i).into_iter().find(|d| d.0 == "D1")).map(|d| unescape(&d.1));
                 rad = d.and_then(|t| kw_length(Some(t.trim().trim_start_matches('R')), b, r.offset, end, &mut unit)).map(|mm| mm / 1000.0);
             }
-            let (groups, mut tagged) = edge_refs_tagged(b, &recs, k, end, &fids, fid(b, r), r.offset, true, false, f.kind == "fillet");
+            let (groups, mut tagged) = edge_refs_tagged(b, &recs, k, end, &fids, fid(b, r), r.offset, true, false, f.kind == "fillet", false);
             f.edges = groups.iter().map(|g| (g[0], g[1])).collect();
             f.edge_ends = groups.iter().map(|g| (g[2], g[3])).collect();
-            let (explicit, alt_tagged) = if find_in(b, &GROUP_HEAD, r.offset, end).is_some() {
-                edge_refs_tagged(b, &recs, k, end, &fids, fid(b, r), r.offset, true, true, f.kind == "fillet")
+            let (explicit, mut alt_tagged) = if find_in(b, &GROUP_HEAD, r.offset, end).is_some() {
+                edge_refs_tagged(b, &recs, k, end, &fids, fid(b, r), r.offset, true, true, f.kind == "fillet", false)
             } else { Default::default() };
             if !explicit.is_empty() && explicit != groups {
                 let edges = explicit.iter().map(|g| (g[0], g[1])).collect();
                 let ends = explicit.iter().map(|g| (g[2], g[3])).collect();
                 if groups.is_empty() { f.edges = edges; f.edge_ends = ends; tagged = alt_tagged.clone(); }
                 else { f.edge_alternatives.push((edges, ends)); }
+            }
+            let unsized_in_kw = || kw_saved_types.contains_key(nm) && kw_feature_own(&kw, nm).is_none_or(|i| kw_dims(&i).is_empty());
+            if rad.is_none() && cls == FILLET && unsized_in_kw() {
+                // KeyWords lists it without a size: a full round
+                let (groups, round_tagged) = edge_refs_tagged(b, &recs, k, end, &fids, fid(b, r), r.offset, true, false, true, true);
+                if !groups.is_empty() {
+                    f.full_round = true;
+                    f.edge_alternatives.clear();
+                    f.edges = groups.iter().map(|g| (g[0], g[1])).collect();
+                    f.edge_ends = groups.iter().map(|g| (g[2], g[3])).collect();
+                    (tagged, alt_tagged) = (round_tagged, vec![]);
+                }
             }
             edge_tags.push((r.offset, tagged, alt_tagged));
             if f.kind == "chamfer" {
@@ -2330,6 +2372,7 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
                     f.kind = "absorbed".into();
                     f.reason = "a dimension's record, not a feature (KeyWords doesn't list it)".into();
                 }
+                _ if f.full_round => {}
                 Some(v) if v != 0.0 && 1e-7 < v && v < 10.0 && !f.edges.is_empty() => f.radius_mm = Some(v * 1000.0),
                 // in sheet metal, a fillet whose edges aren't read rounds corners through the
                 // sheet's thickness as a rule: tried as a break corner is
@@ -5173,9 +5216,25 @@ mod tests {
         let numbered: Vec<u8> = (1..4).flat_map(|n| reference(0x8098, FILLET, n, 0)).collect();
         let short = [&numbered[..], &faces, &edge(3, 4, 7), &edge(3, 4, 7)].concat();
         assert_eq!(read(&short, false).len(), 3);
-        let chamfer = |b: &[u8]| edge_refs_tagged(b, &[], None, b.len(), &ids, FILLET, 0, true, false, false).0;
+        let chamfer = |b: &[u8]| edge_refs_tagged(b, &[], None, b.len(), &ids, FILLET, 0, true, false, false, false).0;
         assert_ne!(chamfer(&data), want); // a chamfer's references are read as before
         assert_eq!(chamfer(&edges), want);
+        // a full round lists one side, the other and the face between, each with the faces around it
+        let faces = |refs: &[Vec<u8>]| {
+            let mut b = listed(refs, 3, 0);
+            b[0] = refs.len() as u8 + 1;
+            b
+        };
+        let round = |lists: &[Vec<u8>]| edge_refs_tagged(&lists.concat(), &[], None, lists.concat().len(), &ids, FILLET, 0, true, false, true, true).0;
+        let one = faces(&[side(3), side(4), end(10), side(6), side(5)]);
+        let other = faces(&[side(5), side(4), side(3), side(6), end(10)]);
+        let top = faces(&[end(10), side(3), side(4), side(5), side(6)]);
+        let (s, t) = (|v| f(true, POCKET, v), f(false, 10, 1));
+        assert_eq!(round(&[one.clone(), other.clone(), top.clone()]), vec![[t, s(3), s(6), s(4)], [t, s(5), s(4), s(6)]]);
+        let apart = faces(&[end(10), side(3), side(4), side(7), side(6)]);
+        for no in [vec![one.clone(), other.clone()], vec![one.clone(), other.clone(), apart], vec![one.clone(), one.clone(), top.clone()], vec![one, other.clone(), top, other]] {
+            assert!(round(&no).is_empty());
+        }
     }
 
     #[test]

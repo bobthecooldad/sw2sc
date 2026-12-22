@@ -3855,6 +3855,11 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
                         -(outline_on_edges(sk, plane, height, edges).round() as i64)
                     });
                 }
+                if f.kind == "cut" {
+                    // a round or slanted face can be the next one, which no length to a level face
+                    // reaches: where only one wall is in the way, that is through all (span 0)
+                    end_spans.extend([("positive", 0.0), ("negative", 0.0)]);
+                }
             }
             // no depth in the file: through all, or up to a flat face of the body so far
             let mut named_spans = Vec::new();
@@ -5681,6 +5686,10 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
                     return false;
                 }
                 let amaps = Rc::new(amaps);
+                let half = if f.full_round { fillets::full_round_radius(&d, &edges, ctx.ev) } else { None };
+                if f.full_round && half.is_none() {
+                    continue;
+                }
                 // an edge flange whose edges end at rounds (where its profile is as wide as the
                 // edge, or that isn't known): without a setback SolidCraft runs it on past the
                 // round to the sharp corner, with one it stops that far short of the edge's end,
@@ -5748,6 +5757,9 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
                     .flat_map(|fl| opts.iter().map(move |o| (fl, o.clone())))
                     .map(|(flip, opt)| {
                         let mut p2 = picks.with(&f.name, edges_value(&edges)).with(&format!("flip:{}", f.name), json!(flip));
+                        if let Some(half) = half {
+                            p2 = p2.with(&format!("round:{}", f.name), json!(half));
+                        }
                         if let Some(o) = opt {
                             p2 = p2.with(&format!("edgeopt:{}", f.name), o);
                         }
