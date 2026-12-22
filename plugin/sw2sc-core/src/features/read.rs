@@ -285,7 +285,7 @@ fn recover_radius_dimensions(b: &[u8], tags: &Tags, sk: &mut Sketch, kw: &str, s
                 continue;
             }
             let mut seen = HashSet::new();
-            let handles: Vec<Handle> = dimension_handles(b, tags, *j, sk.end, &parameters).into_iter().filter(|h| seen.insert(h.clone())).collect();
+            let handles: Vec<Handle> = dimension_handles(b, tags, *j, sk.end, &parameters, sk.short_handles).into_iter().filter(|h| seen.insert(h.clone())).collect();
             let mut curve_seen = HashSet::new();
             let curves: Vec<(String, u16)> = handles.iter().filter(|h| h.cls == "sgArcHandle")
                 .filter_map(|h| u16::try_from(h.id).ok().map(|id| ("arc".to_string(), id)))

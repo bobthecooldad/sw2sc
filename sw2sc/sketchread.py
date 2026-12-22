@@ -353,6 +353,7 @@ def _read_sketch_once(b: bytes, tags: dict, sk: Sketch, s: int, e: int, learned:
     """One reading of a sketch (see `_read_sketch`); `force` gives tags a class whatever the
     numbering says. Returns the tags used and each tag's curves (tag -> curve id -> points)."""
     base = tags
+    sk.short_handles = _short_handles(b, s, e)
     tags = dict(tags)
     tags.update(learned or {})   # (learned where the numbering gave a tag the wrong class too)
     tags.update(force or {})
@@ -411,7 +412,7 @@ def _read_sketch_once(b: bytes, tags: dict, sk: Sketch, s: int, e: int, learned:
                 n_on += 1
             elif tag is not None and cname not in ("sgLineHandle", "sgArcHandle"):
                 unknown.setdefault((tag, cid), []).append(pid)   # a handle whose class isn't known
-            k += 10
+            k += 6 if sk.short_handles else 10
         # A point's handle list ends with FE FF FF FF; the preceding u16 is
         # the count of arcs and circles that name the point as their centre.
         marker = next((m for m in range(k + 2, k + 8) if b[m:m + 4] == b"\xfe\xff\xff\xff"), None)
@@ -2750,7 +2751,8 @@ def _legacy_dimension_lines(b, tags, j, end, raw_points, order, sk, cls, value, 
     return next(iter(matches.values())) if len(matches) == 1 else []
 
 
-def _dimension_handles(b: bytes, tags: dict, j: int, end: int, parameters: list) -> list:
+def _dimension_handles(b: bytes, tags: dict, j: int, end: int, parameters: list, short: bool = False) -> list:
+    size = 8 if short else 12
     later = [at for at, _nm in parameters if at > j]
     if later:
         end = min(end, min(later))
@@ -2759,13 +2761,13 @@ def _dimension_handles(b: bytes, tags: dict, j: int, end: int, parameters: list)
         end = rel.start()
     handles = []
     k = j
-    while k <= end - 12:
-        if b[k + 1] & 0x80 and b[k + 4:k + 8] == b"\xff\xff\xff\xff" and b[k + 8:k + 12] == bytes(4):
+    while k <= end - size:
+        if b[k + 1] & 0x80 and b[k + 4:k + size] == b"\xff\xff\xff\xff" + bytes(size - 8) and (not short or b[k + 1] != 0xFF):
             cname = tags.get(struct.unpack_from("<H", b, k)[0], "")
             if cname == "moOriginProfileFeature_c":
                 cname = "sgPointHandle"
             handles.append((cname, struct.unpack_from("<H", b, k + 2)[0]))
-            k += 12
+            k += size
         else:
             if handles:
                 break
@@ -2790,7 +2792,7 @@ def _read_dimensions(b: bytes, tags: dict, sk: Sketch, s: int, e: int, declared:
             want = min(observed) - (curve_tag - point_tag)
             unknown = set()
             for rel in _REL_HEAD.finditer(b, s, e):
-                for h in _HANDLE.finditer(b, rel.end(), min(e, rel.end() + 200)):
+                for h in _handle_re(sk).finditer(b, rel.end(), min(e, rel.end() + 200)):
                     tag = struct.unpack("<H", h.group(1))[0]
                     if tags.get(tag) not in ("sgPointHandle", "sgLineHandle", "sgArcHandle"):
                         unknown.add(tag)
@@ -2826,7 +2828,7 @@ def _read_dimensions(b: bytes, tags: dict, sk: Sketch, s: int, e: int, declared:
         if not previous or previous[-1] is None:
             continue
         cls = previous[-1]
-        handles = _dimension_handles(b, tags, j, e, parameters)
+        handles = _dimension_handles(b, tags, j, e, parameters, sk.short_handles)
         kinds = [kind for kind, _hid in handles]
         compatible = (kinds.count("sgPointHandle") >= 2 if cls in ("sgPntPntDist", "sgPntPntHorDist", "sgPntPntVertDist") else
                       kinds.count("sgLineHandle") >= 2 if cls in ("sgLLDist", "sgAnglDim") else
@@ -2849,7 +2851,7 @@ def _read_dimensions(b: bytes, tags: dict, sk: Sketch, s: int, e: int, declared:
         v = _param_value(b, max(0, j - 2))
         if v is None or not nm:
             continue
-        found[nm] = (cls, v, _dimension_handles(b, tags, j, end, parameters))
+        found[nm] = (cls, v, _dimension_handles(b, tags, j, end, parameters, sk.short_handles))
     order = sk.point_order or list(sk.points)
     raw_points = [x for x in _entities(b, s, e) if x[0] == "P"]
     has_raw_points = bool(raw_points)
@@ -2858,7 +2860,7 @@ def _read_dimensions(b: bytes, tags: dict, sk: Sketch, s: int, e: int, declared:
     for j, nm in parameters:
         if nm in found:
             continue
-        handles = _dimension_handles(b, tags, j, e, parameters)
+        handles = _dimension_handles(b, tags, j, e, parameters, sk.short_handles)
         kinds = [kind for kind, _hid in handles]
         v = _param_value(b, max(0, j - 2))
         if v is None:
@@ -3019,13 +3021,13 @@ def _read_dimensions(b: bytes, tags: dict, sk: Sketch, s: int, e: int, declared:
     sk.dims = [(nm, cls, v, h) for nm, (cls, v, h) in found.items()]
 
 
-def _two_handles(b: bytes, j: int, end: int) -> list:
-    """The first run of 12-byte handles from j, (class tag, number), where it is a run of two."""
-    out, k = [], j
-    while k <= end - 12:
-        if b[k + 1] & 0x80 and b[k + 4:k + 12] == b"\xff\xff\xff\xff\0\0\0\0":
+def _two_handles(b: bytes, j: int, end: int, short: bool = False) -> list:
+    """The first run of handles from j, (class tag, number), where it is a run of two."""
+    out, k, size = [], j, 8 if short else 12
+    while k <= end - size:
+        if b[k + 1] & 0x80 and b[k + 4:k + size] == b"\xff\xff\xff\xff" + bytes(size - 8) and (not short or b[k + 1] != 0xFF):
             out.append(struct.unpack_from("<HH", b, k))
-            k += 12
+            k += size
         elif out:
             break
         else:
@@ -3095,7 +3097,7 @@ def _current_dimensions(b: bytes, tags: dict, sk: Sketch, s: int, e: int) -> Non
         j = parameters[n][0]
         end = min(parameters[n + 1][0] if n + 1 < len(parameters) else e, j + 400)
         v = _param_value(b, max(0, j - 2))
-        handles = _two_handles(b, j, end)
+        handles = _two_handles(b, j, end, sk.short_handles)
         if j < s + 10 or b[j - 8:j - 4] != bytes(4) or not handles or not v or not math.isfinite(v):
             continue
         kinds = [k if (k := tags.get(tag, "")) in ("sgLineHandle", "sgArcHandle") else "sgPointHandle" for tag, _h in handles]
@@ -3151,6 +3153,20 @@ def _settle_axes(b: bytes, sketches: list) -> None:
 
 _REL_HEAD = re.compile(rb"([\x00-\xff])\x00\x00\x00\x02\x00\x00\x00(?:\x00\x00){1,2}\xfe\xff\x00\x00", re.S)
 _HANDLE = re.compile(rb"([\x00-\xff][\x80-\xff])([\x00-\xff]{2})\xff\xff\xff\xff\x00\x00\x00\x00", re.S)
+_SHORT_HANDLE = re.compile(rb"([\x00-\xff][\x80-\xfe]|\xff\xff)([\x00-\xff]{2})\xff\xff\xff\xff", re.S)
+_TWO_HANDLES = re.compile(rb"(?:[\x00-\xff][\x80-\xfe][\x00-\xff]{2}\xff{4}\x00{4}){2}", re.S)
+_TWO_SHORT_HANDLES = re.compile(rb"(?:[\x00-\xff][\x80-\xfe][\x00-\xff]{2}\xff{4}){2}", re.S)
+
+
+def _short_handles(b: bytes, s: int, e: int) -> bool:
+    """Whether references in these records are 8 bytes, `<class tag> <u16 id> FF FF FF FF`, as files
+    saved by SolidWorks 2012 have them. Later ones add 4 zero bytes. Told by where two follow each
+    other, as the two operands of a dimension or the curves through a point do."""
+    return bool(_TWO_SHORT_HANDLES.search(b, s, e)) and not _TWO_HANDLES.search(b, s, e)
+
+
+def _handle_re(sk: Sketch) -> re.Pattern:
+    return _SHORT_HANDLE if sk.short_handles else _HANDLE
 
 
 def _read_relations(b: bytes, tags: dict, sk: Sketch, s: int, e: int) -> None:
@@ -3162,7 +3178,7 @@ def _read_relations(b: bytes, tags: dict, sk: Sketch, s: int, e: int) -> None:
     for n, m in enumerate(heads):
         end = heads[n + 1].start() if n + 1 < len(heads) else min(e, m.end() + 200)
         groups, cur = [], []
-        for h in _HANDLE.finditer(b, m.end(), min(end, m.end() + 200)):
+        for h in _handle_re(sk).finditer(b, m.end(), min(end, m.end() + 200)):
             tag, hid = struct.unpack("<H", h.group(1))[0], struct.unpack("<H", h.group(2))[0]
             if tag == 0xFFFF:
                 if cur:
@@ -3802,6 +3818,7 @@ def _handle_tags_file(b: bytes, tags: dict, recs: list) -> dict:
     classes in the order the stream brings them in (a class's tag is the object count when it came
     in, so the earlier class has the smaller tag), where the counts agree."""
     curve_cls = ("sgLineHandle", "sgArcHandle")
+    size = 8 if _short_handles(b, 0, len(b)) else 12
     seen: set = set()
     for m in re.finditer(rb"\xff\xff\x1f\x00", b):
         i = m.start()
@@ -3810,13 +3827,13 @@ def _handle_tags_file(b: bytes, tags: dict, recs: list) -> dict:
             continue
         k = j + 22
         for _ in range(16):
-            if k + 12 > len(b):
+            if k + size > len(b):
                 break
             t = struct.unpack_from("<H", b, k)[0]
             if not t & 0x8000 or t == 0xFFFF or b[k + 4:k + 8] != b"\xff\xff\xff\xff":
                 break
             seen.add(t)
-            k += 12
+            k += size
     if not seen or any(tags.get(t) in curve_cls for t in seen):
         return {}
     order = list(dict.fromkeys(r.cls for r in recs if r.new_class and r.cls in curve_cls))
@@ -3872,7 +3889,7 @@ def _recover_radius_dimensions(b: bytes, tags: dict, sk: Sketch, kw: str, shown:
             value = _param_value(b, max(0, j - 2)) if name == nm else None
             if value is None or abs(abs(value) - target) > tolerance:
                 continue
-            handles = list(dict.fromkeys(_dimension_handles(b, tags, j, sk.end, parameters)))
+            handles = list(dict.fromkeys(_dimension_handles(b, tags, j, sk.end, parameters, sk.short_handles)))
             curves = list(dict.fromkeys(("arc", h) for c, h in handles if c == "sgArcHandle" and ("arc", h) in sk.curve_of))
             for curve in curves:
                 r = radius(curve)
