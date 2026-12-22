@@ -22,8 +22,8 @@ const PROFILE: usize = 163;
 /// From the end of the feature's name to its sketch, where the record holds that itself.
 const NESTED: usize = 24;
 const NO_THICKNESS: &str = "rib: its thickness isn't read";
-/// Whether design.rs writes a rib's `rib_walls`; until then such a rib is left out.
-const WRITES_WALLS: bool = false;
+/// Whether design.rs writes a rib's `rib_walls`; without it such a rib is left out.
+const WRITES_WALLS: bool = true;
 /// mm
 const TOL: f64 = 1e-4;
 
@@ -563,6 +563,22 @@ mod tests {
                 }
             }
         }
+        // from the record to the written rib
+        let two = [selected(2, 1), selected(3, 4)].concat();
+        let start = two.len();
+        let b = [two, record(7, 0.006, [0.017, 0.02, 0.0, 0.023, 0.02, 0.0])].concat();
+        let mut prof = sketch(&[FRONT]);
+        let sk = prof.sketch.as_mut().unwrap();
+        sk.points = (0..6).map(|i| (i + 1, (0.01 * (i / 2 + 1) as f64, 0.04 * (i % 2) as f64))).collect();
+        sk.lines = vec![(1, 2), (3, 4), (5, 6)];
+        let mut feats = vec![prof];
+        let mut f = Feature::new("rib", "Rib1", start, "moRib_c");
+        read_rib(&mut f, &b, start, b.len(), &["D1".to_string()], &mut feats, None);
+        feats.push(f);
+        finish(&mut feats, &b);
+        let d = crate::design::design("part", &mut feats, &Default::default(), &Default::default(), true, &Default::default(), None);
+        let g = d["features"].as_array().unwrap().iter().find(|g| g["type"] == "rib").unwrap();
+        assert_eq!((&g["curves"], &g["web"], &g["thickness"]), (&serde_json::json!(["l1", "l2"]), &serde_json::json!(true), &serde_json::json!("Rib1_D1")));
         // two lines that meet are a chain, not two walls
         assert_eq!(separate_lines(sketch(&[FRONT]).sketch.as_ref().unwrap(), None), None);
     }

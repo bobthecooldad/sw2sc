@@ -29,6 +29,28 @@ ACCEPTED = {"responds", "reference_only"}
 HOLE_SIZES = ("diameter", "depth", "cs_diameter", "cb_diameter", "cb_depth")
 
 
+def angle_kept_as_distance(sketch, dim):
+    """Whether a dimension stored under a distance's class is an angle: it names two lines of the
+    source sketch that are not parallel, so have no distance, and lie at exactly its value."""
+    handles = {tuple(h) for h in dim[3]} if len(dim) > 3 else set()
+    if dim[1] == "sgAnglDim" or len(handles) != 2 or any(kind != "sgLineHandle" for kind, _h in handles) \
+            or not 0 < dim[2] < math.pi:
+        return False
+    curve_of = {(kind, h): cid for kind, h, cid in sketch.get("curve_of", [])}
+    at = {p[0]: p[1:3] for p in sketch.get("points", [])}
+    ways = []
+    for _kind, h in handles:
+        cid = curve_of.get(("line", h)) or ""
+        if not cid.startswith("l") or not 0 < int(cid[1:]) <= len(sketch["lines"]):
+            return False
+        a, b = (at.get(p) for p in sketch["lines"][int(cid[1:]) - 1])
+        if a is None or b is None or math.dist(a, b) < 1e-9:
+            return False
+        ways.append(math.atan2(b[1] - a[1], b[0] - a[0]))
+    turn = ways[1] - ways[0]
+    return abs(math.sin(turn)) > 1e-9 and any(abs(math.remainder(s * turn - dim[2], math.pi)) < 1e-9 for s in (1, -1))
+
+
 def source_dimensions(source):
     """[(parameter, value, unit, sketch name or None, dim)] in mm or degrees. A value of None
     means the source leaves the parameter's value open (an extrude that ends on geometry)."""
@@ -39,7 +61,7 @@ def source_dimensions(source):
             for dim in (f.get("sketch") or {}).get("dims", []):
                 if len(dim) < 3 or not dim[0] or not isinstance(dim[2], (int, float)):
                     continue
-                angle = dim[1] == "sgAnglDim"
+                angle = dim[1] == "sgAnglDim" or angle_kept_as_distance(f["sketch"], dim)
                 value = math.degrees(dim[2]) if angle else dim[2] * 1000
                 out.append((param_name(name, dim[0]), value, "deg" if angle else "mm", name, dim))
         elif kind in ("boss", "cut") and f.get("depth_mm") and not f.get("through_all"):
@@ -196,7 +218,10 @@ def check(cli, folder, source, design, jobs=3):
     details = common.problems(base) + extra_imports(source, design)
     if not base.get("bodies"):
         details.append("the delivery has no body")
-    values = {p["name"]: p.get("value") for p in base.get("params", [])}
+    # the report gives an angle in radians whatever unit its parameter has
+    values = {p["name"]: math.degrees(p["value"]) if p.get("unit") == "deg" and p.get("value") is not None
+              else p.get("value") for p in base.get("params", [])}
+    units = {p["name"]: p.get("unit") for p in base.get("params", [])}
     if values and any(v is None for v in values.values()):
         details.append("a parameter has no value")
     linked, before = users(design), fingerprint(base)
@@ -214,6 +239,8 @@ def check(cli, folder, source, design, jobs=3):
         now = values[name]
         if now is None:
             return name, "breaks", "no value"
+        if units[name] is not None and (units[name] == "deg") != (unit == "deg"):
+            return name, "wrong_value", f"the source has {unit}, the delivery {units[name]}"
         if value is not None and abs(abs(now) - abs(value)) > 1e-6 * max(abs(value), 1.0):
             return name, "wrong_value", f"source {value:g}, delivered {now:g} {unit}"
         outcome, note = try_change(cli, path, name, now, unit, before, depth=sketch is None)

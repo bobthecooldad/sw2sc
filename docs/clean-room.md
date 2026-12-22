@@ -129,6 +129,21 @@ Record each new finding here.
 - **Offset dimension (`sgSkOffsetDim`):** a value and no handles; the offset loop is the one its
   curves' relations don't hold. Written as parallel + distance and concentric + tangent.
 
+- **Handles by record position:** in newer files a dimension's or relation's point handle h is the
+  h-th of the sketch's point records, the numbering curve records use for their end points, so it
+  counts records that are not drawn points. A line handle is the curve record's number, for a whole
+  sketch at most one off the reader's. Used only where two or more distances of the sketch with
+  different values measure exactly right and no unwritten one contradicts it. Derived from our own
+  comparison of stored values with the coordinates in the public NIST parts.
+- **Distance class is not the direction:** a horizontal distance can be stored as a vertical or plain
+  one, and an angle (radians) as a line or point distance. The stored value and the coordinates
+  decide, when exactly one direction fits.
+- **Reference points:** a point record that names another object, with a class tag where a drawn
+  point has `00 00`, stands for a vertex or the origin outside the sketch. It has no flag. In 80 of
+  86 NIST sketches that declare `Point1@Origin` exactly one lies at (0, 0). Written as fixed.
+  In four other sketches the one reference point keeps another place. In the two that dimension from
+  it, all four distances measure exactly from (0, 0) and none from the place kept, so it is the
+  origin there too. The other two have no such distance and keep the recorded place.
 - **Point record marker, older files:** files saved before about 2010 write `FF FF 07 00` where
   later ones write `FF FF 1F 00`; the rest of the record (`F0 3F 1E 00`, x, y, handle list) is the
   same. Found from the files.
@@ -178,6 +193,10 @@ Record each new finding here.
   numbered 1…N, one per edge). Only the remaining tags, numbered 0 or 1, are end faces. Read one
   selection at a time, four of the 11 public NIST parts had references with numbers above 1 taken
   for end faces. Checked against their raw records.
+  Compared with the faces of the saved solids of 199 parts, 491 of 510 such tags name one kind of
+  face throughout. Face 0 of a boss or cut is an end in 270 of 271 cases, so a tag that names one is
+  the end class, also where its references carry other trailing words or a feature that isn't read
+  numbers faces of that class higher.
 - **Extrude end type, mid-plane only (F-035):** `moEndSpec_c` stores its type as a u32 sixteen bytes
   into the object (after the class declaration for its first object, or after its class token later).
   The record starts `00 00 01 00` in the checked mid-plane cases, followed by 12 zero bytes and
@@ -731,7 +750,7 @@ other parts with 30 ribs; no outside code or documentation was used.
 - **A rib of separate lines:** its sketch, or the lines its sketch's selections name, are lines of
   which no two meet, and there is one wall on each. Its one thickness has its two ends either side of
   one of the lines. Seen in two ribs of one design; the saved solid has the wall read for the middle
-  line. The readers note the lines, but the rib stays out until the writer makes one wall per line.
+  line. Written as one wall per line.
 
 Not found in the record: which way the wall fills and whether its ends run on to the body. The
 rebuild tries both of each. A rib with any dimension besides D1 is left unread. The saved solids were
