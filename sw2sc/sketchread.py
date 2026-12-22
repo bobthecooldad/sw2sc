@@ -62,23 +62,46 @@ def _chain_points(b: bytes, s: int, e: int) -> list:
     return out
 
 
-def _fit_ellipse(points: dict, on: list):
-    """Fit an ellipse using recorded opposite axis endpoints and points naming its handle."""
-    if not 1 <= len(on) <= 2 or any(q not in points for q in on):
-        return None
+def _half_axes(points: dict):
+    """A function giving a centre's possible half-axes, (end, length, direction): the points that
+    have another opposite them. Points are looked up by place, and each centre is worked out once."""
     near = lambda a, b: math.dist(a, b) < TOL
-    for centre, cp in points.items():
-        halves = []
+    cells, known = {}, {}
+    for q, (x, y) in points.items():
+        if math.isfinite(x) and math.isfinite(y):
+            cells.setdefault((math.floor(x / TOL), math.floor(y / TOL)), []).append(q)
+
+    def of(centre):
+        if centre in known:
+            return known[centre]
+        cp, halves = points[centre], []
         for a, ap in points.items():
+            opposite = (2 * cp[0] - ap[0], 2 * cp[1] - ap[1])
+            if not (math.isfinite(opposite[0]) and math.isfinite(opposite[1])):
+                continue
+            i, j = math.floor(opposite[0] / TOL), math.floor(opposite[1] / TOL)
+            if not any(o != a and near(points[o], opposite) for di in (0, -1, 1) for dj in (0, -1, 1)
+                       for o in cells.get((i + di, j + dj), ())):
+                continue
             radius = math.dist(ap, cp)
             if a == centre or radius < 1000 * TOL:
                 continue
             if any(abs(r - radius) < TOL and near((cp[0] + u[0] * radius, cp[1] + u[1] * radius), ap)
                    for _id, r, u in halves):
                 continue
-            opposite = (2 * cp[0] - ap[0], 2 * cp[1] - ap[1])
-            if any(o != a and near(op, opposite) for o, op in points.items()):
-                halves.append((a, radius, ((ap[0] - cp[0]) / radius, (ap[1] - cp[1]) / radius)))
+            halves.append((a, radius, ((ap[0] - cp[0]) / radius, (ap[1] - cp[1]) / radius)))
+        known[centre] = halves
+        return halves
+    return of
+
+
+def _fit_ellipse(points: dict, on: list, half_axes=None):
+    """Fit an ellipse using recorded opposite axis endpoints and points naming its handle."""
+    if not 1 <= len(on) <= 2 or any(q not in points for q in on):
+        return None
+    half_axes = half_axes or _half_axes(points)
+    for centre, cp in points.items():
+        halves = half_axes(centre)
         for i, h1 in enumerate(halves):
             for h2 in halves[i + 1:]:
                 dot = sum(a * b for a, b in zip(h1[2], h2[2]))
@@ -98,9 +121,10 @@ def _fit_ellipse(points: dict, on: list):
 def _read_ellipses(sk: Sketch, on: dict) -> None:
     """Read whole ellipses or split trimmed ellipses into rational conic pieces."""
     points = dict(sk.points)
+    half_axes = _half_axes(points) if on else None
     for cid, ids in on.items():
         ids = list(dict.fromkeys(ids))
-        fitted = _fit_ellipse(points, ids)
+        fitted = _fit_ellipse(points, ids, half_axes)
         if fitted is None:
             sk.problems.append(f"ellipse {cid}: not read ({len(ids)} points on it; its centre and axes not found)")
             continue
@@ -224,11 +248,12 @@ def _counted_centres(sk: Sketch, curves: dict) -> None:
 
 def _recover_ellipse_tags(points: dict, by_tag: dict, tags: dict) -> None:
     """Identify a handle from fitted ellipses, excluding their recorded axes."""
+    half_axes = _half_axes(points)
     for tag, items in list(by_tag.items()):
         fits = []
         for _cid, ps in items:
             ends = list(dict.fromkeys(ps))
-            fit = _fit_ellipse(points, ends)
+            fit = _fit_ellipse(points, ends, half_axes)
             if fit is None:
                 break
             centre = points[fit[0]]
