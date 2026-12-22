@@ -29,6 +29,9 @@ NIST 2018 parts:
 - Some parts that fall back take up to about 380 s, because the search gets further before it stops.
 - Fixed since the last dev build: a part that `dfda6b0` delivers with its tree arrived as an imported
   solid in the plugin. It arrives with its tree again.
+- SolidCraft 0.69: the plugin of earlier builds gives only plain solids there. SolidCraft 0.69 notes
+  that a cut removes all of a body, and the plugin took any note for a failed check. Fixed: on
+  0.69.1, 14 of 14 parts tried arrive with their tree again.
 - Python and Rust designs agree on the eight parts that can be compared. The readers agree on ten
   of eleven parts; FTC 10 differs in one sketch's `used` flag.
 - Tests: 753 Python passed with 29 skipped; all Rust tests passed.

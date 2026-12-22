@@ -378,6 +378,8 @@ Each release has a survey log in `logs/survey-<version>.md`.
   feature SolidCraft refused most often as not supported yet, and how often.
 
 ### Fixed
+- Work with SolidCraft 0.69: it now notes that a cut removes all of a body, which the plugin took
+  for a failed check, so every part arrived as its plain solid.
 
 - Require geometric evidence for rebuilt solids after metric agreement. Rank ambiguous sketch
   frames by reference edges and try recorded hole placements before singleton point sets.
