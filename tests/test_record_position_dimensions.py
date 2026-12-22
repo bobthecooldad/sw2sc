@@ -1,8 +1,9 @@
 """Dimensions and relations that name points by their place among the sketch's point records, and
 the points standing for something outside the sketch. Synthetic sketches."""
 import math
+import struct
 
-from sw2sc import design, features
+from sw2sc import design, features, sketchread
 
 P, L, A = "sgPointHandle", "sgLineHandle", "sgArcHandle"
 
@@ -61,6 +62,54 @@ def test_the_value_decides_along_what_a_distance_is_measured():
     sk.dims[1] = ("D2", "sgPntPntDist", .05, sk.dims[1][3])
     _doc, by = written(sk)
     assert "S_D2" not in by
+
+
+def on_an_edge():
+    """A plate's outline over a model edge, record 0, that ends in points no curve was read through."""
+    sk = sketch({1: (0., .02), 2: (.05, .02), 3: (.05, .04), 4: (0., .04), 5: (-.03, 0.), 6: (.08, 0.)}, [5, 1, 2, 3, 4, 6])
+    sk.lines = [(1, 2), (2, 3), (3, 4), (4, 1)]
+    sk.curve_of = {("line", n): f"l{n}" for n in range(1, 5)}
+    sk.record_lines = [(5, 6, True), (1, 2, False), (2, 3, False), (3, 4, False), (4, 1, False)]
+    sk.relations = [(4, [[("line", 1)]])]
+    return sk
+
+
+def test_a_distance_from_a_model_edge_is_measured_to_that_edge():
+    def fixed(doc):
+        return [p["id"] for p in doc["points"] if p["fixed"]]
+    # both lines at .02 from the point named, or the line named: the record says which
+    for dim in (("D1", "sgPntLineDist", .02, [(P, 1), (L, 0)]), ("D1", "sgLLDist", .02, [(L, 1), (L, 0)])):
+        sk = on_an_edge()
+        sk.dims = [dim]
+        doc, by = written(sk)
+        assert by == {"S_D1": ("point_line_distance", "p1", "l5")}
+        assert fixed(doc) == ["origin", "p5", "p6"] and doc["curves"][4]["construction"]
+    # a value it does not measure is not given to the neighbour a relation names
+    sk = on_an_edge()
+    sk.points[6] = (.08, .001)
+    sk.dims = [("D1", "sgPntLineDist", .02, [(P, 4), (L, 0)])]
+    doc, by = written(sk)
+    assert by == {} and fixed(doc) == ["origin"]
+    # where no relation names it, the shifted reading stands
+    sk.relations = []
+    assert written(sk)[1] == {"S_D1": ("point_line_distance", "p5", "l1")}
+
+
+def test_a_curve_on_a_model_edge_is_read_at_its_place_among_the_curves():
+    def record(cid, body, refers=False):
+        head = struct.pack("<I", cid) + b"\xff\xff\x1f\0\3" + b"\xff" * 8 + b"\0\0\x80\xbf" + bytes(16) + b"\x80\xbf"
+        return head + (b"\xca\x80" + b"\7" * 60 if refers else bytes(20)) + b"\xf0?" + bytes(8) + body
+
+    def curve(a, c, flag, minus=-1.):
+        return struct.pack("<4Hd", a, c, flag, 0, minus) + bytes(40)
+    pts = {10: (0., 0.), 20: (1., 0.), 30: (0., 1.)}
+    points = b"".join(record(pid, b"\x1e\0" + struct.pack("<dd", *uv) + bytes(20)) for pid, uv in pts.items())
+    plain = record(1, curve(0, 1, 1))
+    for flag, minus, want in ((0, -1., [(30, 10, True), (10, 20, False)]), (1, -1., [(10, 20, False)]), (0, 1., [(10, 20, False)])):
+        b = points + record(9, curve(2, 0, flag, minus), refers=True) + plain
+        assert sketchread._record_lines(sketchread._entities(b, 0, len(b), edges=True), list(pts), pts) == want
+        # not asked for, it is the unlocated point it always was
+        assert [x[4] for x in sketchread._entities(b, 0, len(b)) if x[0] == "P"] == [True, True, True, False]
 
 
 def test_a_dimension_its_own_curve_record_does_not_fit_is_still_read():

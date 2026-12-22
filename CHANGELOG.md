@@ -19,6 +19,8 @@ Each release has a survey log in `logs/survey-<version>.md`.
 - Read full round fillets, which have no size, from their three lists of faces, and write each with
   half the distance between its edges as the radius. The radius is a number, so it does not follow
   a later change of width. Both converters.
+- Hide the sketches SolidWorks hides, read from the part's display states. A sketch hidden in only
+  some of them stays shown, and so does every sketch where no state is recorded. Both converters.
 
 ### Changed
 - Do not take a curve record for a point where the curve starts at the 31st point of its sketch. It
@@ -33,6 +35,11 @@ Each release has a survey log in `logs/survey-<version>.md`.
 - Read more sketch dimensions and relations by the place of their points in the sketch's list of
   point records, where two or more of the sketch's own dimensions measure right that way. A
   distance stored under the wrong direction is written along the direction its value fits.
+- Read the sketch curves that lie on a model edge, and measure a distance from the line it names by
+  its place in the sketch's list of curves, a model edge too. A distance is no longer given to a
+  line that another dimension or relation names. Both converters.
+- End an extrude at the sketch point its feature names, so that it follows the dimension placing
+  that point. Its length was a fixed number. Both converters.
 - Put the point that stands for the model origin at the origin where its record keeps another
   place, when the distances that name it all measure from the origin.
 - Hold sketch points that stand for something outside the sketch, and tie the one at the model

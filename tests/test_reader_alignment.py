@@ -120,7 +120,7 @@ def test_raw_points_are_deferred_while_completing_modern_handles(monkeypatch, ol
         sk.problems.append("line 9 has 1 end points")
     monkeypatch.setattr(reader, "_counted_centres", read_handles)
     monkeypatch.setattr(reader, "_curves_from_records", lambda *_: None)
-    monkeypatch.setattr(reader, "_entities", lambda *_: [("P", 2, 0.01, 0, True)])
+    monkeypatch.setattr(reader, "_entities", lambda *_, **_edges: [("P", 2, 0.01, 0, True)])
     seen = []
     monkeypatch.setattr(reader, "_complete_one_ended", lambda sk, *_: seen.append(2 in sk.points))
     sk = Sketch("profile", 0)

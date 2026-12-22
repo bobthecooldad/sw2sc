@@ -5,6 +5,46 @@ lists open work and [clean-room notes](clean-room.md) describe the format eviden
 Keep detailed local diagnostics in the ignored working log. Describe inputs by their
 record structure and behavior. Avoid file-specific tests, identifiers and expectations.
 
+## 2026-12-22 — Hidden sketches
+
+- Problem: a sketch no feature uses is drawn over the delivered part, also where the source
+  hides it. On one public part this was the only difference in the pictures.
+- Change: the display states name each feature as shown or hidden. A sketch hidden in every
+  display state is hidden in the design. Which state is the active one is not read, so a
+  sketch hidden in only some stays shown. Any record that reads otherwise hides nothing.
+- Evidence, in 11 public files saved by 2018: all have one shown and one hidden state object.
+  No solid feature is hidden in any. In two files a sketch no feature uses is shown in the first
+  state, and the saved preview draws it: a rectangle with its four corner points, and an arc
+  with two arrowheads. In the second of them another such sketch, a cross, is hidden and not
+  in the preview. The first part's two are hidden in both of its states and not in its preview.
+- Measured: hiding the recorded sketches in that part's delivered file makes all eleven
+  pictures match, where ten differed. The older files compared name no feature in their display
+  states, so nothing is hidden in them.
+
+## 2026-12-22 — Distances from model edges, and ends at a sketch point
+
+- Problem: a distance from a model edge named a line that was not read, and was given to a
+  neighbouring line that happened to fit. That conflicted with the sketch's own relations or
+  did nothing. An extrude that ends at a sketch point had a fixed length, so the dimension
+  placing the point had no effect.
+- Change: a curve on a model edge is read at its place among the curve records, and a distance
+  names its line by that place where most of the sketch's distances measure exactly right so.
+  The line is drawn as construction and the ends of the edge are fixed, since the edge belongs
+  to another feature. An extrude's end refers to the sketch point where that point lies exactly
+  at the depth found; otherwise the depth stays a number.
+- Measured on 13 parts and two larger public ones: one part went from 4 to 6 of 6 dimensions,
+  the second larger one from 97 to 104 of 126, and no dimension that worked was lost. Over 351
+  sketches 30 more dimensions are written and 23 moved to the line they name. Three of the newly
+  written ones have no effect: two are in a sketch no feature uses.
+- Still open in the larger part: 16 dimensions do nothing, 3 make the model fail and 3 are missing.
+- The first public part's outline dimension that makes a fillet fail does so by its geometry. The
+  cut's walls lie on the outline's walls, and both sketches are dimensioned from the origin only.
+  A change of the outline by d leaves a strip of floor d wide beside the wall the 10 mm fillet
+  rolls on. The kernel builds it up to a radius of 0.99 mm for d = 1, 3.99 for 4 and 9.89 for 9.9,
+  and all of it from d = 10.1 if the edges are named after the cut. At the saved value the two walls
+  are one face with one name, so the names written cannot serve both. What the original does
+  there was not tried.
+
 ## 2026-12-22 — Saved solids that open without a volume
 
 - Problem: two parts were searched for up to 319 s although nothing could match. SolidCraft opens
@@ -73,8 +113,8 @@ record structure and behavior. Avoid file-specific tests, identifiers and expect
   before the change.
 - The surfaces of that second part match within 0.0025 mm, but six of eleven pictures
   differ by up to 0.09%. The cause is two source sketches no feature uses, a circle and
-  four lines, which SolidCraft draws over the part. Without them all eleven match. Whether
-  the source hides them is not read.
+  four lines, which SolidCraft draws over the part. Without them all eleven match. The source
+  hides both, which is read since (see "Hidden sketches").
 - The free movement left in the sketches of the 11 public 2018 parts fell from 3501 to
   3164 degrees, with no sketch in conflict. Two sketches have one or two more: each lost
   a relation that had been given to a line the file does not name. Most sketches are

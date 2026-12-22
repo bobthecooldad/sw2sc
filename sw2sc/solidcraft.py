@@ -27,6 +27,7 @@ from dataclasses import dataclass, field
 
 from . import __version__, geometry, model
 from .swfile import SwFile
+from .visibility import hide_sketches
 
 FORMAT = "solidcraft/28"  # components with metadata/properties need format 28+
 METADATA_KEY = "io.sw2sc.solidworks"
@@ -446,6 +447,9 @@ def _renumbered_features(built: dict, base: int, cid) -> list:
             g["sketch"] = remap[g["sketch"]]
         if isinstance(g.get("points"), dict) and isinstance(g["points"].get("sketch"), int):
             g["points"] = dict(g["points"], sketch=remap[g["points"]["sketch"]])   # a hole's sketch
+        end = (g.get("extent") or {}).get("to_ref") if isinstance(g.get("extent"), dict) else None
+        if end and isinstance(end.get("sketch"), int):      # the point an extrude ends at
+            g["extent"] = dict(g["extent"], to_ref=dict(end, sketch=remap[end["sketch"]]))
         if g.get("edge_names"):   # a fillet's edges are named after the features that made them
             import re as _re
             g["edge_names"] = [_re.sub(r"F(\d+):", lambda m: f"F{remap.get(int(m.group(1)), int(m.group(1)))}:", n)
@@ -489,6 +493,7 @@ def _sketches_without_solid(design: dict, path: str, name: str, rep: Report) -> 
     features = _renumbered_features(built, base, cid)
     result = dict(design, format=built["format"], params=list(design.get("params", [])) + built["params"],
                   features=features, next_id=base + len(features))
+    hide_sketches(result, feats)
     result["metadata"][METADATA_KEY]["feature_tree"] = summary
     rep.warn(f"{name}: only decoded sketches were delivered; no saved solid could be checked")
     rep.stats["feature_tree"] = "read; sketches only (no saved solid checked)"
@@ -544,6 +549,7 @@ def _feature_tree(design: dict, path: str, name: str, rep: Report) -> dict:
                 checked = False
         if checked:
             design = candidate
+            hide_sketches(design, feats)
         else:
             standalone.reject(summary)
         design["metadata"][METADATA_KEY]["feature_tree"] = summary
@@ -575,6 +581,7 @@ def _feature_tree(design: dict, path: str, name: str, rep: Report) -> dict:
     feats_out = _renumbered_features(built, base, cid)
     final = dict(design, format=built["format"], features=feats_out, next_id=base + len(feats_out),
                  params=list(design.get("params", [])) + list(built.get("params", [])))
+    hide_sketches(final, feats)
     # the final design, components and all, must still match the imported solid
     import json, tempfile
     with tempfile.TemporaryDirectory(prefix="sw2sc-tree-") as tmp:

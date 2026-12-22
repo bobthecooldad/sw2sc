@@ -190,13 +190,14 @@ fn sketches_without_solid(name: &str, file_name: &str, mut feats: Vec<Feature>) 
             s["why"] = json!("no readable sketch curves or plane");
         }
     }
-    let design = json!({
+    let mut design = json!({
         "format": built["format"], "name": name, "units": "mm", "params": built["params"],
         "metadata": {METADATA_KEY: {"converter": format!("sw2sc {} (plugin)", VERSION.trim()), "feature_tree": summary}},
         "components": [{"id": 1, "name": name, "parent": 0, "metadata": {METADATA_KEY: {"file": file_name}}}],
         "occurrences": [{"id": 2, "component": 1, "parent": 0, "name": format!("{name}:1"), "transform": identity(), "grounded": true}],
         "next_id": 3 + features.len(), "features": features
     });
+    crate::visibility::hide_sketches(&mut design, &feats);
     let mut rep = Report::default();
     rep.summary = format!("{name}: readable sketches only; no saved solid was decoded or checked");
     rep.item("degraded", "Sketches without a reference solid", name,
@@ -301,6 +302,7 @@ fn convert_shape(sw: &SwFile, name: &str, file_name: &str, ev: &mut dyn Evaluato
         };
         if checked {
             design = candidate;
+            crate::visibility::hide_sketches(&mut design, &feats);
         } else {
             standalone::reject(&mut summary);
         }
@@ -366,6 +368,7 @@ fn convert_shape(sw: &SwFile, name: &str, file_name: &str, ev: &mut dyn Evaluato
     params.extend(built["params"].as_array().cloned().unwrap_or_default());
     final_design["params"] = json!(params);
     final_design["features"] = json!(feats_out);
+    crate::visibility::hide_sketches(&mut final_design, &feats);
     if let Some(sheet) = built.get("sheet").filter(|s| !s.is_null()) {
         // sheet metal's rule goes with the flanges that use it
         final_design["sheet"] = sheet.clone();
@@ -426,6 +429,9 @@ pub fn renumbered_features(built: &Value, base_id: i64) -> Vec<Value> {
         }
         if let Some(s) = g.get("points").and_then(|p| p.get("sketch")).and_then(Value::as_i64) {
             g["points"]["sketch"] = json!(remap.get(&s).copied().unwrap_or(s)); // a hole's sketch
+        }
+        if let Some(s) = g.get("extent").and_then(|e| e.get("to_ref")).and_then(|r| r.get("sketch")).and_then(Value::as_i64) {
+            g["extent"]["to_ref"]["sketch"] = json!(remap.get(&s).copied().unwrap_or(s)); // the point an extrude ends at
         }
         if let Some(names) = g.get("edge_names").and_then(Value::as_array).cloned() {
             // a fillet's edges are named after the features that made them

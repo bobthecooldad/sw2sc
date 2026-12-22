@@ -451,6 +451,7 @@ fn read_sketch_once(
             }
         }
         sk.srec_geom = srec_geom;
+        sk.record_lines = record_lines(&entities_on(b, s, e, true), &sk.raw_point_ids, &sk.points);
     }
     let (segs, shift) = read_segments(b, sk, s, e, &partial, old);
     let mut on_ellipse: IndexMap<u16, Vec<u32>> = IndexMap::new();
@@ -3617,11 +3618,35 @@ pub fn handle_tags_file(b: &[u8], tags: &Tags, recs: &[crate::archive::Record]) 
 pub(super) enum Ent {
     P(u32, f64, f64, bool),
     S(u32, u16, u16, u16, [u16; 6]),
+    /// A curve on a model edge (first end, last end, tail), only where asked for.
+    E(u16, u16, [u16; 6]),
+}
+
+/// The line at each position of the sketch's list of curve records, by which newer files name
+/// lines in dimensions: (first end, last end, whether it lies on a model edge), None for a curve
+/// that is no line read.
+fn record_lines(ents: &[Ent], raw_ids: &[Option<u32>], points: &IndexMap<u32, (f64, f64)>) -> Vec<Option<(u32, u32, bool)>> {
+    ents.iter().filter_map(|x| match x {
+        Ent::P(..) => None,
+        Ent::S(_, a, c, _, tail) => Some((*a, *c, tail, false)),
+        Ent::E(a, c, tail) => Some((*a, *c, tail, true)),
+    }).map(|(a, c, tail, edge)| {
+        let at = |k: u16| raw_ids.get(k as usize).copied().flatten().filter(|p| points.contains_key(p));
+        let (pa, pc) = (at(a)?, at(c)?);
+        (tail[1] != 0xFFFE && pa != pc).then_some((pa, pc, edge))
+    }).collect()
 }
 
 /// A sketch's point and curve records in order (see the Python `_entities`).
 /// Ported from cadkit-kernel crates/ck-sldprt/src/sketch.rs `entities`, MIT OR Apache-2.0.
 pub(super) fn entities(b: &[u8], s: usize, e: usize) -> Vec<Ent> {
+    entities_on(b, s, e, false)
+}
+
+/// A curve on a model edge refers to that edge as a point on something outside does, with its ends
+/// further on: past an `F0 3F` and 8 zero bytes, a zero flag and a -1.0 eight bytes on, as in a
+/// plain construction curve. It counts as a point not located, unless `edges` asks for it.
+fn entities_on(b: &[u8], s: usize, e: usize, edges: bool) -> Vec<Ent> {
     let e = e.min(b.len());
     let mut heads = Vec::new();
     let mut i = s.max(4);
@@ -3666,6 +3691,22 @@ pub(super) fn entities(b: &[u8], s: usize, e: usize) -> Vec<Ent> {
                     }
                 }
                 o = q + 1;
+            }
+            if edges && zeros && found.is_none() {
+                let mut o = h + 35;
+                let mut edge = None;
+                while let Some(q) = find_in(b, &[0xf0, 0x3f, 0, 0, 0, 0, 0, 0, 0, 0], o, end) {
+                    let k = q + 10;
+                    if k + 32 <= b.len() && b[k + 4..k + 6] == [0; 2] && b[k + 8..k + 16] == (-1.0f64).to_le_bytes() {
+                        edge = Some(Ent::E(u16_at(b, k), u16_at(b, k + 2), std::array::from_fn(|t| u16_at(b, k + 20 + 2 * t))));
+                        break;
+                    }
+                    o = q + 2;
+                }
+                if let Some(edge) = edge {
+                    out.push(edge);
+                    continue;
+                }
             }
             let (x, y) = found.unwrap_or((0.0, 0.0));
             out.push(Ent::P(pid, x, y, found.is_some()));
@@ -4592,6 +4633,49 @@ mod segment_tests {
         }
         let ids: Vec<u32> = entities(&b, 0, b.len()).into_iter().filter_map(|x| if let Ent::P(id, ..) = x { Some(id) } else { None }).collect();
         assert_eq!(ids, vec![10, 20, 30]);
+    }
+
+    #[test]
+    fn a_curve_on_a_model_edge_is_read_at_its_place_among_the_curves() {
+        // the newer layout: 8 zero bytes before the body, and a reference to the edge before both
+        let record = |id: u32, refers: bool, body: &[u8]| {
+            let mut r = id.to_le_bytes().to_vec();
+            r.extend([0xff, 0xff, 0x1f, 0, 3]);
+            r.extend([0xff; 8]);
+            r.extend([0, 0, 0x80, 0xbf]);
+            r.extend([0; 16]);
+            r.extend([0x80, 0xbf]);
+            if refers { r.extend([0xca, 0x80]); r.extend([7; 60]); } else { r.extend([0; 20]); }
+            r.extend([0xf0, 0x3f]);
+            r.extend([0; 8]);
+            r.extend(body);
+            r
+        };
+        let curve = |a: u16, c: u16, flag: u16, minus: f64| {
+            let mut r: Vec<u8> = [a, c, flag, 0].iter().flat_map(|v| v.to_le_bytes()).collect();
+            r.extend(minus.to_le_bytes());
+            r.extend([0; 40]);
+            r
+        };
+        let points: IndexMap<u32, (f64, f64)> = [(10, (0.0, 0.0)), (20, (1.0, 0.0)), (30, (0.0, 1.0))].into_iter().collect();
+        let raw = [Some(10), Some(20), Some(30)];
+        let plain = Some((10, 20, false));
+        for (flag, minus, want) in [(0, -1.0, vec![Some((30, 10, true)), plain]), (1, -1.0, vec![plain]), (0, 1.0, vec![plain])] {
+            let mut b = Vec::new();
+            for (id, (x, y)) in &points {
+                let mut body = vec![0x1e, 0];
+                body.extend(x.to_le_bytes());
+                body.extend(y.to_le_bytes());
+                body.extend([0; 20]);
+                b.extend(record(*id, false, &body));
+            }
+            b.extend(record(9, true, &curve(2, 0, flag, minus)));
+            b.extend(record(1, false, &curve(0, 1, 1, -1.0)));
+            assert_eq!(record_lines(&entities_on(&b, 0, b.len(), true), &raw, &points), want);
+            // not asked for, it is the unlocated point it always was
+            let located: Vec<bool> = entities(&b, 0, b.len()).iter().filter_map(|x| if let Ent::P(_, _, _, at) = x { Some(*at) } else { None }).collect();
+            assert_eq!(located, [true, true, true, false]);
+        }
     }
 
     #[test]

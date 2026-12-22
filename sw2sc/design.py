@@ -461,6 +461,8 @@ def sketch_feature(sk: Sketch, fid: int, constraints: bool = True) -> dict:
     cons, params = sketch_constraints(sk, index, curves) if constraints else ([], [])
     markers = {index[pid] for pid in sk.circle_markers if sk.point_flags.get(pid) == 0 and pid in index}
     markers.update(index[pid] for pid in spline_samples if pid in index)
+    for pid in sk.outside_points:       # the sketch cannot move another feature's edge
+        pts[index[pid]]["fixed"] = True
     _prune_circle_markers(pts, curves, cons, markers)
     sk.params = params
     result = {"id": fid, "name": sk.name, "plane": plane, "suppressed": False, "type": "sketch",
@@ -707,6 +709,55 @@ def _points_by_position(sk: Sketch, P: dict) -> bool:
     return by[True] >= 2 and by[True] > by[False]
 
 
+def _named_lines(sk: Sketch, but: list) -> set:
+    """The sketch's lines a relation, or a dimension with other handles, names by their own number."""
+    keys = {("line", h) for _nm, _c, _v, hs in sk.dims if hs != but for c, h in hs if c == "sgLineHandle"}
+    keys.update(tuple(x) for _t, groups in sk.relations for g in groups for x in g if x[0] == "line")
+    return {sk.curve_of[k] for k in keys if k in sk.curve_of}
+
+
+def _record_line_dimensions(sk: Sketch, P: dict) -> dict:
+    """Distances to or between lines, one of them on a model edge or not among the curves read,
+    by the lines' and points' positions in the sketch's own lists of records. The value must be
+    exactly what they measure, and more of the sketch's such distances must fit that way than not:
+    older files number their lines otherwise.
+    Gives name -> ([point id], [(first end, last end, on an edge)])."""
+    out, wrong, right = {}, 0, 0
+    for nm, cls, val, handles in sk.dims:
+        got = _record_line_reading(sk, P, cls, val, handles)
+        right += bool(got)
+        wrong += got is False
+        if got and got[2]:
+            out[nm] = got[:2]
+    return out if right > wrong else {}
+
+
+def _record_line_reading(sk: Sketch, P: dict, cls: str, val: float, handles: list) -> tuple | bool | None:
+    """One distance read so, and whether a line of it needs the reading; False where it measures
+    something else, None where it names anything not read."""
+    hs = list(dict.fromkeys(tuple(h) for h in handles))
+    named = [h for c, h in hs if c == "sgLineHandle"]
+    if sorted(c for c, _h in hs) != {"sgLLDist": ["sgLineHandle"] * 2,
+                                     "sgPntLineDist": ["sgLineHandle", "sgPointHandle"]}.get(cls) \
+            or not math.isfinite(val) or abs(val) < 1e-9:
+        return None
+    lines = [sk.record_lines[h] if 0 <= h < len(sk.record_lines) else None for h in named]
+    points = [sk.raw_point_ids[h] if 0 <= h < len(sk.raw_point_ids) else None for c, h in hs if c == "sgPointHandle"]
+    if None in lines or any(q not in P for q in points):
+        return None
+    needed = any(ln[2] or ("line", h) not in sk.curve_of for ln, h in zip(lines, named))
+    lines.sort(key=lambda ln: ln[2])        # measured to the one on an edge
+    (ax, ay), (bx, by) = (P[q] for q in lines[-1][:2])
+    length = math.hypot(bx - ax, by - ay)
+    if length < 1e-9 or len(lines) == 2 and lines[0][2]:
+        return None                         # nothing here the sketch could move
+    # a line is as far off only where both its ends are, on one side
+    off = [((P[q][0] - ax) * (by - ay) - (P[q][1] - ay) * (bx - ax)) / length for q in points or lines[0][:2]]
+    if any(abs(abs(v) - abs(val)) > 1e-9 or v * off[0] < 0 for v in off):
+        return False
+    return points, lines, needed
+
+
 def _record_position_dimensions(sk: Sketch, P: dict, remaining: list) -> dict:
     """Readings of unwritten dimensions by the position of the points in the sketch's own list of
     point records, the numbering the curve records use for their end points. A line's handle is its
@@ -747,6 +798,10 @@ def sketch_constraints(sk: Sketch, index: dict, curves: list) -> tuple[list, lis
     P.setdefault(0, (0.0, 0.0))   # point handle 0 can name the origin directly
     cindex = {c["id"]: n for n, c in enumerate(curves)}
     cons, params = [], []
+    drawn = {q for n, ends in enumerate(sk.lines) if n not in sk.construction for q in ends}
+    drawn |= {q for ends in sk.arcs for q in ends} | {c[0] for c in sk.circles}
+    sk.outside_points = set()
+    by_record = _record_line_dimensions(sk, P)
     sk.dims_skipped = []
     sk.offsets = []
     offset_done: set = set()
@@ -876,6 +931,27 @@ def sketch_constraints(sk: Sketch, index: dict, curves: list) -> tuple[list, lis
                 params.append({"name": radial, "expr": f"{pname} / 2", "model": True, "unit": "mm"})
                 return True
 
+        got = None if phase2 else by_record.get(nm)
+        pi = pidx(got[0][0] if got[0] else got[1][0][0]) if got else None
+        if pi is not None:
+            at = []
+            for a, b, edge in got[1]:
+                n = None if edge else next((n for n, ends in enumerate(sk.lines) if set(ends) == {a, b}), None)
+                cid = f"l{n + 1}" if n is not None else _recovered_line(sk, curves, index, a, b)
+                at.append(next(n for n, c in enumerate(curves) if c["id"] == cid))
+                if edge:
+                    sk.outside_points |= {a, b} - drawn
+            if len(at) == 2:
+                cons.append({"type": "parallel", "a": at[0], "b": at[1], "id": f"k{len(cons) + 1}"})
+            pname = param_name(sk.name, nm)
+            cons.append({"type": "point_line_distance", "p": pi, "l": at[-1],
+                         "id": f"k{len(cons) + 1}", "param": pname, "value": round(mm, 9)})
+            params.append({"name": pname, "expr": repr(round(mm, 9)), "model": True, "unit": "mm"})
+            return True
+
+        # a line that has a number of its own is no reading of a handle that names none
+        named = _named_lines(sk, handles)
+
         def curve_id(kind, h):
             """The curve record this dimension's handle names. The file numbers curve handles for
             dimensions by its own curve records, which is not always the reader's numbering - the
@@ -884,7 +960,7 @@ def sketch_constraints(sk: Sketch, index: dict, curves: list) -> tuple[list, lis
             the dimension it was read from."""
             for d in shifts:
                 cid = sk.curve_of.get((kind, h + d))
-                if cid:
+                if cid and (d == 0 or cid not in named):
                     return cid
             return sk.curve_of.get((kind, h))
 
@@ -1042,7 +1118,8 @@ def sketch_constraints(sk: Sketch, index: dict, curves: list) -> tuple[list, lis
                         for pid in options:
                             for shift in shifts:
                                 cid = sk.curve_of.get(("line", crv[0][1] + shift))
-                                if not cid or not cid.startswith("l") or cid not in cindex or pidx(pid) is None:
+                                if not cid or not cid.startswith("l") or cid not in cindex or pidx(pid) is None \
+                                        or shift and cid in named:
                                     continue
                                 n = int(cid[1:]) - 1
                                 if not 0 <= n < len(sk.lines):
@@ -1202,6 +1279,7 @@ def sketch_constraints(sk: Sketch, index: dict, curves: list) -> tuple[list, lis
     for nm, cls, val, handles in sk.dims:
         if not write_dim(nm, cls, val, handles):
             unwritten.append((nm, cls, val, handles))
+    cindex = {c["id"]: n for n, c in enumerate(curves)}
     # phase 2: the curve records' own numbering, per dimension — the record curves are
     # materialized as construction from the file's own endpoints and overlaid for this
     # dimension's handles only, so no other dimension's reading can change
@@ -2963,6 +3041,34 @@ def design(name: str, feats: list[Feature], choices: dict, planes: dict | None =
     return design_tail(name, feats, _loose_curves(out, ids, sk_of), nid, fillets)
 
 
+def _end_at_sketch_point(g: dict, feats: list, out: list) -> dict | None:
+    """The extent of an extrude its feature ends at a point of an earlier sketch, following that
+    point, where the point is written and lies exactly at the depth found; None where not."""
+    f = next((f for f in feats if f.name == g["name"] and f.kind in ("boss", "cut")), None)
+    ext = g["extent"]
+    if f is None or f.end_type != 3 or not f.end_point or set(ext) != {"convention", "direction", "distance"} \
+            or ext["direction"] not in ("positive", "negative"):
+        return None
+    before = {x["id"]: x for x in out[:next(n for n, x in enumerate(out) if x is g)] if x.get("type") == "sketch"}
+    sources = [x.name for x in feats if x.fid == f.end_point[0] and x.kind == "sketch"]
+    source = [x for x in before.values() if sources == [x["name"]]]
+    own = before.get(g.get("sketch"))
+    if len(source) != 1 or own is None or any(x["plane"].get("type") != "custom" for x in (own, source[0])):
+        return None
+    point = next((p for p in source[0]["sketch"]["points"] if p["id"] == f"p{f.end_point[1]}"), None)
+    if point is None:
+        return None
+    to, start = source[0]["plane"]["plane"], own["plane"]["plane"]
+    at = [to["origin"][k] + point["pos"][0] * to["x_dir"][k] + point["pos"][1] * to["y_dir"][k] for k in range(3)]
+    x, y = start["x_dir"], start["y_dir"]
+    normal = (x[1] * y[2] - x[2] * y[1], x[2] * y[0] - x[0] * y[2], x[0] * y[1] - x[1] * y[0])
+    run = sum((at[k] - start["origin"][k]) * normal[k] for k in range(3))
+    if abs(run - float(ext["distance"]) * (1 if ext["direction"] == "positive" else -1)) > 1e-6:
+        return None
+    return {**ext, "distance": "0", "to": [round(v, 9) + 0.0 for v in at],
+            "to_ref": {"type": "sketch_point", "sketch": source[0]["id"], "point": point["id"]}}
+
+
 def design_tail(name: str, feats: list[Feature], out: list, nid: int, fillets: dict | None = None) -> dict:
     """The design from its features: the model parameters the sketches' dimensions, the
     extrudes' depths and the fillets' radii drive."""
@@ -2987,7 +3093,10 @@ def design_tail(name: str, feats: list[Feature], out: list, nid: int, fillets: d
                if k in ("diameter", "depth", "cs_diameter", "cb_diameter", "cb_depth")]
     for g in out:  # each extrude's depth as a model parameter, named after SolidWorks' D1@<feature>
         ext = g.get("extent") if g.get("type") == "extrude" else None
-        if ext and not ext.get("through_all"):
+        held = _end_at_sketch_point(g, feats, out) if ext else None
+        if held:        # it has no depth of its own
+            g["extent"] = held
+        elif ext and not ext.get("through_all"):
             pname = param_name(g["name"], "D1")
             field = "to_offset" if "to_offset" in ext else "distance"
             params.append({"name": pname, "expr": ext[field], "model": True, "unit": "mm"})
