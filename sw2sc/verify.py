@@ -1817,6 +1817,41 @@ def _only_takes_away(rest) -> bool:
                or (f.kind == "cut" and getattr(f, "alt_kind", None) != "boss") for f in rest)
 
 
+def _holes_only(rest, feats):
+    """Where these features are holes and nothing else that changes the solid: the area (mm2) of
+    all their circles together, each at its widest and at every point the hole may be drilled at."""
+    area = 0.0
+    for f in rest:
+        if f.kind in ("sketch", "absorbed", "plane"):
+            continue
+        if f.kind != "hole" or "slot_length" in f.hole:
+            return None
+        wide = [f.hole[k] for k in ("diameter", "cs_diameter", "cb_diameter") if k in f.hole]
+        if not wide or not all(isinstance(d, (int, float)) and math.isfinite(d) and d > 0 for d in wide):
+            return None
+        if f.points3d:
+            points = len(f.points3d)
+        else:
+            sk = next((x.sketch for x in feats if x.name == f.profile), None)
+            if not sk:
+                return None
+            # (its sketch's own points, not those of curves, unless it has no other; and the origin)
+            on_curve = {p for ln in sk.lines for p in ln} | {p for a in sk.arcs for p in a} | {c[0] for c in sk.circles}
+            own = sum(p not in on_curve or p in sk.placed_points for p in sk.points)
+            points = 1 + (own if own > 1 else len(sk.points))
+        area += points * math.pi * (max(wide) / 2) ** 2
+    return area
+
+
+def _too_much_for_holes(area, want, r) -> bool:
+    """Whether a build holds more material than the part and holes of this `area` in all, the only
+    features left, can't take the rest away: none is longer than the longest line through the
+    build, in each of its bodies."""
+    if area is None or not r.get("volume") or not r.get("lo") or not r.get("hi"):
+        return False
+    return r["volume"] - area * math.dist(r["lo"], r["hi"]) * max(len(r.get("bodies") or []), 1) > want * (1 + REL)
+
+
 def _dkey(d: dict) -> str:
     return json.dumps(d, sort_keys=True)
 
@@ -2152,6 +2187,7 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                      or getattr(x, "alt_kind", None) == "boss" for x in feats[feats.index(f) + 1:]) for f in order]
 
     takes_only = [_only_takes_away(feats[feats.index(f) + 1:]) for f in order]
+    holes_after = [_holes_only(feats[feats.index(f) + 1:], feats) for f in order]
     # a body still to be moved lies elsewhere than in the part: its box says nothing yet
     move_after = [_moved_after(feats, f) for f in order]
 
@@ -2178,6 +2214,11 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
         # wrong choice before its last fillet)
         if ref and ref.get("volume") and i < len(order) and takes_only[i] and r["volume"] < ref["volume"] * (1 - REL):
             prune(nm, "the body built so far has less material than the part and only cuts are left")
+            return False
+        # with only holes left, nor can one with far more (a cut before them that took too little):
+        # the ways of the holes needn't be tried on it
+        if ref and ref.get("volume") and i < len(order) and _too_much_for_holes(holes_after[i], ref["volume"], r):
+            prune(nm, "the body built so far has more material than the part and the holes left can't take it away")
             return False
         # with nothing left that adds material, a build that falls short of the part's box can't
         # become the part (a boss read as a cut: the part goes on past it)
