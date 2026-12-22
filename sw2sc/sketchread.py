@@ -3,6 +3,7 @@ and circles, the dimensions and relations that drive them, and the curve, segmen
 records behind them. Split out of features.py."""
 from __future__ import annotations
 
+import bisect
 import copy
 import html
 import math
@@ -3207,10 +3208,26 @@ def _kw_features(kw: str) -> list:
         if not n:
             continue
         name = html.unescape(n.group(1))
-        # a sketch: the user's (Dissectable), not the origin KeyWords lists among them
-        if e == "Sketch" and (('Dissectable="true"' not in rest and 'Type="Sketch"' not in rest) or name in _ORIGIN_NAMES):
+        # a sketch: the user's (Dissectable), not the origin KeyWords lists among them. One typed
+        # `Sketch` that isn't dissectable only where it is a 3D one, `3D...`: a Hole Wizard's
+        # placement; others, found by name, are another record named alike
+        typed_3d = 'Type="Sketch"' in rest and name.startswith("3D")
+        if e == "Sketch" and (('Dissectable="true"' not in rest and not typed_3d) or name in _ORIGIN_NAMES):
             continue
         out.append((e, name, html.unescape(t.group(1)) if t else None))
+    return out
+
+
+def _kw_plain_sketches(kw: str) -> list:
+    """KeyWords' 2D sketches with no dimensions of their own (`Type="Sketch"`, not dissectable),
+    which _kw_features leaves out."""
+    out = []
+    for rest in re.findall(r'<Sketch ([^>]*)>', kw):
+        n = re.search(r'Name="([^"]+)"', rest)
+        name = html.unescape(n.group(1)) if n else ""
+        if name and 'Type="Sketch"' in rest and 'Dissectable="true"' not in rest \
+                and not name.startswith("3D") and name not in _ORIGIN_NAMES:
+            out.append(name)
     return out
 
 
@@ -3308,7 +3325,23 @@ def _recover(b: bytes, named: list, kw: str) -> list:
                     extra.append((None, archive.Record(i - 4, -1, "", False), nm))
                 break
             i = b.find(needle, i + 1)
-    return sorted(named + extra, key=lambda x: x[1].offset)
+    out = sorted(named + extra, key=lambda x: x[1].offset)
+    # A hole's placement sketch with no dimensions is listed as a plain sketch. Its name alone
+    # can be another record's, so it is taken only where it comes right after a hole.
+    for nm in _kw_plain_sketches(kw):
+        if len(nm) > 255 or any(x[2] == nm for x in out):
+            continue
+        needle = b"\xff\xfe\xff" + bytes([len(nm)]) + nm.encode("utf-16le")
+        i = b.find(needle)
+        while i >= 0:
+            if i >= 4 and b[i - 1] & 0x80 and b[i - 3] & 0x80:
+                place = bisect.bisect_left([x[1].offset for x in out], i - 4)
+                if place and out[place - 1][1].cls == HOLE and (
+                        place == len(out) or out[place][1].offset != i - 4):
+                    out.insert(place, (None, archive.Record(i - 4, -1, SKETCH, False), nm))
+                    break
+            i = b.find(needle, i + 1)
+    return out
 
 
 def _untyped_extrusion_id(b: bytes, name_at: int) -> int | None:

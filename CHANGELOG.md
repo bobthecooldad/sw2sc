@@ -38,6 +38,9 @@ Each release has a survey log in `logs/survey-<version>.md`.
   it does not ask about, the search goes on once from each solid that different ways to make a cut
   come to, and a build is given up when the holes still to come cannot take away what is too much.
   Both converters.
+- The Python reader lists the same sketches as the plugin. It took a sketch that is listed without
+  dimensions by its name alone, such as a flat pattern's bend lines, and missed a hole's placement
+  sketch listed that way.
 - Read sketch points whose record has another mark before the coordinates. They were taken for curves,
   and every curve that names its ends by a later place in the list got the wrong points. Both converters.
 - Do not take a curve record for a point where the curve starts at the 31st point of its sketch. It
