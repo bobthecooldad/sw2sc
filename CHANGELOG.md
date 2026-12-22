@@ -55,6 +55,8 @@ Each release has a survey log in `logs/survey-<version>.md`.
 - Write a circular sketch pattern as a SolidCraft pattern with its number of copies as a parameter,
   and extrude such a sketch as the area drawn, so that added copies count. Partial circles, linear
   patterns and copies that share a corner are still separate curves. Both converters.
+- Read round sizes (such as 500 mm) in files saved by SolidWorks 2012. They were read four bytes off,
+  as nearly 0. Both converters.
 - Do not read a sketch pattern's number of copies as a distance of nearly 0, or give it a size its
   name stood for earlier. Both converters.
 - Take the axis of a distance from its record's class where its points are as far apart both ways.

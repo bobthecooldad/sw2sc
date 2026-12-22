@@ -920,6 +920,10 @@ bytes after the version, it has `FF FF FF FF`, a u16 (4 in the ones seen) and `F
 record also holds the id of the next one, which shows where one was passed over. Left out, every
 line after it was numbered one too low.
 
+A parameter record has `FF FF FF FF` and six zero bytes before its value (since 2015 with an empty text
+field among them), and two zero bytes in files saved by 2012. Then come three zero bytes and the
+parameter's own number, a u32. No file mixes the two: of 358 files with such records, 11 use the older one.
+
 The class number is one per kind all through a file: in thirteen saves of the public files, the
 distances between two points with one number all run along one axis, or are all straight, wherever
 the points tell the two apart. So where both axes measure the value, the number gives the axis.

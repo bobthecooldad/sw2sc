@@ -3615,7 +3615,10 @@ def _param_value(b: bytes, s: int) -> float | None:
     """The value of a dimension's parameter record starting at s: its name (`FF FE FF`, u8
     length, UTF-16, e.g. "D1"), 8 flag bytes, `FF FF FF FF` and 4 zero bytes, then (2015+) an
     empty text field, then 2 zero bytes and the value as a double, in metres or radians. Saved by
-    SolidWorks 2012, where that reading fails: `FF FF FF FF`, 2 zero bytes and the double (the older parameter layout)."""
+    SolidWorks 2012: `FF FF FF FF`, 2 zero bytes and the double (the older parameter layout). Three
+    zero bytes and the parameter's own number (u32) follow the value in both. A round value starts
+    with zero bytes, and then only the place of that number tells the layouts apart. A number of
+    copies in the newer layout has its u32 where the older one has the double's exponent."""
     i = b.find(b"\xff\xfe\xff", s, s + 16)
     if i < 0 or i + 3 >= len(b):
         return None
@@ -3623,6 +3626,9 @@ def _param_value(b: bytes, s: int) -> float | None:
     if b[i:i + 4] != b"\xff\xff\xff\xff":
         return None
     j = i + 8
+    if (b[i + 4:i + 10] == bytes(6) and b[i + 14:i + 17] == bytes(3) and b[i + 17:i + 21] != bytes(4)
+            and b[i + 21:i + 25] == bytes(4) and (b[i + 13] or b[i + 10:i + 14] == bytes(4))):
+        return struct.unpack_from("<d", b, i + 6)[0]
     if b[j:j + 3] == b"\xff\xfe\xff":
         if j + 3 >= len(b):
             return None

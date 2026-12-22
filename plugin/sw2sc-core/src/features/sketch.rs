@@ -3029,6 +3029,16 @@ pub fn param_value(b: &[u8], s: usize) -> Option<f64> {
     if b.get(i..i + 4) != Some(&[0xff; 4][..]) {
         return None;
     }
+    // The older layout (SolidWorks 2012) has 4 zero bytes fewer. Three zero bytes and the parameter's
+    // own number follow the value in both; a round value starts with zero bytes, and then only the
+    // place of that number tells them apart. A number of copies in the newer layout has its u32 where
+    // the older one has the double's exponent.
+    if let Some(v) = b.get(i + 4..i + 25) {
+        let zero = |r: std::ops::Range<usize>| v[r].iter().all(|x| *x == 0);
+        if zero(0..6) && zero(10..13) && !zero(13..17) && zero(17..21) && (v[9] != 0 || zero(6..10)) {
+            return Some(f64_at(b, i + 6));
+        }
+    }
     let mut j = i + 8;
     if b.get(j..j + 3) == Some(&[0xff, 0xfe, 0xff][..]) {
         j += 4 + 2 * *b.get(j + 3)? as usize;
@@ -4267,6 +4277,31 @@ mod tests {
         out.extend([0xff, 0xfe, 0xff, 0, 0, 0]);
         out.extend(value.to_le_bytes());
         out
+    }
+
+    #[test]
+    fn a_round_value_is_read_in_the_older_parameter_layout_too() {
+        let record = |zeros: usize, value: &[u8], number: u32| {
+            let mut out = vec![4, 0x80, 0xff, 0xfe, 0xff, 2, b'D', 0, b'1', 0];
+            out.extend([0; 8]);
+            out.extend([0xff; 4]);
+            out.extend(vec![0; zeros]);
+            out.extend(value);
+            out.extend([0; 3]);
+            out.extend(number.to_le_bytes());
+            out.extend([0; 14]);
+            out
+        };
+        for v in [0.5f64, 0.25, 0.0, -0.125, 2.0, 0.0127] {
+            for zeros in [2, 6] {
+                assert_eq!(param_value(&record(zeros, &v.to_le_bytes(), 47), 0), Some(v), "{zeros}");
+            }
+        }
+        // a number of copies in the newer layout is not taken for a size of the older one
+        let copies = record(6, &5u32.to_le_bytes(), 47);
+        assert!(param_value(&copies, 0).unwrap().abs() < 1e-80);
+        // cut off after the value, as before
+        assert_eq!(param_value(&record(6, &0.5f64.to_le_bytes(), 47)[..36], 0), Some(0.5));
     }
 
     #[test]
