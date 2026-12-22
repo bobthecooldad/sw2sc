@@ -10,7 +10,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use serde_json::{json, Value};
 
 use crate::features::{read, Feature};
-use crate::search::{rebuild, Outcome};
+use crate::search::{rebuild_placed, Outcome};
 use crate::step::{part_to_step, VERSION};
 use crate::swfile::SwFile;
 use crate::verify::{fully_decoded, mismatch_signature, same, same_volume, Evaluator};
@@ -331,7 +331,9 @@ fn convert_shape(sw: &SwFile, name: &str, file_name: &str, ev: &mut dyn Evaluato
     }
     let mut feats = feats;
     let decoded = fully_decoded(&feats);
-    let (built, outcome): (Option<Value>, Outcome) = if decoded { rebuild(&mut feats, &design, name, ev) } else { (None, Outcome::default()) };
+    let (built, outcome): (Option<Value>, Outcome) = if decoded {
+        rebuild_placed(&mut feats, &design, name, ev, Some(&|built, feats| placed(&design, built, feats)))
+    } else { (None, Outcome::default()) };
     rep.details = json!({
         "feature_tree": summary,
         "rebuild": {"tries": outcome.tries, "timed_out": outcome.timed_out, "gave_up": outcome.gave_up, "stuck": outcome.stuck, "refused": outcome.refused,
@@ -358,26 +360,13 @@ fn convert_shape(sw: &SwFile, name: &str, file_name: &str, ev: &mut dyn Evaluato
         }
         return Ok((design, rep));
     };
-    // the rebuilt features, numbered after the part's own, in its component
-    let base_id = design["next_id"].as_i64().unwrap_or(4);
-    let feats_out = renumbered_features(&built, base_id);
-    let mut final_design = design.clone();
-    final_design["format"] = built["format"].clone();
-    final_design["next_id"] = json!(base_id + feats_out.len() as i64);
-    let mut params = design["params"].as_array().cloned().unwrap_or_default();
-    params.extend(built["params"].as_array().cloned().unwrap_or_default());
-    final_design["params"] = json!(params);
-    final_design["features"] = json!(feats_out);
-    crate::visibility::hide_sketches(&mut final_design, &feats);
-    if let Some(sheet) = built.get("sheet").filter(|s| !s.is_null()) {
-        // sheet metal's rule goes with the flanges that use it
-        final_design["sheet"] = sheet.clone();
-    }
-    // the final design, components and all, must still match the imported solid
-    let a = ev.evaluate(&design);
-    let b = ev.evaluate(&final_design);
-    if !same(b.as_ref(), a.as_ref()) || !same_volume(b.as_ref(), a.as_ref())
-        || !ev.shape_matches(&design, &final_design) {
+    let mut final_design = placed(&design, &built, &feats);
+    // the final design, components and all, must still match the imported solid (the search has
+    // checked that, unless something was changed in it since)
+    let checked = outcome.checked.as_ref() == Some(&final_design);
+    let (a, b) = if checked { (None, None) } else { (ev.evaluate(&design), ev.evaluate(&final_design)) };
+    if !checked && (!same(b.as_ref(), a.as_ref()) || !same_volume(b.as_ref(), a.as_ref())
+        || !ev.shape_matches(&design, &final_design)) {
         if std::env::var_os("SW2SC_TRACE").is_some() {
             eprintln!("trace: placed in its component: {:?}, the solid {:?}", b.as_ref().map(|e| (e.volume, e.area, e.com, &e.errors)), a.as_ref().map(|e| (e.volume, e.area, e.com)));
         }
@@ -386,7 +375,7 @@ fn convert_shape(sw: &SwFile, name: &str, file_name: &str, ev: &mut dyn Evaluato
         return Ok((design, rep));
     }
     rep.tree = true;
-    let n = feats_out.len();
+    let n = final_design["features"].as_array().map_or(0, Vec::len);
     let coverage = sketch_dimension_coverage(&feats, &final_design);
     let missing = coverage["missing"].as_array().map_or(0, Vec::len);
     rep.details["sketch_dimensions"] = coverage;
@@ -400,8 +389,7 @@ fn convert_shape(sw: &SwFile, name: &str, file_name: &str, ev: &mut dyn Evaluato
             &format!("{missing} decoded sketch dimensions do not drive constraints in the delivered tree."), "dimensions_incomplete");
     }
     // the part's colours, which the imported solid carried in its STEP styles (F-014)
-    let bodies: Vec<String> = feats_out
-        .iter()
+    let bodies: Vec<String> = final_design["features"].as_array().into_iter().flatten()
         .filter_map(|g| g.get("body_names").and_then(Value::as_array))
         .flatten()
         .filter_map(|v| v.as_str().map(String::from))
@@ -412,6 +400,26 @@ fn convert_shape(sw: &SwFile, name: &str, file_name: &str, ev: &mut dyn Evaluato
     }
     rep.details["colours"] = json!(said);
     Ok((final_design, rep))
+}
+
+/// The design that is delivered: `built`'s features numbered after those of `design` (the part
+/// with its imported solid) and in its component, in place of the solid.
+fn placed(design: &Value, built: &Value, feats: &[Feature]) -> Value {
+    let base_id = design["next_id"].as_i64().unwrap_or(4);
+    let feats_out = renumbered_features(built, base_id);
+    let mut out = design.clone();
+    out["format"] = built["format"].clone();
+    out["next_id"] = json!(base_id + feats_out.len() as i64);
+    let mut params = design["params"].as_array().cloned().unwrap_or_default();
+    params.extend(built["params"].as_array().cloned().unwrap_or_default());
+    out["params"] = json!(params);
+    out["features"] = json!(feats_out);
+    crate::visibility::hide_sketches(&mut out, feats);
+    if let Some(sheet) = built.get("sheet").filter(|s| !s.is_null()) {
+        // sheet metal's rule goes with the flanges that use it
+        out["sheet"] = sheet.clone();
+    }
+    out
 }
 
 /// The rebuilt features, renumbered after the part's own ids and placed in its component. Every

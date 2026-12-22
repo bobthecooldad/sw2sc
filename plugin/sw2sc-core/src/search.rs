@@ -114,7 +114,14 @@ pub struct Outcome {
     /// whole designs but none matched (`feature (kind): refused nÃ— (message)`): a way it may
     /// have built that the part needs.
     pub refused: Option<String>,
+    /// The design, as it is delivered (`Placing`), that passed the whole check against the
+    /// reference: that very design needs no second check.
+    pub checked: Option<Value>,
 }
+
+/// Turns a design the search made into the one that is delivered: numbered after the part's own
+/// features, in its component.
+pub type Placing<'a> = &'a dyn Fn(&Value, &[Feature]) -> Value;
 
 /// How often a feature may be refused as "not supported yet", never once building, before the
 /// search stops: past that, its other ways won't build either, and the part keeps its solid
@@ -224,6 +231,7 @@ struct Ctx<'a> {
     constraints: bool,
     dimensions_only: bool,
     ev: &'a mut dyn Evaluator,
+    placing: Option<Placing<'a>>,
     rf: Option<Eval>,
     deadline: std::rc::Rc<std::cell::Cell<f64>>,
     /// How far the deadline may be put off.
@@ -467,7 +475,16 @@ impl Ctx<'_> {
         // the metric filter, including for multiple bodies and when booleans are unavailable.
         // The host can provide an inspection-only check through shape_matches.
         let reference = self.reference.clone();
-        self.ev.shape_matches(&reference, d)
+        // (the design as it is delivered is the one compared: that takes as long as building a
+        // large part four times, and is not done again for the same design)
+        let Some(placing) = self.placing else { return self.ev.shape_matches(&reference, d) };
+        let placed = placing(d, self.feats);
+        let r = self.ev.evaluate(&placed);
+        if !same(r.as_ref(), self.rf.as_ref()) || !same_volume(r.as_ref(), self.rf.as_ref()) || !self.ev.shape_matches(&reference, &placed) {
+            return false;
+        }
+        self.out.checked = Some(placed);
+        true
     }
 
     fn by_fname(&self, n: &str) -> Option<&Feature> {
@@ -783,6 +800,12 @@ fn reference_has_no_volume(feats: &[Feature], reference: &Value, rf: &Eval) -> O
 /// The feature tree as a SolidCraft design whose rebuild matches `reference` (a design with the
 /// part's own solid), or None; and how the search went.
 pub fn rebuild(feats: &mut Vec<Feature>, reference: &Value, name: &str, ev: &mut dyn Evaluator) -> (Option<Value>, Outcome) {
+    rebuild_placed(feats, reference, name, ev, None)
+}
+
+/// `rebuild`, each design compared with the part's solid as `placing` delivers it
+/// (`Outcome::checked`).
+pub fn rebuild_placed(feats: &mut Vec<Feature>, reference: &Value, name: &str, ev: &mut dyn Evaluator, placing: Option<Placing>) -> (Option<Value>, Outcome) {
     let mut outcome = Outcome::default();
     if !fully_decoded(feats) {
         return (None, outcome);
@@ -816,7 +839,7 @@ pub fn rebuild(feats: &mut Vec<Feature>, reference: &Value, name: &str, ev: &mut
     let until = std::rc::Rc::new(std::cell::Cell::new(deadline));
     let mut timed = Timed { inner: ev, deadline: until.clone(), seen: HashMap::new(), evals: HashMap::new(), built: vec![], hits: 0, misses: 0 };
     let mut ctx = Ctx {
-        name: name.into(), feats, planes: HashMap::new(), constraints: true, dimensions_only: false, ev: &mut timed, rf: Some(rf), deadline: until, last_deadline: deadline + budget, out: outcome,
+        name: name.into(), feats, planes: HashMap::new(), constraints: true, dimensions_only: false, ev: &mut timed, placing, rf: Some(rf), deadline: until, last_deadline: deadline + budget, out: outcome,
         relax_box: false, box_blocked: false, reach: None, unsupported: HashMap::new(), deepest: 0, fails: HashMap::new(),
         reference: reference.clone(),
         ref_planes: None, missed: HashMap::new(), ref_edges: None, ref_edge_lengths: Vec::new(),
@@ -6373,7 +6396,7 @@ mod rebuild_tests {
         let mut feats = vec![sketch, base, split.clone()];
         let mut ctx = Ctx {
             name: "test".into(), feats: &mut feats, planes: HashMap::new(),
-            constraints: false, dimensions_only: false, ev: evidence, rf: None, deadline: Rc::new(std::cell::Cell::new(10.0)),
+            constraints: false, dimensions_only: false, ev: evidence, placing: None, rf: None, deadline: Rc::new(std::cell::Cell::new(10.0)),
             last_deadline: 10.0, out: Outcome::default(), relax_box: false, box_blocked: false,
             unsupported: HashMap::new(), reach: None, deepest: 0, fails: HashMap::new(),
             reference: json!({}), ref_planes: None, missed: HashMap::new(), ref_edges: None, ref_edge_lengths: Vec::new(),
@@ -6526,14 +6549,27 @@ mod rebuild_tests {
         let mut feats = vec![];
         let mut ctx = Ctx {
             name: "test".into(), feats: &mut feats, planes: HashMap::new(),
-            constraints: true, dimensions_only: false, ev: evidence, rf, deadline: Rc::new(std::cell::Cell::new(10.0)),
+            constraints: true, dimensions_only: false, ev: evidence, placing: None, rf, deadline: Rc::new(std::cell::Cell::new(10.0)),
             last_deadline: 10.0, out: Outcome::default(), relax_box: false, box_blocked: false,
             unsupported: HashMap::new(), reach: None, deepest: 0, fails: HashMap::new(),
             reference, ref_planes: None, missed: HashMap::new(), ref_edges: None, ref_edge_lengths: Vec::new(),
             solid: false, solid_wanted: false, first_until: 0.0, deep_at: 0.0, patience: 0.0,
             unclosed: HashSet::new(), closed: HashSet::new(), hopeless: None,
         };
-        ctx.judge(&json!({"id": "candidate"}))
+        let as_found = ctx.judge(&json!({"id": "candidate"}));
+        // the same evidence decides where the design is placed for delivery first, and the placed
+        // design is the one that was checked
+        let placing = |d: &Value, _: &[Feature]| json!({"id": d["id"], "placed": true});
+        ctx.placing = Some(&placing);
+        assert_eq!(ctx.judge(&json!({"id": "candidate"})), as_found);
+        assert_eq!(ctx.out.checked, as_found.then(|| json!({"id": "candidate", "placed": true})));
+        // one that matches only before it is placed is no match
+        ctx.out.checked = None;
+        let spoiling = |_: &Value, _: &[Feature]| json!({"id": "candidate"});
+        ctx.placing = Some(&spoiling);
+        assert_eq!(ctx.judge(&json!({"id": "other"})), as_found);
+        assert_eq!(ctx.out.checked.is_some(), as_found);
+        as_found
     }
 
     #[test]

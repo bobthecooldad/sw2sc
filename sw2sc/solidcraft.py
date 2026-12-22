@@ -559,7 +559,17 @@ def _feature_tree(design: dict, path: str, name: str, rep: Report) -> dict:
         rep.stats["sketch_dimensions"] = verify.sketch_dimension_coverage(feats, design)
         rep.stats["feature_tree"] = f"imported solid with {count if checked else 0} independent sketches"
         return design
-    built = verify.rebuild(feats, design, name, cli)
+    cid = design["components"][0]["id"] if design.get("components") else None
+    base = design["next_id"]
+
+    def placed(built):
+        """The design that is delivered: the rebuilt features in place of the imported solid."""
+        out = _renumbered_features(built, base, cid)
+        final = dict(design, format=built["format"], features=out, next_id=base + len(out),
+                     params=list(design.get("params", [])) + list(built.get("params", [])))
+        hide_sketches(final, feats)
+        return final
+    built = verify.rebuild(feats, design, name, cli, placed)
     if not built:
         rep.stats["feature_tree"] = "read; kept the imported solid (not every feature converts yet)" \
             if not verify.fully_decoded(feats) else "read; kept the imported solid (rebuild didn't match)"
@@ -576,19 +586,17 @@ def _feature_tree(design: dict, path: str, name: str, rep: Report) -> dict:
             if verify.same(verify.evaluate(cli, b_), verify.evaluate(cli, a)) and verify.same_shape(cli, a, b_):
                 built = nat
                 rep.stats["sketch_offsets"] = "native SolidCraft offsets"
-    cid = design["components"][0]["id"] if design.get("components") else None
-    base = design["next_id"]
-    feats_out = _renumbered_features(built, base, cid)
-    final = dict(design, format=built["format"], features=feats_out, next_id=base + len(feats_out),
-                 params=list(design.get("params", [])) + list(built.get("params", [])))
-    hide_sketches(final, feats)
-    # the final design, components and all, must still match the imported solid
+    final = placed(built)
+    feats_out = final["features"]
+    # the final design, components and all, must still match the imported solid (the search has
+    # checked that, unless something was changed in it since)
     import json, tempfile
     with tempfile.TemporaryDirectory(prefix="sw2sc-tree-") as tmp:
         a, b_ = os.path.join(tmp, "a.solidcraft"), os.path.join(tmp, "b.solidcraft")
         json.dump(design, open(a, "w", encoding="utf-8"))
         json.dump(final, open(b_, "w", encoding="utf-8"))
-        if not verify.same(verify.evaluate(cli, b_), verify.evaluate(cli, a)) or not verify.same_shape(cli, a, b_):
+        if not verify.checked(final) and (
+                not verify.same(verify.evaluate(cli, b_), verify.evaluate(cli, a)) or not verify.same_shape(cli, a, b_)):
             rep.stats["feature_tree"] = "read; kept the imported solid (the rebuilt design didn't match)"
             return design
     coverage = verify.sketch_dimension_coverage(feats, final)

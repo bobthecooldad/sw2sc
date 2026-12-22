@@ -698,9 +698,40 @@ def _reference_has_no_volume(feats: list, reference: dict, ref: dict) -> str | N
     return "the part's own geometry: it is surfaces without a volume, which a tree that makes a solid can't match"
 
 
-def rebuild(feats: list, reference: dict, name: str, cli: str | None = None) -> dict | None:
+# how a design is delivered (a function of it), and the text of the one that passed the whole check
+_PLACED: dict = {}
+
+
+def checked(design: dict) -> bool:
+    """Whether the last `rebuild` compared this very design with the part's own solid."""
+    return _PLACED.get("checked") == json.dumps(design)
+
+
+def _whole_match(cli: str, d: dict, path: str, ref: dict, ref_path: str) -> bool:
+    """Whether the design `d`, written to `path`, matches the part's own solid: compared as it is
+    delivered, so that the same check isn't made again for that very design."""
+    if not _judge(cli, path, ref):
+        return False
+    placing = _PLACED.get("placing")
+    if not placing:
+        return same_shape(cli, ref_path, path)
+    text = json.dumps(placing(d))
+    placed = os.path.join(os.path.dirname(path), "placed.solidcraft")
+    with open(placed, "w", encoding="utf-8") as fh:
+        fh.write(text)
+    r = evaluate(cli, placed)
+    if not same(r, ref) or not same_volume(r, ref) or not same_shape(cli, ref_path, placed):
+        return False
+    _PLACED["checked"] = text
+    return True
+
+
+def rebuild(feats: list, reference: dict, name: str, cli: str | None = None, placing=None) -> dict | None:
     """The feature tree as a SolidCraft design whose rebuild matches `reference` (a design with
-    the part's own solid), or None."""
+    the part's own solid), or None. `placing` turns a design into the one that is delivered: that
+    one is compared (`checked`)."""
+    _PLACED.clear()
+    _PLACED["placing"] = placing
     cli = cli or find_cli()
     if not cli or not fully_decoded(feats):
         return None
@@ -1194,7 +1225,7 @@ def _search(name, feats, extr, revs, sk_list, options, rev_opts, path, cli, ref,
                     for d in _sequential(name, feats, dict(choices), planes, constraints, cli, os.path.dirname(path), ref, reach, edges):
                         with open(path, "w", encoding="utf-8") as fh:
                             json.dump(d, fh)
-                        if _judge(cli, path, ref) and same_shape(cli, ref_path, path):
+                        if _whole_match(cli, d, path, ref, ref_path):
                             return d
                         tries += 1
                         if tries > MAX_TRIES:
