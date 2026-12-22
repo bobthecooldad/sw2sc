@@ -710,17 +710,14 @@ def checked(design: dict) -> bool:
 def _whole_match(cli: str, d: dict, path: str, ref: dict, ref_path: str) -> bool:
     """Whether the design `d`, written to `path`, matches the part's own solid: compared as it is
     delivered, so that the same check isn't made again for that very design."""
-    if not _judge(cli, path, ref):
-        return False
     placing = _PLACED.get("placing")
     if not placing:
-        return same_shape(cli, ref_path, path)
+        return _judge(cli, path, ref) and same_shape(cli, ref_path, path)
     text = json.dumps(placing(d))
     placed = os.path.join(os.path.dirname(path), "placed.solidcraft")
     with open(placed, "w", encoding="utf-8") as fh:
         fh.write(text)
-    r = evaluate(cli, placed)
-    if not same(r, ref) or not same_volume(r, ref) or not same_shape(cli, ref_path, placed):
+    if not _judge(cli, placed, ref) or not same_shape(cli, ref_path, placed):
         return False
     _PLACED["checked"] = text
     return True

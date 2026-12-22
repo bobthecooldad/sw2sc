@@ -67,6 +67,8 @@ pub trait Evaluator {
     fn shape_matches(&mut self, reference: &Value, candidate: &Value) -> bool {
         same_shape(self, reference, candidate)
     }
+    /// Whether `evaluate` has this design's numbers already and need not build it.
+    fn has_evaluated(&self, _design: &Value) -> bool { false }
     /// Describes the geometric evidence used by the host, when available.
     fn shape_check_note(&self) -> Option<&'static str> { None }
     /// Seconds since some fixed start (for the time budget).

@@ -211,6 +211,9 @@ impl Evaluator for Timed<'_> {
     fn shape_matches(&mut self, reference: &Value, candidate: &Value) -> bool {
         self.inner.now() <= self.deadline.get() && self.inner.shape_matches(reference, candidate)
     }
+    fn has_evaluated(&self, design: &Value) -> bool {
+        self.evals.contains_key(&key_of(design))
+    }
     fn now(&self) -> f64 {
         self.inner.now()
     }
@@ -454,7 +457,10 @@ impl Ctx<'_> {
 
     /// Evaluate a candidate, remember how close it came, and say whether it matches.
     fn judge(&mut self, d: &Value) -> bool {
-        let r = self.ev.evaluate(d);
+        // (the design as it is delivered has the same solid, and is the one compared below: it is
+        // measured at once where the search's own form of it wasn't built already)
+        let placed = self.placing.map(|placing| placing(d, self.feats));
+        let r = self.ev.evaluate(placed.as_ref().filter(|_| !self.ev.has_evaluated(d)).unwrap_or(d));
         self.out.tries += 1;
         // `SW2SC_TRACE_DESIGNS=FOLDER`: every whole design the search made, by number
         if let Some(dir) = std::env::var_os("SW2SC_TRACE_DESIGNS") {
@@ -477,8 +483,7 @@ impl Ctx<'_> {
         let reference = self.reference.clone();
         // (the design as it is delivered is the one compared: that takes as long as building a
         // large part four times, and is not done again for the same design)
-        let Some(placing) = self.placing else { return self.ev.shape_matches(&reference, d) };
-        let placed = placing(d, self.feats);
+        let Some(placed) = placed else { return self.ev.shape_matches(&reference, d) };
         let r = self.ev.evaluate(&placed);
         if !same(r.as_ref(), self.rf.as_ref()) || !same_volume(r.as_ref(), self.rf.as_ref()) || !self.ev.shape_matches(&reference, &placed) {
             return false;

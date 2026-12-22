@@ -137,7 +137,13 @@ fn identity() -> Value {
 /// then its properties and material (`props`).
 pub fn convert_part(sw: &SwFile, name: &str, file_name: &str, ev: &mut dyn Evaluator) -> Result<(Value, Report), String> {
     let (mut design, mut rep) = convert_shape(sw, name, file_name, ev)?;
-    let bodies = ev.evaluate(&design).map(|e| e.names).unwrap_or_default();
+    // (its bodies' names are the same without its colours: the design as it was checked, which a
+    // host need not build again)
+    let mut plain = design.clone();
+    if let Some(o) = plain.as_object_mut() {
+        o.remove("appearances");
+    }
+    let bodies = ev.evaluate(&plain).map(|e| e.names).unwrap_or_default();
     if !rep.tree {
         // a sheet metal part whose tree didn't rebuild: its solid recognised as sheet metal, so
         // it has its flat pattern, bend table and DXF (its flanges aren't features to edit)
