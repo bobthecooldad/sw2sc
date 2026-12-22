@@ -69,7 +69,11 @@ Record each new finding here.
   fixed run of fields, `00 00 F0 3F 1E 00` and the point's x and y as doubles in the sketch
   plane (metres). Here the points were (0.05, 0.05), (−0.05, −0.05), (−0.05, 0.05) and
   (0.05, −0.05). Point id 1 is the sketch's origin (0, 0). Newer files (SolidWorks version
-  15000) put 8 more zero bytes between `F0 3F` and `1E 00`. A dimension's or relation's point
+  15000) put 8 more zero bytes between `F0 3F` and `1E 00`. The u16 `1E 00` is a set of bits: in some
+  records one or two of bits 2 to 4 are clear (`0E`, `12`, `1A`, `16`), and x and y follow all the
+  same. What the bits mean is not known. In 3D sketches, read elsewhere, `0E` is common and z follows. A curve's record has its two ends there, then its flag (0
+  or 1), two zero bytes and the double 1 or −1. Curves name their ends by place in the list of point
+  records, so a point missed there moves every later end by one. A dimension's or relation's point
   handle h names point h + 1 (handle 0 the origin). Some sketches number their points one
   later (no point 3, point 1 a point on a circle, point 2 at the origin): there handle h names
   point h + 2. Found on a plate whose two 20 and 45 mm point-to-point dimensions measure 28

@@ -1752,11 +1752,20 @@ def _segment(b: bytes, h: int, k: int) -> tuple:
     return struct.unpack_from("<I", b, h - 8)[0] if h >= 8 else 0, struct.unpack_from("<i", b, k + 16)[0] != -1
 
 
+def _point_mark(b: bytes, k: int) -> bool:
+    """Whether a point's x and y follow the u16 at `k`. It is mostly `1E 00`; in others some of the
+    three bits above the lowest two are clear (`0E`, `12`, `1A`, `16`). A curve record has its
+    first end there."""
+    if k + 18 > len(b) or b[k] & 0xE3 != 2 or b[k + 1] or _curve_starts_at_30(b, k):
+        return False
+    return b[k] == 0x1E or all(v == 0 or 1e-30 < abs(v) < 1000 for v in struct.unpack_from("<dd", b, k + 2))
+
+
 def _entities(b: bytes, s: int, e: int, edges: bool = False, numbers: list | None = None) -> list:
     """A sketch's point and curve records in order. Ported from cadkit-kernel
     crates/ck-sldprt/src/sketch.rs `entities` (MIT OR Apache-2.0). Each record is a u32 id, then
     `FF FF <schema u8 <= 40> 00 <version 1..8> FF*8`, `00 00 80 BF` and, 20 bytes on, `80 BF`; then
-    after the first `F0 3F` (and 8 zero bytes in newer streams) either a point (`1E 00`, x, y) or
+    after the first `F0 3F` (and 8 zero bytes in newer streams) either a point (`_point_mark`, x, y) or
     a curve (u16 first end, u16 last end, u16 flag, 0 = construction; then i32 sense at +16 and six
     u16 at +20, the first an arc's or circle's centre where the second is `FFFE`). A point whose
     record refers to another object (a class tag or declaration where plain records have
@@ -1829,9 +1838,7 @@ def _entities(b: bytes, s: int, e: int, edges: bool = False, numbers: list | Non
             if b[k:k + 8] != bytes(8):
                 continue
             k += 8
-        if b[k:k + 2] == b"\x1e\x00" and not _curve_starts_at_30(b, k):
-            if k + 18 > len(b):
-                continue
+        if _point_mark(b, k):
             x, y = struct.unpack_from("<dd", b, k + 2)
             if math.isfinite(x) and math.isfinite(y):
                 out.append(("P", pid, x, y, True))

@@ -31,6 +31,8 @@ Each release has a survey log in `logs/survey-<version>.md`.
 - The plugin rebuilds large parts in less time, so more of them arrive with their feature tree inside
   its 300 s. It no longer has SolidCraft build a design again only to ask something else about it, and
   it matches the edges of fillets about three times as fast. The checks and the limit are the same.
+- Read sketch points whose record has another mark before the coordinates. They were taken for curves,
+  and every curve that names its ends by a later place in the list got the wrong points. Both converters.
 - Do not take a curve record for a point where the curve starts at the 31st point of its sketch. It
   moved the point with its number to the origin, and the curve was lost. Both converters.
 - `check_shape.py` draws matched bodies under one name. SolidCraft hatches a cut face by the body's

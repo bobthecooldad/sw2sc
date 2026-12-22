@@ -3745,6 +3745,14 @@ fn curve_starts_at_30(b: &[u8], k: usize) -> bool {
     k + 16 <= b.len() && matches!(b[k + 4..k + 8], [0 | 1, 0, 0, 0]) && f64_at(b, k + 8).abs() == 1.0
 }
 
+/// Whether a point's x and y follow the u16 at k. It is mostly `1E 00`; in others some of the three
+/// bits above the lowest two are clear (`0E`, `12`, `1A`, `16`). A curve record has its first
+/// end there.
+fn point_mark(b: &[u8], k: usize) -> bool {
+    k + 18 <= b.len() && b[k] & 0xe3 == 2 && b[k + 1] == 0 && !curve_starts_at_30(b, k)
+        && (b[k] == 0x1e || [f64_at(b, k + 2), f64_at(b, k + 10)].iter().all(|v| *v == 0.0 || (1e-30 < v.abs() && v.abs() < 1000.0)))
+}
+
 /// Curve-handle tags for a file whose numbering has drifted before its first sketch,
 /// as `_handle_tags_file`: only where no handle tag in any point's list is one the numbering
 /// gives a curve class, those tags take the curve classes in the order the stream brings them in.
@@ -3930,10 +3938,7 @@ fn entities_on(b: &[u8], s: usize, e: usize, edges: bool, mut numbers: Option<&m
             }
             k += 8;
         }
-        if b.get(k..k + 2) == Some(&[0x1e, 0x00]) && !curve_starts_at_30(b, k) {
-            if k + 18 > b.len() {
-                continue;
-            }
+        if point_mark(b, k) {
             let (x, y) = (f64_at(b, k + 2), f64_at(b, k + 10));
             if x.is_finite() && y.is_finite() {
                 out.push(Ent::P(pid, x, y, true));
@@ -5363,6 +5368,37 @@ mod placed_point_tests {
         read_sketch_once(&b, &Tags::new(), &mut sk, 0, b.len(), None, &Tags::new(), false);
         assert_eq!(sk.points.len(), 4);
         assert_eq!(sk.placed_points, vec![1, 4]);
+    }
+
+    #[test]
+    fn a_point_with_another_mark_keeps_its_place_in_the_list() {
+        let record = |id: u32, body: &[u8]| {
+            let mut v = id.to_le_bytes().to_vec();
+            v.extend([0xff, 0xff, 0x1f, 0, 3]);
+            v.extend([0xff; 8]);
+            v.extend([0, 0, 0x80, 0xbf]);
+            v.extend([0; 16]);
+            v.extend([0x80, 0xbf]);
+            v.extend([0; 22]);
+            v.extend([0xf0, 0x3f]);
+            v.extend([0; 8]);
+            v.extend(body);
+            v.extend([0; 48]);
+            v
+        };
+        let marks = [0x1eu16, 0x12, 0x0e, 0x1a, 0x16, 0x0a];
+        let mut b: Vec<u8> = marks.iter().zip(1u32..).flat_map(|(mark, id)| {
+            record(id, &[&mark.to_le_bytes()[..], &(0.01 * (id - 1) as f64).to_le_bytes(), &0.02f64.to_le_bytes()].concat())
+        }).collect();
+        // curves from the 19th and the 15th point stay curves; so does an end that no point mark is
+        for (id, a, way) in [(1u32, 0x12u16, 1.0f64), (2, 0x0e, -1.0), (3, 0x11, 1.0)] {
+            b.extend(record(id, &[&a.to_le_bytes()[..], &[3, 0, 1, 0, 0, 0], &way.to_le_bytes()].concat()));
+        }
+        let ents = entities(&b, 0, b.len());
+        let points: Vec<_> = ents.iter().filter_map(|x| match x { Ent::P(id, x, y, at) => Some((*id, *x, *y, *at)), _ => None }).collect();
+        assert_eq!(points, (0..6).map(|n| (n + 1, 0.01 * n as f64, 0.02, true)).collect::<Vec<_>>());
+        let ends: Vec<_> = ents.iter().filter_map(|x| match x { Ent::S(_, a, c, ..) => Some((*a, *c)), _ => None }).collect();
+        assert_eq!(ends, vec![(0x12, 3), (0x0e, 3), (0x11, 3)]);
     }
 
     #[test]
