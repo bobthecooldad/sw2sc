@@ -128,6 +128,8 @@ def _prune_circle_markers(pts, curves, cons, markers):
     remove = markers - used - {0}
     if not remove:
         return
+    used.update(con["center"] for con in cons if "center" in con)
+    remove -= used
     remap = {}
     kept = []
     for i, point in enumerate(pts):
@@ -141,7 +143,7 @@ def _prune_circle_markers(pts, curves, cons, markers):
         for key in fields[curve["type"]]:
             curve[key] = remap[curve[key]]
     for con in cons:
-        for key in ("p", "q"):
+        for key in ("p", "q", "center"):
             if isinstance(con.get(key), int):
                 con[key] = remap[con[key]]
 
@@ -465,10 +467,16 @@ def sketch_feature(sk: Sketch, fid: int, constraints: bool = True) -> dict:
         pts[index[pid]]["fixed"] = True
     _prune_circle_markers(pts, curves, cons, markers)
     sk.params = params
+    for pattern in sk.patterns:         # by the points' own names
+        at = pattern["kind"]
+        at["center"] = "origin" if at["center"] == 0 else f"p{at['center']}"
     result = {"id": fid, "name": sk.name, "plane": plane, "suppressed": False, "type": "sketch",
               "sketch": {"constraints": cons, "curves": curves, "points": pts,
                          "counters": {"a": len(sk.arcs), "c": len(sk.circles), "e": len(getattr(sk, "ellipses", [])),
                                       "k": len(cons), "l": len(sk.lines), "n": len(getattr(sk, "conics", [])), "s": len(sk.splines)}}}
+    if sk.patterns:
+        result["sketch"]["patterns"] = sk.patterns
+        result["sketch"]["counters"]["pat"] = len(sk.patterns)
     if sk.spatial_lines:
         result["sketch"]["wires"] = [
             {"id": f"w{cid + 1}", "space": "component",
@@ -581,7 +589,25 @@ def _loose_curves(out, ids, sketches):
             cid = curve["id"]
             if curve["type"] in ("line", "arc") and cid not in used and any(crosses(path(sketches[name], cid), h) for h in holes):
                 curve["construction"] = True
+    _patterned_profiles(out)
     return out
+
+
+def _patterned_profiles(out: list) -> None:
+    """An extrude of every circle of a sketch with a pattern, all apart, takes the sketch's drawn area
+    rather than the circles by name: more copies than there are now would not be among those."""
+    for g in out:
+        prof = g.get("profiles") or {}
+        if g.get("type") != "extrude" or prof.get("type") != "curves":
+            continue
+        sk = next((f["sketch"] for f in out if f.get("type") == "sketch" and f["id"] == g.get("sketch")), {})
+        drawn = [c for c in sk.get("curves", []) if not c.get("construction")]
+        if not sk.get("patterns") or any(c["type"] != "circle" for c in drawn) \
+                or sorted(prof.get("loops", [])) != sorted([c["id"]] for c in drawn):
+            continue
+        rings = [(*sk["points"][c["c"]]["pos"], c["r"]) for c in drawn]
+        if all(math.dist(a[:2], b[:2]) > a[2] + b[2] + 1e-6 for n, a in enumerate(rings) for b in rings[:n]):
+            g["profiles"] = {"type": "drawn_material"}
 
 
 def _prefer_raw_dimension_points(sk: Sketch, P: dict, origin: list) -> bool:
@@ -808,10 +834,12 @@ def sketch_constraints(sk: Sketch, index: dict, curves: list) -> tuple[list, lis
     sk.outside_points = set()
     by_record = _record_line_dimensions(sk, P)
     # what the reader found a dimension's last record to measure exactly comes before any search
-    between = {}
+    between, gaps = {}, {}
     for nm, _cls, val, _handles in sk.dims:
         kind, operands = sk.measured.get(nm, ("", []))
-        if kind in ("sgPntPntDist", "sgPntPntHorDist", "sgPntPntVertDist"):
+        if operands and operands[0][0] == "sgArcHandle":
+            gaps[nm] = [sk.record_circles[h] for _c, h in operands]
+        elif kind in ("sgPntPntDist", "sgPntPntHorDist", "sgPntPntVertDist"):
             between[nm] = (kind, *(sk.raw_point_ids[h] for _c, h in operands))
         elif reading := _record_line_reading(sk, P, kind, val, operands):
             by_record[nm] = reading[:3]
@@ -935,6 +963,37 @@ def sketch_constraints(sk: Sketch, index: dict, curves: list) -> tuple[list, lis
             params.append({"name": radial, "expr": f"{pname} / 2", "model": True, "unit": "mm"})
         return True
 
+    def write_gap(nm, mm, rings):
+        """The distance between two circles with one centre, as the gap between their edges. One on a
+        model edge is drawn as construction, held by the centre and the point its record names."""
+        at = []
+        for centre, q, edge in rings:
+            r = math.dist(P[centre], P[q])
+            n = next((n for n, (c, radius) in enumerate(sk.circles) if math.dist(P[c], P[centre]) < 1e-9
+                      and abs(radius - r) < 1e-9 and (not edge or (c, n in sk.construction_circles) == (centre, True))), None)
+            arc = None if edge else next((k for k, (a, c, ctr) in enumerate(sk.arcs)
+                                          if ctr == centre and q in (a, c)), None)
+            if n is None and arc is None and not edge:
+                return False
+            if edge and n is None:
+                n = len(sk.circles)
+                sk.circles.append((centre, r))
+                sk.construction_circles.add(n)
+            cid = f"c{n + 1}" if n is not None else f"a{arc + 1}"
+            if all(c["id"] != cid for c in curves):
+                curves.append({"c": index[centre], "construction": True, "id": cid, "r": r * 1000, "type": "circle"})
+            at.append(next(k for k, c in enumerate(curves) if c["id"] == cid))
+            if edge:
+                sk.outside_points.update({centre, q} - drawn)
+                on = {"type": "point_on_curve", "p": index[q], "c": at[-1]}
+                if all({**on, "id": c["id"]} != c for c in cons):
+                    cons.append({**on, "id": f"k{len(cons) + 1}"})
+        pname = param_name(sk.name, nm)
+        cons.append({"type": "circle_circle_distance", "a": at[0], "b": at[1], "circles": "nested",
+                     "id": f"k{len(cons) + 1}", "param": pname, "value": round(mm, 9)})
+        params.append({"name": pname, "expr": repr(round(mm, 9)), "model": True, "unit": "mm"})
+        return True
+
     def write_dim(nm, cls, val, handles, phase2=False):
         """One dimension written as constraints and a parameter; False when nothing
         validated. Phase 2 retries a dimension whose curve handles number the curve
@@ -969,6 +1028,8 @@ def sketch_constraints(sk: Sketch, index: dict, curves: list) -> tuple[list, lis
                 return True
 
         if not phase2 and nm in by_record and write_record_line(nm, mm, by_record[nm]):
+            return True
+        if not phase2 and nm in gaps and write_gap(nm, abs(mm), gaps[nm]):
             return True
         if not phase2 and nm in between:
             kind, a, b = between[nm]
@@ -1387,7 +1448,97 @@ def sketch_constraints(sk: Sketch, index: dict, curves: list) -> tuple[list, lis
     for con in relation_constraints(sk, index, curves):
         con["id"] = f"k{len(cons) + 1}"
         cons.append(con)
+    sk.patterns = []
+    for nm, n in sk.counts.items():
+        if all(nm != d[0] for d in sk.dims):
+            _write_pattern(sk, P, index, cindex, nm, n, cons, params)
     return cons, params
+
+
+def _full_turn(P: dict, rows: list, count: int) -> tuple | None:
+    """How rows of curves, each its points' ids, go round a full circle in `count` equal steps: (step,
+    centre, [(copy, point of the first, point of the copy)]); None where they do not."""
+    first = P[rows[0][0][0]]
+    for q in rows[0][1]:
+        for step in (2 * math.pi / count, -2 * math.pi / count):
+            # the centre that turns the first curve's first point onto this one
+            (ax, ay), (bx, by), k = first, P[q], 1 / math.tan(step / 2)
+            cx, cy = (ax + bx - (by - ay) * k) / 2, (ay + by + (bx - ax) * k) / 2
+            pairs = []
+            for row in rows:
+                for i, ids in enumerate(row[1:], 1):
+                    co, si, left = math.cos(i * step), math.sin(i * step), list(ids)
+                    for a in row[0]:
+                        x, y = P[a][0] - cx, P[a][1] - cy
+                        at = cx + co * x - si * y, cy + si * x + co * y
+                        b = next((b for b in left if math.dist(P[b], at) < 1e-8), None)
+                        if b is not None:
+                            left.remove(b)
+                            pairs.append((i, a, b))
+            if len(pairs) == sum(len(ids) for row in rows for ids in row[1:]):
+                return step, (cx, cy), list(dict.fromkeys(pairs))
+    return None
+
+
+def _write_pattern(sk: Sketch, P: dict, index: dict, cindex: dict, name: str, count: int, cons: list, params: list) -> None:
+    """A circular sketch pattern with its number of copies as a parameter. The file links each
+    curve of the pattern to each of its copies in turn, and the last copy to the first (relation
+    57). Written only where every such curve has one copy fewer than the number the parameter holds,
+    and all are the first ones turned by equal steps of a full circle about one point of the sketch."""
+    copies = {}
+    for t, groups in sk.relations:
+        for (a, b) in (g for g in groups if t == 57 and len(g) == 2):
+            if a not in copies and all(a not in v for v in copies.values()):
+                copies[a] = []
+            if a in copies and b not in copies[a]:
+                copies[a].append(b)
+    copies = {a: v for a, v in copies.items() if len(v) == count - 1}
+    if not copies or sum(n == count for nm, n in sk.counts.items() if all(nm != d[0] for d in sk.dims)) != 1:
+        return
+    rows = [[sk.curve_of.get(h) for h in (a, *v)] for a, v in copies.items()]
+    flat = [c for row in rows for c in row]
+    if any(c not in cindex for c in flat) or len(set(flat)) != len(flat):
+        return
+
+    def points(cid):
+        n = int(cid[1:]) - 1
+        return ([sk.circles[n][0]] if cid[0] == "c" else list(sk.arcs[n][2:] + sk.arcs[n][:2]) if cid[0] == "a"
+                else list(sk.lines[n]))
+    if any(row[0][0] != c[0] for row in rows for c in row) or any(
+            abs(sk.circles[int(c[1:]) - 1][1] - sk.circles[int(row[0][1:]) - 1][1]) > 1e-9 for row in rows if row[0][0] == "c" for c in row):
+        return
+
+    found = _full_turn(P, [[points(c) for c in row] for row in rows], count)
+    if found is None:
+        return
+    step, centre, pairs = found
+    held = [pid for pid in P if pid in index and math.dist(P[pid], centre) < 1e-8]
+    if not held:
+        return
+    ends = [index[b] for _i, _a, b in pairs]
+    if len(set(ends)) != len(ends) or set(ends) & {index[a] for _i, a, _b in pairs} or 0 in ends:
+        return          # copies that share a corner
+    middle = 0 if any(index[pid] == 0 for pid in held) else min(held, key=lambda pid: (index[pid], pid))
+    pname = param_name(sk.name, name)
+    orbit = {cindex[c]: r for r, row in enumerate(rows) for c in row}
+    cons[:] = [c for c in cons if not (c["type"] == "equal" and orbit.get(c["a"], -1) == orbit.get(c["b"], -2))]
+    for k, c in enumerate(cons):
+        c["id"] = f"k{k + 1}"
+    instances = []
+    for i in range(1, count):
+        ids = []
+        for con in ([{"type": "pattern_point", "p": index[a], "q": index[b], "center": index[middle] if middle else 0,
+                      "angle": i * step, "offset": [0.0, 0.0], "directions": [None, None]} for j, a, b in pairs if j == i]
+                    + [{"type": "pattern_radius", "a": cindex[row[0]], "b": cindex[row[i]]} for row in rows if row[0][0] == "c"]):
+            ids.append(f"k{len(cons) + 1}")
+            cons.append({**con, "id": ids[-1]})
+        instances.append({"constraints": ids, "curves": [row[i] for row in rows], "index": [i, 0],
+                          "points": [[f"p{a}" if index[a] else "origin", f"p{b}"] for j, a, b in pairs if j == i]})
+    sk.patterns.append({"id": f"pat{len(sk.patterns) + 1}", "entities": [row[0] for row in rows], "instances": instances,
+                        "count_expression": pname,
+                        "kind": {"type": "circular", "center": middle, "count": count, "angle": 360.0,
+                                 "alignment": "right", "reversed": step < 0}})
+    params.append({"name": pname, "expr": str(count), "model": True, "unit": ""})
 
 
 def _offset_constraints(sk: Sketch, index: dict, cindex: dict, val: float, pname: str, done: set) -> list:

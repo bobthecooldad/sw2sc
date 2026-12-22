@@ -564,7 +564,9 @@ def _read_sketch_once(b: bytes, tags: dict, sk: Sketch, s: int, e: int, learned:
         elif pa != pc:
             srec_geom[("line", x[1])] = (pa, pc)
     sk.srec_geom = srec_geom
-    sk.record_lines = _record_lines(_entities(b, s, e, edges=True), raw_ids, sk.points)
+    on_edges = _entities(b, s, e, edges=True)
+    sk.record_lines = _record_lines(on_edges, raw_ids, sk.points)
+    sk.record_circles = _record_circles(on_edges, raw_ids, sk.points)
     segs, segment_shift = _read_segments(b, sk, s, e, partial, old)
     on_ellipse = {}
     for tag, inline_class, cid, pid in entries:
@@ -608,6 +610,7 @@ def _read_sketch_once(b: bytes, tags: dict, sk: Sketch, s: int, e: int, learned:
                 sk.points[pid] = (x, y)
                 raw_added.add(pid)
     _current_dimensions(b, tags, sk, s, e)
+    sk.counts = _whole_numbers(b, s, e)
     sk.origin_external = b.find("Point1@Origin".encode("utf-16le"), s, e) >= 0
     _recover_dimension_lines(sk)
     _recover_dimension_circles(sk)
@@ -1704,6 +1707,21 @@ def _record_lines(ents: list, raw_ids: list, points: dict) -> list:
     return out
 
 
+def _record_circles(ents: list, raw_ids: list, points: dict) -> list:
+    """The circles and arcs of the same list, which dimensions number by themselves: (centre, first
+    end, whether it lies on a model edge), None where one is not read or its ends are not as far
+    from its centre."""
+    out = []
+    for tag, _cid, a, c, _flag, tail in (x for x in ents if x[0] in "SE" and x[5][1] == 0xFFFE):
+        ids = [raw_ids[k] if k < len(raw_ids) else None for k in (tail[0], a, c)]
+        read = all(q in points for q in ids)
+        if read:
+            r, r2 = (math.dist(points[ids[0]], points[q]) for q in ids[1:])
+            read = r > 1e-9 and abs(r - r2) < 1e-9
+        out.append((ids[0], ids[1], tag == "E") if read else None)
+    return out
+
+
 def _entities(b: bytes, s: int, e: int, edges: bool = False) -> list:
     """A sketch's point and curve records in order. Ported from cadkit-kernel
     crates/ck-sldprt/src/sketch.rs `entities` (MIT OR Apache-2.0). Each record is a u32 id, then
@@ -1715,8 +1733,8 @@ def _entities(b: bytes, s: int, e: int, edges: bool = False) -> list:
     `00 00`) has its coordinates further on. The ends and the centre are positions in the
     sketch's list of point records, not point ids.
     A curve on a model edge refers to that edge in the same way, with its ends further on: past an
-    `F0 3F` and 8 zero bytes, a zero flag and a -1.0 eight bytes on, as in a plain construction
-    curve. Such a record counts as a point not located, unless `edges` asks for it as "E".
+    `F0 3F` (and 8 zero bytes in newer streams), a zero flag and a -1.0 eight bytes on, as in a
+    plain construction curve. Such a record counts as a point not located, unless `edges` asks for it as "E".
     In some records the third pair of the FF*8 holds a small number instead: read with `edges` only.
     Returns ("P", id, x, y, located) and ("S" or "E", id, a, c, flag, tail) tuples."""
     heads = []
@@ -1759,9 +1777,9 @@ def _entities(b: bytes, s: int, e: int, edges: bool = False) -> list:
                     if math.isfinite(x) and math.isfinite(y):
                         found = (x, y)
                 o += 1
-            r = h + 35 if edges and zeros and found is None else -1
-            while r >= 0 and (r := b.find(b"\xf0?" + bytes(8), r, end)) >= 0:
-                k = r + 10
+            r = h + 35 if edges and found is None else -1
+            while r >= 0 and (r := b.find(b"\xf0?" + bytes(8 if zeros else 0), r, end)) >= 0:
+                k = r + (10 if zeros else 2)
                 if k + 32 <= len(b) and b[k + 4:k + 6] == bytes(2) and b[k + 8:k + 16] == struct.pack("<d", -1.0):
                     out.append(("E", pid, *struct.unpack_from("<HHH", b, k), struct.unpack_from("<6H", b, k + 20)))
                     break
@@ -3011,6 +3029,20 @@ def _measured_as(sk: Sketch, kinds: list, numbers: list, v: float) -> str | None
     return "sgAnglDim" if any(abs(math.remainder(s * turn - v, math.pi)) < 1e-9 for s in (1, -1)) else None
 
 
+def _circles_apart(sk: Sketch, operands: list, v: float) -> list | None:
+    """A dimension's operands with each circle or arc, named by its place among their records,
+    taken by its centre; two with one centre stay, where v is the gap between them. None where it
+    names a circle not read, or two with one centre measure something else."""
+    rings = [sk.record_circles[h] if h < len(sk.record_circles) else None for c, h in operands if c == "sgArcHandle"]
+    if None in rings:
+        return None
+    if len(rings) == 2 and math.dist(*(sk.points[ring[0]] for ring in rings)) < 1e-9:
+        radii = [math.dist(sk.points[c], sk.points[q]) for c, q, _edge in rings]
+        return operands if abs(abs(radii[0] - radii[1]) - abs(v)) < 1e-9 else None
+    centres = iter(sk.raw_point_ids.index(ring[0]) for ring in rings)
+    return [("sgPointHandle", next(centres)) if c == "sgArcHandle" else (c, h) for c, h in operands]
+
+
 def _current_dimensions(b: bytes, tags: dict, sk: Sketch, s: int, e: int) -> None:
     """Newer files keep a dimension's earlier states: a run of parameter records under one name,
     each with the two handles it had, the last one current. The class number before a record is not
@@ -3028,11 +3060,13 @@ def _current_dimensions(b: bytes, tags: dict, sk: Sketch, s: int, e: int) -> Non
             continue
         kinds = [k if (k := tags.get(tag, "")) in ("sgLineHandle", "sgArcHandle") else "sgPointHandle" for tag, _h in handles]
         operands = sorted(zip(kinds, (h for _tag, h in handles)), key=lambda x: x[0] == "sgLineHandle")
-        kinds, numbers = [k for k, _h in operands], [h for _k, h in operands]
-        cls = None if "sgArcHandle" in kinds else _measured_as(sk, kinds, numbers, v)
+        kinds = [k for k, _h in operands]
+        apart = _circles_apart(sk, operands, v)
+        cls = (None if apart is None else "sgPntPntDist" if apart[0][0] == "sgArcHandle" else
+               _measured_as(sk, [k for k, _h in apart], [h for _k, h in apart], v))
         right += bool(cls)
         if cls:
-            measured[nm] = (cls, operands)
+            measured[nm] = (cls, apart)
         guess = ("sgPntPntDist", "sgPntLineDist", "sgLLDist")[kinds.count("sgLineHandle")]
         read[nm] = (nm, cls or guess, v, operands)
     if right <= len(read) - right:
@@ -3529,6 +3563,25 @@ def _param_value(b: bytes, s: int) -> float | None:
     if b[i + 4:i + 6] == b"\x00\x00" and i + 14 <= len(b):
         return struct.unpack_from("<d", b, i + 6)[0]
     return None
+
+
+def _whole_numbers(b: bytes, s: int, e: int) -> dict:
+    """The sketch's parameters that hold a number of copies, by name: the record of `_param_value`
+    with a u32 where a size has its double, and 3 more zero bytes. The last record is current."""
+    out = {}
+    for i, nm in _parameter_records(b, s, e):
+        i += 4 + 2 * b[i + 3] + 8
+        out.pop(nm, None)
+        if b[i:i + 8] != b"\xff" * 4 + bytes(4):
+            continue
+        i += 8
+        if b[i:i + 3] == b"\xff\xfe\xff":
+            i += 4 + 2 * b[i + 3]
+        if b[i:i + 2] == bytes(2) and b[i + 6:i + 9] == bytes(3) and i + 9 <= e:
+            n = struct.unpack_from("<I", b, i + 2)[0]
+            if 2 <= n <= 500:
+                out[nm] = n
+    return out
 
 
 # the length units KeyWords can show a document's sizes in, as mm: mm, inch, cm, m, foot
