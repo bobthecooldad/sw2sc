@@ -24,9 +24,20 @@ record structure and behavior. Avoid file-specific tests, identifiers and expect
   was stopped before it ended, so this is no measured gain. Four that gave up only when the time
   ran out, or after 33 s, now do so in 10 to 20 s. Two go further than before and stop later or
   build whole designs that do not match.
+- The second part's surfaces lie within 0.0025 mm of the original's. Its pictures differ only by
+  a sketch no feature uses, which stays visible. In both delivered parts many source dimensions
+  are missing or break a later fillet when changed.
+- On 62 other parts with a 60 s search, before and after give the same designs: 13 with a feature
+  tree, 45 as a plain solid, 4 without a result. No part got much slower.
+- Open, sketch points: in 12 of 4562 sketch points of the 19 parts, a later record with the same
+  number and no coordinates replaces the point by one at the origin (values below 1e-300). With
+  that one point put right by hand, the first whole design of a part that never matched has the
+  original's volume within 1e-7 mm³.
 - Open: one part records extrusions whose first end point lies on another sketch's curves than
-  the one they are given, so two sketches or their uses are read the wrong way round. In several
-  2012 files profiles are read with gaps. Rounds on the copied faces of a mirror are not found.
+  the one they are given, so two sketches or their uses are read the wrong way round. That end
+  point lies on the given sketch's curves in 55 of the 59 extrusions it could be tested on. In
+  several 2012 files profiles are read with gaps. Rounds on the copied faces of a mirror are not
+  found.
 
 ## 2026-12-21 — Ribs read from their records
 
