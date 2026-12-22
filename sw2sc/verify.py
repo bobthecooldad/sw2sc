@@ -736,7 +736,7 @@ def rebuild(feats: list, reference: dict, name: str, cli: str | None = None, pla
     LAST.clear()
     _EVALS.clear()
     _FACES.clear()
-    _UNROUNDED.clear()
+    _DEAD_ENDS.clear()
     import time
     _deadline[0] = time.time() + TIME_BUDGET
     # LOOP PREVENTION: cap the number of _search attempts to prevent infinite loops on
@@ -1801,28 +1801,55 @@ def _prefix(name, feats, choices, planes, constraints, picked, upto, cli, tmp):
 
 _EVALS: dict = {}
 _FACES: dict = {}
-_UNROUNDED: dict = {}   # the solids whose roundings, the only features left, all failed: how far that search got
+_DEAD_ENDS: dict = {}   # the searches from a step on that failed, by `_going_on_from`: each
+                        # solid's design, its `_solid_key` once asked for, and how far they got
 
 
-def _roundings_key(d, edges, vol) -> str:
-    """All that the search of a design's roundings asks of it, where they are its last features and
-    it has none before them: each edge of its body, by name and place, its sketches' curves and its
-    features. How a cut was made (its direction, start and end) shows in the body alone."""
+def _going_on_from(i, order, feats, choices, picked, vol, planes):
+    """What a search from step `i` on goes by, but for the solid built so far: the planes of the
+    sketches still to be used, and every choice made so far except how the cuts before it were made
+    (their direction, start and end, which show in that solid alone). None where a feature still to
+    come repeats another as it was made, or bends the sheet."""
+    done, left = order[:i], order[i:]
+    if not done or not left or any(f.kind not in ("boss", "cut", "hole", "fillet", "chamfer") for f in left) \
+            or any(f.kind.startswith("sheet") for f in feats):
+        return None
+    cuts = {f.name for f in done if f.kind == "cut"}
+
+    def made(k):
+        what, _, name = k.partition(":")
+        return what in ("start", "span", "to", "flipside") and name in cuts
+    known = [sorted(map(repr, m.items())) for m in picked.get("") or []]
+    return repr((i, vol and round(vol, 6), known,
+                 sorted((n, k) for n, k in planes.items() if any(f.profile == n for f in left)),
+                 sorted((k, repr(v)) for k, v in choices.items() if k not in cuts),
+                 sorted((k, repr(v)) for k, v in picked.items() if k and not made(k))))
+
+
+def _solid_key(d, edges) -> str:
+    """A design's solid as the steps after it see it: each edge of its body, by name and place, its
+    sketches' curves, its features and parameters. How a cut was made is left out, as in
+    `_going_on_from`, and so is the plane of a sketch that only cuts use."""
     def plain(v):
         if isinstance(v, float):
             return round(v * 1e6)
         if isinstance(v, dict):
             return {k: plain(x) for k, x in v.items()}
         return [plain(x) for x in v] if isinstance(v, (list, tuple)) else v
+
+    def cut(f):
+        return f["type"] == "extrude" and f.get("operation") == "cut"
     parts = []
     for f in d["features"]:
         if f["type"] == "sketch":
-            parts.append([f["id"], f["name"], f["sketch"].get("points"), f["sketch"].get("curves")])
-        elif f["type"] == "extrude" and f.get("operation") == "cut":
+            users = [g for g in d["features"] if g.get("sketch") == f["id"]]
+            parts.append([f["id"], f["name"], None if users and all(map(cut, users)) else f.get("plane"),
+                          f["sketch"].get("points"), f["sketch"].get("curves")])
+        elif cut(f):
             parts.append([f["id"], f["name"], f.get("sketch")])
         else:
             parts.append(f)
-    return json.dumps(plain([vol, edges, parts]), sort_keys=True)
+    return json.dumps(plain([edges, d.get("params"), parts]), sort_keys=True)
 
 
 def _moved_after(feats, f) -> bool:
@@ -2259,35 +2286,34 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                 return False
         return True
 
-    rounds = ("fillet", "chamfer")
-
     def step(i, choices, picked, vol, planes):
-        """A step of the search, once for each solid where only roundings are left: different ways
-        to make the cuts before them often come to the same solid, and where no way to round it
-        made the part, none will."""
+        """A step of the search, once for each solid built so far: different ways to make its cuts
+        often come to the same one, and where no way on from it made the part, none will."""
         late = lambda: __import__("time").time() > _deadline[0] or _shut["hopeless"]  # noqa: E731
-        if not 0 < i < len(order) or any(f.kind not in rounds for f in order[i:]) or any(f.kind in rounds for f in order[:i]) \
-                or any(f.kind.startswith("sheet") for f in feats) or late():
+        key = _going_on_from(i, order, feats, choices, picked, vol, planes)
+        if key is None or late():
             yield from step_on(i, choices, picked, vol, planes)
             return
-        d = features.design(name, feats, choices, planes, constraints, picked)
-        d.pop("pending", None)
-        edges = fillets._edge_answers(d, cli, tmp)
-        if edges is None:
-            yield from step_on(i, choices, picked, vol, planes)
-            return
-        key = f"{constraints}|{_box['relax']}|{_roundings_key(d, edges, vol)}"
+        key = f"{constraints}|{_box['relax']}|{key}"
+        d = features.design(name, feats[:feats.index(order[i - 1]) + 1], choices, planes, constraints, picked, order[i - 1].name)
+        solid_of = lambda x: (lambda e: None if e is None else _solid_key(x, e))(fillets._edge_answers(x, cli, tmp))  # noqa: E731
+        solid = None
+        if _DEAD_ENDS.get(key):
+            solid = solid_of(d)
+            for x in _DEAD_ENDS[key]:
+                if solid and x[1] is None:
+                    x[1] = solid_of(x[0])
+                if solid and x[1] == solid:
+                    if progress is not None:   # (as far as the search from it got: what the planes to skip go by)
+                        progress[0] = max(progress[0], x[2])
+                    return
         before = progress[0] if progress is not None else -1
-        if key in _UNROUNDED:
-            if progress is not None:
-                progress[0] = max(before, _UNROUNDED[key])
-            return
         if progress is not None:
             progress[0] = -1
         yield from step_on(i, choices, picked, vol, planes)
         # (only a search that ran to its end says so)
         if not late():
-            _UNROUNDED[key] = progress[0] if progress is not None else -1
+            _DEAD_ENDS.setdefault(key, []).append([d, solid, progress[0] if progress is not None else -1])
         if progress is not None:
             progress[0] = max(before, progress[0])
 

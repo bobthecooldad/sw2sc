@@ -31,6 +31,13 @@ Each release has a survey log in `logs/survey-<version>.md`.
 - The plugin rebuilds large parts in less time, so more of them arrive with their feature tree inside
   its 300 s. It no longer has SolidCraft build a design again only to ask something else about it, and
   it matches the edges of fillets about three times as fast. The checks and the limit are the same.
+- Compare the rebuilt part with its solid once, in the form that is delivered. The search compared its
+  own form first and the delivered one after it. Anything changed after the comparison is still
+  compared again. Both converters.
+- Stop sooner where nothing more can be found. The edges of a fillet are not searched again for faces
+  it does not ask about, the search goes on once from each solid that different ways to make a cut
+  come to, and a build is given up when the holes still to come cannot take away what is too much.
+  Both converters.
 - Do not take a curve record for a point where the curve starts at the 31st point of its sketch. It
   moved the point with its number to the origin, and the curve was lost. Both converters.
 - `check_shape.py` draws matched bodies under one name. SolidCraft hatches a cut face by the body's
