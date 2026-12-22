@@ -21,15 +21,18 @@ extrude placement. It has known faults and is for testing, not for general use.
 Measured on this build with the Rust converter and SolidCraft 0.68.0, on the eleven public
 NIST 2018 parts:
 
-- Two parts deliver an editable tree that matches the saved solid by geometry: CTC 01 with 61 of 64
-  sketch dimensions and CTC 04 with 85 of 94. At `dfda6b0` only CTC 01 did. No match was lost.
-  CTC 04 has not passed the picture check, which draws a leftover sketch, so neither is a full pass.
-- The other nine fall back to the imported solid.
-- CTC 02 and CTC 05 now take about 300 s, up from under a minute, because the search gets further
-  before it gives up. CTC 04 takes about 340 s and FTC 08 about 390 s.
+- Three parts deliver an editable tree that matches the saved solid by geometry: CTC 01 with 61 of
+  64 sketch dimensions, CTC 04 with 91 of 94 and FTC 08 with 25 of 29. At `dfda6b0` only CTC 01 did.
+  These are command-line results. The plugin stops at 300 s, so in SolidCraft CTC 04 and FTC 08
+  still arrive as imported solids.
+- The other eight fall back to the imported solid.
+- Some parts that fall back take up to about 380 s, because the search gets further before it stops.
+- Known fault: in the plugin, one part of a wider set that `dfda6b0` delivers with its tree now
+  arrives as an imported solid. Its reference solid misses SolidCraft's accuracy limit slightly
+  where two cylinders cross. A fix is being tested.
 - Python and Rust designs agree on the eight parts that can be compared. The readers agree on ten
   of eleven parts; FTC 10 differs in one sketch's `used` flag.
-- Tests: 729 Python passed with 29 skipped; all Rust tests passed.
+- Tests: 752 Python passed with 29 skipped; all Rust tests passed.
 
 The rule for fillets that list their own faces first is now used only where it finds at least as many
 edges as the older reading. Correction: an earlier version of this page said 70 changed fillets and
@@ -37,7 +40,7 @@ chamfers matched better and 1 worse. That check was wrong. With a corrected chec
 public parts, 62 of 617 selections are better than at `dfda6b0` and 20 score lower: 14 are full
 rounds the check can't judge, one is right in the new reading, and 5, all in one part, are worse.
 Ribs, Hole Wizard slots and cuts up to a round or slanted next face are now read.
-After these changes CTC 01 and CTC 04 still match by geometry.
+
 
 ## Earlier verification, 2026-12-19
 
