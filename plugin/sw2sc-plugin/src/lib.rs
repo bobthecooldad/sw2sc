@@ -174,6 +174,9 @@ fn both_ways_design(part: &Value, solid: &Value, part_name: &str, solid_name: &s
 fn read_both_ways(b: &BothWays, timeline: &[Value], bodies: &[Value], part_volume: f64) -> Option<(f64, f64)> {
     if timeline.iter().any(|f| f.get("error").is_some_and(|e| !e.is_null() && e.as_str() != Some(""))) { return None; }
     let volume = |b: &Value| b["volume_mm3"].as_f64().filter(|v| v.is_finite() && *v > 0.0);
+    // (a part with a closed cavity leaves a piece of the box in it, which the second cut passes by)
+    let piece = format!("{} (", b.box_name);
+    if bodies.iter().any(|x| x["name"].as_str().is_some_and(|n| n.starts_with(&piece))) { return None; }
     let (left, too_much): (Vec<&Value>, Vec<&Value>) = bodies.iter().partition(|x| x["name"] == b.box_name.as_str());
     let [left] = left[..] else { return None };
     let extra = too_much.iter().map(|x| volume(x)).sum::<Option<f64>>()?;
@@ -825,7 +828,7 @@ mod comparison_tests {
         };
         // the same from one build
         let solidcraft = std::ffi::OsString::from(&cli);
-        let both = |ev: &mut CliEvaluator, part: &Value, solid: &Value| -> (f64, f64) {
+        let both = |ev: &mut CliEvaluator, part: &Value, solid: &Value| -> Option<(f64, f64)> {
             let (p, s) = (ev.evaluate(part).unwrap(), ev.evaluate(solid).unwrap());
             let (lo, hi) = ([-20.0; 3], [40.0; 3]);
             let b = both_ways_design(part, solid, &p.names[0], &s.names[0], lo, hi).unwrap();
@@ -833,9 +836,11 @@ mod comparison_tests {
             let out = Command::new(&solidcraft).arg("eval").arg(&design_path).output().unwrap();
             let r: Value = serde_json::from_slice(&out.stdout).unwrap();
             read_both_ways(&b, r["timeline"].as_array().unwrap(), r["bodies"].as_array().unwrap(), p.volume.unwrap())
-                .unwrap_or_else(|| panic!("{}", r["timeline"]))
         };
-        let near = |a: (f64, f64), b: (f64, f64)| assert!((a.0 - b.0).abs() < 1e-5 && (a.1 - b.1).abs() < 1e-5, "{a:?} {b:?}");
+        let near = |a: Option<(f64, f64)>, b: (f64, f64)| {
+            let a = a.expect("both differences");
+            assert!((a.0 - b.0).abs() < 1e-5 && (a.1 - b.1).abs() < 1e-5, "{a:?} {b:?}")
+        };
         let candidate = block("Candidate", 0.0);
         let reference = export(&block("Block", 0.0));
         near(both(&mut ev, &candidate, &reference), (0.0, 0.0));
@@ -859,7 +864,8 @@ mod comparison_tests {
         with_cut["next_id"] = json!(4);
         let cut_reference = export(&with_cut);
         near(both(&mut ev, &candidate, &cut_reference), (8.0, 0.0));
-        near(both(&mut ev, &with_cut, &reference), (0.0, 8.0));
+        // a part with a closed cavity splits the box: two builds decide
+        assert!(both(&mut ev, &with_cut, &reference).is_none());
         assert!((difference(&mut ev, &candidate, &cut_reference) - 8.0).abs() < 1e-6);
         assert!(difference(&mut ev, &cut_reference, &candidate).abs() < 1e-6);
         fs::remove_file(&design_path).unwrap();
