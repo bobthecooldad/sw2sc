@@ -152,6 +152,9 @@ fn read_sketch_once(
         if j + 22 > b.len() || !ok || i < 4 {
             continue;
         }
+        if curve_starts_at_30(b, j) {
+            continue; // (its number can be a point's too: it is no second record of that point)
+        }
         let pid = u32_at(b, i - 4);
         if pid == 0xFFFF_FFFF {
             continue; // positions of dimension text, not points
@@ -2865,10 +2868,10 @@ fn read_segments(b: &[u8], sk: &mut Sketch, s: usize, e: usize, partial: &IndexM
             continue;
         }
         let Some(j) = find_in(b, &[0xf0, 0x3f], i, i + 80) else { continue };
-        if b.get(j + 2..j + 4) == Some(&[0x1e, 0x00][..]) || b.get(j + 10..j + 12) == Some(&[0x1e, 0x00][..]) {
+        let k = j + 2 + if b.get(j + 2..j + 10) == Some(&[0u8; 8][..]) { 8 } else { 0 };
+        if (b.get(j + 2..j + 4) == Some(&[0x1e, 0x00][..]) || b.get(j + 10..j + 12) == Some(&[0x1e, 0x00][..])) && !curve_starts_at_30(b, k) {
             continue; // a point record
         }
-        let k = j + 2 + if b.get(j + 2..j + 10) == Some(&[0u8; 8][..]) { 8 } else { 0 };
         if k + 6 > b.len() {
             continue;
         }
@@ -3559,6 +3562,14 @@ fn read_relations(b: &[u8], tags: &Tags, sk: &mut Sketch, s: usize, e: usize) {
     }
 }
 
+/// Whether the `1E 00` at `k` is a curve record's first end, the 31st point of the sketch's list,
+/// and not the mark a point's coordinates follow. A curve record goes on with its last end (u16),
+/// its flag (u16, 0 construction or 1), two zero bytes and its direction as a double, 1 or -1. In
+/// a point record those bytes are the end of x and the start of y.
+fn curve_starts_at_30(b: &[u8], k: usize) -> bool {
+    k + 16 <= b.len() && matches!(b[k + 4..k + 8], [0 | 1, 0, 0, 0]) && f64_at(b, k + 8).abs() == 1.0
+}
+
 /// Curve-handle tags for a file whose numbering has drifted before its first sketch,
 /// as `_handle_tags_file`: only where no handle tag in any point's list is one the numbering
 /// gives a curve class, those tags take the curve classes in the order the stream brings them in.
@@ -3709,7 +3720,7 @@ fn entities_on(b: &[u8], s: usize, e: usize, edges: bool) -> Vec<Ent> {
             }
             k += 8;
         }
-        if b.get(k..k + 2) == Some(&[0x1e, 0x00]) {
+        if b.get(k..k + 2) == Some(&[0x1e, 0x00]) && !curve_starts_at_30(b, k) {
             if k + 18 > b.len() {
                 continue;
             }
@@ -4951,5 +4962,35 @@ mod placed_point_tests {
         read_sketch_once(&b, &Tags::new(), &mut sk, 0, b.len(), None, &Tags::new(), false);
         assert_eq!(sk.points.len(), 4);
         assert_eq!(sk.placed_points, vec![1, 4]);
+    }
+
+    #[test]
+    fn a_curve_from_the_31st_point_is_no_second_record_of_the_point_with_its_number() {
+        let record = |id: u32, body: &[u8]| {
+            let mut v = id.to_le_bytes().to_vec();
+            v.extend([0xff, 0xff, 0x1f, 0, 1]);
+            v.extend([0xff; 8]);
+            v.extend([0, 0, 0x80, 0xbf]);
+            v.extend([0; 16]);
+            v.extend([0x80, 0xbf]);
+            v.extend([0; 22]);
+            v.extend([0xf0, 0x3f]);
+            v.extend([0; 8]);
+            v.extend(body);
+            v.extend([0; 48]);
+            v
+        };
+        let point = |x: f64, y: f64| [&[0x1e, 0][..], &x.to_le_bytes(), &y.to_le_bytes()].concat();
+        let curve = |a: u16, c: u16, flag: u16, way: f64| [&a.to_le_bytes()[..], &c.to_le_bytes(), &flag.to_le_bytes(), &[0, 0], &way.to_le_bytes()].concat();
+        // points whose y or x is 1 or 0 stay points
+        let mut b: Vec<u8> = [(-0.0254, 0.0225), (1.0, 1.0), (0.0, 1.0), (0.0, 0.0)].iter().zip(16..).flat_map(|(&(x, y), id)| record(id, &point(x, y))).collect();
+        for (id, flag, way) in [(16, 1, -1.0), (17, 0, 1.0)] {
+            b.extend(record(id, &curve(30, 6, flag, way)));
+        }
+        let mut sk = Sketch::new("Sketch1", 0);
+        read_sketch_once(&b, &Tags::new(), &mut sk, 0, b.len(), None, &Tags::new(), false);
+        assert_eq!([16, 17, 18, 19].map(|id| sk.points[&id]), [(-0.0254, 0.0225), (1.0, 1.0), (0.0, 1.0), (0.0, 0.0)]);
+        let curves: Vec<_> = entities(&b, 0, b.len()).into_iter().filter_map(|x| match x { Ent::S(id, a, c, flag, _) => Some((id, a, c, flag)), _ => None }).collect();
+        assert_eq!(curves, vec![(16, 30, 6, 1), (17, 30, 6, 0)]);
     }
 }

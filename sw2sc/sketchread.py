@@ -314,6 +314,15 @@ def _read_sketch(b: bytes, tags: dict, sk: Sketch, s: int, e: int, learned: dict
         learned.update(trial)
 
 
+def _curve_starts_at_30(b: bytes, k: int) -> bool:
+    """Whether the `1E 00` at `k` is a curve record's first end, the 31st point of the sketch's
+    list, and not the mark a point's coordinates follow. A curve record goes on with its last end
+    (u16), its flag (u16, 0 construction or 1), two zero bytes and its direction as a double, 1 or
+    -1. In a point record those bytes are the end of x and the start of y."""
+    return (k + 16 <= len(b) and b[k + 4:k + 8] in (bytes(4), b"\x01\0\0\0")
+            and struct.unpack_from("<d", b, k + 8)[0] in (1.0, -1.0))
+
+
 def _read_sketch_once(b: bytes, tags: dict, sk: Sketch, s: int, e: int, learned: dict | None = None,
                       force: dict | None = None, old: bool = False):
     """One reading of a sketch (see `_read_sketch`); `force` gives tags a class whatever the
@@ -336,6 +345,8 @@ def _read_sketch_once(b: bytes, tags: dict, sk: Sketch, s: int, e: int, learned:
         # the point's x, y follow `F0 3F 1E 00`; newer files put 8 zero bytes before the `1E 00`
         if j < 0 or j + 22 > len(b) or not (b[j - 2:j] == b"\xf0\x3f" or b[j - 10:j] == b"\xf0\x3f" + bytes(8)):
             continue
+        if _curve_starts_at_30(b, j):
+            continue  # (its number can be a point's too: it is no second record of that point)
         pid = struct.unpack_from("<I", b, i - 4)[0]
         if pid == 0xFFFFFFFF:
             continue  # positions of dimension text, not points
@@ -1763,7 +1774,7 @@ def _entities(b: bytes, s: int, e: int, edges: bool = False) -> list:
             if b[k:k + 8] != bytes(8):
                 continue
             k += 8
-        if b[k:k + 2] == b"\x1e\x00":
+        if b[k:k + 2] == b"\x1e\x00" and not _curve_starts_at_30(b, k):
             if k + 18 > len(b):
                 continue
             x, y = struct.unpack_from("<dd", b, k + 2)
@@ -2053,9 +2064,11 @@ def _read_segments(b: bytes, sk: Sketch, s: int, e: int, partial: dict, old: boo
         if cid > 0xFFFF:   # (curve ids and point ids are numbered apart: a curve can share a point's id)
             continue
         j = b.find(b"\xf0\x3f", i, i + 80)
-        if j < 0 or b"\x1e\x00" in (b[j + 2:j + 4], b[j + 10:j + 12]):
-            continue      # a point record: its coordinates follow `1E 00`
+        if j < 0:
+            continue
         k = j + 2 + (8 if b[j + 2:j + 10] == bytes(8) else 0)   # (older files: start, end, flag can't all be 0)
+        if b"\x1e\x00" in (b[j + 2:j + 4], b[j + 10:j + 12]) and not _curve_starts_at_30(b, k):
+            continue      # a point record: its coordinates follow `1E 00`
         if k + 6 > len(b):
             continue
         a, c, flag = struct.unpack_from("<HHH", b, k)
@@ -3144,21 +3157,32 @@ def _end_face_tags(refs, tags):
     return named
 
 
-def resolve_end_faces(selections, blends):
+def resolve_end_faces(selections, blends, extrudes=frozenset(), unread=frozenset()):
     """The end-face class tags of each selection whose stream doesn't name the class, from every
     such selection of the file together.
 
     A class tag stands for one kind of face throughout a file. An end face is numbered 0 or 1, so
     a tag with a higher number in any fillet or chamfer names sketch entities in all of them, and
     one that names a face of a fillet or chamfer (`blends`, their ids) is no extrude's end either.
+    A sketch entity is never numbered 0, so a tag that names face 0 of an extrude (`extrudes`, the
+    ids of the bosses and cuts) names ends, whatever its trailing words; only a feature that isn't
+    read (`unread`) may number other faces of that class higher.
+    Two classes that name one face number of one extrude are different kinds of face, so where one
+    has numbered an extrude's sides above 1 the other names ends, even if it also names a fillet's.
     `selections`: per selection its references (tag, feature id, number, trailing word)."""
-    sides = {t for refs in selections for t, fd, v, _n in refs if v > 1 or fd in blends}
+    refs_all = [r for refs in selections for r in refs]
+    known = {t for t, fd, v, _n in refs_all if fd in blends or v > 1 and fd not in unread}
+    zero = {t for t, fd, v, _n in refs_all if v == 0 and fd in extrudes} - known
+    sides = (known | {t for t, _fd, v, _n in refs_all if v > 1}) - zero
     # (an entity's trailing word is a number of its own, an end face's next to nothing)
     wordy = {t for refs in selections for t, _fd, _v, nxt in refs if nxt >= 16}
+    numbered = {t for t, fd, v, _n in refs_all if fd in extrudes and v > 1}
+    shared = {fd for t, fd, v, _n in refs_all if t in numbered and fd in extrudes and v == 1}
+    twins = {t for t, fd, v, _n in refs_all if fd in shared and v == 1} - numbered
     out = []
     for refs in selections:
         small = {t for t, *_r in refs} - sides
-        out.append(small if len(small) == 1 else small - wordy)
+        out.append((small if len(small) == 1 else small - (wordy - zero)) | twins)
     return out
 
 

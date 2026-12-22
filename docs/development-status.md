@@ -45,6 +45,45 @@ record structure and behavior. Avoid file-specific tests, identifiers and expect
   are one face with one name, so the names written cannot serve both. What the original does
   there was not tried.
 
+## 2026-12-22 — Saved solids that open without a volume
+
+- Problem: two parts were searched for up to 319 s although nothing could match. SolidCraft opens
+  their saved solid as loose surfaces, and a rebuilt solid never matches those.
+- Change: such a search now stops at once and says why, in both converters. The two parts take 2
+  and 4 s. A surface part whose tree deletes or splits bodies is still searched.
+- Open, a fault of its own: both saved bodies are closed solids in the source, with every edge on two
+  faces, and are written as one closed solid. SolidCraft refuses one face in the first (a cone, with
+  an edge far off its surface) and two in the second, and then opens the whole body as
+  surfaces. The writing of those faces has not been corrected.
+- The second pass of the Python search now also admits a build that reaches past the part's box where
+  a later round or chamfer can trim it. The Rust search already did.
+- Open: a chamfer or round on an imported body's own edges finds no edges in either converter. Its
+  faces come from no sketch curve, so the matching leaves them out, and edges between two numbered
+  faces are dropped as seams. With both lifted by hand, one part of an import, a cut and a chamfer
+  matches with its whole tree.
+
+## 2026-12-22 — A curve record read as a point
+
+- Problem: some sketch points were read at the origin, with coordinates below 1e-300.
+- Cause: a curve record gives its first end as a position in the sketch's point list. Position 30 is
+  written `1E 00`, the mark a point's coordinates follow. The curve then replaced the point that has
+  its number, and the curve itself was lost.
+- Change: a record is a curve when, after `1E 00`, its second number (the flag) is 0 or 1, two zero
+  bytes follow, and then a double of exactly 1 or -1, the curve's direction. In 104 files all records
+  with such coordinates had this layout, and none of about 13,000 real points did.
+- Result: 27 of 762 sketches in 116 files change, 12 of them in the 19 public parts, and each change
+  comes from such a record. One public part that never matched is delivered with its whole tree.
+- Its surfaces lie within 0.0025 mm of the original's. Its pictures differ only by sketch curves
+  that stay visible. The dimension check fails: 23 of 57 source dimensions are missing, wrong, have
+  no effect or stop the rebuild when changed.
+- Open: this conversion takes 726 s. The matching design is built after 106 s, comparing it with the
+  saved solid takes until 396 s, and what the rest goes to has not been measured.
+- Open: an older file of the same part builds a solid with the right volume, but its centre of mass
+  is 0.07 mm off and it is refused. Three of its linear patterns are read with another direction or
+  spacing than in the newer file.
+- Open: one of 119 files was not compared. Finding ellipse handles took over 70 s in one of its
+  sketches, also without this change, because every pair of points is tried as an axis.
+
 ## 2026-12-22 — Dimensions named by record position
 
 - Problem: on the public part with the fullest feature tree, 6 of 77 dimensions were
@@ -89,6 +128,17 @@ record structure and behavior. Avoid file-specific tests, identifiers and expect
   all the way through, after the level faces; the saved solid still decides. The part is delivered
   whole again, with shape and dimensions verified, in 11 s (18 s before the regression).
 - Of 457 parts, 35 extrusions in all have this end condition, and 11 fully read parts have one.
+- Cuts up to a surface that is not found had the same fault: they were left out, where going all the
+  way through, from one side or both, had matched before. A second part is delivered whole again.
+- Fillet selections: in the saved solids kinds 40 and 74 are the end and side faces of the first
+  extrusion only; every later boss or cut has 81 and 83. Shown on 103 public parts by geometry: 362 of
+  371 extrusions have only flat faces square to their sketch under 40 and 81, and the other 9 are in
+  one part whose sketch planes look misread. An earlier count of improved and worse fillets was made
+  without this and is withdrawn. Counted again, against the release branch: 62 fillets and chamfers
+  read better and 20 score lower. Of those, 14 are full rounds, which this cannot judge, and one is right
+  by its geometry. The other 5 were in one part where one class number names both ends and fillet faces.
+  Its fillet reads as before again, because another class already names the boss's side of that number.
+  Its 4 chamfers run along the faces of a split that isn't read, so their edges have no use yet.
 - Full round fillets have no size, only three lists of faces. Their edges are read from those, and
   the radius is half the distance between the edges. 30 of the 73 unread fillets in 20 parts are
   read this way, and 6 more parts are fully read. One of the six was rebuilt with its whole tree by
@@ -114,9 +164,16 @@ record structure and behavior. Avoid file-specific tests, identifiers and expect
   was stopped before it ended, so this is no measured gain. Four that gave up only when the time
   ran out, or after 33 s, now do so in 10 to 20 s. Two go further than before and stop later or
   build whole designs that do not match.
+- The second part's surfaces lie within 0.0025 mm of the original's. Its pictures differ only by
+  a sketch no feature uses, which stays visible. In both delivered parts many source dimensions
+  are missing or break a later fillet when changed.
+- On 62 other parts with a 60 s search, before and after give the same designs: 13 with a feature
+  tree, 45 as a plain solid, 4 without a result. No part got much slower.
 - Open: one part records extrusions whose first end point lies on another sketch's curves than
-  the one they are given, so two sketches or their uses are read the wrong way round. In several
-  2012 files profiles are read with gaps. Rounds on the copied faces of a mirror are not found.
+  the one they are given, so two sketches or their uses are read the wrong way round. That end
+  point lies on the given sketch's curves in 55 of the 59 extrusions it could be tested on. In
+  several 2012 files profiles are read with gaps. Rounds on the copied faces of a mirror are not
+  found.
 
 ## 2026-12-21 — Ribs read from their records
 

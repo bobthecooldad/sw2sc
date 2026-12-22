@@ -105,3 +105,24 @@ def test_whether_a_profile_closes_depends_on_how_it_is_drawn_alone():
     assert verify._never_closes(f, {"errors": ["Sketch2 has no closed profiles: 2 ends of its curves touch no other curve"]})
     assert not verify._never_closes(f, {"errors": ["Sketch1 has no closed profiles: 2 ends of its curves touch no other curve"]})
     assert not verify._never_closes(f, {"errors": []}) and not verify._never_closes(f, None)
+
+
+def test_a_reference_without_volume_stops_a_tree_that_makes_a_solid():
+    f = lambda *kinds: [Feature(k, k, 0, "") for k in kinds]  # noqa: E731
+    solid = {"features": [{"type": "import", "step": "#1=MANIFOLD_SOLID_BREP('',#2);"}]}
+    sheet = {"features": [{"type": "import", "step": "#1=SHELL_BASED_SURFACE_MODEL('',(#2));"}]}
+    why = verify._reference_has_no_volume
+    for volume in (None, -0.0):
+        assert "closed solid" in why(f("boss"), solid, {"volume": volume})
+        assert why(f("boss", "deletebody"), solid, {"volume": volume})
+        assert "surfaces without a volume" in why(f("revolve"), sheet, {"volume": volume})
+        assert why(f("boss", "deletebody"), sheet, {"volume": volume}) is None
+        assert why(f("import", "sketch"), solid, {"volume": volume}) is None
+    assert why(f("boss"), solid, {"volume": 5.0}) is None
+
+
+@pytest.mark.parametrize("later", ["cut", "chamfer", "fillet", "sheetfold"])
+def test_the_second_pass_admits_a_build_a_later_round_or_chamfer_can_trim(later):
+    feats = [Feature("cut", "First", 0, ""), Feature(later, "Later", 1, "")]
+    assert verify._can_trim_after(feats, feats[0])
+    assert not verify._can_trim_after(feats, feats[1])

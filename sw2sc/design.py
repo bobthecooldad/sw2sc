@@ -2415,7 +2415,7 @@ def design(name: str, feats: list[Feature], choices: dict, planes: dict | None =
                 g["profiles"] = {"type": "curves", "loops": [[f"l{nl + n + 1}" for n in range(4)]]}
             if span is not None:
                 g["extent"] = {"convention": "total_distance", "direction": d, "distance": repr(round(span, 9))}
-                if f.kind == "cut" and f.end_type == 2 and span == 0:   # up to next, by going all the way
+                if f.kind == "cut" and f.end_type in (2, 3, 4, 5) and span == 0:   # up to a face, by going all the way
                     g["extent"].update(distance="0", through_all=True)
             start = (fillets or {}).get("start:" + f.name)
             if start is not None:   # starting at a face of the body so far (verify)

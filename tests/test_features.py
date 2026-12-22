@@ -903,7 +903,7 @@ def test_combine_with_unknown_operation_remains_tbd():
     result = features.read(sw)
     assert len(result) == 1
     assert result[0].kind == "tbd"
-    assert result[0].reason == "combine operation and target/tool bodies not read"
+    assert result[0].reason == "combine: its operation isn't read"
     assert not verify.fully_decoded(result)
 
 

@@ -7,7 +7,7 @@ from sw2sc import design, features
 from sw2sc.features import Feature, Sketch
 from sw2sc.planes import _plane_inside
 from sw2sc.spatial import SpatialPoint, SpatialSketch
-from sw2sc.sketchread import _read_sketch_once
+from sw2sc.sketchread import _entities, _read_sketch_once
 from sw2sc.verify import _hole_point_sets
 
 
@@ -58,6 +58,20 @@ class PlacedPoints(unittest.TestCase):
         _read_sketch_once(b, {}, sk, 0, len(b))
         self.assertEqual(sorted(sk.points), [1, 2, 3, 4])
         self.assertEqual(sk.placed_points, [1, 4])
+
+    def test_a_curve_from_the_31st_point_is_no_second_record_of_the_point_with_its_number(self):
+        def record(id_, body):
+            return (struct.pack("<I", id_) + b"\xff\xff\x1f\x00\x01" + b"\xff" * 8 + b"\x00\x00\x80\xbf" + bytes(16)
+                    + b"\x80\xbf" + bytes(22) + b"\xf0\x3f" + bytes(8) + body + bytes(48))
+        # points whose y or x is 1 or 0 stay points
+        points = {16: (-.0254, .0225), 17: (1., 1.), 18: (0., 1.), 19: (0., 0.)}
+        b = b"".join(record(k, b"\x1e\x00" + struct.pack("<2d", *p)) for k, p in points.items())
+        for id_, flag, way in ((16, 1, -1.), (17, 0, 1.)):
+            b += record(id_, struct.pack("<4Hd", 30, 6, flag, 0, way))
+        sk = Sketch("Sketch1", 0)
+        _read_sketch_once(b, {}, sk, 0, len(b))
+        self.assertEqual({k: sk.points[k] for k in points}, points)
+        self.assertEqual([x[1:5] for x in _entities(b, 0, len(b)) if x[0] == "S"], [(16, 30, 6, 1), (17, 30, 6, 0)])
 
 
 class PlacementPlane(unittest.TestCase):

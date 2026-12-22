@@ -19,7 +19,7 @@ import struct
 from dataclasses import dataclass, field, replace
 from itertools import takewhile
 
-from . import archive, ribs, sheetread
+from . import archive, combines, ribs, sheetread
 
 STREAM = "Contents/Config-0-ResolvedFeatures"
 _CONFIG_STREAM = re.compile(r"^Contents/Config-(\d+)-ResolvedFeatures$")
@@ -106,14 +106,20 @@ def _has_thin_extrude_record(recs, index, end, previous):
                takewhile(lambda r: r.offset < end, recs[index + 1:]))
 
 
-def _apply_end_faces(edge_tags, blends) -> None:
+def _unread_ids(edge_tags, feats) -> set:
+    """The feature ids the fillets' and chamfers' references name that no read feature has."""
+    read_ids = {f.fid for f in feats if f.kind != "tbd"}
+    return {fd for _f, tagged, alt in edge_tags for refs in (tagged, alt) for _t, fd, *_r in refs} - read_ids
+
+
+def _apply_end_faces(edge_tags, blends, extrudes=frozenset(), unread=frozenset()) -> None:
     """Tell end faces from sides in every fillet and chamfer by the whole file's class tags."""
     from .sketchread import resolve_end_faces
     parts = [refs for _f, tagged, alt in edge_tags for refs in (tagged, alt)]
-    named = resolve_end_faces(parts, blends)
+    named = resolve_end_faces(parts, blends, extrudes, unread)
     for n, (f, tagged, alt) in enumerate(edge_tags):
         def groups(refs, ends):
-            faces = [("end" if t in ends else "side", fd, v) for t, fd, v, _n in refs]
+            faces = [("end" if t in ends and v < 2 and fd not in blends else "side", fd, v) for t, fd, v, _n in refs]
             return [tuple(faces[i:i + 2]) for i in range(0, len(faces), 4)], \
                    [tuple(faces[i + 2:i + 4]) for i in range(0, len(faces), 4)]
         if tagged:
@@ -487,6 +493,8 @@ class Feature:
     hole: dict = field(default_factory=dict)  # a hole's sizes (mm, degrees) by SolidCraft's names
     points3d: list = field(default_factory=list)  # a hole's placement points (metres) where they aren't on one plane
     rib_walls: list = field(default_factory=list)  # a rib drawn as separate lines, one wall each: their ids
+    combine: str | None = None                     # a combine's operation, "join" or "cut"
+    combine_bodies: list = field(default_factory=list)  # the source's numbers of the bodies it takes, the main one first
     placed3d: object = None                          # a hole's 3D placement sketch where the plane of its points isn't read
     hole_axes: list = field(default_factory=list)  # for each placement point, its hole's axis in the solid, oriented into the material
     alt_kind: str | None = None  # an extrude whose name says the other kind (boss / cut): tried too
@@ -1286,10 +1294,11 @@ def read(sw) -> list[Feature] | None:
             f = Feature("absorbed", nm, r.offset, r.cls,
                         reason=f"{r.cls}: references kept to the assembly the part was edited in, no solid")
         elif r.cls == "moCombineBodies_c":
-            # The record does not yet establish the operation and the body roles.
-            # Joining every boss would silently lose subtraction or intersection.
-            f = Feature("tbd", nm, r.offset, r.cls,
-                        reason="combine operation and target/tool bodies not read")
+            # Its operation and bodies are read (combines.py), but not which body of the design
+            # each is, so it isn't written: joining every boss instead can give another solid.
+            f = Feature("tbd", nm, r.offset, r.cls)
+            f.combine, f.combine_bodies = combines.read_combine(b, r.offset, end)
+            f.reason = combines.reason(f.combine, f.combine_bodies)
         elif r.cls in ("moSweep_c", "moSweepCut_c"):
             # a sweep: a profile and a path, the two sketches before it (the profile the one with
             # a closed loop; the search tries them the other way round too)
@@ -1529,7 +1538,8 @@ def read(sw) -> list[Feature] | None:
                 origin = tuple(sum(offset[j] * axes[j][k] for j in range(3)) for k in range(3))
                 sk.add_plane((axes, origin), how + ", its offset in the plane's axes")
     sheetread.finalize(out)
-    _apply_end_faces(edge_tags, {f.fid for f in out if f.kind in ("fillet", "chamfer") or f.cls == "VarFillet_c"})
+    _apply_end_faces(edge_tags, {f.fid for f in out if f.kind in ("fillet", "chamfer") or f.cls == "VarFillet_c"},
+                     {f.fid for f in out if f.kind in ("boss", "cut")}, _unread_ids(edge_tags, out))
     from .patternread import read_pattern_records
     read_pattern_records(b, recs, out)
     out = _place_holes(out)

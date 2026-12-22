@@ -9,6 +9,7 @@
 //! part's model space.
 
 pub mod endrefs;
+pub mod combines;
 mod patterns;
 pub mod extrudeends;
 pub mod planes;
@@ -498,6 +499,10 @@ pub struct Feature {
     pub rib_unnamed: bool,
     /// A rib drawn as separate lines, one wall each: their ids.
     pub rib_walls: Vec<String>,
+    /// A combine's operation, "join" or "cut".
+    pub combine: Option<&'static str>,
+    /// The source's numbers of the bodies a combine takes, the main one first.
+    pub combine_bodies: Vec<u32>,
     /// A sweep's path sketch (its profile sketch is `profile`).
     pub path: Option<String>,
     /// A helical sweep's recorded pitch in mm and number of turns.

@@ -742,6 +742,26 @@ fn helix_needs_solid_reference(feats: &[Feature], rf: &Eval) -> bool {
     })
 }
 
+/// Why no rebuild can match a reference that opens without a volume: the tree makes a solid, and a
+/// solid never matches loose surfaces. Where the part's own geometry is written as a closed solid,
+/// that it opens as surfaces is a fault of its own. A surface part whose tree deletes bodies can
+/// still end as surfaces.
+fn reference_has_no_volume(feats: &[Feature], reference: &Value, rf: &Eval) -> Option<&'static str> {
+    let any = |kinds: &[&str]| feats.iter().any(|f| kinds.contains(&f.kind.as_str()));
+    if rf.volume.is_some_and(|v| v != 0.0) || !any(&["boss", "revolve", "sweep", "rib", "sheetbase"]) {
+        return None;
+    }
+    let closed = reference["features"].as_array().into_iter().flatten().filter_map(|f| f["step"].as_str())
+        .any(|s| s.contains("MANIFOLD_SOLID_BREP") || s.contains("BREP_WITH_VOIDS"));
+    if closed {
+        Some("the part's own solid: SolidCraft opens it as surfaces, without a volume, though the file holds a closed solid (a fault in the geometry as written, not in the feature tree)")
+    } else if any(&["deletebody", "split", "surfcut"]) {
+        None
+    } else {
+        Some("the part's own geometry: it is surfaces without a volume, which a tree that makes a solid can't match")
+    }
+}
+
 /// The feature tree as a SolidCraft design whose rebuild matches `reference` (a design with the
 /// part's own solid), or None; and how the search went.
 pub fn rebuild(feats: &mut Vec<Feature>, reference: &Value, name: &str, ev: &mut dyn Evaluator) -> (Option<Value>, Outcome) {
@@ -754,6 +774,10 @@ pub fn rebuild(feats: &mut Vec<Feature>, reference: &Value, name: &str, ev: &mut
     let Some(rf) = rf.filter(|r| r.volume.is_some_and(|v| v != 0.0) || r.area.is_some_and(|a| a != 0.0)) else {
         return (None, outcome);
     };
+    if let Some(why) = reference_has_no_volume(feats, reference, &rf) {
+        outcome.stuck = Some(why.into());
+        return (None, outcome);
+    }
     if helix_needs_solid_reference(feats, &rf) {
         outcome.stuck = Some("helical sweep: verification requires a closed reference solid".into());
         return (None, outcome);
@@ -3855,11 +3879,6 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
                         -(outline_on_edges(sk, plane, height, edges).round() as i64)
                     });
                 }
-                if f.kind == "cut" {
-                    // a round or slanted face can be the next one, which no length to a level face
-                    // reaches: where only one wall is in the way, that is through all (span 0)
-                    end_spans.extend([("positive", 0.0), ("negative", 0.0)]);
-                }
             }
             // no depth in the file: through all, or up to a flat face of the body so far
             let mut named_spans = Vec::new();
@@ -3882,6 +3901,11 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
                 }
             } else {
                 tos.push(None);
+            }
+            if f.kind == "cut" && matches!(f.end_type, Some(2..=5)) && !first {
+                // the face it ends at can be round or slanted, or not be found: where nothing lies
+                // beyond it, that is through all (span 0)
+                end_spans.extend(["positive", "negative", "symmetric"].map(|side| (side, 0.0)));
             }
             // a boss through all reaches as far as the body does: the distance from its sketch
             // plane to the body's box
@@ -6284,6 +6308,21 @@ mod rebuild_tests {
     }
 
     struct EvalAll;
+
+    #[test]
+    fn a_reference_without_volume_stops_a_tree_that_makes_a_solid() {
+        let f = |kind: &str| Feature::new(kind, kind, 0, "");
+        let open = Eval { volume: Some(-0.0), area: Some(100.0), ..Default::default() };
+        let solid = json!({"features": [{"type": "import", "step": "#1=MANIFOLD_SOLID_BREP('',#2);"}]});
+        let sheet = json!({"features": [{"type": "import", "step": "#1=SHELL_BASED_SURFACE_MODEL('',(#2));"}]});
+        let why = |feats: &[Feature], r: &Value, e: &Eval| reference_has_no_volume(feats, r, e);
+        assert!(why(&[f("boss")], &solid, &open).unwrap().contains("closed solid"));
+        assert!(why(&[f("boss"), f("deletebody")], &solid, &open).is_some());
+        assert!(why(&[f("revolve")], &sheet, &Eval::default()).unwrap().contains("surfaces without a volume"));
+        assert!(why(&[f("boss"), f("deletebody")], &sheet, &open).is_none());
+        assert!(why(&[f("import"), f("sketch")], &solid, &open).is_none());
+        assert!(why(&[f("boss")], &solid, &Eval { volume: Some(5.0), ..open.clone() }).is_none());
+    }
 
     #[test]
     fn helical_search_requires_a_solid_reference() {

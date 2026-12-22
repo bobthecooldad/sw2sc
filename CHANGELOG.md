@@ -12,6 +12,9 @@ Each release has a survey log in `logs/survey-<version>.md`.
 
 - Read ribs from their own records and write them as SolidCraft ribs on their own sketch, with
   the thickness as a parameter. Drafted ribs and ribs on several contours are still left out.
+- Read whether a combine adds or subtracts, and which bodies it takes. Combines are still left
+  out, as their bodies are not yet matched to those of the design. Common volumes and combines
+  in older files are not read.
 - Read a rib drawn as several separate lines and write it as one wall for each line. Both converters.
 - Read full round fillets, which have no size, from their three lists of faces, and write each with
   half the distance between its edges as the radius. The radius is a number, so it does not follow
@@ -20,6 +23,13 @@ Each release has a survey log in `logs/survey-<version>.md`.
   some of them stays shown, and so does every sketch where no state is recorded. Both converters.
 
 ### Changed
+- Do not take a curve record for a point where the curve starts at the 31st point of its sketch. It
+  moved the point with its number to the origin, and the curve was lost. Both converters.
+- Rebuild a cut that ends at the next face, or up to a surface, where that face is round or slanted or
+  is not found. Only faces it could name were tried since the end condition is read, so such a part
+  fell back to a plain solid. Both converters.
+- Tell an extrude's end faces from its sides in fillet and chamfer selections by the class that names
+  its face 0, whatever else that class's references carry. Both converters.
 - Read more sketch dimensions and relations by the place of their points in the sketch's list of
   point records, where two or more of the sketch's own dimensions measure right that way. A
   distance stored under the wrong direction is written along the direction its value fits.
@@ -34,8 +44,10 @@ Each release has a survey log in `logs/survey-<version>.md`.
   origin to the origin. Such sketches floated, and a changed dimension moved the whole profile.
 - Write an angle that is stored under a distance's class.
 - Leave out a sketch relation whose curve was not read, instead of giving it to the next curve.
-- Rebuild a cut that ends at the next face where that face is round or slanted. Only level faces were
-  tried since the end condition is read, so such a part fell back to a plain solid. Both converters.
+- Stop the rebuild at once, with the reason, when the saved solid opens without a volume. No rebuild
+  can match it. Both converters.
+- Let a partial build reach past the part's box in the second pass of the Python search where a later
+  round or chamfer can trim it, as the Rust search does.
 - Go past all sketch plane choices a stopped rebuild rules out in one step, in both searches. They
   were passed over one by one, which could use up the whole time limit.
 - Give up at once on an extrusion whose profile does not close however it is drawn, in both
