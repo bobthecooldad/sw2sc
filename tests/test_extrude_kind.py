@@ -11,7 +11,7 @@ def read(name, mark, cls, kw=""):
     b = record(name, mark)
     r = archive.Record(0, 1, cls, False)
     (_k, got, _nm), = sketchread._recover(b, [(0, r, name)], kw)
-    return got.cls, sketchread.extrude_kind(b, r)
+    return got.cls, sketchread.extrude_kind(b, r, name in sketchread.walled_extrudes(kw))
 
 
 def test_the_record_decides_whatever_the_name():
@@ -25,6 +25,15 @@ def test_the_record_decides_whatever_the_name():
 def test_a_type_that_says_otherwise_does_not_count():
     kw = '<Extrusion id="9" Name="A1" Type="Cut-Extrude">'
     assert read("A1", b"\x40\x01", features.CUT, kw) == (features.BOSS, "boss")
+
+
+def test_a_thin_cut_has_the_mark_of_a_boss():
+    def kw(dim):
+        return f'<Extrusion id="9" Name="A1"><Dimension Name="D1">5</Dimension><Dimension Name="{dim}">2</Dimension></Extrusion>'
+    for cls in (features.CUT, features.BOSS):
+        assert read("A1", b"\x40\x01", cls, kw("D5")) == (cls, None)
+    assert read("A1", b"\x40\x01", features.CUT, kw("D2")) == (features.BOSS, "boss")
+    assert read("A1", b"\xca\x01", features.BOSS, kw("D5")) == (features.CUT, "cut")
 
 
 def test_another_mark_leaves_the_class_as_it_was():

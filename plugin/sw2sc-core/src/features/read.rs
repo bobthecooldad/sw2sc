@@ -576,9 +576,10 @@ fn recover(b: &[u8], named: Vec<Named>, kw: &str) -> Vec<Named> {
         }
     }
     // what an extrude's own record says goes before its tag, its type and its name
-    for (_, r, _) in &mut all {
+    let walled = walled_extrudes(kw);
+    for (_, r, nm) in &mut all {
         if r.cls == BOSS || r.cls == CUT || r.cls.is_empty() {
-            match extrude_kind(b, r) {
+            match extrude_kind(b, r, walled.contains(nm.as_str())) {
                 Some("boss") => r.cls = BOSS.into(),
                 Some(_) => r.cls = CUT.into(),
                 None => {}
@@ -588,10 +589,17 @@ fn recover(b: &[u8], named: Vec<Named>, kw: &str) -> Vec<Named> {
     all
 }
 
+/// The names of the thin extrudes in KeyWords: those with a D5, their wall's thickness.
+fn walled_extrudes(kw: &str) -> HashSet<String> {
+    let re = Regex::new(r#"(?s)<Extrusion [^>]*Name="([^"]*)"[^>/]*>(.*?)</Extrusion>"#).unwrap();
+    re.captures_iter(kw).filter(|c| c[2].contains(r#"<Dimension Name="D5">"#)).map(|c| unescape(&c[1])).collect()
+}
+
 /// Whether an extrude adds or removes material, from its record: 4 zero bytes after its name, a
 /// u16 is 0x0140 for a boss and 0x01CA or 0x02CA for a cut, whatever the language and the name.
+/// A thin extrude (`walled`) has 0x0140 for a cut as well, so that says nothing there.
 /// None where it is something else (a feature made another way).
-fn extrude_kind(b: &[u8], r: &Record) -> Option<&'static str> {
+fn extrude_kind(b: &[u8], r: &Record, walled: bool) -> Option<&'static str> {
     let s = planes::data_start(b, r);
     if b.get(s + 2..s + 5)? != [0xff, 0xfe, 0xff] {
         return None;
@@ -601,7 +609,7 @@ fn extrude_kind(b: &[u8], r: &Record) -> Option<&'static str> {
         return None;
     }
     match u16_at(b.get(i..i + 6)?, 4) {
-        0x0140 => Some("boss"),
+        0x0140 => (!walled).then_some("boss"),
         0x01ca | 0x02ca => Some("cut"),
         _ => None,
     }
@@ -1738,6 +1746,7 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
         start = Some(archive::old_start_number(b, outside.as_ref())?);
     }
     let kw = sw.xml("swXmlContents/KeyWords").unwrap_or_default();
+    let walled = walled_extrudes(&kw);
     let recs = archive::records_typed(b, start, outside.as_ref(), true, Some(&kw_feature_types(&kw)));
     let kw_saved_types: HashMap<String, String> = kw_features(&kw).into_iter().filter_map(|(_e, name, kind)| kind.map(|k| (name, k))).collect();
     // each sketch's current dimensions by name, from KeyWords (a stale record isn't listed)
@@ -2234,7 +2243,7 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
             // (and one found by its name alone that names neither: see `recover`)
             let found_by_name = r.number == -1 && !says_boss(nm) && !says_cut(nm);
             // unless its record says which it is
-            if extrude_kind(b, r).is_some() {
+            if extrude_kind(b, r, walled.contains(nm.as_str())).is_some() {
             } else if f.kind == "cut" && (nm.starts_with("Boss") || nm.starts_with("Бобышка") || (says_boss(nm) && !says_cut(nm)) || found_by_name) {
                 f.alt_kind = Some("boss".into());
             } else if f.kind == "boss" && (nm.starts_with("Cut") || nm.starts_with("Вырез") || nm.starts_with("Enl")) {
@@ -4929,7 +4938,7 @@ mod tests {
             b.extend([0, 0xc0]);
             b.extend([0; 24]);
             let r = Record { offset: 0, number: 1, cls: cls.into(), new_class: false };
-            let kind = extrude_kind(&b, &r);
+            let kind = extrude_kind(&b, &r, walled_extrudes(kw).contains(name));
             (recover(&b, vec![(Some(0), r, name.into())], kw).remove(0).1.cls, kind)
         };
         for name in ["Rib plate", "Cut-Extrude1", "Yükseklik1"] {
@@ -4939,6 +4948,13 @@ mod tests {
         }
         let kw = r#"<Extrusion id="9" Name="A1" Type="Cut-Extrude">"#;
         assert_eq!(read("A1", [0x40, 1], CUT, kw).0, BOSS);
+        // a thin cut has the mark of a boss
+        let kw = |dim: &str| format!(r#"<Extrusion id="9" Name="A1"><Dimension Name="D1">5</Dimension><Dimension Name="{dim}">2</Dimension></Extrusion>"#);
+        for cls in [CUT, BOSS] {
+            assert_eq!(read("A1", [0x40, 1], cls, &kw("D5")), (cls.to_string(), None));
+        }
+        assert_eq!(read("A1", [0x40, 1], CUT, &kw("D2")), (BOSS.to_string(), Some("boss")));
+        assert_eq!(read("A1", [0xca, 1], BOSS, &kw("D5")), (CUT.to_string(), Some("cut")));
         for mark in [[0, 0], [4, 0], [0x40, 0]] {
             assert_eq!(read("A1", mark, CUT, ""), (CUT.to_string(), None));
             assert_eq!(read("A1", mark, BOSS, ""), (BOSS.to_string(), None));

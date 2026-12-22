@@ -3363,16 +3363,24 @@ def _recover(b: bytes, named: list, kw: str) -> list:
                     break
             i = b.find(needle, i + 1)
     # what an extrude's own record says goes before its tag, its type and its name
+    walled = walled_extrudes(kw)
     for n, (k, r, nm) in enumerate(out):
-        kind = extrude_kind(b, r) if r.cls in (BOSS, CUT, "") else None
+        kind = extrude_kind(b, r, nm in walled) if r.cls in (BOSS, CUT, "") else None
         if kind:
             out[n] = (k, archive.Record(r.offset, r.number, BOSS if kind == "boss" else CUT, r.new_class), nm)
     return out
 
 
-def extrude_kind(b: bytes, r: archive.Record) -> str | None:
+def walled_extrudes(kw: str) -> set:
+    """The names of the thin extrudes in KeyWords: those with a D5, their wall's thickness."""
+    return {html.unescape(m.group(1)) for m in
+            re.finditer(r'<Extrusion [^>]*Name="([^"]*)"[^>/]*>(.*?)</Extrusion>', kw, re.S) if '<Dimension Name="D5">' in m.group(2)}
+
+
+def extrude_kind(b: bytes, r: archive.Record, walled: bool) -> str | None:
     """Whether an extrude adds or removes material, from its record: 4 zero bytes after its name, a
     u16 is 0x0140 for a boss and 0x01CA or 0x02CA for a cut, whatever the language and the name.
+    A thin extrude (`walled`) has 0x0140 for a cut as well, so that says nothing there.
     None where it is something else (a feature made another way)."""
     s = _data_start(b, r)
     if b[s + 2:s + 5] != b"\xff\xfe\xff" or s + 6 > len(b):
@@ -3380,7 +3388,8 @@ def extrude_kind(b: bytes, r: archive.Record) -> str | None:
     i = s + 6 + 2 * b[s + 5]
     if b[i:i + 4] != bytes(4):
         return None
-    return {b"\x40\x01": "boss", b"\xca\x01": "cut", b"\xca\x02": "cut"}.get(b[i + 4:i + 6])
+    kind = {b"\x40\x01": "boss", b"\xca\x01": "cut", b"\xca\x02": "cut"}.get(b[i + 4:i + 6])
+    return None if walled and kind == "boss" else kind
 
 
 def _untyped_extrusion_id(b: bytes, name_at: int) -> int | None:

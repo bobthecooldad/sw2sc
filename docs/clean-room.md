@@ -1115,8 +1115,9 @@ feature-tree match from being claimed until the operation is resolved.
 ### Boss or cut in the extrude's own record
 
 After an extrude's name come 4 zero bytes and a u16: 0x0140 is a boss, 0x01CA or 0x02CA a cut. Found by
-comparing the records of extrudes whose kind is known from another place in the file; it agreed in all
-753 checked. It goes before the class number, the type in the feature list and the name, because class
+comparing the records of extrudes whose kind is known from another place in the file. A thin extrude has
+0x0140 for a cut as well: so in all 8 thin cuts seen, each with a dimension D5 (the wall) in KeyWords. With
+that dimension 0x0140 is left aside. In the other extrudes the u16 contradicts no type or default name. It goes before the class number, the type in the feature list and the name, because class
 numbers drift in some files and names can be changed or be in any language. Any other value leaves the
 kind as those give it.
 
