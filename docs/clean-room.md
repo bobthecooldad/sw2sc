@@ -915,6 +915,15 @@ Tested on eleven public files without using the class numbers: in the classes wi
 last one measures exactly its value (49 of 49, 22 of 22, 16 of 16). Earlier states between lines
 mostly do not; between two points many still do, as the points first picked lie on model edges.
 
+The list of curve records holds one kind with a different header: where the others have eight `FF`
+bytes after the version, it has `FF FF FF FF`, a u16 (4 in the ones seen) and `FF FF`. Each curve
+record also holds the id of the next one, which shows where one was passed over. Left out, every
+line after it was numbered one too low.
+
+The class number is one per kind all through a file: in thirteen saves of the public files, the
+distances between two points with one number all run along one axis, or are all straight, wherever
+the points tell the two apart. So where both axes measure the value, the number gives the axis.
+
 A dimension that was deleted can leave its records. `swXmlContents/KeyWords` lists the current ones
 of each sketch with the values SolidWorks shows, rounded, in the document's unit.
 
@@ -927,9 +936,27 @@ double -1.0 eight bytes after the first end. The ends are places in the list of 
 for other curves. In files saved by 2018 a line handle of a dimension is the line's place in this
 list: 89 of 113 distances between lines measure exactly right that way, against 72 by the
 numbers the curves carry. Older files mostly number them otherwise (12 of 42), so the place
-is used only where more of a sketch's distances fit it than not. The list can hold a line twice, once
+is used only where more of a sketch's distances fit it than not. Streams without the eight zero bytes
+before a record's values leave them out here too: 1.0 is followed by the first end at once. The list can hold a line twice, once
 with flag 0 (construction) and once with 1. A distance named to the first of the two in a turned
 profile is a diameter: exactly twice what it measures, three of three in one file.
+
+Circles and arcs are numbered by themselves, in the order of their own records. In 65 public files,
+181 of 183 radius and diameter dimensions fit the circle at that place, against 44 for the
+place in the whole list. A distance (`sgPntPntDist`) whose two handles are circles with one centre is
+the gap between them, the difference of their radii; one of them can lie on a model edge, where
+its record names the centre and one point on the circle. Other circles in a distance stand for their centres.
+
+### Number of copies in a sketch pattern
+
+The number of copies (`sgCircularPattCntDim`, `sgLinearPattCntDim`) is a parameter record like a
+size (`moIntegerParameter_c`), with a u32 and three zero bytes where a size has its double. The
+original is counted. The sketch holds one relation of type 57 for each curve of the pattern and
+each of its copies, in turn, naming the first and the copy, and one from the last copy to the first
+copy. So the number is one more than the copies each curve has, and in a full circle the copies are
+the first curve turned by equal steps about a point of the sketch. The number is the one KeyWords
+shows in all nine listed cases of seven public files. Two of them are full circles, and fit; the
+others are linear or not told, and are not written yet.
 
 ### Missing construction operands
 

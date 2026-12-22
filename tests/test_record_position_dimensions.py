@@ -120,6 +120,21 @@ def test_twice_the_distance_to_an_axis_is_a_diameter():
     assert [(p["name"], p["expr"]) for p in sk.params] == [("S_D1", "80.0"), ("S_D1_radial", "S_D1 / 2")]
 
 
+def test_a_reading_its_last_record_proves_comes_before_any_search():
+    sk = row()
+    sk.dims[1] = ("D2", "sgPntPntDist", .05, sk.dims[1][3])      # .05 along and .05 up, stored as neither
+    assert "S_D2" not in written(sk)[1]
+    sk.measured = {"D2": ("sgPntPntHorDist", sk.dims[1][3])}
+    assert written(sk)[1]["S_D2"] == ("distance_x", "p3", "p5") and sk.dims_skipped == []
+    # a distance to a line, among more that measure something else
+    sk = on_an_edge()
+    sk.dims = [(nm, "sgLLDist", v, [(L, 1), (L, 0)]) for nm, v in (("D1", .02), ("D2", .07), ("D3", .07))]
+    assert written(sk)[1] == {"S_D1": ("point_line_distance", "p1", "l3")}      # another as far off
+    sk.measured = {"D1": ("sgLLDist", sk.dims[0][3])}
+    assert written(sk)[1] == {"S_D1": ("point_line_distance", "p1", "l5")}
+    assert sk.dims_skipped == ["D2 (sgLLDist)", "D3 (sgLLDist)"]
+
+
 def test_a_curve_on_a_model_edge_is_read_at_its_place_among_the_curves():
     def record(cid, body, refers=False):
         head = struct.pack("<I", cid) + b"\xff\xff\x1f\0\3" + b"\xff" * 8 + b"\0\0\x80\xbf" + bytes(16) + b"\x80\xbf"
@@ -134,6 +149,12 @@ def test_a_curve_on_a_model_edge_is_read_at_its_place_among_the_curves():
                               (0, 1., [(10, 20, False, False)])):
         b = points + record(9, curve(2, 0, flag, minus), refers=True) + plain
         assert sketchread._record_lines(sketchread._entities(b, 0, len(b), edges=True), list(pts), pts) == want
+        # a line whose header holds a small number among the FF counts too, asked for only
+        odd = bytearray(record(2, curve(1, 2, 0)))
+        odd[13:15] = b"\4\0"
+        more = [*want, (20, 30, False, True)]
+        assert sketchread._record_lines(sketchread._entities(b + odd, 0, len(b + odd), edges=True), list(pts), pts) == more
+        assert len(sketchread._entities(b + odd, 0, len(b + odd))) == len(sketchread._entities(b, 0, len(b)))
         # not asked for, it is the unlocated point it always was
         assert [x[4] for x in sketchread._entities(b, 0, len(b)) if x[0] == "P"] == [True, True, True, False]
 

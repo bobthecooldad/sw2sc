@@ -62,7 +62,7 @@ def py_feature(f):
         "curve_of": [[k[0], k[1], v] for k, v in s.curve_of.items()],
         "dims": [[d[0], d[1], d[2], [list(h) for h in d[3]]] for d in s.dims],
         "relations": [[r[0], [[list(h) for h in g] for g in r[1]]] for r in s.relations],
-        "used": s.used,
+        "counts": dict(s.counts), "used": s.used,
     }
     out = {
         "kind": f.kind, "name": f.name, "offset": f.offset, "cls": f.cls, "sketch": sk,

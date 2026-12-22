@@ -44,10 +44,20 @@ Each release has a survey log in `logs/survey-<version>.md`.
   point records, where two or more of the sketch's own dimensions measure right that way. A
   distance stored under the wrong direction is written along the direction its value fits.
 - Read the sketch curves that lie on a model edge, and measure a distance from the line it names by
-  its place in the sketch's list of curves, a model edge too. A distance is no longer given to a
+  its place in the sketch's list of curves, a model edge too, in older files as well. A distance is no longer given to a
   line that another dimension or relation names. Both converters.
 - Read the current state of each sketch dimension. Newer files keep its earlier states under the
   same name, and an earlier one was often read, or none. Both converters.
+- Attach a distance to the points and lines its current record names, before searching for others
+  that lie as far apart. Both converters.
+- Read the gap between two circles with one centre as a dimension, one of them on a model edge too, and
+  a distance to a circle's centre by the circle's place among the sketch's circles. Both converters.
+- Write a circular sketch pattern as a SolidCraft pattern with its number of copies as a parameter,
+  and extrude such a sketch as the area drawn, so that added copies count. Partial circles, linear
+  patterns and copies that share a corner are still separate curves. Both converters.
+- Take the axis of a distance from its record's class where its points are as far apart both ways.
+  It was always taken as horizontal, and changing it could conflict. Both converters.
+- `check_dimensions` changes a number of copies by one, and expects each one the file lists.
 - `check_dimensions` compares the reading with the list of dimensions the file itself holds, and
   fails where one was not read or was read with another value. It used to leave those out.
 - Read a distance of twice what it measures to a sketch's construction line, named by its place in

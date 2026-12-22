@@ -3081,6 +3081,7 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
             f.kind = "tbd".into();
         }
     }
+    super::sketch::settle_axes(b, out.iter_mut().filter_map(|f| f.sketch.as_mut()).collect());
     Some(out)
 }
 

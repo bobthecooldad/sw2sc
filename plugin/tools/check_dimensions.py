@@ -74,6 +74,9 @@ def source_dimensions(source):
                 angle = dim[1] == "sgAnglDim" or angle_kept_as_distance(f["sketch"], dim)
                 value = math.degrees(dim[2]) if angle else dim[2] * 1000
                 out.append((param_name(name, dim[0]), value, "deg" if angle else "mm", name, dim))
+            sketch = f.get("sketch") or {}
+            out += [(param_name(name, nm), n, "count", name, None) for nm, n in (sketch.get("counts") or {}).items()
+                    if all(nm != dim[0] for dim in sketch.get("dims", []))]
         elif kind in ("boss", "cut") and f.get("depth_mm") and not f.get("through_all"):
             blind = not any(f.get(k) for k in ("both_ways", "end_plane", "end_point", "end_face", "depth_sides_mm"))
             out.append((param_name(name, "D1"), f["depth_mm"] if blind else None, "mm", None, None))
@@ -114,7 +117,7 @@ def misread(expected, listed):
     """{parameter: (outcome, note)} for each listed dimension the reading lacks or has otherwise.
     The list does not name its unit: it is the one most lengths agree in."""
     read = {name: (value, unit) for name, value, unit, sketch, _dim in expected if sketch is not None}
-    agree = {size: {n for n, text in listed.items() if n in read and shown_as(text, read[n][0], 1 if read[n][1] == "deg" else size)}
+    agree = {size: {n for n, text in listed.items() if n in read and shown_as(text, read[n][0], 1 if read[n][1] in ("deg", "count") else size)}
              for size in UNITS_MM}
     right = max(agree.values(), key=len)
     return {n: ("outdated", f"SolidWorks shows {text}, read as {read[n][0]:g} {read[n][1]}") if n in read else
@@ -177,7 +180,7 @@ def moved(before, after):
 def try_change(cli, path, name, value, unit, before, depth=False):
     """(outcome, note) of moving one parameter a little up, then down. A depth may run past the
     material without showing, so it is also tried much smaller before it counts as no effect."""
-    step = 1.0 if unit == "deg" else max(abs(value) * 0.01, 0.05)
+    step = 1 if unit == "count" else 1.0 if unit == "deg" else max(abs(value) * 0.01, 0.05)
     suffix = " deg" if unit == "deg" else ""
     errors, still = [], False
     for new in [value + step, value - step] + ([value * 0.5, value * 0.1] if depth else []):
@@ -255,7 +258,8 @@ def extra_imports(source, design):
 
 def check(cli, folder, source, design, jobs=3, listed=None):
     """listed: the file's own list of its sketch dimensions; None where there is none to compare."""
-    expected = source_dimensions(source)
+    # a whole number SolidWorks does not list is what is left of a pattern since deleted
+    expected = [e for e in source_dimensions(source) if e[2] != "count" or listed is None or e[0] in listed]
     path = common.write_design(folder / "dimensions.solidcraft", design)
     base = common.evaluate(cli, path)
     details = common.problems(base) + extra_imports(source, design)
@@ -282,7 +286,7 @@ def check(cli, folder, source, design, jobs=3, listed=None):
         now = values[name]
         if now is None:
             return name, "breaks", "no value"
-        if units[name] is not None and (units[name] == "deg") != (unit == "deg"):
+        if units[name] is not None and unit != "count" and (units[name] == "deg") != (unit == "deg"):
             return name, "wrong_value", f"the source has {unit}, the delivery {units[name]}"
         if value is not None and abs(abs(now) - abs(value)) > 1e-6 * max(abs(value), 1.0):
             return name, "wrong_value", f"source {value:g}, delivered {now:g} {unit}"
