@@ -893,6 +893,17 @@ resolutions remain unchanged. A pair whose points are both arc endpoints is
 left unresolved because the target solver can select a different arc branch.
 Coincident point records are treated as the same endpoint for this check.
 
+### Curves on model edges
+
+A sketch curve on a model edge keeps its place among the curve records, but refers to the edge
+(`moCompEdge_c`, by declaration or class number) where a plain curve has `00 00`. Its ends follow
+the reference: the double 1.0 and eight zero bytes, u16 first end, u16 last end, u16 0, with the
+double -1.0 eight bytes after the first end. The ends are places in the list of point records, as
+for other curves. In files saved by 2018 a line handle of a dimension is the line's place in this
+list: 89 of 113 distances between lines measure exactly right that way, against 72 by the
+numbers the curves carry. Older files mostly number them otherwise (12 of 42), so the place
+is used only where more of a sketch's distances fit it than not.
+
 ### Missing construction operands
 
 An incidence and a direction can establish a line's geometric locus without

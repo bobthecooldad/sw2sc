@@ -553,6 +553,7 @@ def _read_sketch_once(b: bytes, tags: dict, sk: Sketch, s: int, e: int, learned:
         elif pa != pc:
             srec_geom[("line", x[1])] = (pa, pc)
     sk.srec_geom = srec_geom
+    sk.record_lines = _record_lines(_entities(b, s, e, edges=True), raw_ids, sk.points)
     segs, segment_shift = _read_segments(b, sk, s, e, partial, old)
     on_ellipse = {}
     for tag, inline_class, cid, pid in entries:
@@ -1679,7 +1680,19 @@ def unsettled_arcs(sk: Sketch) -> list[int]:
     return out
 
 
-def _entities(b: bytes, s: int, e: int) -> list:
+def _record_lines(ents: list, raw_ids: list, points: dict) -> list:
+    """The line at each position of the sketch's list of curve records, by which newer files name
+    lines in dimensions: (first end, last end, whether it lies on a model edge), None for a curve
+    that is no line read."""
+    out = []
+    for tag, _cid, a, c, _flag, tail in (x for x in ents if x[0] in "SE"):
+        pa, pc = (raw_ids[k] if k < len(raw_ids) else None for k in (a, c))
+        read = tail[1] != 0xFFFE and None not in (pa, pc) and pa != pc and pa in points and pc in points
+        out.append((pa, pc, tag == "E") if read else None)
+    return out
+
+
+def _entities(b: bytes, s: int, e: int, edges: bool = False) -> list:
     """A sketch's point and curve records in order. Ported from cadkit-kernel
     crates/ck-sldprt/src/sketch.rs `entities` (MIT OR Apache-2.0). Each record is a u32 id, then
     `FF FF <schema u8 <= 40> 00 <version 1..8> FF*8`, `00 00 80 BF` and, 20 bytes on, `80 BF`; then
@@ -1689,7 +1702,10 @@ def _entities(b: bytes, s: int, e: int) -> list:
     record refers to another object (a class tag or declaration where plain records have
     `00 00`) has its coordinates further on. The ends and the centre are positions in the
     sketch's list of point records, not point ids.
-    Returns ("P", id, x, y, located) and ("S", id, a, c, flag, tail) tuples."""
+    A curve on a model edge refers to that edge in the same way, with its ends further on: past an
+    `F0 3F` and 8 zero bytes, a zero flag and a -1.0 eight bytes on, as in a plain construction
+    curve. Such a record counts as a point not located, unless `edges` asks for it as "E".
+    Returns ("P", id, x, y, located) and ("S" or "E", id, a, c, flag, tail) tuples."""
     heads = []
     i = max(s, 4)
     while True:
@@ -1729,7 +1745,15 @@ def _entities(b: bytes, s: int, e: int) -> list:
                     if math.isfinite(x) and math.isfinite(y):
                         found = (x, y)
                 o += 1
-            out.append(("P", pid, *(found or (0.0, 0.0)), found is not None))
+            r = h + 35 if edges and zeros and found is None else -1
+            while r >= 0 and (r := b.find(b"\xf0?" + bytes(8), r, end)) >= 0:
+                k = r + 10
+                if k + 32 <= len(b) and b[k + 4:k + 6] == bytes(2) and b[k + 8:k + 16] == struct.pack("<d", -1.0):
+                    out.append(("E", pid, *struct.unpack_from("<HHH", b, k), struct.unpack_from("<6H", b, k + 20)))
+                    break
+                r += 2
+            if r < 0:
+                out.append(("P", pid, *(found or (0.0, 0.0)), found is not None))
             continue
         r = b.find(b"\xf0?", h + 13, end)
         if r < 0:

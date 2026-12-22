@@ -21,6 +21,30 @@ record structure and behavior. Avoid file-specific tests, identifiers and expect
   pictures match, where ten differed. The older files compared name no feature in their display
   states, so nothing is hidden in them.
 
+## 2026-12-22 — Distances from model edges, and ends at a sketch point
+
+- Problem: a distance from a model edge named a line that was not read, and was given to a
+  neighbouring line that happened to fit. That conflicted with the sketch's own relations or
+  did nothing. An extrude that ends at a sketch point had a fixed length, so the dimension
+  placing the point had no effect.
+- Change: a curve on a model edge is read at its place among the curve records, and a distance
+  names its line by that place where most of the sketch's distances measure exactly right so.
+  The line is drawn as construction and the ends of the edge are fixed, since the edge belongs
+  to another feature. An extrude's end refers to the sketch point where that point lies exactly
+  at the depth found; otherwise the depth stays a number.
+- Measured on 13 parts and two larger public ones: one part went from 4 to 6 of 6 dimensions,
+  the second larger one from 97 to 104 of 126, and no dimension that worked was lost. Over 351
+  sketches 30 more dimensions are written and 23 moved to the line they name. Three of the newly
+  written ones have no effect: two are in a sketch no feature uses.
+- Still open in the larger part: 16 dimensions do nothing, 3 make the model fail and 3 are missing.
+- The first public part's outline dimension that makes a fillet fail does so by its geometry. The
+  cut's walls lie on the outline's walls, and both sketches are dimensioned from the origin only.
+  A change of the outline by d leaves a strip of floor d wide beside the wall the 10 mm fillet
+  rolls on. The kernel builds it up to a radius of 0.99 mm for d = 1, 3.99 for 4 and 9.89 for 9.9,
+  and all of it from d = 10.1 if the edges are named after the cut. At the saved value the two walls
+  are one face with one name, so the names written cannot serve both. What the original does
+  there was not tried.
+
 ## 2026-12-22 — Dimensions named by record position
 
 - Problem: on the public part with the fullest feature tree, 6 of 77 dimensions were
