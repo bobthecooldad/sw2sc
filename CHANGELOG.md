@@ -52,6 +52,8 @@ Each release has a survey log in `logs/survey-<version>.md`.
   used, and chamfers are read as before.
 - Give the Python reader's own callers the end points and direction of an extrusion,
   which only the converter got.
+- Read the two end points of an extrusion's depth in files saved by 2016 or earlier, where
+  the depth itself lies earlier too. None had been read. Both writers.
 - Give up a partial rebuild that already holds less material than the part when only
   cuts are left, so a wrong earlier choice is corrected sooner, in both converters.
 - Tell end faces from sketch sides and earlier rounds in fillet and chamfer

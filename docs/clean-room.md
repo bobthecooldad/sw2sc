@@ -457,8 +457,8 @@ its point is not resolved here.
 
 An extrusion's own depth parameter, named D1 (and D2 for a second side), holds its value 30 bytes
 after its name marker and, from +61, six doubles: the two model-space points it measures between,
-in metres. Files saved before 2017 have them from +59 (seen on other files, not on the public ones,
-which are all from 2018). The first point lies on the sketch's plane and the second on the end
+in metres. Files saved by 2016 or earlier lack empty texts there: versions 6000 to 9000 hold the
+value at +26 and the points at +55, version 5000 at +22 and +51. The first point lies on the sketch's plane and the second on the end
 face. The second can sit to one side, so only the distance along the plane's normal equals the
 depth. For a mid-plane depth the plane is half way between them. All 59 extrusions of the 11 public
 parts that have the record agree with a plane: 55 with one already read, though often not the first

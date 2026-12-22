@@ -28,7 +28,9 @@
 //! ```text
 //! +30  double, the depth in metres
 //! +61  six doubles, the two points the dimension measures between, in the model's own space
-//!      (at +59 in files saved before 2017, which lack an empty text before them)
+//!
+//! Files saved by 2016 or earlier (version 6000 to 9000) lack two empty texts there: the depth is
+//! at +26 and the points at +55. Files of version 5000 have them at +22 and +51.
 //! ```
 //!
 //! The first point lies on the sketch's plane and the second on the end face, so together they
@@ -138,28 +140,36 @@ fn marker(b: &[u8], start: usize, end: usize, digit: u8) -> Option<usize> {
     (start..end.saturating_sub(108)).find(|&at| b[at..at + 8] == mark)
 }
 
+/// Where a depth and its two points lie after its name marker: from 2017, up to 2016, and version 5000.
+const LAYOUTS: [(usize, usize); 3] = [(30, 61), (26, 55), (22, 51)];
+
 /// The base point and the depth vector (metres) of an extrusion's own parameter D1 or D2, the
 /// first one there with that depth.
 fn depth_ends(b: &[u8], start: usize, end: usize, digit: u8, depth_mm: f64) -> Option<(V3, V3)> {
     let mut from = start;
     while let Some(at) = marker(b, from, end, digit) {
-        if (f64_at(b, at + 30) * 1000.0 - depth_mm).abs() <= 1e-6 * depth_mm.max(1.0) {
-            let depth = depth_mm / 1000.0;
-            let mut loose = None;
-            for skip in [61, 59] {
-                let q: [f64; 6] = std::array::from_fn(|k| f64_at(b, at + skip + 8 * k));
-                if !q.iter().all(|c| c.is_finite() && c.abs() < 1e4) {
-                    continue;
-                }
-                let base = [q[0], q[1], q[2]];
-                let v = less([q[3], q[4], q[5]], base);
-                if (length(v) - depth).abs() <= 1e-6 * depth.max(1e-3) {
-                    return Some((base, v));
-                }
-                if skip == 61 && length(v) > depth {
-                    loose = Some((base, v));
-                }
+        let depth = depth_mm / 1000.0;
+        let (mut loose, mut named) = (None, false);
+        for (value, points) in LAYOUTS {
+            let off = (f64_at(b, at + value) * 1000.0 - depth_mm).abs();
+            if off.is_nan() || off > 1e-6 * depth_mm.max(1.0) {
+                continue;
             }
+            named = true;
+            let q: [f64; 6] = std::array::from_fn(|k| f64_at(b, at + points + 8 * k));
+            if !q.iter().all(|c| c.is_finite() && c.abs() < 1e4) {
+                continue;
+            }
+            let base = [q[0], q[1], q[2]];
+            let v = less([q[3], q[4], q[5]], base);
+            if (length(v) - depth).abs() <= 1e-6 * depth.max(1e-3) {
+                return Some((base, v));
+            }
+            if loose.is_none() && length(v) > depth {
+                loose = Some((base, v));
+            }
+        }
+        if named {
             return loose;
         }
         from = at + 1;
@@ -218,12 +228,16 @@ fn add_recorded_planes(f: &Feature, sketch: &mut Sketch) {
 fn second_side(b: &[u8], f: &Feature, end: usize) -> Option<f64> {
     let (first, u) = f.depth_end?;
     let at = marker(b, f.offset, end, b'2')?;
-    let depth = f64_at(b, at + 30) * 1000.0;
-    if !(depth.is_finite() && depth > 1e-6 && depth < 1e7) {
-        return None;
+    for (value, _) in LAYOUTS {
+        let depth = f64_at(b, at + value) * 1000.0;
+        if !(depth.is_finite() && depth > 1e-6 && depth < 1e7) {
+            continue;
+        }
+        if let Some((base, v)) = depth_ends(b, at, end, b'2', depth) {
+            return (length(less(base, first)) <= 1e-6 && dot(u, v) <= -(1.0 - 1e-9) * (length(u) * length(v))).then_some(depth);
+        }
     }
-    let (base, v) = depth_ends(b, at, end, b'2', depth)?;
-    (length(less(base, first)) <= 1e-6 && dot(u, v) <= -(1.0 - 1e-9) * (length(u) * length(v))).then_some(depth)
+    None
 }
 
 fn annotate_depths(b: &[u8], feats: &mut [Feature], offsets: &std::collections::BTreeSet<usize>) {
@@ -421,12 +435,21 @@ mod tests {
     }
 
     #[test]
-    fn older_files_keep_the_ends_two_bytes_earlier() {
-        let mut b = depth(b'1', 0.02, [0.3, 0.05, 0.1], [0.3, 0.05, 0.12]);
-        b.drain(40..42);
-        b.resize(120, 0);
-        let (base, v) = depth_ends(&b, 0, 120, b'1', 20.0).unwrap();
-        assert!(base == [0.3, 0.05, 0.1] && (v[2] - 0.02).abs() < 1e-12);
+    fn older_files_lack_the_empty_texts_before_the_depth_and_the_ends() {
+        // (four bytes before the value, or eight, and two after it)
+        for early in [4, 8] {
+            let old = |mut b: Vec<u8>| {
+                b.drain(40..42);
+                b.drain(10..10 + early);
+                b.resize(120, 0);
+                b
+            };
+            let one = old(depth(b'1', 0.02, [0.3, 0.05, 0.1], [0.3, 0.05, 0.12]));
+            let (base, v) = depth_ends(&one, 0, 120, b'1', 20.0).unwrap();
+            assert!(base == [0.3, 0.05, 0.1] && (v[2] - 0.02).abs() < 1e-12);
+            let two = old(depth(b'2', 0.005, [0.3, 0.05, 0.1], [0.3, 0.05, 0.095]));
+            assert!(blind(&[one, two].concat(), &[([X, Y, Z], [0.0; 3])], false)[1].both_ways);
+        }
     }
 
     #[test]

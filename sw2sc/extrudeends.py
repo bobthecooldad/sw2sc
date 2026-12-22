@@ -26,7 +26,9 @@ A depth parameter (named D1, or D2 for a second side) says more. After its name 
 
     +30  double, the depth in metres
     +61  six doubles, the two points the dimension measures between, in the model's own space
-         (at +59 in files saved before 2017, which lack an empty text before them)
+
+Files saved by 2016 or earlier (version 6000 to 9000) lack two empty texts there: the depth is at
++26 and the points at +55. Files of version 5000 have them at +22 and +51.
 
 The first point lies on the sketch's plane and the second on the end face, so together they give
 the plane and the signed direction. The second can sit a little to one side: only its distance
@@ -39,6 +41,8 @@ import struct
 from collections import Counter
 
 _DECLARED = b"\x0b\x00moEndSpec_c"
+# where a depth and its two points lie after its name marker: from 2017, up to 2016, and version 5000
+_LAYOUTS = ((30, 61), (26, 55), (22, 51))
 _DEPTH_TAILS = (b"\xff\xff\x00\x00\x01\xff\xff\xff\xff", b"\xff\xff\x00\x00\x03\xff\xff\xff\xff")
 
 
@@ -69,18 +73,21 @@ def depth_ends(b: bytes, start: int, end: int, name: str, depth_mm: float) -> tu
     end = min(end, len(b))
     at = b.find(mark, start, end)
     while at >= 0 and at + 109 <= end:
-        if abs(struct.unpack_from("<d", b, at + 30)[0] * 1000 - depth_mm) <= 1e-6 * max(1.0, depth_mm):
-            loose = None
-            for skip in (61, 59):
-                q = struct.unpack_from("<6d", b, at + skip)
-                v = tuple(q[k + 3] - q[k] for k in range(3))
-                if not all(math.isfinite(c) and abs(c) < 1e4 for c in q):
-                    continue
-                size, depth = math.hypot(*v), depth_mm / 1000
-                if abs(size - depth) <= 1e-6 * max(depth, 1e-3):
-                    return q[:3], v
-                if skip == 61 and size > depth:
-                    loose = q[:3], v
+        loose, named = None, False
+        for value, points in _LAYOUTS:
+            if not abs(struct.unpack_from("<d", b, at + value)[0] * 1000 - depth_mm) <= 1e-6 * max(1.0, depth_mm):
+                continue
+            named = True
+            q = struct.unpack_from("<6d", b, at + points)
+            if not all(math.isfinite(c) and abs(c) < 1e4 for c in q):
+                continue
+            v = tuple(q[k + 3] - q[k] for k in range(3))
+            size, depth = math.hypot(*v), depth_mm / 1000
+            if abs(size - depth) <= 1e-6 * max(depth, 1e-3):
+                return q[:3], v
+            if loose is None and size > depth:
+                loose = q[:3], v
+        if named:
             return loose
         at = b.find(mark, at + 1, end)
     return None
@@ -156,15 +163,15 @@ def _second_side(b: bytes, f, end: int) -> float | None:
     at = b.find(mark, f.offset, end)
     if at < 0 or at + 109 > end:
         return None
-    depth = struct.unpack_from("<d", b, at + 30)[0] * 1000
-    if not (math.isfinite(depth) and 1e-6 < depth < 1e7):
-        return None
-    found = depth_ends(b, at, end, "D2", depth)
-    if not found:
-        return None
-    (base, v), (first, u) = found, f.depth_end
-    size = math.hypot(*u) * math.hypot(*v)
-    return depth if math.dist(base, first) <= 1e-6 and _dot(u, v) <= -(1 - 1e-9) * size else None
+    first, u = f.depth_end
+    for value, _points in _LAYOUTS:
+        depth = struct.unpack_from("<d", b, at + value)[0] * 1000
+        found = depth_ends(b, at, end, "D2", depth) if math.isfinite(depth) and 1e-6 < depth < 1e7 else None
+        if found:
+            base, v = found
+            size = math.hypot(*u) * math.hypot(*v)
+            return depth if math.dist(base, first) <= 1e-6 and _dot(u, v) <= -(1 - 1e-9) * size else None
+    return None
 
 
 def annotate(sw, feats: list | None) -> list | None:

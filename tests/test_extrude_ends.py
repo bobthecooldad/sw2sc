@@ -105,10 +105,15 @@ def test_the_depth_says_the_plane_and_the_side():
     assert not hasattr(_blind(_depth("D1", 0.03, ORIGIN, (0.0, 0.0, 0.03)), [near])[1], "depth_end")
 
 
-def test_older_files_keep_the_ends_two_bytes_earlier():
-    b = _depth("D1", 0.02, (0.3, 0.05, 0.1), (0.3, 0.05, 0.12))
-    base, v = extrudeends.depth_ends(b[:40] + b[42:] + b"\0\0", 0, 120, "D1", 20.0)
+@pytest.mark.parametrize("early", [4, 8])
+def test_older_files_lack_the_empty_texts_before_the_depth_and_the_ends(early):
+    # (four bytes before the value, or eight, and two after it)
+    old = lambda b: (b[:10] + b[10 + early:40] + b[42:]).ljust(120, b"\0")  # noqa: E731
+    one = old(_depth("D1", 0.02, (0.3, 0.05, 0.1), (0.3, 0.05, 0.12)))
+    base, v = extrudeends.depth_ends(one, 0, 120, "D1", 20.0)
     assert base == (0.3, 0.05, 0.1) and v == pytest.approx((0, 0, 0.02))
+    two = old(_depth("D2", 0.005, (0.3, 0.05, 0.1), (0.3, 0.05, 0.095)))
+    assert _blind(one + two, [((X, Y, Z), ORIGIN)])[1].both_ways
 
 
 def test_a_plane_the_reader_missed_is_added():
