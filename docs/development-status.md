@@ -5,6 +5,48 @@ lists open work and [clean-room notes](clean-room.md) describe the format eviden
 Keep detailed local diagnostics in the ignored working log. Describe inputs by their
 record structure and behavior. Avoid file-specific tests, identifiers and expectations.
 
+## 2026-12-22 — Where the rebuild search spent its time
+
+- Problem: most public parts with every feature read used the whole search time and still
+  kept their plain solid. One spent 307 s on four partial builds.
+- Cause: a rebuild that stops at an early feature rules out every plane choice for the sketches
+  after it. Those are billions, and they were passed over one at a time. Both searches now step
+  over them together.
+- A profile that does not close fails the same way whatever is built before it. The search now
+  tries each way of drawing it once and then gives up. It used to try again on each earlier choice.
+- A part whose first bosses are moved by a later body move was refused for lying outside the
+  part's box. The box is now checked only after the last move.
+- When extrusions share a sketch, a copy of the sketch is written inside the second one's record.
+  Its bytes were taken to end there, so the end points of its depth were not read. They are now,
+  and each extrusion starts at its own height.
+- Result on the 19 public parts: the one part delivered before is delivered with the same design.
+  A second one is delivered with its whole tree, but slowly, and the earlier build's run of it
+  was stopped before it ended, so this is no measured gain. Four that gave up only when the time
+  ran out, or after 33 s, now do so in 10 to 20 s. Two go further than before and stop later or
+  build whole designs that do not match.
+- Open: one part records extrusions whose first end point lies on another sketch's curves than
+  the one they are given, so two sketches or their uses are read the wrong way round. In several
+  2012 files profiles are read with gaps. Rounds on the copied faces of a mirror are not found.
+
+## 2026-12-21 — Ribs read from their records
+
+- Problem: a rib was left undecoded, which stopped the rebuild search of any part with one. The
+  earlier rib code took the wall from the saved solid.
+- Change: `ribs.py` and `ribs.rs` read the thickness, the sketch and the side of it the wall lies on
+  from the rib's record. The writer puts the rib on its own sketch. A one-sided wall moves that
+  sketch by half the thickness parameter, because SolidCraft's rib is always midway. The code that
+  took the wall from the saved solid is removed. A body before a rib is no longer dropped as too
+  small for the part.
+- Result: the one public part with a rib reads it alike in Python and Rust. With the part's first
+  extrusion set by hand to its two-way depth, all four faces of the rebuilt rib lie on the saved
+  solid's planes. The complete part does not rebuild yet: that extrusion is read as one-way.
+- Generated brackets with the wall midway and on either side give the expected volume and wall
+  positions, before and after a thickness change.
+- Checked on 13 other parts with 30 ribs: 19 are read, and all 19 lie on the right side against the
+  saved solid. One of them is a wall beside its line in the sketch plane, which is written on lines
+  set over by half the thickness. Still unread: drafted ribs, ribs drawn as several lines and ribs
+  without a decoded thickness.
+
 ## 2026-12-21 — Independent checks on the delivery audit
 
 - Problem: the delivery audit accepted some models that were wrong and refused

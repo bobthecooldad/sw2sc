@@ -10,7 +10,17 @@ Each release has a survey log in `logs/survey-<version>.md`.
   saved solid by surface distance and by picture, and generated right and wrong
   models that test the delivery audit itself.
 
+- Read ribs from their own records and write them as SolidCraft ribs on their own sketch, with
+  the thickness as a parameter. Drafted ribs and ribs on several contours are still left out.
+
 ### Changed
+- Go past all sketch plane choices a stopped rebuild rules out in one step, in both searches. They
+  were passed over one by one, which could use up the whole time limit.
+- Give up at once on an extrusion whose profile does not close however it is drawn, in both
+  searches, instead of trying it again on every earlier choice.
+- Do not hold a rebuild to the part's size before a later feature moves a body, in both searches.
+- Read where each extrusion of a shared sketch starts and ends, past the sketch's own copy inside
+  its record, and try that height first. Both converters.
 - Keep a feature whose name has a slash (a fractional-inch hole) when it is the first of its
   class. It was dropped from the tree without a trace, in both readers.
 - Read what mirrors and patterns copy using every feature tag as an anchor, and read a pattern's
@@ -51,7 +61,12 @@ Each release has a survey log in `logs/survey-<version>.md`.
 - Try first the fillet and chamfer edges that the finished part no longer has, in
   both converters.
 - Read a fillet's selected edges past the list of its own faces, whose borders were
-  taken for edges, in both converters.
+  taken for edges, in both converters. A list with fewer edges than that reading is not
+  used, and chamfers are read as before.
+- Give the Python reader's own callers the end points and direction of an extrusion,
+  which only the converter got.
+- Read the two end points of an extrusion's depth in files saved by 2016 or earlier, where
+  the depth itself lies earlier too. None had been read. Both writers.
 - Give up a partial rebuild that already holds less material than the part when only
   cuts are left, so a wrong earlier choice is corrected sooner, in both converters.
 - Tell end faces from sketch sides and earlier rounds in fillet and chamfer

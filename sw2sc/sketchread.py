@@ -3179,7 +3179,8 @@ def _five_ref_edges(recs, k, end, raw, tags):
 
 
 def _edge_refs(b: bytes, recs: list, k: int | None, end: int, fids: set, own: int, s0: int | None = None,
-               grouped: bool = True, explicit: bool = False, tagged: list | None = None) -> list:
+               grouped: bool = True, explicit: bool = False, tagged: list | None = None,
+               own_faces_first: bool = True) -> list:
     """The edges a fillet rounds. Each edge is named by four face references: the two faces
     that meet there, then the two at its ends. A face reference: class tag, 2 zero bytes, a
     feature reference (tag, 2 bytes, u32 feature id, u32 save stamp), then for a face made from
@@ -3190,7 +3191,8 @@ def _edge_refs(b: bytes, recs: list, k: int | None, end: int, fids: set, own: in
     the selection is the run of face-reference records after the feature.) `s0`: where the
     feature starts, for a feature found by name rather than by its record (`k` None). `tagged`
     gets the references as read, for `resolve_end_faces` to tell the end faces apart by what the
-    whole file says of each class tag."""
+    whole file says of each class tag. `own_faces_first`: look past a list of the fillet's own
+    faces (`_selected_edges`); a chamfer has not been seen to list its faces that way."""
     s0 = recs[k].offset if s0 is None else s0
     raw, every, own_faces, i = [], [], [], s0
     while True:
@@ -3259,7 +3261,11 @@ def _edge_refs(b: bytes, recs: list, k: int | None, end: int, fids: set, own: in
         if groups:
             refs = groups
     if grouped:
-        refs = _selected_edges(b, every, borders) or refs
+        # (never fewer edges than the reading it replaces: a list that breaks off early isn't the
+        # whole selection)
+        selected = _selected_edges(b, every, borders) if own_faces_first else []
+        if selected and (len(borders) % 4 or len(selected) >= len(borders)):
+            refs = selected
     if not refs or len(refs) % 4:
         return []
     # which class tag is the end face: by name where this stream defines the class, else the tag

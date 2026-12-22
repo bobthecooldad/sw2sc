@@ -26,7 +26,9 @@ A depth parameter (named D1, or D2 for a second side) says more. After its name 
 
     +30  double, the depth in metres
     +61  six doubles, the two points the dimension measures between, in the model's own space
-         (at +59 in files saved before 2017, which lack an empty text before them)
+
+Files saved by 2016 or earlier (version 6000 to 9000) lack two empty texts there: the depth is at
++26 and the points at +55. Files of version 5000 have them at +22 and +51.
 
 The first point lies on the sketch's plane and the second on the end face, so together they give
 the plane and the signed direction. The second can sit a little to one side: only its distance
@@ -39,6 +41,8 @@ import struct
 from collections import Counter
 
 _DECLARED = b"\x0b\x00moEndSpec_c"
+# where a depth and its two points lie after its name marker: from 2017, up to 2016, and version 5000
+_LAYOUTS = ((30, 61), (26, 55), (22, 51))
 _DEPTH_TAILS = (b"\xff\xff\x00\x00\x01\xff\xff\xff\xff", b"\xff\xff\x00\x00\x03\xff\xff\xff\xff")
 
 
@@ -69,18 +73,21 @@ def depth_ends(b: bytes, start: int, end: int, name: str, depth_mm: float) -> tu
     end = min(end, len(b))
     at = b.find(mark, start, end)
     while at >= 0 and at + 109 <= end:
-        if abs(struct.unpack_from("<d", b, at + 30)[0] * 1000 - depth_mm) <= 1e-6 * max(1.0, depth_mm):
-            loose = None
-            for skip in (61, 59):
-                q = struct.unpack_from("<6d", b, at + skip)
-                v = tuple(q[k + 3] - q[k] for k in range(3))
-                if not all(math.isfinite(c) and abs(c) < 1e4 for c in q):
-                    continue
-                size, depth = math.hypot(*v), depth_mm / 1000
-                if abs(size - depth) <= 1e-6 * max(depth, 1e-3):
-                    return q[:3], v
-                if skip == 61 and size > depth:
-                    loose = q[:3], v
+        loose, named = None, False
+        for value, points in _LAYOUTS:
+            if not abs(struct.unpack_from("<d", b, at + value)[0] * 1000 - depth_mm) <= 1e-6 * max(1.0, depth_mm):
+                continue
+            named = True
+            q = struct.unpack_from("<6d", b, at + points)
+            if not all(math.isfinite(c) and abs(c) < 1e4 for c in q):
+                continue
+            v = tuple(q[k + 3] - q[k] for k in range(3))
+            size, depth = math.hypot(*v), depth_mm / 1000
+            if abs(size - depth) <= 1e-6 * max(depth, 1e-3):
+                return q[:3], v
+            if loose is None and size > depth:
+                loose = q[:3], v
+        if named:
             return loose
         at = b.find(mark, at + 1, end)
     return None
@@ -96,11 +103,27 @@ def _along(f, normal) -> bool:
     return abs(abs(_dot(f.depth_end[1], normal)) - depth) <= 1e-6 * max(depth, 1e-3)
 
 
+def recorded_start(f, frame) -> float | None:
+    """How far over this (axes, origin) frame of its sketch (mm along the normal) the file records
+    that an extrusion starts: none for one that starts on it, or whose depth runs another way. Two
+    extrusions of one shared sketch can start at different heights."""
+    if not getattr(f, "depth_end", None) or not _along(f, frame[0][2]):
+        return None
+    up = _dot([p - q for p, q in zip(f.depth_end[0], frame[1])], frame[0][2])
+    return up * 1000 if abs(up) > 1e-6 else None
+
+
+def depth_misfit(feats: list, sketch: str, frame) -> int:
+    """How badly this (axes, origin) frame of a sketch agrees with the depths its extrusions
+    record: 0 where it does with all, one for each that starts off it, and much more for each that
+    runs another way."""
+    known = [f for f in feats if getattr(f, "depth_end", None) and f.profile == sketch]
+    return sum(1000 if not _along(f, frame[0][2]) else int(recorded_start(f, frame) is not None) for f in known)
+
+
 def fits_depth(feats: list, sketch: str, frame) -> bool:
     """Does this (axes, origin) frame of a sketch agree with every depth its extrusions record?"""
-    known = [f for f in feats if getattr(f, "depth_end", None) and f.profile == sketch]
-    return all(_along(f, frame[0][2]) and abs(_dot([p - q for p, q in zip(f.depth_end[0], frame[1])], frame[0][2])) <= 1e-6
-               for f in known)
+    return depth_misfit(feats, sketch, frame) == 0
 
 
 def _add_recorded_planes(f, sketch) -> None:
@@ -125,6 +148,17 @@ def _add_recorded_planes(f, sketch) -> None:
         if frame not in kept:
             kept.append(frame)
     sketch.planes = [(frame, o, "the base point of its extrusion's depth") for frame, o in kept] + list(sketch.planes)
+
+
+def _own_offsets(feats: list) -> list:
+    """Where each feature's own bytes start. A further use of a shared sketch (`Sketch2<3>`) is
+    written inside the feature that brings it in, so it ends nothing."""
+    names = {f.name for f in feats if f.kind == "sketch"}
+
+    def further(f):
+        base, sep, number = f.name.rpartition("<")
+        return f.kind == "sketch" and sep and number[-1:] == ">" and number[:-1].isdigit() and base in names
+    return sorted({f.offset for f in feats if not further(f)})
 
 
 def _annotate_depths(b: bytes, feats: list, offsets: list) -> None:
@@ -156,15 +190,15 @@ def _second_side(b: bytes, f, end: int) -> float | None:
     at = b.find(mark, f.offset, end)
     if at < 0 or at + 109 > end:
         return None
-    depth = struct.unpack_from("<d", b, at + 30)[0] * 1000
-    if not (math.isfinite(depth) and 1e-6 < depth < 1e7):
-        return None
-    found = depth_ends(b, at, end, "D2", depth)
-    if not found:
-        return None
-    (base, v), (first, u) = found, f.depth_end
-    size = math.hypot(*u) * math.hypot(*v)
-    return depth if math.dist(base, first) <= 1e-6 and _dot(u, v) <= -(1 - 1e-9) * size else None
+    first, u = f.depth_end
+    for value, _points in _LAYOUTS:
+        depth = struct.unpack_from("<d", b, at + value)[0] * 1000
+        found = depth_ends(b, at, end, "D2", depth) if math.isfinite(depth) and 1e-6 < depth < 1e7 else None
+        if found:
+            base, v = found
+            size = math.hypot(*u) * math.hypot(*v)
+            return depth if math.dist(base, first) <= 1e-6 and _dot(u, v) <= -(1 - 1e-9) * size else None
+    return None
 
 
 def annotate(sw, feats: list | None) -> list | None:
@@ -176,7 +210,7 @@ def annotate(sw, feats: list | None) -> list | None:
     b = sw.streams.get(stream) if stream else None
     if not b:
         return feats
-    offsets = sorted({f.offset for f in feats})
+    offsets = _own_offsets(feats)
     found = []
     for f in feats:
         if f.kind in ("boss", "cut"):
@@ -223,11 +257,12 @@ def recorded_direction(f, operation: str | None = None, normal=None) -> str | No
     return "positive" if reverse == cut else "negative"
 
 
-def order_ways(f, operation: str | None, ways: list, normal=None) -> list:
+def order_ways(f, operation: str | None, ways: list, normal=None, start=None) -> list:
     """An extrusion's (direction, span, start) choices in the order to try them. The recorded
     direction comes before the others, except that a symmetric choice already put first (two
     recorded sides, for one) stays first. A start inferred from the solid built so far stands in
-    for a sketch plane the file didn't give, so it comes after those on the sketch's own plane."""
+    for a sketch plane the file didn't give, so it comes after those on the sketch's own plane;
+    the `start` the file records comes before them."""
     side = recorded_direction(f, operation, normal)
     first = {side, "symmetric"} if ways and ways[0][0] == "symmetric" else {side}
-    return sorted(ways, key=lambda w: (side is not None and w[0] not in first, w[2] is not None))
+    return sorted(ways, key=lambda w: (side is not None and w[0] not in first, w[2] != start, w[2] is not None))
