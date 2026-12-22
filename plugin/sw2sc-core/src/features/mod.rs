@@ -247,8 +247,10 @@ pub struct Sketch {
     pub centre_of: IndexMap<u32, u16>,
     /// (kind, curve id) the file's region names.
     pub region: Vec<(String, u16)>,
-    /// The point ids a chain record names, in order.
+    /// The segment numbers of the curves a chain record names, in order.
     pub chain: Vec<u32>,
+    /// Those curves, for a sweep's path (see `regions::chain_curves`).
+    pub chain_curves: Vec<String>,
     /// (start id, end id, centre id)
     pub arcs: Vec<(u32, u32, u32)>,
     /// Ordered point ids of interpolating cubic spline handles.

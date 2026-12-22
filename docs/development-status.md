@@ -5,6 +5,15 @@ lists open work and [clean-room notes](clean-room.md) describe the format eviden
 Keep detailed local diagnostics in the ignored working log. Describe inputs by their
 record structure and behavior. Avoid file-specific tests, identifiers and expectations.
 
+## 2026-12-22 — Sweep path from the sketch's chain
+
+- Problem: a sweep was given every curve of its path sketch, so one more line in it broke the path.
+- Change: the path is the sketch's own chain (`moSketchChain_c`), its arcs drawn the way their records
+  say. Where the chain does not read or join, all curves are given as before.
+- Measured on one public part: the sweep now builds with the saved solid's volume and area. The part
+  still comes as a plain solid: its saved solid is turned a quarter turn from where its sketches lie,
+  and no record of that turn was found. So no sweep is verified by this change yet.
+
 ## 2026-12-22 — Picked sketch regions
 
 - Problem: an extrude of part of a sketch was tried with the whole sketch and a few guessed loops, so a

@@ -44,8 +44,8 @@ def _region_curves(b: bytes, s: int, e: int, tags: dict) -> list:
 
 
 def _chain_points(b: bytes, s: int, e: int) -> list:
-    """The points a sketch's `moSketchChain_c` record names, in order: a `u16` count, then that
-    many `u32` point ids. Its ids are the sketch's own point numbers. It does not specify curve directions or distinguish a one-point curve from a circle."""
+    """The curves a sketch's `moSketchChain_c` record names, in order: a `u16` count, then that
+    many `u32` segment numbers, the number before a curve record's id (`_entities`)."""
     out: list = []
     i = b.find(b"moSketchChain_c", s, e)
     if i < 0:
@@ -459,7 +459,7 @@ def _read_sketch_once(b: bytes, tags: dict, sk: Sketch, s: int, e: int, learned:
     P = sk.points
     d = lambda a, c: math.hypot(P[a][0] - P[c][0], P[a][1] - P[c][1])
     sk.region = _region_curves(b, s, e, tags)   # what the file's own region is made of
-    sk.chain = _chain_points(b, s, e)           # the points its chain runs through, in order
+    sk.chain = _chain_points(b, s, e)           # the curves its chain runs along, in order
     # An arc's centre: SolidWorks numbers an arc's points as it makes them (start, end, centre),
     # so the centre is the first point on no curve numbered after the arc's own points, among
     # those at the same distance from both ends. A full circle has one point, then its centre.

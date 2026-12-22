@@ -370,6 +370,8 @@ Each release has a survey log in `logs/survey-<version>.md`.
 
 ### Fixed
 
+- Take a sweep's path from its sketch's own chain of curves, so another line in the sketch no longer breaks
+  the path. Both converters.
 - Require geometric evidence for rebuilt solids after metric agreement. Rank ambiguous sketch
   frames by reference edges and try recorded hole placements before singleton point sets.
 - Measure the two volumes a rebuild and the saved solid leave of each other within 1e-5 of the
