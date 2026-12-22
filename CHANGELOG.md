@@ -14,6 +14,13 @@ Each release has a survey log in `logs/survey-<version>.md`.
   the thickness as a parameter. Drafted ribs and ribs on several contours are still left out.
 
 ### Changed
+- Go past all sketch plane choices a stopped rebuild rules out in one step, in both searches. They
+  were passed over one by one, which could use up the whole time limit.
+- Give up at once on an extrusion whose profile does not close however it is drawn, in both
+  searches, instead of trying it again on every earlier choice.
+- Do not hold a rebuild to the part's size before a later feature moves a body, in both searches.
+- Read where each extrusion of a shared sketch starts and ends, past the sketch's own copy inside
+  its record, and try that height first. Both converters.
 - Keep a feature whose name has a slash (a fractional-inch hole) when it is the first of its
   class. It was dropped from the tree without a trace, in both readers.
 - Read what mirrors and patterns copy using every feature tag as an anchor, and read a pattern's

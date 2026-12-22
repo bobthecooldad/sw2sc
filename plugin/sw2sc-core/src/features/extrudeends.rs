@@ -89,7 +89,7 @@ pub fn annotate(sw: &SwFile, feats: &mut [Feature]) {
 }
 
 fn annotate_from(b: &[u8], feats: &mut [Feature]) {
-    let offsets: std::collections::BTreeSet<usize> = feats.iter().map(|f| f.offset).collect();
+    let offsets = own_offsets(feats);
     let mut found: Vec<(usize, EndSpec)> = Vec::new();
     for (i, f) in feats.iter().enumerate().filter(|(_, f)| matches!(f.kind.as_str(), "boss" | "cut")) {
         let end = offsets.range(f.offset + 1..).next().copied().unwrap_or(b.len());
@@ -189,9 +189,36 @@ fn fits(f: &Feature, frame: &Frame) -> bool {
     f.depth_end.is_some_and(|(base, _)| along(f, *n) && dot(less(base, *o), *n).abs() <= 1e-6)
 }
 
-/// Does this frame of a sketch agree with every depth its extrusions record?
-pub fn fits_depth(feats: &[Feature], sketch: &str, frame: &Frame) -> bool {
-    feats.iter().filter(|f| f.profile.as_deref() == Some(sketch) && f.depth_end.is_some()).all(|f| fits(f, frame))
+/// How far over this frame of its sketch (mm along the normal) the file records that an extrusion
+/// starts: none for one that starts on it, or whose depth runs another way. Two extrusions of one
+/// shared sketch can start at different heights.
+pub fn recorded_start(f: &Feature, frame: &Frame) -> Option<f64> {
+    let ([_, _, n], o) = frame;
+    let (base, _) = f.depth_end.filter(|_| along(f, *n))?;
+    Some(dot(less(base, *o), *n)).filter(|up| up.abs() > 1e-6).map(|up| up * 1000.0)
+}
+
+/// How badly this frame of a sketch agrees with the depths its extrusions record: 0 where it does
+/// with all, one for each that starts off it, and much more for each that runs another way.
+pub fn depth_misfit(feats: &[Feature], sketch: &str, frame: &Frame) -> usize {
+    feats
+        .iter()
+        .filter(|f| f.profile.as_deref() == Some(sketch) && f.depth_end.is_some())
+        .map(|f| if along(f, frame.0[2]) { usize::from(!fits(f, frame)) } else { 1000 })
+        .sum()
+}
+
+/// Where each feature's own bytes start. A further use of a shared sketch (`Sketch2<3>`) is written
+/// inside the feature that brings it in, so it ends nothing.
+fn own_offsets(feats: &[Feature]) -> std::collections::BTreeSet<usize> {
+    let names: std::collections::HashSet<&str> = feats.iter().filter(|f| f.kind == "sketch").map(|f| f.name.as_str()).collect();
+    let further = |f: &Feature| {
+        f.kind == "sketch"
+            && f.name.rsplit_once('<').is_some_and(|(base, number)| {
+                names.contains(base) && number.strip_suffix('>').is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
+            })
+    };
+    feats.iter().filter(|f| !further(f)).map(|f| f.offset).collect()
 }
 
 /// Where no plane read for the sketch agrees with the depth's base point, add those that do: the
@@ -310,11 +337,12 @@ pub type Way = (&'static str, Option<f64>, Option<f64>);
 /// An extrusion's ways in the order to try them. The recorded direction comes before the others,
 /// except that a symmetric choice already put first (two recorded sides, for one) stays first. A
 /// start inferred from the solid built so far stands in for a sketch plane the file didn't give,
-/// so it comes after those on the sketch's own plane.
-pub fn order_ways(f: &Feature, operation: Option<&str>, ways: &mut [Way], normal: Option<V3>) {
+/// so it comes after those on the sketch's own plane; the `start` the file records comes before
+/// them.
+pub fn order_ways(f: &Feature, operation: Option<&str>, ways: &mut [Way], normal: Option<V3>, start: Option<f64>) {
     let side = recorded_direction(f, operation, normal);
     let symmetric = ways.first().is_some_and(|w| w.0 == "symmetric");
-    ways.sort_by_key(|w| (side.is_some_and(|s| w.0 != s && !(symmetric && w.0 == "symmetric")), w.2.is_some()));
+    ways.sort_by_key(|w| (side.is_some_and(|s| w.0 != s && !(symmetric && w.0 == "symmetric")), w.2 != start, w.2.is_some()));
 }
 
 #[cfg(test)]
@@ -385,13 +413,13 @@ mod tests {
         let ways = || vec![("positive", None, None), ("positive", None, Some(5.0)), ("negative", None, None), ("negative", None, Some(5.0)), ("symmetric", None, None)];
         let mut f = extrude("cut", 0);
         let mut w = ways();
-        order_ways(&f, None, &mut w, None);
+        order_ways(&f, None, &mut w, None, None);
         assert_eq!(w, vec![("positive", None, None), ("negative", None, None), ("symmetric", None, None), ("positive", None, Some(5.0)), ("negative", None, Some(5.0))]);
         f.reverse_direction = Some(false);
-        order_ways(&f, None, &mut w, None);
+        order_ways(&f, None, &mut w, None, None);
         assert_eq!(w, vec![("negative", None, None), ("negative", None, Some(5.0)), ("positive", None, None), ("symmetric", None, None), ("positive", None, Some(5.0))]);
         let mut both = vec![("symmetric", Some(20.0), None), ("positive", None, None), ("negative", None, None)];
-        order_ways(&f, None, &mut both, None);
+        order_ways(&f, None, &mut both, None, None);
         assert_eq!(both, vec![("symmetric", Some(20.0), None), ("negative", None, None), ("positive", None, None)]);
     }
 
@@ -426,7 +454,7 @@ mod tests {
         let b = depth(b'1', 0.02, [0.3, 0.05, 0.1], [0.301, 0.05, 0.08]);
         let (far, near) = (([X, Y, Z], [0.0; 3]), ([X, Y, Z], [0.0, 0.0, 0.1]));
         let feats = blind(&b, &[far, near], false);
-        assert!(!fits_depth(&feats, "S", &far) && fits_depth(&feats, "S", &near));
+        assert!(depth_misfit(&feats, "S", &far) == 1 && depth_misfit(&feats, "S", &near) == 0);
         assert_eq!(feats[0].sketch.as_ref().unwrap().planes.len(), 2);
         assert_eq!(recorded_direction(&feats[1], None, Some(Z)), Some("negative"));
         assert_eq!(recorded_direction(&feats[1], None, Some([0.0, 0.0, -1.0])), Some("positive"));
@@ -463,12 +491,45 @@ mod tests {
         let feats = blind(&b, &[([Y, Z, X], [0.0; 3])], false);
         let planes = &feats[0].sketch.as_ref().unwrap().planes;
         assert_eq!(planes.len(), 9);
-        assert!(planes[..8].iter().all(|(p, _)| fits_depth(&feats, "S", p) && p.1 == [0.0, 0.0, 0.1]));
+        assert!(planes[..8].iter().all(|(p, _)| depth_misfit(&feats, "S", p) == 0 && p.1 == [0.0, 0.0, 0.1]));
         assert_eq!(planes[8].0, ([Y, Z, X], [0.0; 3]));
         // a mid-plane depth runs from one end to the other
         let feats = blind(&b, &[([X, Y, Z], [0.0, 0.0, 0.11])], true);
         assert_eq!(feats[0].sketch.as_ref().unwrap().planes.len(), 1);
         assert_eq!(recorded_direction(&feats[1], None, Some(Z)), None);
+    }
+
+    #[test]
+    fn a_shared_sketch_written_inside_an_extrusion_ends_nothing() {
+        // the second use of sketch S is written just after the head of the extrusion that brings it in
+        let mut b = vec![0; 100];
+        b.extend(spec(1, 0, true));
+        b.extend(depth(b'1', 0.02, [0.0, 0.0, 0.3], [0.0, 0.0, 0.32]));
+        let read = |name: &str| {
+            let at = |name: &str, offset| Feature { kind: "sketch".into(), name: name.into(), offset, ..Feature::default() };
+            let f = Feature { profile: Some(name.into()), depth_mm: Some(20.0), ..extrude("boss", 0) };
+            let mut feats = vec![at("S", 900), f, at(name, 60), at("Next", b.len())];
+            annotate_from(&b, &mut feats);
+            feats.remove(1)
+        };
+        let f = read("S<2>");
+        assert_eq!((f.reverse_direction, f.depth_end.unwrap().0), (Some(true), [0.0, 0.0, 0.3]));
+        // a sketch of its own does end it
+        assert_eq!((read("T").reverse_direction, read("T<2>").reverse_direction), (None, None));
+    }
+
+    #[test]
+    fn extrusions_of_one_sketch_start_at_their_own_heights() {
+        let front = ([X, Y, Z], [0.0, 0.0, 0.1]);
+        let ends = [([0.0, 0.0, 0.1], [0.0, 0.0, 0.02]), ([0.0, 0.5, 0.4], [0.0, 0.0, -0.02]), ([0.0, 0.0, 0.4], [0.02, 0.0, 0.0])];
+        let feats = ends.map(|end| Feature { profile: Some("S".into()), depth_mm: Some(20.0), depth_end: Some(end), ..extrude("boss", 0) });
+        assert_eq!(recorded_start(&feats[0], &front), None);
+        assert!((recorded_start(&feats[1], &front).unwrap() - 300.0).abs() < 1e-9);
+        assert_eq!(recorded_start(&feats[2], &front), None); // another way
+        assert_eq!([1, 2, 3].map(|n| depth_misfit(&feats[..n], "S", &front)), [0, 1, 1001]);
+        let mut ways = vec![("positive", None, None), ("positive", None, Some(300.0)), ("positive", None, Some(5.0)), ("negative", None, None), ("negative", None, Some(300.0))];
+        order_ways(&feats[1], None, &mut ways, Some(Z), Some(300.0));
+        assert_eq!(ways, vec![("negative", None, Some(300.0)), ("negative", None, None), ("positive", None, Some(300.0)), ("positive", None, None), ("positive", None, Some(5.0))]);
     }
 
     #[test]

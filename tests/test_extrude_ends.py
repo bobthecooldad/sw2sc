@@ -131,6 +131,37 @@ def test_a_plane_the_reader_missed_is_added():
     assert len(sketch.sketch.planes) == 1 and extrudeends.recorded_direction(f, None, Z) is None
 
 
+def test_a_shared_sketch_written_inside_an_extrusion_ends_nothing():
+    # the second use of sketch S is written just after the head of the extrusion that brings it in
+    b = bytes(100) + spec(1, 0, True) + _depth("D1", 0.02, (0, 0, 0.3), (0, 0, 0.32))
+    def read(name):
+        feats = [Feature("sketch", "S", 900, ""), extrude("boss", 0, profile=name, depth_mm=20.0),
+                 Feature("sketch", name, 60, ""), Feature("sketch", "Next", len(b), "")]
+        extrudeends.annotate(SimpleNamespace(streams={STREAM: b}), feats)
+        return feats[1]
+    f = read("S<2>")
+    assert f.reverse_direction is True and f.depth_end[0] == (0, 0, 0.3)
+    # a sketch of its own does end it
+    assert not any(hasattr(read(name), "reverse_direction") for name in ("T", "T<2>"))
+
+
+def test_extrusions_of_one_sketch_start_at_their_own_heights():
+    x, y, z = (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)
+    front = ((x, y, z), (0.0, 0.0, 0.1))
+    ends = [((0.0, 0.0, 0.1), (0, 0, 0.02)), ((0.0, 0.5, 0.4), (0, 0, -0.02)), ((0.0, 0.0, 0.4), (0.02, 0, 0))]
+    feats = []
+    for k, end in enumerate(ends):
+        feats.append(extrude("boss", k, profile="S", depth_mm=20.0))
+        feats[-1].depth_end = end
+    assert extrudeends.recorded_start(feats[0], front) is None
+    assert extrudeends.recorded_start(feats[1], front) == pytest.approx(300)
+    assert extrudeends.recorded_start(feats[2], front) is None   # another way
+    assert [extrudeends.depth_misfit(feats[:n], "S", front) for n in (1, 2, 3)] == [0, 1, 1001]
+    ways = [("positive", None, None), ("positive", None, 300.0), ("positive", None, 5.0), ("negative", None, None), ("negative", None, 300.0)]
+    assert extrudeends.order_ways(feats[1], None, ways, z, 300.0) == [
+        ("negative", None, 300.0), ("negative", None, None), ("positive", None, 300.0), ("positive", None, None), ("positive", None, 5.0)]
+
+
 def test_a_second_depth_the_other_way_makes_two_sides():
     one = _depth("D1", 0.02, ORIGIN, (0.0, 0.0, 0.02))
 

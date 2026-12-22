@@ -1,6 +1,10 @@
 from itertools import product
 
-from sw2sc.verify import _along_edges, _plane_choices, _plane_sets, _plane_source_rank
+import pytest
+
+from sw2sc import verify
+from sw2sc.features import Feature
+from sw2sc.verify import _along_edges, _dead_end, _PlaneChoices, _plane_sets, _plane_source_rank, _Product
 
 
 def test_single_and_paired_frame_changes_precede_cartesian_search():
@@ -24,8 +28,8 @@ def test_sketch_owned_reference_wins_a_tie():
 
 def test_ordinary_parts_keep_cartesian_plane_order():
     orders = [[2, 0], [1, 0], [3, 2]]
-    assert list(_plane_choices(orders, False)) == list(product(*orders))
-    assert list(_plane_choices(orders, True)) == list(_plane_sets(orders))
+    assert list(_PlaneChoices(orders, False)) == list(product(*orders))
+    assert list(_PlaneChoices(orders, True)) == list(_plane_sets(orders))
 
 
 def test_reference_edges_rank_matching_sketch_frame_first():
@@ -41,3 +45,63 @@ def test_reference_edges_rank_matching_sketch_frame_first():
     assert _along_edges(sk, shifted, edges) == 0.
     sk.construction.add(0)
     assert _along_edges(sk, matching, edges) == 0.
+
+
+@pytest.mark.parametrize("guided", [False, True])
+def test_frames_that_change_nothing_are_passed_over_together(guided):
+    # Every set with the first sketch's first frame stops short, then every one with the second
+    # sketch's first: far more sets than could be skipped one by one.
+    sets = _PlaneChoices([(1, 0)] * 60, guided)
+    tried = []
+    for pc in sets:
+        if pc[0] == 1:
+            sets.skip_past(0)
+        elif pc[1] == 1:
+            sets.skip_past(1)
+        else:
+            tried.append(pc)
+            if len(tried) == 2:
+                break
+    assert (0, 0) + (1,) * 58 in tried
+    sets.skip_past(-1)
+    assert next(sets, None) is None
+
+
+def test_passing_over_keeps_the_order_of_the_rest():
+    options = [range(2), range(3), range(2), range(2)]
+    assert list(_Product(options)) == list(product(*options))
+    dead = lambda pc: pc[1] == 1 or pc[:2] == (0, 0)
+    sets = _Product(options)
+    got = []
+    for pc in sets:
+        if dead(pc):
+            sets.skip_past(1)
+        else:
+            got.append(pc)
+    assert got == [pc for pc in product(*options) if not dead(pc)]
+
+
+def test_a_dead_end_holds_whatever_is_chosen_after_it():
+    stuck = [{"frames": [(0, 2), (1, 0)], "revolves": [(0, "a")], "arcs": [("arcs:A", None)]}]
+    assert _dead_end(stuck, (2, 0, 5), {"arcs:Later": 1}, ("a", "z")) is stuck[0]
+    assert _dead_end(stuck, (2, 0, 5), {"arcs:A": 1}, ("a", "z")) is None
+    assert _dead_end(stuck, (2, 1, 5), {}, ("a", "z")) is None
+    assert _dead_end(stuck, (2, 0, 5), {}, ("b", "z")) is None
+
+
+def test_a_body_still_to_be_moved_is_not_held_to_the_parts_box():
+    feats = [Feature("boss", "B1", 1, ""), Feature("move", "M", 2, ""), Feature("boss", "B2", 3, "")]
+    assert [verify._moved_after(feats, f) for f in feats] == [True, False, False]
+
+
+def test_whether_a_profile_closes_depends_on_how_it_is_drawn_alone():
+    f = Feature("cut", "Cut1", 1, "")
+    f.profile = "Sketch2"
+    key = verify._profile_key(f, {"Cut1": ("positive", None)}, {})
+    elsewhere = {"start:Cut1": 5.0, "flipside:Cut1": True, "drop:Cut0": ["c1"]}
+    assert key == verify._profile_key(f, {"Cut1": ("negative", None)}, elsewhere)
+    for way in ("drop:Cut1", "thin:Cut1", "outer:Cut1", "long:Sketch2", "profile_lines:Sketch2"):
+        assert key != verify._profile_key(f, {}, {way: ["c1"]}), way
+    assert verify._never_closes(f, {"errors": ["Sketch2 has no closed profiles: 2 ends of its curves touch no other curve"]})
+    assert not verify._never_closes(f, {"errors": ["Sketch1 has no closed profiles: 2 ends of its curves touch no other curve"]})
+    assert not verify._never_closes(f, {"errors": []}) and not verify._never_closes(f, None)
