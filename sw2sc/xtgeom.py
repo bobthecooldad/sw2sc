@@ -39,6 +39,7 @@ def is_null(x) -> bool:
 
 
 SNAP_TOL = 1e-8  # metres: how near its curve a fitted edge's samples must lie
+FIT_TOL = 1e-9   # metres: how near it they are put. A curve only just within SNAP_TOL at its samples is past it between them
 TOUCHING = 200.0  # a point moving this many times its distance from two surfaces: they touch there
 
 
@@ -362,11 +363,11 @@ class Converter:
     def snap_to(self, n: Node, c, start, end):
         """An edge fitted through an intersection's chart can stray from the surfaces between the
         points. Sample it, move each sample onto the curve and fit again, with more samples each
-        round, until none moves more than SNAP_TOL. A sample that would move further than a tenth
+        round, until none moves more than FIT_TOL. A sample that would move further than a tenth
         of the edge (onto another branch) stays where it is."""
         def length(p):
             return sum(math.dist(a, b) for a, b in zip(p, p[1:]))
-        k = 48
+        k = 53      # (no divisor of a usual number of points: samples at the points alone show nothing)
         for _ in range(4):
             lo, hi = c.domain
             pts = [c(lo + (hi - lo) * i / k) for i in range(k + 1)]
@@ -385,7 +386,7 @@ class Converter:
                         p2 = p
                 moved = max(moved, math.dist(p2, p))
                 q.append(p2)
-            if moved <= SNAP_TOL:
+            if moved <= FIT_TOL:
                 break
             try:
                 c2 = _interp(q)
