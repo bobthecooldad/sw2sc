@@ -26,10 +26,11 @@ record structure and behavior. Avoid file-specific tests, identifiers and expect
   same fillet, whose edges lie where two separately dimensioned sketches meet. Whether
   the original also fails there was not checked.
 - Unwritten dimensions in a second public part fell from 49 to 9 of 94, counted in the
-  writer. Each of its 126
-  dimensions was then changed once, when 14 were still unwritten: 95 respond, 13 do
-  nothing, 4 fail and 14 are missing. There is no such count from before the change. Files saved by 2015 or
-  earlier gained nothing: most of their unwritten dimensions are read without handles.
+  writer. Files saved by 2015 or earlier gained nothing: most of their unwritten
+  dimensions are read without handles.
+- Each of the second part's 126 dimensions was changed once, when 14 were still unwritten:
+  95 respond, 13 do nothing, 4 fail and 14 are missing. There is no such count from
+  before the change.
 - The surfaces of that second part match within 0.0025 mm, but six of eleven pictures
   differ by up to 0.09%. The cause is two source sketches no feature uses, a circle and
   four lines, which SolidCraft draws over the part. Without them all eleven match. Whether
@@ -38,6 +39,20 @@ record structure and behavior. Avoid file-specific tests, identifiers and expect
   3164 degrees, with no sketch in conflict. Two sketches have one or two more: each lost
   a relation that had been given to a line the file does not name. Most sketches are
   still free, chiefly because about half of the relations are read but not resolved.
+
+## 2026-12-22 — Cuts up to the next face, and full rounds
+
+- Regression, now fixed: since the "up to next" end condition is read, such a cut was only tried up
+  to level faces. Where the next face is round or slanted no length fits, so a part that was
+  delivered whole became a plain solid after the full search time. The search now also tries going
+  all the way through, after the level faces; the saved solid still decides. The part is delivered
+  whole again, with shape and dimensions verified, in 11 s (18 s before the regression).
+- Of 457 parts, 35 extrusions in all have this end condition, and 11 fully read parts have one.
+- Full round fillets have no size, only three lists of faces. Their edges are read from those, and
+  the radius is half the distance between the edges. 30 of the 73 unread fillets in 20 parts are
+  read this way, and 6 more parts are fully read. One of the six was rebuilt with its whole tree by
+  the Python search; its shape check has not been run. The others stop at other features.
+- Open: the radius is a number, so it does not follow a changed width.
 
 ## 2026-12-22 — Where the rebuild search spent its time
 
@@ -78,8 +93,12 @@ record structure and behavior. Avoid file-specific tests, identifiers and expect
   positions, before and after a thickness change.
 - Checked on 13 other parts with 30 ribs: 19 are read, and all 19 lie on the right side against the
   saved solid. One of them is a wall beside its line in the sketch plane, which is written on lines
-  set over by half the thickness. Still unread: drafted ribs, ribs drawn as several lines and ribs
-  without a decoded thickness.
+  set over by half the thickness. Still unread: drafted ribs. Ribs drawn as several separate
+  lines are now read and written as one wall for each line; generated ones build with the right
+  volume, but no part with one has been rebuilt yet.
+- A rib whose record holds a copy of its sketch is now read, in Python and Rust. In the one design
+  that has it the thickness equals the one in KeyWords and lies midway on the one line the copy
+  selects. The saved solid has no flat walls there, so it neither confirms nor refutes the reading.
 
 ## 2026-12-21 — Independent checks on the delivery audit
 
@@ -104,6 +123,29 @@ record structure and behavior. Avoid file-specific tests, identifiers and expect
   faces by about 0.3 and 0.7 mm³ in total. One opens as loose surfaces from
   either writer, so no shape check against it can establish a pass.
 - The comparison tools that named Windows programs now also run on Linux.
+## 2026-12-22 — Hole Wizard slots and holes placed by their profile
+
+- Slots were recognised by name, and only in the plugin; the Python reader wrote round holes.
+  Both now use the slot flag and length in the hole's record. Slots are rare here: 4 of 167 Hole
+  Wizard features, in 4 of 457 parts, three of them saves of one design. One slot could be
+  checked against the saved solid, and its end walls agree.
+- Built in SolidCraft from synthetic records, two slots remove exactly the expected volume.
+- 14 holes were drilled in the wrong place or direction because their placement sketch gave no
+  plane or was not read. They now use the frame of the hole's profile sketch. Of 155 holes
+  checked for position and direction, 129 matched a wall of the saved solid before. After, 143 of
+  the remaining 151 do (the other 4 are the slots), and none that matched before was lost.
+- Of the 8 that don't match, four sit before a recorded body move that explains the difference.
+  Two are one hole of a public part in two saves. It counted as right when only the points flagged
+  2 were tried. The record marks eleven points as placed; the eleventh, flagged 3, lies on the axis
+  of a 52 mm bore, so it cuts nothing and leaves no wall to match. Leaving out points flagged 3
+  would be wrong: 110 of the 112 placed points with that flag have a wall of the hole's size, and
+  the other two are this point.
+- A 3D placement sketch placed this way keeps its lines and the dimensions that were read. One that
+  wasn't read is named in the sketch's placement and doesn't stop the part from being built.
+- Open: seven holes with several 3D points on a curved face stay unread, since only the first
+  one's direction is recorded in the frame used here. A slot's length and width are not yet
+  dimensions of its sketch. No complete part became a verified match from these changes.
+
 ## 2026-12-21 — Hole Wizard placement
 
 - Problem: of the 57 Hole Wizard holes read from the 11 public NIST SolidWorks 2018

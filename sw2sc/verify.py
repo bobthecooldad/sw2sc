@@ -2242,6 +2242,10 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                     pl = sk_f.planes[min((planes or {}).get(f.profile, 0), len(sk_f.planes) - 1)]
                     end_spans = sorted(end_spans, key=lambda s: -int(0.5 + _outline_on_edges(
                         sk_f, pl, s[1] if s[0] == "positive" else -s[1], ref_edges)))
+                if f.kind == "cut":
+                    # a round or slanted face can be the next one, which no length to a level face
+                    # reaches: where only one wall is in the way, that is through all (span 0)
+                    end_spans += [("positive", 0.0), ("negative", 0.0)]
             # a boss through all reaches as far as the body does (SolidCraft's through all, made
             # for cuts, runs past it): the distance from its sketch plane to the body's box
             spans = {}
@@ -2876,8 +2880,13 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
         flips = [False, True] if f.kind == "chamfer" and (f.chamfer_mm2 is not None or abs(f.chamfer_deg - 45) > 1e-6) else [False]
         found = fillets.rounded_first(fillets.candidates(d, f, feats, cli, tmp, picked.get("")), ref_edges)
         for edges, amaps in found[:fillets.choice_limit(f)]:
+            half = fillets.full_round_radius(d, edges, cli, tmp) if f.full_round else None
+            if f.full_round and half is None:
+                continue
             for flip in flips:
                 p2 = dict(picked, **{f.name: edges, "": amaps, "flip:" + f.name: flip})
+                if f.full_round:
+                    p2["round:" + f.name] = half
                 _d, r = _prefix(name, feats, choices, planes, constraints, p2, f.name, cli, tmp)
                 if not ok(r, i, planes) or not reachable(r, i):
                     continue

@@ -2337,6 +2337,8 @@ def design(name: str, feats: list[Feature], choices: dict, planes: dict | None =
                 g["profiles"] = {"type": "curves", "loops": [[f"l{nl + n + 1}" for n in range(4)]]}
             if span is not None:
                 g["extent"] = {"convention": "total_distance", "direction": d, "distance": repr(round(span, 9))}
+                if f.kind == "cut" and f.end_type == 2 and span == 0:   # up to next, by going all the way
+                    g["extent"].update(distance="0", through_all=True)
             start = (fillets or {}).get("start:" + f.name)
             if start is not None:   # starting at a face of the body so far (verify)
                 g["extent"]["start_offset"] = repr(round(start, 9))
@@ -2374,7 +2376,8 @@ def design(name: str, feats: list[Feature], choices: dict, planes: dict | None =
                  "edges": [list(m) for m, _n in picked], "edge_names": [n for _m, n in picked]}
             if f.kind == "fillet":
                 g["tangent_chain"] = False
-                g["radius"] = param_name(f.name, "D1")
+                # (a full round has no dimension: half the distance between its edges, as built)
+                g["radius"] = repr(fillets["round:" + f.name]) if f.full_round else param_name(f.name, "D1")
             else:
                 # which face the distance runs along: SolidCraft's `flip`, tried both ways
                 g["distance"] = param_name(f.name, "D1")
@@ -2966,7 +2969,7 @@ def design_tail(name: str, feats: list[Feature], out: list, nid: int, fillets: d
     written = {g["name"] for g in out}
     params = [p for f in feats if f.kind == "sketch" and f.name in written for p in f.sketch.params]
     params += [{"name": param_name(f.name, "D1"), "expr": repr(round(f.radius_mm, 9)), "model": True, "unit": "mm"}
-               for f in feats if f.kind in ("fillet", "chamfer") and f.name in written]
+               for f in feats if f.kind in ("fillet", "chamfer") and f.name in written and not f.full_round]
     by_param = {g["name"] for g in out if g.get("angle") == param_name(g["name"], "D1")}
     params += [{"name": param_name(f.name, "D1"), "expr": f"{round(f.draft_deg or 0, 9)} deg", "model": True, "unit": "deg"}
                for f in feats if f.kind == "draft" and f.name in written and f.name in by_param]
