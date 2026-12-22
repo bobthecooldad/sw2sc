@@ -998,13 +998,15 @@ fn candidates_with(prefix: &Value, fillet: &Feature, feats: &[Feature], ev: &mut
         return vec![];
     }
     let smooth = smooth_pairs(prefix);
+    let imports: HashSet<i64> = prefix["features"].as_array().into_iter().flatten().filter(|f| f["type"] == "import").filter_map(|f| f["id"].as_i64()).collect();
     let sc: Vec<ScEdge> = every
         .iter()
         .filter(|e| {
             let (a, b) = &e.0;
             // (two numbered faces of one plate: a hole's halves, which meet smoothly; two pieces
-            // of one curve's face, the same)
-            let seam = a.0 == "side" && b.0 == "side" && a.1 == b.1 && ((a.2.starts_with("face:") && b.2.starts_with("face:")) || a.2 == b.2);
+            // of one curve's face, the same; an imported body's faces are all numbered: two of them
+            // are two faces)
+            let seam = a.0 == "side" && b.0 == "side" && a.1 == b.1 && ((!imports.contains(&a.1) && a.2.starts_with("face:") && b.2.starts_with("face:")) || a.2 == b.2);
             !seam && !(a.0 == "side" && b.0 == "side" && smooth.contains(&(a.1, key2(&a.2, &b.2))))
         })
         .cloned()
@@ -1031,8 +1033,9 @@ fn candidates_with(prefix: &Value, fillet: &Feature, feats: &[Feature], ev: &mut
             curves.insert(f["id"].as_i64().unwrap_or(0), ids);
         }
     }
-    // a sheet metal plate's numbered faces stand for curves of its sketch too
-    for f in feats_json.iter().filter(|f| f["type"].as_str().is_some_and(|t| t.starts_with("sheet_"))) {
+    // a sheet metal plate's numbered faces stand for curves of its sketch too, and an imported
+    // body's for the curves it has none of
+    for f in feats_json.iter().filter(|f| f["type"].as_str().is_some_and(|t| t.starts_with("sheet_") || t == "import")) {
         let id = f["id"].as_i64().unwrap_or(0);
         let mut extra: Vec<String> = Vec::new();
         for e in &sc {
@@ -1292,6 +1295,40 @@ mod tests {
         assert_eq!(round_between(&circle(20.0, 0.0), &circle(20.0, 6.0), &[]), Some(3.0)); // a disc's rim
         assert_eq!(round_between(&circle(20.0, 6.0), &circle(12.0, 6.0), &[]), Some(4.0)); // a tube's end
         assert_eq!(round_between(&circle(20.0, 0.0), &circle(12.0, 6.0), &[]), None);
+    }
+
+    struct Edges(Vec<serde_json::Value>);
+    impl crate::verify::Evaluator for Edges {
+        fn evaluate(&mut self, _: &serde_json::Value) -> Option<crate::verify::Eval> { None }
+        fn edges(&mut self, _: &serde_json::Value) -> Option<serde_json::Value> { Some(json!(self.0)) }
+        fn faces(&mut self, _: &serde_json::Value) -> Option<serde_json::Value> { None }
+        fn difference_volume(&mut self, _: &serde_json::Value, _: &serde_json::Value) -> Option<f64> { None }
+        fn now(&self) -> f64 { 0.0 }
+    }
+
+    /// A round or chamfer can name two faces of an imported body, which come from no sketch curve.
+    /// Two numbered faces of a built body are still a seam.
+    #[test]
+    fn an_edge_between_two_imported_faces_is_offered() {
+        use crate::features::{FaceRef, Feature};
+        let side = |fid, v| FaceRef { side: true, fid, v };
+        let feature = |kind: &str, name: &str, fid| { let mut f = Feature::new(kind, name, 0, ""); f.fid = fid; f };
+        let feats = [feature("import", "Body", 24), feature("cut", "Cut", 31)];
+        let imported = (side(24, 1), side(24, 0));
+        let cut = (FaceRef { side: false, fid: 31, v: 1 }, side(31, 2));
+        let names = ["F1:face:0|F1:face:1", "F1:face:1|F1:face:2~1", "F1:face:2|F1:face:2", "F3:side:c1|F3:top"];
+        let offered = |kind: &str, edges: Vec<(FaceRef, FaceRef)>| -> Vec<Vec<String>> {
+            let prefix = json!({"features": [{"id": 1, "name": "Body", "type": kind},
+                {"id": 2, "name": "Sketch", "type": "sketch", "sketch": {"points": [], "curves": [{"id": "c1", "type": "circle", "center": 0}]}},
+                {"id": 3, "name": "Cut", "type": "extrude", "sketch": 2}]});
+            let mut chamfer = feature("chamfer", "Chamfer", 34);
+            chamfer.edges = edges;
+            let mut ev = Edges(names.iter().enumerate().map(|(k, n)| json!({"name": n, "mid": [k, 0, 0], "start": [k, 0, 0], "end": [k, 1, 0]})).collect());
+            super::candidates(&prefix, &chamfer, &feats, &mut ev, None).iter().map(|s| s.0.iter().map(|e| e.1.clone()).collect()).collect()
+        };
+        assert_eq!(offered("import", vec![cut, imported]), [["F3:side:c1|F3:top", "F1:face:0|F1:face:1"], ["F3:side:c1|F3:top", "F1:face:1|F1:face:2~1"]]);
+        assert!(offered("sheet_plate", vec![imported]).is_empty());
+        assert!(offered("extrude", vec![imported]).is_empty());
     }
 
     #[test]

@@ -5,6 +5,22 @@ lists open work and [clean-room notes](clean-room.md) describe the format eviden
 Keep detailed local diagnostics in the ignored working log. Describe inputs by their
 record structure and behavior. Avoid file-specific tests, identifiers and expectations.
 
+## 2026-12-22 — Rounds and chamfers on an imported body
+
+- Problem: a round or chamfer on an imported body's own edges found no edges, so such a part kept its
+  plain solid.
+- Cause: the faces of an imported body come from no sketch curve, so the matching left them out, and
+  an edge between two numbered faces was dropped as a seam, as it is on a sheet metal plate.
+- Change: in both converters an import's numbered faces can be matched, and only an edge between a
+  face and itself is a seam there. The face number in the record is not relied on: every edge of the
+  body is a candidate and the saved solid decides.
+- Result: 11 of 457 parts name such faces. Two of them are now delivered with their whole tree, none
+  before. In both the surfaces lie within 0.0025 mm. In one all pictures match and 8 of 17 source
+  dimensions fail the check. In the other both dimensions work, and one picture differs only in the
+  hatching drawn on a cut section.
+- The other nine still keep their solid. One of them takes 309 s instead of 23 s, because the search
+  now gets past its first chamfer.
+
 ## 2026-12-22 — Saved solids that open without a volume
 
 - Problem: two parts were searched for up to 319 s although nothing could match. SolidCraft opens
@@ -17,10 +33,6 @@ record structure and behavior. Avoid file-specific tests, identifiers and expect
   surfaces. The writing of those faces has not been corrected.
 - The second pass of the Python search now also admits a build that reaches past the part's box where
   a later round or chamfer can trim it. The Rust search already did.
-- Open: a chamfer or round on an imported body's own edges finds no edges in either converter. Its
-  faces come from no sketch curve, so the matching leaves them out, and edges between two numbered
-  faces are dropped as seams. With both lifted by hand, one part of an import, a cut and a chamfer
-  matches with its whole tree.
 
 ## 2026-12-22 — A curve record read as a point
 

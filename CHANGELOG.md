@@ -38,6 +38,7 @@ Each release has a survey log in `logs/survey-<version>.md`.
   can match it. Both converters.
 - Let a partial build reach past the part's box in the second pass of the Python search where a later
   round or chamfer can trim it, as the Rust search does.
+- Find the edges of a fillet or chamfer that lie between two faces of an imported body. Both converters.
 - Go past all sketch plane choices a stopped rebuild rules out in one step, in both searches. They
   were passed over one by one, which could use up the whole time limit.
 - Give up at once on an extrusion whose profile does not close however it is drawn, in both
