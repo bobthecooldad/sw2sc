@@ -920,6 +920,10 @@ bytes after the version, it has `FF FF FF FF`, a u16 (4 in the ones seen) and `F
 record also holds the id of the next one, which shows where one was passed over. Left out, every
 line after it was numbered one too low.
 
+The class number is one per kind all through a file: in thirteen saves of the public files, the
+distances between two points with one number all run along one axis, or are all straight, wherever
+the points tell the two apart. So where both axes measure the value, the number gives the axis.
+
 A dimension that was deleted can leave its records. `swXmlContents/KeyWords` lists the current ones
 of each sketch with the values SolidWorks shows, rounded, in the document's unit.
 

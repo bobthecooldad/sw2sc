@@ -52,6 +52,8 @@ Each release has a survey log in `logs/survey-<version>.md`.
 - Write a circular sketch pattern as a SolidCraft pattern with its number of copies as a parameter,
   and extrude such a sketch as the area drawn, so that added copies count. Partial circles, linear
   patterns and copies that share a corner are still separate curves. Both converters.
+- Take the axis of a distance from its record's class where its points are as far apart both ways.
+  It was always taken as horizontal, and changing it could conflict. Both converters.
 - `check_dimensions` changes a number of copies by one, and expects each one the file lists.
 - `check_dimensions` compares the reading with the list of dimensions the file itself holds, and
   fails where one was not read or was read with another value. It used to leave those out.

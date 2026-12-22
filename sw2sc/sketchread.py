@@ -3091,6 +3091,35 @@ def _current_dimensions(b: bytes, tags: dict, sk: Sketch, s: int, e: int) -> Non
             sk.dims[known[nm]] = dim
 
 
+def _settle_axes(b: bytes, sketches: list) -> None:
+    """A distance along an axis between two points as far apart both ways fits either axis. Its
+    record's class tells which: the class name where it is declared, else the class number, which
+    is the same all through the file, where the other distances with it all run along one axis."""
+    axes = ("sgPntPntHorDist", "sgPntPntVertDist")
+    told: dict = {}
+    open_ones = []
+    for sk in sketches:
+        last = {nm: j for j, nm in _parameter_records(b, sk.offset, sk.end)}
+        for nm, (cls, operands) in sk.measured.items():
+            j = last.get(nm, 0)
+            if cls not in axes or j < 24:
+                continue
+            (ax, ay), (bx, by) = (sk.points[sk.raw_point_ids[h]] for _k, h in operands)
+            named = next((c for c in axes if b[j - 8 - len(c):j - 8] == c.encode()), None)
+            if abs(abs(ax - bx) - abs(ay - by)) < 1e-9:
+                open_ones.append((sk, nm, named, b[j - 10:j - 8]))
+            elif not named:
+                told.setdefault(b[j - 10:j - 8], set()).add(cls)
+    for sk, nm, named, number in open_ones:
+        found = {named} if named else told.get(number, ())
+        if len(found) != 1:
+            continue
+        (cls,) = found
+        was, operands = sk.measured[nm]
+        sk.measured[nm] = (cls, operands)
+        sk.dims = [(nm, cls, *d[2:]) if d[0] == nm and d[1] == was else d for d in sk.dims]
+
+
 _REL_HEAD = re.compile(rb"([\x00-\xff])\x00\x00\x00\x02\x00\x00\x00(?:\x00\x00){1,2}\xfe\xff\x00\x00", re.S)
 _HANDLE = re.compile(rb"([\x00-\xff][\x80-\xff])([\x00-\xff]{2})\xff\xff\xff\xff\x00\x00\x00\x00", re.S)
 

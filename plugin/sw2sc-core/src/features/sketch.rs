@@ -3331,6 +3331,39 @@ fn current_dimensions(b: &[u8], tags: &Tags, sk: &mut Sketch, s: usize, e: usize
     }
 }
 
+/// A distance along an axis between two points as far apart both ways fits either axis. Its
+/// record's class tells which: the class name where it is declared, else the class number, which
+/// is the same all through the file, where the other distances with it all run along one axis.
+pub(super) fn settle_axes(b: &[u8], mut sketches: Vec<&mut Sketch>) {
+    const AXES: [&str; 2] = ["sgPntPntHorDist", "sgPntPntVertDist"];
+    let mut told: IndexMap<[u8; 2], HashSet<&str>> = IndexMap::new();
+    let mut open = Vec::new();
+    for (k, sk) in sketches.iter().enumerate() {
+        let last: HashMap<String, usize> = parameter_records(b, sk.offset, sk.end.min(b.len())).into_iter().map(|(j, nm)| (nm, j)).collect();
+        for (n, m) in sk.measured.iter().enumerate() {
+            let Some(cls) = AXES.into_iter().find(|c| *c == m.cls) else { continue };
+            let Some(&j) = last.get(&m.name).filter(|j| **j >= 24) else { continue };
+            let at = |h: &Handle| sk.raw_point_ids.get(h.id as usize).copied().flatten().and_then(|p| sk.points.get(&p)).copied();
+            let [Some(p), Some(q)] = [at(&m.handles[0]), at(&m.handles[1])] else { continue };
+            let named = AXES.into_iter().find(|c| b[..j - 8].ends_with(c.as_bytes()));
+            let number = [b[j - 10], b[j - 9]];
+            if ((p.0 - q.0).abs() - (p.1 - q.1).abs()).abs() < 1e-9 {
+                open.push((k, n, named, number));
+            } else if named.is_none() {
+                told.entry(number).or_default().insert(cls);
+            }
+        }
+    }
+    for (k, n, named, number) in open {
+        let one = told.get(&number).filter(|t| t.len() == 1).and_then(|t| t.iter().next().copied());
+        let Some(cls) = named.or(one) else { continue };
+        let sk = &mut *sketches[k];
+        let was = std::mem::replace(&mut sk.measured[n].cls, cls.into());
+        let name = &sk.measured[n].name;
+        for d in sk.dims.iter_mut().filter(|d| d.name == *name && d.cls == was) { d.cls = cls.into(); }
+    }
+}
+
 /// Read each dimension class's current parameter and only the handles before the next parameter.
 fn read_dimensions(b: &[u8], raw_tags: &Tags, declared: &Tags, sk: &mut Sketch, s: usize, e: usize) {
     let e = e.min(b.len());
@@ -4978,6 +5011,41 @@ mod segment_tests {
         assert_eq!(read(&[state("D1", 0.01, [(c, 0), (c, 2)]), state("D2", 0.1, [(c, 1), (c, 2)]), state("D3", 0.1, [(c, 1), (0x8010, 0)])].concat()),
                    [want("D1", "sgArcHandle", 0, 2), want("D2", "sgPointHandle", 5, 3), want("D3", "sgPointHandle", 5, 0)]);
         assert_eq!(read(&state("D1", 0.02, [(c, 0), (c, 2)])), []);
+    }
+
+    #[test]
+    fn a_distance_that_fits_both_axes_runs_along_the_one_its_class_names() {
+        const V: u16 = 0x8055;
+        let state = |name: &str, head: &[u8], v: f64, ids: [u16; 2]| {
+            let mut out = head.to_vec();
+            out.extend([0; 8]);
+            out.extend(parameter(name, v));
+            for id in ids {
+                out.extend(0x8010u16.to_le_bytes());
+                out.extend(id.to_le_bytes());
+                out.extend([0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0]);
+            }
+            out
+        };
+        let read = |raw: &[u8]| {
+            let mut sk = Sketch::new("S", 0);
+            sk.end = raw.len();
+            sk.points.extend([(1, (0.0, 0.0)), (2, (0.03, 0.03)), (3, (0.05, 0.02))]);
+            sk.raw_point_ids = vec![Some(1), Some(2), Some(3)];
+            current_dimensions(raw, &Tags::new(), &mut sk, 0, raw.len());
+            settle_axes(raw, vec![&mut sk]);
+            assert_eq!(sk.dims.iter().map(|d| &d.cls).collect::<Vec<_>>(), sk.measured.iter().map(|d| &d.cls).collect::<Vec<_>>());
+            sk.dims.iter().map(|d| d.cls.replace("sgPntPnt", "")).collect::<Vec<_>>()
+        };
+        let pad = |tag: u16| [vec![0; 20], tag.to_le_bytes().to_vec()].concat();
+        let both = state("D1", &pad(V), 0.03, [0, 1]);
+        // its class number is that of a vertical distance elsewhere
+        assert_eq!(read(&[both.clone(), state("D2", &pad(V), 0.02, [0, 2])].concat()), ["VertDist", "VertDist"]);
+        // nothing tells, or another number does: as before
+        assert_eq!(read(&both), ["HorDist"]);
+        assert_eq!(read(&[both, state("D2", &pad(V + 1), 0.02, [0, 2])].concat()), ["HorDist", "VertDist"]);
+        // the first of a class declares its name
+        assert_eq!(read(&state("D1", b"\0\0\0\0\0\0\0\0sgPntPntVertDist", 0.03, [0, 1])), ["VertDist"]);
     }
 
     #[test]
