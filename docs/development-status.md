@@ -80,6 +80,18 @@ record structure and behavior. Avoid file-specific tests, identifiers and expect
   the second larger one from 97 to 104 of 126, and no dimension that worked was lost. Over 351
   sketches 30 more dimensions are written and 23 moved to the line they name. Three of the newly
   written ones have no effect: two are in a sketch no feature uses.
+- **Earlier counts of working dimensions left out those never read.** The check took its list from
+  our own reader. Against the list SolidWorks keeps in the file, the eleven 2018 test files have 734
+  sketch dimensions, of which 534 were read right, 87 with another value and 113 not at all. With
+  the current state of each dimension read: 701, 12 and 21. This is reading only; how many can be
+  changed in the converted model is counted separately. The same list covers 60 sketch dimensions
+  in twelve small example parts, all read right before and after.
+- Diameters: in a turned profile three distances to the axis are stored as twice what they measure,
+  and name the axis by the place of its construction record. Two were missing and a third was given
+  to another line, which made two more dimensions fail. They are now read as diameters. One part
+  went from 5 to 9 of 9 dimensions, and no sketch of the 351 compared changed.
+- Fresh conversions: the larger part's shape is verified with all eleven pictures, which also takes
+  the hidden sketches. A part whose extrude ends at a sketch point went from 4 to 5 of 5.
 - Still open in the larger part: 16 dimensions do nothing, 3 make the model fail and 3 are missing.
 - The first public part's outline dimension that makes a fillet fail does so by its geometry. The
   cut's walls lie on the outline's walls, and both sketches are dimensioned from the origin only.

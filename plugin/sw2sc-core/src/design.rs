@@ -211,7 +211,7 @@ mod record_position_tests {
                             &[Some(5), Some(1), Some(2), Some(3), Some(4), Some(6)], &[1, 2, 3, 4, 5, 6]);
         sk.lines = vec![(1, 2), (2, 3), (3, 4), (4, 1)];
         for n in 1..5u16 { sk.curve_of.insert(("line".into(), n), format!("l{n}")); }
-        sk.record_lines = vec![Some((5, 6, true)), Some((1, 2, false)), Some((2, 3, false)), Some((3, 4, false)), Some((4, 1, false))];
+        sk.record_lines = std::iter::once(Some((5, 6, true, true))).chain(sk.lines.iter().map(|l| Some((l.0, l.1, false, false)))).collect();
         sk.relations = vec![relation(4, &[("line", 1)])];
         sk
     }
@@ -239,6 +239,33 @@ mod record_position_tests {
         // where no relation names it, the shifted reading stands
         sk.relations.clear();
         assert_eq!(written(&mut sk).1["S_D1"], "point_line_distance p5 l1");
+    }
+
+    #[test]
+    fn twice_the_distance_to_an_axis_is_a_diameter() {
+        // a turned profile on its axis, which is record 0 as construction and record 4 as an outline
+        let turned = |value: f64, axis: bool, cls: &str, first: (&str, u32)| {
+            let mut sk = sketch(&[(1, (0.0, 0.0)), (2, (0.1, 0.0)), (3, (0.1, 0.04)), (4, (0.0, 0.04))], &[Some(1), Some(2), Some(3), Some(4)], &[1, 2, 3, 4]);
+            sk.lines = vec![(1, 2), (2, 3), (3, 4), (4, 1)];
+            for (n, l) in [(1u16, "l2"), (2, "l3"), (3, "l4"), (4, "l1")] { sk.curve_of.insert(("line".into(), n), l.into()); }
+            sk.record_lines = [(1, 2, false, axis), (2, 3, false, false), (3, 4, false, false), (4, 1, false, false), (1, 2, false, false)].map(Some).to_vec();
+            sk.relations = vec![relation(4, &[("line", 2)])];
+            sk.dims = vec![dim("D1", cls, value, &[first, ("sgLineHandle", 0)])];
+            sk
+        };
+        for (cls, first, point) in [("sgLLDist", ("sgLineHandle", 2), "p3"), ("sgPntLineDist", ("sgPointHandle", 3), "p4")] {
+            let to_axis = format!("point_line_distance {point} l1");
+            let mut sk = turned(0.08, true, cls, first);
+            let (doc, by) = written(&mut sk);
+            assert_eq!((by.len(), by["S_D1_radial"].as_str()), (1, to_axis.as_str()));
+            assert_eq!(doc["constraints"].as_array().unwrap().iter().find(|c| c.get("param").is_some()).unwrap()["value"], 40.0);
+            assert_eq!(sk.params.iter().map(|p| p["expr"].as_str().unwrap()).collect::<Vec<_>>(), ["80.0", "S_D1 / 2"]);
+            // once the distance is no diameter
+            let by = written(&mut turned(0.04, true, cls, first)).1;
+            assert_eq!((by.len(), by["S_D1"].as_str()), (1, to_axis.as_str()));
+            // twice it is nothing where the line is no axis
+            assert!(written(&mut turned(0.08, false, cls, first)).1.is_empty());
+        }
     }
 
     #[test]
@@ -1077,8 +1104,9 @@ fn named_lines(sk: &Sketch, but: &[Handle]) -> HashSet<String> {
     dims.chain(relations).filter_map(|h| sk.curve_of.get(&curve_key("line", h.id)).cloned()).collect()
 }
 
-/// A distance read by record positions: point ids and (first end, last end, on an edge) lines.
-type LineReading = (Vec<u32>, Vec<(u32, u32, bool)>);
+/// A distance read by record positions: point ids, (first end, last end, on an edge, construction)
+/// lines, and whether it is a diameter.
+type LineReading = (Vec<u32>, Vec<(u32, u32, bool, bool)>, bool);
 
 /// Distances to or between lines, one of them on a model edge or not among the curves read, by the
 /// lines' and points' positions in the sketch's own lists of records. The value must be exactly
@@ -1100,7 +1128,8 @@ fn record_line_dimensions(sk: &Sketch, p: &IndexMap<u32, (f64, f64)>) -> HashMap
 }
 
 /// One distance read so, and whether a line of it needs the reading; Some(None) where it measures
-/// something else, None where it names anything not read.
+/// something else, None where it names anything not read. A diameter is twice the distance to a
+/// construction line, the axis.
 fn record_line_reading(sk: &Sketch, p: &IndexMap<u32, (f64, f64)>, d: &crate::features::Dim) -> Option<Option<(LineReading, bool)>> {
     let mut hs: Vec<&Handle> = Vec::new();
     for h in &d.handles {
@@ -1116,7 +1145,7 @@ fn record_line_reading(sk: &Sketch, p: &IndexMap<u32, (f64, f64)>, d: &crate::fe
     let points = points.iter().map(|&h| sk.raw_point_ids.get(h as usize).copied().flatten().filter(|q| p.contains_key(q)))
         .collect::<Option<Vec<_>>>()?;
     let needed = lines.iter().zip(&named).any(|(l, &h)| l.2 || !sk.curve_of.contains_key(&curve_key("line", h)));
-    lines.sort_by_key(|l| l.2);     // measured to the one on an edge
+    lines.sort_by_key(|l| (l.2, l.3));  // measured to the one on an edge, or else the axis
     let last = lines[lines.len() - 1];
     let ((ax, ay), (bx, by)) = (p[&last.0], p[&last.1]);
     let length = (bx - ax).hypot(by - ay);
@@ -1126,10 +1155,16 @@ fn record_line_reading(sk: &Sketch, p: &IndexMap<u32, (f64, f64)>, d: &crate::fe
     // a line is as far off only where both its ends are, on one side
     let from = if points.is_empty() { vec![lines[0].0, lines[0].1] } else { points.clone() };
     let off: Vec<f64> = from.iter().map(|q| ((p[q].0 - ax) * (by - ay) - (p[q].1 - ay) * (bx - ax)) / length).collect();
-    if off.iter().any(|v| (v.abs() - d.value.abs()).abs() > 1e-9 || v * off[0] < 0.0) {
+    if off.iter().any(|v| v * off[0] < 0.0) {
         return Some(None);
     }
-    Some(Some(((points, lines), needed)))
+    let fits = |times: f64| off.iter().all(|v| (times * v.abs() - d.value.abs()).abs() <= 1e-9);
+    let diameter = !fits(1.0);
+    let axis = last.3 && !last.2 && !(lines.len() == 2 && lines[0].3);
+    if diameter && !(axis && fits(2.0)) {
+        return Some(None);
+    }
+    Some(Some(((points, lines, diameter), needed)))
 }
 
 const DISTANCES: [&str; 5] = ["sgPntPntDist", "sgPntPntHorDist", "sgPntPntVertDist", "sgPntLineDist", "sgLLDist"];
@@ -1370,10 +1405,10 @@ fn run_dims(sk: &mut Sketch, dims: &[crate::features::Dim], index: &IndexMap<u32
                 continue;
             }
         }
-        if let Some((points, lines)) = by_record.get(&d.name) {
+        if let Some((points, lines, diameter)) = by_record.get(&d.name) {
             if let Some(pi) = pidx(points.first().copied().unwrap_or(lines[0].0)) {
                 let mut at = Vec::new();
-                for &(a, b, edge) in lines {
+                for &(a, b, edge, _) in lines {
                     let own = if edge { None } else { sk.lines.iter().position(|&l| l == (a, b) || l == (b, a)) };
                     let cid = match own {
                         Some(n) => format!("l{}", n + 1),
@@ -1386,9 +1421,13 @@ fn run_dims(sk: &mut Sketch, dims: &[crate::features::Dim], index: &IndexMap<u32
                     cons.push(json!({"type": "parallel", "a": at[0], "b": at[1], "id": format!("k{}", cons.len() + 1)}));
                 }
                 let pname = param_name(&sk.name, &d.name);
-                cons.push(json!({"type": "point_line_distance", "p": pi, "l": at[at.len() - 1],
-                                 "id": format!("k{}", cons.len() + 1), "param": pname, "value": round(mm, 9)}));
+                let radial = if *diameter { format!("{pname}_radial") } else { pname.clone() };
+                cons.push(json!({"type": "point_line_distance", "p": pi, "l": at[at.len() - 1], "id": format!("k{}", cons.len() + 1),
+                                 "param": radial, "value": round(if *diameter { mm / 2.0 } else { mm }, 9)}));
                 params.push(json!({"name": pname, "expr": repr(round(mm, 9)), "model": true, "unit": "mm"}));
+                if *diameter {
+                    params.push(json!({"name": radial, "expr": format!("{pname} / 2"), "model": true, "unit": "mm"}));
+                }
                 continue;
             }
         }

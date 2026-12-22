@@ -13,19 +13,29 @@ without errors and move the solid. Outcomes per dimension:
     breaks           every change tried makes a feature or sketch fail
     no_effect        the change rebuilds but the solid stays as it was
     reference_only   no effect, and the source's own records tie it to no profile geometry either
+    unread           SolidWorks lists it for a sketch, but it was not decoded from the source
+    outdated         decoded with another value than SolidWorks lists
+
+The last two do not trust the reader: the part file lists each sketch's dimensions with the values
+SolidWorks shows (its KeyWords stream), and every one must be read and agree as far as it is
+rounded there. Depths, radii and holes in that list are not compared.
 
 A part is verified when every dimension responds or is reference_only and the delivery holds no
 import the source lacks. Agreement here says nothing about the shape: use check_shape.py for that.
 """
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+import html
 import math
+import re
 import sys
 
 import delivery_common as common
 from sw2sc.design import param_name
+from sw2sc.swfile import SwFile
 
 ACCEPTED = {"responds", "reference_only"}
+UNITS_MM = (1, 25.4, 10, 1000, 304.8)
 HOLE_SIZES = ("diameter", "depth", "cs_diameter", "cb_diameter", "cb_depth")
 
 
@@ -77,6 +87,38 @@ def source_dimensions(source):
             out += [(param_name(name, k), v, "mm", None, None) for k, v in (f.get("hole") or {}).items()
                     if k in HOLE_SIZES and isinstance(v, (int, float))]
     return out
+
+
+def listed_dimensions(keywords):
+    """{parameter: value as shown} for every sketch dimension in the file's own list, or None."""
+    if not keywords:
+        return None
+    out = {}
+    for name, body in re.findall(r'<Sketch id="[^"]*" Name="([^"]*)"[^>/]*>(.*?)</Sketch>', keywords, re.S):
+        for dim, text in re.findall(r'<Dimension Name="(D[0-9]+)">([^<]*)</Dimension>', body):
+            out[param_name(html.unescape(name), dim)] = html.unescape(text)
+    return out
+
+
+def shown_as(text, value, size):
+    """Whether a value is the one shown, as far as that is rounded; size is that of its last digit's unit."""
+    text = re.sub(r"<[^>]*>|[0-9]+ ?[xX] ", " ", text)
+    for number in re.findall(r"[0-9]*[.,]?[0-9]+", text):
+        whole, _dot, part = number.replace(",", ".").partition(".")
+        if abs(abs(value) / size - float(f"{whole or 0}.{part or 0}")) <= 0.5001 * 10 ** -len(part) + 1e-9:
+            return True
+    return False
+
+
+def misread(expected, listed):
+    """{parameter: (outcome, note)} for each listed dimension the reading lacks or has otherwise.
+    The list does not name its unit: it is the one most lengths agree in."""
+    read = {name: (value, unit) for name, value, unit, sketch, _dim in expected if sketch is not None}
+    agree = {size: {n for n, text in listed.items() if n in read and shown_as(text, read[n][0], 1 if read[n][1] == "deg" else size)}
+             for size in UNITS_MM}
+    right = max(agree.values(), key=len)
+    return {n: ("outdated", f"SolidWorks shows {text}, read as {read[n][0]:g} {read[n][1]}") if n in read else
+            ("unread", f"SolidWorks shows {text}") for n, text in listed.items() if n not in right}
 
 
 def users(design):
@@ -211,7 +253,8 @@ def extra_imports(source, design):
             if f.get("type") == "import" and not f.get("suppressed")]
 
 
-def check(cli, folder, source, design, jobs=3):
+def check(cli, folder, source, design, jobs=3, listed=None):
+    """listed: the file's own list of its sketch dimensions; None where there is none to compare."""
     expected = source_dimensions(source)
     path = common.write_design(folder / "dimensions.solidcraft", design)
     base = common.evaluate(cli, path)
@@ -250,18 +293,26 @@ def check(cli, folder, source, design, jobs=3):
 
     with ThreadPoolExecutor(max(1, jobs)) as pool:
         results = list(pool.map(judge, expected))
+    wrong = misread(expected, listed or {})
+    results = [(n, *wrong.pop(n)) if n in wrong else (n, outcome, note) for n, outcome, note in results]
+    results += [(n, *found) for n, found in wrong.items()]
     counts = Counter(outcome for _n, outcome, _t in results)
     bad = [f"{name}: {outcome}" + (f" ({note})" if note else "")
            for name, outcome, note in results if outcome not in ACCEPTED]
     return {"status": "failed" if details or bad else "verified", "details": details + bad,
-            "expected": len(expected), "counts": dict(counts),
+            "expected": len(results), "listed": None if listed is None else len(listed), "counts": dict(counts),
             "dimensions": {name: outcome for name, outcome, _t in results}}
 
 
 def check_part(part, cli, folder, args):
     source = common.source_features(part)
     design = common.read_design(args.delivery) if args.delivery else common.convert(part, folder)
-    return check(cli, folder, source, design, args.jobs)
+    listed = listed_dimensions(SwFile(str(part)).xml("swXmlContents/KeyWords"))
+    result = check(cli, folder, source, design, args.jobs, listed)
+    if listed is None:
+        result["status"] = "failed"
+        result["details"].append("the file has no list of its dimensions to compare the reading with")
+    return result
 
 
 def main():

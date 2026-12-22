@@ -899,6 +899,20 @@ resolutions remain unchanged. A pair whose points are both arc endpoints is
 left unresolved because the target solver can select a different arc branch.
 Coincident point records are treated as the same endpoint for this check.
 
+### Earlier states of a dimension
+
+In files saved by SolidWorks 2018 a sketch holds a run of parameter records under one name (`D1`): a
+class number, 4 zero bytes, 4 bytes more, the name, 12 bytes of flags and `FF`, the value, then two
+12-byte handles (class number, u16 number, `FF FF FF FF`, 4 zero bytes). The records are the states
+the dimension went through, from the points first picked to the current one, which is last. A handle's
+number is the place of the point, or of the line, in the sketch's lists of point and curve records.
+Tested on eleven public files without using the class numbers: in the classes with most records every
+last one measures exactly its value (49 of 49, 22 of 22, 16 of 16). Earlier states between lines
+mostly do not; between two points many still do, as the points first picked lie on model edges.
+
+A dimension that was deleted can leave its records. `swXmlContents/KeyWords` lists the current ones
+of each sketch with the values SolidWorks shows, rounded, in the document's unit.
+
 ### Curves on model edges
 
 A sketch curve on a model edge keeps its place among the curve records, but refers to the edge
@@ -908,7 +922,9 @@ double -1.0 eight bytes after the first end. The ends are places in the list of 
 for other curves. In files saved by 2018 a line handle of a dimension is the line's place in this
 list: 89 of 113 distances between lines measure exactly right that way, against 72 by the
 numbers the curves carry. Older files mostly number them otherwise (12 of 42), so the place
-is used only where more of a sketch's distances fit it than not.
+is used only where more of a sketch's distances fit it than not. The list can hold a line twice, once
+with flag 0 (construction) and once with 1. A distance named to the first of the two in a turned
+profile is a diameter: exactly twice what it measures, three of three in one file.
 
 ### Missing construction operands
 

@@ -513,6 +513,7 @@ fn read_sketch_once(
             raw_added.insert(pid);
         }
     }
+    current_dimensions(b, &tags, sk, s, e);
     sk.origin_external = find_in(b, ORIGIN_NAME, s, e).is_some();
     recover_dimension_lines(sk);
     recover_dimension_circles(sk);
@@ -3191,6 +3192,97 @@ pub(super) fn dimension_handles(b: &[u8], tags: &Tags, j: usize, end: usize, par
     handles
 }
 
+/// The first run of 12-byte handles from j, (class tag, number), where it is a run of two.
+fn two_handles(b: &[u8], j: usize, end: usize) -> Vec<(u32, u32)> {
+    let (mut out, mut k) = (Vec::new(), j);
+    while k + 12 <= end.min(b.len()) {
+        if b[k + 1] & 0x80 != 0 && b[k + 4..k + 12] == [0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0] {
+            out.push((u16_at(b, k) as u32, u16_at(b, k + 2) as u32));
+            k += 12;
+        } else if !out.is_empty() {
+            break;
+        } else {
+            k += 1;
+        }
+    }
+    if out.len() == 2 { out } else { Vec::new() }
+}
+
+/// The class of distance or angle that is exactly v between the points and lines at these places
+/// in the sketch's own lists of records.
+fn measured_as(sk: &Sketch, operands: &[Handle], v: f64) -> Option<&'static str> {
+    type P = (f64, f64);
+    let v = v.abs();
+    let (mut points, mut lines): (Vec<P>, Vec<(P, P, bool)>) = (Vec::new(), Vec::new());
+    for h in operands {
+        if h.cls == "sgLineHandle" {
+            let (a, c, _, axis) = sk.record_lines.get(h.id as usize).copied().flatten()?;
+            let (a, c) = (*sk.points.get(&a)?, *sk.points.get(&c)?);
+            if (a.0 - c.0).hypot(a.1 - c.1) < 1e-9 { return None; }
+            lines.push((a, c, axis));
+        } else {
+            points.push(*sk.points.get(&sk.raw_point_ids.get(h.id as usize).copied().flatten()?)?);
+        }
+    }
+    let off = |p: P, line: &(P, P, bool)| {
+        let &((ax, ay), (bx, by), axis) = line;
+        let d = ((p.0 - ax) * (by - ay) - (p.1 - ay) * (bx - ax)).abs() / (bx - ax).hypot(by - ay);
+        (d - v).abs() < 1e-9 || axis && (2.0 * d - v).abs() < 1e-9
+    };
+    match (&points[..], &lines[..]) {
+        ([p, q], []) => {
+            let (dx, dy) = ((p.0 - q.0).abs(), (p.1 - q.1).abs());
+            [("sgPntPntDist", dx.hypot(dy)), ("sgPntPntHorDist", dx), ("sgPntPntVertDist", dy)]
+                .into_iter().find(|(_, d)| (d - v).abs() < 1e-9).map(|(cls, _)| cls)
+        }
+        ([p], [line]) => off(*p, line).then_some("sgPntLineDist"),
+        ([], [one, two]) => {
+            if off(one.0, two) && off(one.1, two) || off(two.0, one) && off(two.1, one) { return Some("sgLLDist"); }
+            let way = |l: &(P, P, bool)| (l.1 .1 - l.0 .1).atan2(l.1 .0 - l.0 .0);
+            let turn = way(one) - way(two);
+            let pi = std::f64::consts::PI;
+            [turn - v, -turn - v].into_iter().any(|x| (x - pi * (x / pi).round()).abs() < 1e-9).then_some("sgAnglDim")
+        }
+        _ => None,
+    }
+}
+
+/// Newer files keep a dimension's earlier states: a run of parameter records under one name, each
+/// with the two handles it had, the last one current. The class number before a record is not
+/// always known, so what the last one measures tells its class. Only for a sketch where more of
+/// them measure exactly than not; there one that does not is kept, unread, over an earlier state.
+fn current_dimensions(b: &[u8], tags: &Tags, sk: &mut Sketch, s: usize, e: usize) {
+    let e = e.min(b.len());
+    let parameters = parameter_records(b, s, e);
+    let mut last: IndexMap<&str, usize> = IndexMap::new();
+    for (n, (_, nm)) in parameters.iter().enumerate() { last.insert(nm, n); }
+    let (mut read, mut right) = (Vec::new(), 0);
+    for (nm, n) in last {
+        let j = parameters[n].0;
+        let end = parameters.get(n + 1).map_or(e, |p| p.0).min(j + 400);
+        if j < s + 10 || b[j - 8..j - 4] != [0; 4] { continue; }
+        let handles = two_handles(b, j, end);
+        let Some(v) = param_value(b, j - 2).filter(|v| *v != 0.0 && v.is_finite()) else { continue };
+        if handles.is_empty() { continue; }
+        let mut operands: Vec<Handle> = handles.iter().map(|&(tag, id)| Handle {
+            cls: tags.get(&tag).filter(|c| matches!(c.as_str(), "sgLineHandle" | "sgArcHandle")).cloned().unwrap_or_else(|| "sgPointHandle".into()), id,
+        }).collect();
+        operands.sort_by_key(|h| h.cls == "sgLineHandle");
+        let cls = if operands.iter().any(|h| h.cls == "sgArcHandle") { None } else { measured_as(sk, &operands, v) };
+        right += cls.is_some() as usize;
+        let guess = ["sgPntPntDist", "sgPntLineDist", "sgLLDist"][operands.iter().filter(|h| h.cls == "sgLineHandle").count()];
+        read.push(Dim { name: nm.to_string(), cls: cls.unwrap_or(guess).into(), value: v, handles: operands });
+    }
+    if 2 * right <= read.len() { return; }
+    for dim in read {
+        match sk.dims.iter_mut().find(|d| d.name == dim.name) {
+            None => sk.dims.push(dim),
+            Some(old) if (old.value.abs() - dim.value.abs()).abs() > 1e-9 => *old = dim,
+            _ => {}
+        }
+    }
+}
+
 /// Read each dimension class's current parameter and only the handles before the next parameter.
 fn read_dimensions(b: &[u8], raw_tags: &Tags, declared: &Tags, sk: &mut Sketch, s: usize, e: usize) {
     let e = e.min(b.len());
@@ -3623,17 +3715,17 @@ pub(super) enum Ent {
 }
 
 /// The line at each position of the sketch's list of curve records, by which newer files name
-/// lines in dimensions: (first end, last end, whether it lies on a model edge), None for a curve
-/// that is no line read.
-fn record_lines(ents: &[Ent], raw_ids: &[Option<u32>], points: &IndexMap<u32, (f64, f64)>) -> Vec<Option<(u32, u32, bool)>> {
+/// lines in dimensions: (first end, last end, whether it lies on a model edge, whether it is
+/// construction), None for a curve that is no line read.
+fn record_lines(ents: &[Ent], raw_ids: &[Option<u32>], points: &IndexMap<u32, (f64, f64)>) -> Vec<Option<(u32, u32, bool, bool)>> {
     ents.iter().filter_map(|x| match x {
         Ent::P(..) => None,
-        Ent::S(_, a, c, _, tail) => Some((*a, *c, tail, false)),
-        Ent::E(a, c, tail) => Some((*a, *c, tail, true)),
-    }).map(|(a, c, tail, edge)| {
+        Ent::S(_, a, c, flag, tail) => Some((*a, *c, tail, false, *flag == 0)),
+        Ent::E(a, c, tail) => Some((*a, *c, tail, true, true)),
+    }).map(|(a, c, tail, edge, axis)| {
         let at = |k: u16| raw_ids.get(k as usize).copied().flatten().filter(|p| points.contains_key(p));
         let (pa, pc) = (at(a)?, at(c)?);
-        (tail[1] != 0xFFFE && pa != pc).then_some((pa, pc, edge))
+        (tail[1] != 0xFFFE && pa != pc).then_some((pa, pc, edge, axis))
     }).collect()
 }
 
@@ -4071,6 +4163,50 @@ mod tests {
         out.extend([0xff, 0xfe, 0xff, 0, 0, 0]);
         out.extend(value.to_le_bytes());
         out
+    }
+
+    #[test]
+    fn the_last_record_of_a_dimension_is_its_current_state() {
+        // a run per name: (value, handles); 0x8010 names a point here, 0x8020 a line
+        let state = |name: &str, value: f64, handles: [(u16, u16); 2]| {
+            let mut out = vec![0x99, 0x87, 0, 0, 0, 0, 0x88, 0x88, 4, 0x80];
+            out.extend(parameter(name, value));
+            for (tag, id) in handles {
+                out.extend(tag.to_le_bytes());
+                out.extend(id.to_le_bytes());
+                out.extend([0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0]);
+            }
+            out
+        };
+        let (p, l) = (0x8010, 0x8020);
+        let sketch = || {
+            let mut sk = Sketch::new("S", 0);
+            sk.points.extend([(10, (0.0, 0.0)), (20, (0.1, 0.0)), (30, (0.1, 0.04)), (40, (0.0, 0.04))]);
+            sk.raw_point_ids = vec![Some(10), Some(20), Some(30), Some(40)];
+            sk.record_lines = vec![Some((10, 20, false, false)), Some((30, 40, false, false)), Some((20, 30, false, false))];
+            sk
+        };
+        let tags: Tags = [(0x8020, "sgLineHandle".to_string())].into();
+        let first = [state("D1", 0.1, [(p, 0), (p, 1)]), state("D1", 0.03, [(l, 0), (l, 1)]), state("D1", 0.04, [(l, 0), (l, 1)]),
+                     state("D2", 0.1, [(l, 2), (p, 0)]), state("D3", std::f64::consts::FRAC_PI_2, [(l, 0), (l, 2)])].concat();
+        let read = |raw: &[u8], known: Vec<Dim>| {
+            let mut sk = sketch();
+            sk.dims = known;
+            current_dimensions(raw, &tags, &mut sk, 0, raw.len());
+            sk.dims.iter().map(|d| (d.name.clone(), d.cls.clone(), d.value, d.handles.iter().map(|h| h.id).collect::<Vec<_>>())).collect::<Vec<_>>()
+        };
+        let old = |value| vec![Dim { name: "D1".into(), cls: "sgPntPntDist".into(), value, handles: vec![] }];
+        let want = |rows: &[(&str, &str, f64, &[u32])]| rows.iter().map(|(n, c, v, h)| (n.to_string(), c.to_string(), *v, h.to_vec())).collect::<Vec<_>>();
+        let rest: [(&str, &str, f64, &[u32]); 2] = [("D2", "sgPntLineDist", 0.1, &[0, 2]), ("D3", "sgAnglDim", std::f64::consts::FRAC_PI_2, &[0, 2])];
+        assert_eq!(read(&first, old(0.1)), want(&[("D1", "sgLLDist", 0.04, &[0, 1]), rest[0], rest[1]]));
+        // one already read with the current value stays as it was read
+        assert_eq!(read(&first, old(0.04))[0], want(&[("D1", "sgPntPntDist", 0.04, &[])])[0]);
+        // a current state that is not understood is kept over an earlier one, for the writer to leave out
+        let raw = [first.clone(), state("D1", 0.07, [(l, 0), (l, 1)])].concat();
+        assert_eq!(read(&raw, old(0.1))[0], want(&[("D1", "sgLLDist", 0.07, &[0, 1])])[0]);
+        // where they mostly measure something else, the numbers mean something else
+        let raw = [state("D1", 0.07, [(l, 0), (l, 1)]), state("D2", 0.1, [(l, 2), (p, 0)])].concat();
+        assert_eq!(read(&raw, old(0.1)), want(&[("D1", "sgPntPntDist", 0.1, &[])]));
     }
 
     #[test]
@@ -4679,8 +4815,8 @@ mod segment_tests {
         };
         let points: IndexMap<u32, (f64, f64)> = [(10, (0.0, 0.0)), (20, (1.0, 0.0)), (30, (0.0, 1.0))].into_iter().collect();
         let raw = [Some(10), Some(20), Some(30)];
-        let plain = Some((10, 20, false));
-        for (flag, minus, want) in [(0, -1.0, vec![Some((30, 10, true)), plain]), (1, -1.0, vec![plain]), (0, 1.0, vec![plain])] {
+        let plain = Some((10, 20, false, false));
+        for (flag, minus, want) in [(0, -1.0, vec![Some((30, 10, true, true)), plain]), (1, -1.0, vec![plain]), (0, 1.0, vec![plain])] {
             let mut b = Vec::new();
             for (id, (x, y)) in &points {
                 let mut body = vec![0x1e, 0];
