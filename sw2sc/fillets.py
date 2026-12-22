@@ -27,6 +27,8 @@ _PAST_FACE = re.compile(r"F(\d+):(past\d+)(?::[^#|]*)?(?:#\[[^\]]*\])?(?:#\d+)?$
 _SHEET_FACE = re.compile(r"F(\d+):(top|bottom|end0|end1|far|near|bend\.[a-z0-9]+)(?::([A-Za-z]+\d+|F\d+:[^#|]+))?(?:#\[[^\]]*\])?(?:#\d+)?$")
 _CUT_FACE = re.compile(r"#\[F(\d+):side:([A-Za-z]+\d+)\]")
 _PIECE_NUMBER = re.compile(r"~\d+$")
+# a face a mirror or pattern copied: the face it is a copy of, the feature that made it, which copy
+_COPIED_FACE = re.compile(r"(F\d+:[^@|]+)@F(\d+)\.(\d+)(?:#\d+)?$")
 _TAB_FACE = re.compile(r"#\[F(\d+):past\d+:[^\],]*\]$")
 
 
@@ -51,6 +53,11 @@ def _faces(name: str, design: dict | None = None):
     parts = _split(_PIECE_NUMBER.sub("", name or ""))
     out = []
     for part in parts:
+        m = _COPIED_FACE.fullmatch(part)
+        if m:
+            # (SolidWorks numbers it as a face of the mirror or pattern, not of what it copies)
+            out.append(("side", int(m[2]), f"{m[1]}@{m[3]}"))
+            continue
         m = _NUMBERED_FACE.fullmatch(part)
         if m:
             out.append(("side", int(m[1]), "face:" + m[2]))
@@ -274,6 +281,8 @@ def solve(sw_edges: list, sc_edges: list, design_id: dict, sketch_curves: dict, 
         d = design_id.get(fid)
         if d is None or face[1] != d:
             return None
+        if kind == "side" and v & 0x8000 and face[0] == "side" and "@" in face[2]:
+            return {}         # a copied face's number: copies of several faces can share one
         if ref in amap:
             return {} if amap[ref] == face else None
         if kind == "side":
@@ -599,7 +608,7 @@ def _rank_by_edge_ends(solutions, fillet, design_id, edges, records):
 
 
 def _merged_face_edges(prefix, feats, sc, faces, wanted, records=None):
-    """Offer a later pad's coplanar face where the body kept an earlier name.
+    """Offer a later pad's or cut's coplanar face where the body kept an earlier name.
 
     Side aliases require a bounded straight sweep. Cap aliases additionally
     require a single convex polygon and a positive length of the edge on that cap.
@@ -628,10 +637,13 @@ def _merged_face_edges(prefix, feats, sc, faces, wanted, records=None):
             return None
 
     sweeps, caps = [], []
+    asked = {by_name[f.name]["id"] for f in feats if f.fid in wanted and f.name in by_name}
+    mirrors = [g for g in by_id.values() if g["id"] in asked and g.get("type") == "mirror" and g.get("plane", {}).get("type") == "custom"]
+    copied = {i for g in mirrors for i in g.get("features", [])}
     for f in feats:
         g = by_name.get(f.name, {})
-        if (f.fid not in wanted or f.kind != "boss" or g.get("type") != "extrude" or
-                g.get("operation") != "join" or g.get("thin") or g.get("profiles", {}).get("type") != "curves"):
+        if (f.fid not in wanted and g.get("id") not in copied or g.get("type") != "extrude" or
+                (f.kind, g.get("operation")) not in (("boss", "join"), ("cut", "cut")) or g.get("thin") or g.get("profiles", {}).get("type") != "curves"):
             continue
         ext = g.get("extent", {})
         if (ext.get("convention") != "total_distance" or ext.get("through_all") or
@@ -713,6 +725,21 @@ def _merged_face_edges(prefix, feats, sc, faces, wanted, records=None):
         except (KeyError, IndexError, TypeError, ValueError):
             continue
 
+    # a mirror's copies of those sides are the mirror's own faces, named as the design names them
+    for g in mirrors:
+        p = g["plane"].get("plane", {})
+        if any(k not in p for k in ("origin", "x_dir", "y_dir")):
+            continue
+        n = unit(cross(p["x_dir"], p["y_dir"]))
+        if n is None:
+            continue
+        flip = lambda v, n=n: [v[k] - 2 * dot(v, n) * n[k] for k in range(3)]  # noqa: E731
+        at = lambda v, o=p["origin"], flip=flip: [a + b for a, b in zip(o, flip(sub(v, o)))]  # noqa: E731
+        sweeps += [(g["id"], f"F{fid}:side:{curve}@1", at(a), flip(line), flip(m), flip(sn), lo, hi)
+                   for fid, curve, a, line, m, sn, lo, hi in sweeps if fid in g.get("features", [])]
+    sweeps = [s for s in sweeps if s[0] in asked]
+    caps = [c for c in caps if c[0] in asked]
+
     planes = {}
     for face in faces:
         name, normal, point = face.get("name"), face.get("plane_normal"), face.get("point")
@@ -788,22 +815,32 @@ def _candidates(prefix: dict, fillet, feats: list, cli: str, tmp: str, known: li
         sk = sketches.get(f.get("sketch")) if isinstance(f.get("sketch"), int) else None
         if sk:
             curves[f["id"]] = [c["id"] for c in sk["sketch"]["curves"] if not c.get("construction")]
-    # an imported body's faces come from no sketch curve: its numbered faces stand for them
+    # an imported body's faces come from no sketch curve: its numbered faces stand for them, and a
+    # mirror's or pattern's copied faces for its own
     for fc, _mid, _name in sc:
         for kind, fid, which in fc:
-            if fid in imports and kind == "side" and which not in curves.setdefault(fid, []):
+            if (fid in imports or "@" in which) and kind == "side" and which not in curves.setdefault(fid, []):
                 curves[fid].append(which)
     blends = {f["id"]: f.get("edge_names", []) for f in prefix["features"] if f.get("type") in ("fillet", "chamfer")}
     out = solve(fillet.edges, sc, design_id, curves, known, blends, fillet.edge_ends, every)
     # A coplanar face can be absent from the ordinary solutions even when
     # other, ambiguous assignments exist. Keep both sets for verification.
     wanted = {r[1] for edge in fillet.edges for r in edge if r[0] in ("side", "end")}
-    if any(f.fid in wanted and f.kind == "boss" and
-           any(g.get("name") == f.name and g.get("operation") == "join" for g in prefix.get("features", []))
+    if out:     # (a cut's side in the plane of an earlier face: only where nothing else fits)
+        wanted -= {f.fid for f in feats if f.kind == "cut" or by_name.get(f.name, {}).get("type") == "mirror"}
+    if any(f.fid in wanted and (by_name.get(f.name, {}).get("operation") == {"boss": "join", "cut": "cut"}.get(f.kind, "") or
+                                not out and by_name.get(f.name, {}).get("type") == "mirror")
            for f in feats):
         aliases = _merged_face_edges(prefix, feats, sc, body_faces(prefix, cli, tmp) or [], wanted, records)
         if aliases:
             extra = solve(fillet.edges, aliases + sc, design_id, curves, known, blends, fillet.edge_ends, every + aliases)
+            if not out and not extra:
+                # a neighbour can meet the shared plane beyond the later feature's own part of it
+                own = {name: fc for fc, _mid, name in sc}
+                stands = {(old, new) for fc, _mid, name in aliases for old, new in zip(own[name], fc) if old != new}
+                beside = [((new, fc[1 - k]), mid, name) for fc, mid, name in every for k in (0, 1)
+                          for old, new in stands if fc[k] == old]
+                extra = solve(fillet.edges, aliases + sc, design_id, curves, known, blends, fillet.edge_ends, every + aliases + beside)
             seen = {frozenset(n for _m, n in edges) for edges, _maps in out}
             out.extend((edges, maps) for edges, maps in extra if frozenset(n for _m, n in edges) not in seen)
     extra = list(itertools.islice((candidate for edges, _maps in out
