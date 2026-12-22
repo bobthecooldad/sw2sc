@@ -460,31 +460,37 @@ def is_spatial(b: bytes, s: int, e: int) -> bool:
             and b.find(b"\xf0\x3f\x1e\x00", s, e) < 0 and b.find(b"\xf0\x3f" + bytes(8) + b"\x1e\x00", s, e) < 0)
 
 
-def hole_placement(name: str, offset: int, sk3: SpatialSketch):
+def hole_placement(name: str, offset: int, sk3: SpatialSketch, frame=None):
     """A Hole Wizard's 3D placement sketch as a sketch on the plane its points are held on.
 
     SolidCraft drills at the points of a plane sketch. The plane is the recorded one all the hole
     points lie on (a face or a plane of the model), its origin the foot of the model's origin, so
     a dimension to a model plane through that origin is one from the sketch's origin. The lines
     drawn to place the points, and the model edges dimensions are taken from, are construction
-    lines. None where the points or their plane aren't recorded."""
+    lines. None where the points or their plane aren't recorded. `frame`: the plane's x and y axes
+    and a point on it, where something else records them; the points must lie on it."""
     from .features import Sketch
     real = [i for i, p in enumerate(sk3.points) if p.id != _NO_ID]
     drill = [i for i in real if sk3.points[i].kind == 1]
     if not drill:
         return None
-    held = [{n for kind, ops in sk3.relations if kind == 9 and ("point", i) in ops for r, n in ops if r == "plane"}
+    held = [] if frame else [{n for kind, ops in sk3.relations if kind == 9 and ("point", i) in ops for r, n in ops if r == "plane"}
             for i in drill]
-    common = sorted(set.intersection(*held))
-    if not common:
-        return None
-    pl = sk3.planes[common[0]]
-    x, y = pl.x, pl.y
+    if frame:
+        x, y, origin = frame
+    else:
+        common = sorted(set.intersection(*held))
+        if not common:
+            return None
+        pl = sk3.planes[common[0]]
+        x, y, origin = pl.x, pl.y, pl.origin
     n = _cross(x, y)
-    d = _dot(pl.origin, n)
+    d = _dot(origin, n)
     o = (n[0] * d, n[1] * d, n[2] * d)
     flat = lambda p: (_dot(_sub(p, o), x), _dot(_sub(p, o), y))  # noqa: E731
-    on = lambda i: abs(_dot(_sub(sk3.points[i].xyz, o), n)) < _FIT  # noqa: E731
+    on = lambda i: abs(_dot(_sub(sk3.points[i].xyz, o), n)) < (1e-7 if frame else _FIT)  # noqa: E731
+    if frame and not all(on(i) for i in drill):
+        return None
 
     # the model's edges only where a dimension or relation is taken from them
     named = {k for _kind, ops in sk3.relations for r, k in ops if r == "line"}
@@ -502,6 +508,7 @@ def hole_placement(name: str, offset: int, sk3: SpatialSketch):
     for i in sorted({*drill, *extra, *ends}):
         sk.points[i + 2] = flat(sk3.points[i].xyz)
         sk.point_flags[i + 2] = 2 if i in drill else 1 if i in extra else 0
+    sk.placed_points = [i + 2 for i in drill]
     for k in keep:
         c = sk3.lines[k]
         sk.lines.append((c.a + 2, c.c + 2))

@@ -457,6 +457,8 @@ pub struct Feature {
     pub hole: IndexMap<String, serde_json::Value>,
     /// A hole's placement points (metres) where they aren't on one plane.
     pub points3d: Vec<[f64; 3]>,
+    /// A hole's 3D placement sketch where the plane of its points isn't read.
+    pub placed3d: Option<spatial::SpatialSketch>,
     /// For each 3D placement point, its hole's axis in the solid, oriented into the material.
     pub hole_axes: Vec<([f64; 3], [f64; 3])>,
     /// A surface cut's: (sheet STEP, a point on it mm) per imprint face.
@@ -488,6 +490,8 @@ pub struct Feature {
     pub rib: Option<[[f64; 3]; 2]>,
     /// A rib whose record names no sketch read: it takes the one before it.
     pub rib_unnamed: bool,
+    /// A rib drawn as separate lines, one wall each: their ids.
+    pub rib_walls: Vec<String>,
     /// A sweep's path sketch (its profile sketch is `profile`).
     pub path: Option<String>,
     /// A helical sweep's recorded pitch in mm and number of turns.

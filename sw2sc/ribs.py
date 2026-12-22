@@ -7,11 +7,16 @@ extrude's depth. See docs/clean-room.md, "Rib records"."""
 from __future__ import annotations
 
 import math
+import re
 import struct
 
 _D1 = b"\xff\xfe\xff\x02D\x001\x00"
 _ENDS = (31, 29)     # from the thickness to the dimension's two ends; the second in files saved by 2016 or earlier
 _PROFILE = 163       # from the end of the feature's name to its sketch's id
+_NESTED = 24         # from the end of the feature's name to its sketch, where the record holds that itself
+_CHOSEN = re.compile(rb"(?=\x01\x00\x00\x00\xff\xff\xff\xff(.{4})(.{4})\x01\x00\x00\x00\x05\x00\x00\x00\xff\xfe\xff)", re.S)
+_NO_THICKNESS = "rib: its thickness isn't read"
+WRITES_WALLS = False  # whether design.py writes a rib's `rib_walls`; until then such a rib is left out
 TOL = 1e-4           # mm
 
 
@@ -32,6 +37,63 @@ def read_wall(b: bytes, start: int, end: int):
             if all(math.isfinite(c) and abs(c) < 1e4 for c in p) and abs(math.dist(p[:3], p[3:]) - t) * 1000 < TOL:
                 return t * 1000, [[c * 1000 for c in p[:3]], [c * 1000 for c in p[3:]]]
     return t * 1000, None
+
+
+def chosen_curves(sk, b: bytes, start: int, end: int) -> set | None:
+    """The curves a sketch's record says its feature uses, as ("line" or "arc", index): each
+    selection holds the ids of the curve's two end points. None where there are no selections or
+    one names no curve."""
+    ends = {frozenset(c): ("line", n) for n, c in enumerate(sk.lines)}
+    ends.update({frozenset(a[:2]): ("arc", n) for n, a in enumerate(sk.arcs)})
+    out = {ends.get(frozenset(struct.unpack("<2I", m[1] + m[2]))) for m in _CHOSEN.finditer(b, start, min(end, len(b)))}
+    return out if out and None not in out else None
+
+
+def separate_lines(sk, chosen: set | None) -> list[str] | None:
+    """The ids of the lines a rib uses when no two of them meet: one wall each. `chosen`: the
+    curves its sketch's record selects (see chosen_curves)."""
+    from .design import _construction_arc
+    if sk.spatial_lines or any(n not in sk.construction_circles for n in range(len(sk.circles))) or \
+            sk.ellipses or sk.conics or sk.splines:
+        return None
+    if any(k == "arc" for k, _n in chosen) if chosen else any(not _construction_arc(sk, n) for n in range(len(sk.arcs))):
+        return None
+    use = [n for n in range(len(sk.lines)) if (("line", n) in chosen if chosen else n not in sk.construction)]
+    if len(use) < 2 or any(p not in sk.points for n in use for p in sk.lines[n]):
+        return None
+    ends = [tuple(round(v * 1e7) for v in sk.points[p]) for n in use for p in sk.lines[n]]
+    return [f"l{n + 1}" for n in use] if len(set(ends)) == len(ends) else None
+
+
+def read_nested(f, b: bytes, feats: list) -> None:
+    """A rib whose record holds its sketch: a second feature on a sketch gets a copy of it, written
+    inside the feature's own record, and the rest of the rib's data follows the copy."""
+    i = b.find(b"\xff\xfe\xff", f.offset, f.offset + 40)
+    after = sorted((g for g in feats if g.offset > f.offset), key=lambda g: g.offset)
+    if i < 0 or not after or after[0].kind != "sketch" or after[0].offset != i + 4 + 2 * b[i + 3] + _NESTED:
+        return
+    prof, end = after[0], after[1].offset if len(after) > 1 else len(b)
+    walls, at = [], b.find(_D1, prof.offset, end)
+    while at >= 0:
+        wall = read_wall(b, at, end)
+        if wall and wall[1]:
+            walls.append(wall)
+        at = b.find(_D1, at + 1, end)
+    if len(walls) != 1:
+        return
+    sk = prof.sketch
+    chosen = chosen_curves(sk, b, prof.offset, end)
+    if chosen:
+        # the copy keeps the sketch's other curves, which this rib doesn't use
+        sk.construction |= {n for n in range(len(sk.lines)) if ("line", n) not in chosen}
+        sk.construction_arcs |= {n for n in range(len(sk.arcs)) if ("arc", n) not in chosen}
+    if open_chain(sk) is None:
+        f.reason = "rib: its sketch isn't one open chain of curves"
+        return
+    sk.used = True
+    f.kind, f.reason, f.profile, f.thin_mm, f.rib, f.rib_unnamed = "rib", "", prof.name, walls[0][0], {"sides": walls[0][1]}, False
+    feats.remove(prof)
+    feats.insert(feats.index(f), prof)
 
 
 def profile_id(b: bytes, start: int, end: int) -> int | None:
@@ -205,6 +267,13 @@ def settle(f, sk) -> str | None:
         on = _on_curve(sk, sum(p * q for p, q in zip(d, x)), sum(p * q for p, q in zip(d, y)))
         return 2 if on or how[0] == "along" else 1
 
+    if f.rib_walls:
+        # each wall midway on its line: one set over to a side isn't written
+        fits = lambda p: wall_side(f.rib["sides"], f.thin_mm, p, sk) in (("across", 0), ("along", 0))  # noqa: E731
+        if not any(fits(p) for p in sk.planes):
+            return "rib: separate walls beside their lines aren't written"
+        sk.planes = sorted(sk.planes, key=lambda p: not fits(p))
+        return None
     scores = [score(p) for p in sk.planes]
     if not any(scores):
         return "rib: its thickness doesn't fit its sketch's plane"
@@ -218,11 +287,18 @@ def read_rib(f, b: bytes, start: int, end: int, dims: list, feats: list, last) -
     named = [g for g in feats if g.kind == "sketch" and g.sketch and fid and g.fid == fid]
     prof = named[0] if len(named) == 1 else last
     wall = read_wall(b, start, end)
+    # where the sketch's own record ends
+    stop = min([g.offset for g in feats if prof and g.offset > prof.offset] + [start])
     why = None
     if any(k != "D1" for k, _v in dims):
         why = "rib: a dimension besides its thickness (a draft) isn't decoded"
     elif wall is None:
-        why = "rib: its thickness isn't read"
+        why = _NO_THICKNESS
+    elif prof is not None and open_chain(prof.sketch) is None and wall[1] and \
+            (walls := separate_lines(prof.sketch, chosen_curves(prof.sketch, b, prof.offset, stop))):
+        f.rib_walls = walls
+        if not WRITES_WALLS:
+            why = "rib: its sketch has separate lines, one wall each, which aren't written yet"
     elif prof is None or open_chain(prof.sketch) is None:
         why = "rib: its sketch isn't one open chain of curves"
     if why:
@@ -234,8 +310,11 @@ def read_rib(f, b: bytes, start: int, end: int, dims: list, feats: list, last) -
     f.rib_unnamed = len(named) != 1
 
 
-def finish(feats: list) -> None:
-    """Once every sketch has its planes: sets each rib against its sketch's."""
+def finish(feats: list, b: bytes = b"") -> None:
+    """Once every sketch is read and has its planes: reads the ribs that hold their own sketch, and
+    sets each rib against its sketch's planes."""
+    for f in [f for f in feats if f.kind == "tbd" and f.reason == _NO_THICKNESS]:
+        read_nested(f, b, feats)
     for f in feats:
         if f.kind == "rib":
             sk = next(g.sketch for g in feats if g.kind == "sketch" and g.name == f.profile)
