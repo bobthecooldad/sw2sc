@@ -1,7 +1,8 @@
 import struct
 import unittest
+from unittest import mock
 
-from sw2sc import features, fillets
+from sw2sc import features, fillets, verify
 
 
 def box_edges():
@@ -282,6 +283,34 @@ class SolverTests(unittest.TestCase):
         self.assertEqual(solve([held]), [])
         self.assertEqual(solve([held, free]), solve([free]))
         self.assertTrue(solve([free]))
+
+    def test_the_edge_search_stops_when_the_time_is_up(self):
+        side = lambda fid, n: ("side", fid, n)
+        faces = [f"l{i}" for i in range(1, 10)]     # nine faces that all meet but for one pair short
+        edges = [((side(2, a), side(2, b)), [0, 0, 0], f"F2:side:{a}|F2:side:{b}")
+                 for i, a in enumerate(faces) for b in faces[i + 1:]]
+        asked = [(side(50, i), side(50, i + 1)) for i in range(12)]     # twelve entities, nine faces
+        looks = []
+
+        def past(after):
+            looks.append(1)
+            return len(looks) > after
+        solve = lambda: fillets.solve(asked, edges, {50: 2}, {2: faces})
+        with mock.patch.object(verify, "past_deadline", lambda: past(0)):
+            self.assertEqual(solve(), [])
+        self.assertEqual(len(looks), 1)
+        looks.clear()
+        with mock.patch.object(verify, "past_deadline", lambda: past(5)):
+            self.assertEqual(solve(), [])
+        self.assertEqual(len(looks), 6)     # it doesn't go on after the clock said so
+
+    def test_an_edge_that_can_be_none_ends_the_search_at_once(self):
+        side = lambda fid, n: ("side", fid, n)
+        sw = [(side(50, 7), side(50, 8)), (side(99, 1), side(50, 7))]       # feature 99 isn't built
+        args = (sw, box_edges(), {50: 2}, {2: ["l1", "l2", "l3", "l4"]})
+        with mock.patch.object(fillets.re, "finditer", side_effect=AssertionError("it went on")):
+            self.assertEqual(fillets.solve(*args), [])
+        self.assertTrue(fillets.solve(*args, max_skip=1))
 
     def test_impossible_selection_finds_nothing(self):
         # three side faces can't all meet the same entity's face on a 4-sided box... twice over

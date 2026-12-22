@@ -73,6 +73,8 @@ pub trait Evaluator {
     fn shape_check_note(&self) -> Option<&'static str> { None }
     /// Seconds since some fixed start (for the time budget).
     fn now(&self) -> f64;
+    /// Whether the search's time is up (`Timed` in search.rs), for work that asks SolidCraft nothing.
+    fn out_of_time(&self) -> bool { false }
 }
 
 /// The numbers of `solidcraft-cli eval`'s reply (or the same shape): `total.volume_mm3`,

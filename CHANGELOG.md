@@ -6,6 +6,7 @@ Each release has a survey log in `logs/survey-<version>.md`.
 ## [Unreleased]
 
 ### Added
+- The search for a fillet's or chamfer's edges now stops when the time for the rebuild is up. It could run on for minutes past the 300 s, because it asks SolidCraft nothing and never looked at the clock.
 - Checks that a delivered model follows every source dimension and matches the
   saved solid by surface distance and by picture, and generated right and wrong
   models that test the delivery audit itself.
