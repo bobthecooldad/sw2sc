@@ -1122,6 +1122,13 @@ still has to pass the shape comparison.
   25 holes placed by a 3D sketch or with no placement sketch read: all 25 lay on a wall of the hole's
   size in the saved solid. Of several planes read, the one after the sketch's records comes first,
   then the one of the feature using it.
+- **Holes on a curved face:** the drilled points of the 3D placement sketch are its points of kind 1
+  with an id of their own; in 6 such holes of 5 parts all 80 lie on a hole's axis in the saved solid.
+  Other points there belong to referenced round edges. Each of those has a numbered entry: u32 index,
+  u32 0, u32 7000, and 36 bytes past the index the point (3 doubles, metres) and a unit axis (3
+  doubles). This is the referenced geometry's axis, not the hole's: 34 drilled points lie on such an
+  axis and share it exactly, but 2 share it only to within 0.01 degrees and 44 have none. So it can
+  suggest a hole's axis and does not record it. Not used yet; these holes are left out.
 - **What a mirror or pattern copies:** the object numbers in its list are aligned with the features
   using every feature tag, since `tag & 0x7FFF` is its class's number and the object that brought
   the class in has the next one. An extrude's class can be corrected from KeyWords, so the tag may
