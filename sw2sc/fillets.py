@@ -851,6 +851,64 @@ def _candidates(prefix: dict, fillet, feats: list, cli: str, tmp: str, known: li
     return _rank_by_edge_ends(out, fillet, design_id, every, records)
 
 
+def full_round_radius(design: dict, picked: list, cli: str, tmp: str) -> float | None:
+    """The radius (mm) of the full round that replaces the face between these two edges: half the
+    distance between them. Only where one radius does it: straight parallel edges whose outer faces
+    are flat and square to the face between, or circles on one axis."""
+    records: list = []
+    if len(picked) != 2 or body_edges(design, cli, tmp, records=records) is None:
+        return None
+    found = [next((e for e in records if e.get("name") == name and math.dist(e["mid"], mid) < 1e-6), None) for mid, name in picked]
+    if None in found:
+        return None
+    if all(math.dist(e["start"], e["end"]) > 1e-6 for e in found):
+        planes = {fc.get("name"): fc.get("plane_normal") for fc in body_faces(design, cli, tmp) or []}
+        return _round_between(*found, planes)
+    return _round_between(*found, {})
+
+
+def _round_between(one: dict, two: dict, planes: dict) -> float | None:
+    """`full_round_radius` from the two edges' records and the flat faces' normals by name."""
+    less = lambda a, b: [x - y for x, y in zip(a, b)]  # noqa: E731
+    dot = lambda a, b: sum(x * y for x, y in zip(a, b))  # noqa: E731
+    ends = [less(e["end"], e["start"]) for e in (one, two)]
+    long = [math.sqrt(dot(v, v)) for v in ends]
+    if all(n > 1e-6 for n in long):
+        if any(abs(n - e["length"]) > 1e-6 * max(1.0, n) for n, e in zip(long, (one, two))):
+            return None                     # (an arc)
+        u = [c / long[0] for c in ends[0]]
+        if abs(abs(dot(u, ends[1])) - long[1]) > 1e-9 * long[1]:
+            return None
+        w = less(two["start"], one["start"])
+        w = [c - dot(w, u) * x for c, x in zip(w, u)]
+        gap = math.sqrt(dot(w, w))
+        names = [_split(e["name"]) for e in (one, two)]
+        shared = set(names[0]) & set(names[1])
+        outer = [next((f for f in n if f not in shared), None) for n in names]
+        if gap < 1e-6 or len(shared) != 1 or None in outer:
+            return None
+        for f in outer:
+            n = planes.get(f)
+            if n is None or abs(abs(dot(n, w)) - gap * math.sqrt(dot(n, n))) > 1e-6 * gap:
+                return None
+        return round(gap / 2, 9)
+    if any(n > 1e-6 for n in long):
+        return None
+    centres = [[(a + b) / 2 for a, b in zip(e["start"], e["mid"])] for e in (one, two)]
+    spokes = [less(e["start"], c) for e, c in zip((one, two), centres)]
+    radii = [math.sqrt(dot(s, s)) for s in spokes]
+    if any(abs(2 * math.pi * r - e["length"]) > 1e-6 * e["length"] for r, e in zip(radii, (one, two))):
+        return None                         # (not a circle)
+    w = less(centres[1], centres[0])
+    gap = math.sqrt(dot(w, w))
+    if gap < 1e-6:
+        gap = abs(radii[0] - radii[1])
+        return round(gap / 2, 9) if gap > 1e-6 else None
+    if abs(radii[0] - radii[1]) > 1e-6 or any(abs(dot(s, w)) > 1e-6 * gap * r for s, r in zip(spokes, radii)):
+        return None
+    return round(gap / 2, 9)
+
+
 def _smooth_pairs(design: dict) -> set:
     """(extrude id, {curve, curve}) for curves of its sketch that meet tangentially."""
     out = set()

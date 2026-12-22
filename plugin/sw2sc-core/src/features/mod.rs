@@ -439,6 +439,8 @@ pub struct Feature {
     pub fid: u32,
     /// A fillet's radius, a chamfer's distance.
     pub radius_mm: Option<f64>,
+    /// A fillet that replaces the face between its two edges; it has no size.
+    pub full_round: bool,
     /// Named radii read from a variable fillet. The converter currently writes one radius per fillet.
     pub variable_radii_mm: Vec<(String, f64)>,
     /// The fillet's own face number for each decoded edge, in record order.

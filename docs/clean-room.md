@@ -166,6 +166,11 @@ Record each new finding here.
   side, an end, the other side, the other end). Some fillets list the faces before the edges; the
   selection is then the edge lists up to the first one repeated. Checked on the public NIST
   parts: in the fillets read right before, the edge lists give the same edges.
+- **Full round fillets:** a `Fillet_c` that KeyWords lists without any dimension has exactly three of
+  those face lists, each headed `<n> 00 00 00 00 03 00 00`: one side, the other side and the face
+  between them, each with the faces around it in order. The third borders both others, which gives
+  the two edges it takes away. From our own comparison of the unread fillets of 20 parts: 30 of 73
+  have this layout.
 - **End faces in fillet and chamfer selections where the end-face class isn't named:** the class tag
   of a face reference stands for one kind of face throughout a file, but one selection rarely shows
   which. Taken over every fillet and chamfer of the file, a tag with an entity number above 1 is a

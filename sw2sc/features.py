@@ -474,6 +474,7 @@ class Feature:
     angle_deg: float = 360.0     # a revolve's angle
     fid: int = 0                 # SolidWorks' id of the feature (what face references name)
     radius_mm: float | None = None   # a fillet's radius, a chamfer's distance
+    full_round: bool = False         # a fillet that replaces the face between its two edges; it has no size
     variable_radii_mm: list = field(default_factory=list)  # named radii of a variable fillet
     variable_edge_ids: list = field(default_factory=list)  # its own face number per decoded edge
     variable_radius_points: list = field(default_factory=list)  # named radius points, in metres
@@ -805,6 +806,8 @@ def _finish_round(f, rad, sheet, dim_named):
     if dim_named and not f.edges:
         f.kind = "absorbed"
         f.reason = "a dimension's record, not a feature (KeyWords doesn't list it)"
+    elif f.full_round:
+        return
     elif rad is not None and 1e-7 < rad < 10 and f.edges:
         f.radius_mm = rad * 1000
     elif rad is not None and 1e-7 < rad < 10 and sheet and f.kind == "fillet":
@@ -1153,6 +1156,13 @@ def read(sw) -> list[Feature] | None:
                     f.edges, f.edge_ends, tagged = edges, ends, alt_tagged
                 else:
                     f.edge_alternatives.append((edges, ends))
+            if rad is None and r.cls == FILLET and nm in kw_feature_types and not sheetread.own_dims(kw, nm):
+                # KeyWords lists it without a size: a full round
+                round_tagged: list = []
+                groups = _edge_refs(b, recs, k, end, fids, _fid(b, r), r.offset, tagged=round_tagged, full_round=True)
+                if groups:
+                    f.full_round, f.edge_alternatives, tagged, alt_tagged = True, [], round_tagged, []
+                    f.edges, f.edge_ends = [g[:2] for g in groups], [g[2:] for g in groups]
             edge_tags.append((f, tagged, alt_tagged))
             if f.kind == "chamfer":
                 # a chamfer: D1 its distance; D2 its angle (an angle parameter, radians) or a
