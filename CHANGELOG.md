@@ -17,6 +17,8 @@ Each release has a survey log in `logs/survey-<version>.md`.
 - Read more sketch dimensions and relations by the place of their points in the sketch's list of
   point records, where two or more of the sketch's own dimensions measure right that way. A
   distance stored under the wrong direction is written along the direction its value fits.
+- Put the point that stands for the model origin at the origin where its record keeps another
+  place, when the distances that name it all measure from the origin.
 - Hold sketch points that stand for something outside the sketch, and tie the one at the model
   origin to the origin. Such sketches floated, and a changed dimension moved the whole profile.
 - Write an angle that is stored under a distance's class.

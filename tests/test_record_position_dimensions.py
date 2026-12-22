@@ -70,6 +70,42 @@ def test_a_dimension_its_own_curve_record_does_not_fit_is_still_read():
     assert by["S_D3"] == ("point_line_distance", "p5", "l1") and sk.dims_skipped == []
 
 
+def test_equal_distances_count_where_every_other_step_measures_wrong():
+    # after a first upright line, rungs 45 apart with a slanted line between each two
+    pts = {2 * i + 1 + j: (.1 * j, .045 * i) for i in range(6) for j in (0, 1)}
+    sk = sketch(pts, sorted(pts))
+    sk.lines = [(1, 3), (2, 3), (3, 4), (4, 5), (5, 6), (6, 7), (7, 8)]
+    sk.curve_of = {("line", i): f"l{i}" for i in range(1, 8)}
+    sk.dims = [("D1", "sgLLDist", .045, [(L, 2), (L, 4)]), ("D2", "sgLLDist", .045, [(L, 4), (L, 6)])]
+    assert len(written(sk)[1]) == 2
+    # the first line level too, so that one step back fits as well, or only one of them
+    sk.lines[0] = (1, 2)
+    assert written(sk)[1] == {}
+    sk.lines[0] = (1, 3)
+    sk.dims.pop()
+    assert written(sk)[1] == {}
+
+
+def test_a_reference_point_kept_elsewhere_is_the_origin_its_distances_measure_from():
+    def make():
+        sk = sketch({1: (.04, .01), 2: (.04, .09), 3: (.04, .07), 4: (.09, .07), 5: (-.017, .083)},
+                    [1, 2, 3, 4, 5], flagged=(1, 2, 3, 4))
+        sk.lines, sk.curve_of = [(1, 2), (3, 4)], {("line", 0): "l1", ("line", 1): "l2"}
+        sk.origin_external = True
+        sk.dims = [("D1", "sgPntLineDist", .04, [(P, 4), (L, 0)]), ("D2", "sgPntLineDist", .07, [(P, 4), (L, 1)])]
+        return sk
+    assert written(make())[1] == {"S_D1": ("point_line_distance", "origin", "l1"),
+                                  "S_D2": ("point_line_distance", "origin", "l2")}
+    # one distance, one that contradicts, no declared origin: its place stands
+    one, contradicted, undeclared = make(), make(), make()
+    one.dims.pop()
+    contradicted.dims[1] = ("D2", "sgPntLineDist", .0701, contradicted.dims[1][3])
+    undeclared.origin_external = False
+    for sk in (one, contradicted, undeclared):
+        written(sk)
+        assert sk.points[5] == (-.017, .083)
+
+
 def test_one_contradicting_dimension_leaves_the_numbering_open():
     sk = row(values=(.02, .0512))
     _doc, by = written(sk)

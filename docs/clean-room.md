@@ -141,6 +141,9 @@ Record each new finding here.
 - **Reference points:** a point record that names another object, with a class tag where a drawn
   point has `00 00`, stands for a vertex or the origin outside the sketch. It has no flag. In 80 of
   86 NIST sketches that declare `Point1@Origin` exactly one lies at (0, 0). Written as fixed.
+  In four other sketches the one reference point keeps another place. In the two that dimension from
+  it, all four distances measure exactly from (0, 0) and none from the place kept, so it is the
+  origin there too. The other two have no such distance and keep the recorded place.
 - **Point record marker, older files:** files saved before about 2010 write `FF FF 07 00` where
   later ones write `FF FF 1F 00`; the rest of the record (`F0 3F 1E 00`, x, y, handle list) is the
   same. Found from the files.

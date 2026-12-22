@@ -25,9 +25,13 @@ record structure and behavior. Avoid file-specific tests, identifiers and expect
   origin. Before, the outline stayed and the holes moved instead. All 7 failures are the
   same fillet, whose edges lie where two separately dimensioned sketches meet. Whether
   the original also fails there was not checked.
-- Unwritten dimensions in a second public part fell from 49 to 14 of 94, counted in the
+- Unwritten dimensions in a second public part fell from 49 to 9 of 94, counted in the
   writer. Its changes have not been checked one by one yet. Files saved by 2015 or
   earlier gained nothing: most of their unwritten dimensions are read without handles.
+- The free movement left in the sketches of the 11 public 2018 parts fell from 3501 to
+  3164 degrees, with no sketch in conflict. Two sketches have one or two more: each lost
+  a relation that had been given to a line the file does not name. Most sketches are
+  still free, chiefly because about half of the relations are read but not resolved.
 
 ## 2026-12-22 — Where the rebuild search spent its time
 

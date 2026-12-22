@@ -214,6 +214,57 @@ mod record_position_tests {
     }
 
     #[test]
+    fn equal_distances_count_where_every_other_step_measures_wrong() {
+        // after a first upright line, rungs 45 apart with a slanted line between each two
+        let points: Vec<_> = (0..6).flat_map(|i| {
+            let y = 0.045 * i as f64;
+            [(2 * i + 1, (0.0, y)), (2 * i + 2, (0.1, y))]
+        }).collect();
+        let ids: Vec<u32> = points.iter().map(|p| p.0).collect();
+        let raw: Vec<_> = ids.iter().copied().map(Some).collect();
+        let mut sk = sketch(&points, &raw, &ids);
+        sk.lines = vec![(1, 3), (2, 3), (3, 4), (4, 5), (5, 6), (6, 7), (7, 8)];
+        sk.curve_of.extend((1..=7u16).map(|i| (("line".to_string(), i), format!("l{i}"))));
+        sk.dims = vec![dim("D1", "sgLLDist", 0.045, &[("sgLineHandle", 2), ("sgLineHandle", 4)]),
+                       dim("D2", "sgLLDist", 0.045, &[("sgLineHandle", 4), ("sgLineHandle", 6)])];
+        assert_eq!(written(&mut sk).1.len(), 2);
+        // the first line level too, so that one step back fits as well, or only one of them
+        sk.lines[0] = (1, 2);
+        assert!(written(&mut sk).1.is_empty());
+        sk.lines[0] = (1, 3);
+        sk.dims.pop();
+        assert!(written(&mut sk).1.is_empty());
+    }
+
+    #[test]
+    fn a_reference_point_kept_elsewhere_is_the_origin_its_distances_measure_from() {
+        let make = || {
+            let mut sk = sketch(&[(1, (0.04, 0.01)), (2, (0.04, 0.09)), (3, (0.04, 0.07)), (4, (0.09, 0.07)), (5, (-0.017, 0.083))],
+                                &[Some(1), Some(2), Some(3), Some(4), Some(5)], &[1, 2, 3, 4]);
+            sk.lines = vec![(1, 2), (3, 4)];
+            sk.curve_of.extend([(("line".to_string(), 0), "l1".to_string()), (("line".to_string(), 1), "l2".to_string())]);
+            sk.origin_external = true;
+            sk.dims = vec![dim("D1", "sgPntLineDist", 0.04, &[("sgPointHandle", 4), ("sgLineHandle", 0)]),
+                           dim("D2", "sgPntLineDist", 0.07, &[("sgPointHandle", 4), ("sgLineHandle", 1)])];
+            sk
+        };
+        let mut sk = make();
+        let (_, by) = written(&mut sk);
+        assert_eq!((by["S_D1"].as_str(), by["S_D2"].as_str()), ("point_line_distance origin l1", "point_line_distance origin l2"));
+        let place = |sk: &mut Sketch| { written(sk); sk.points[&5] };
+        // one distance, one that contradicts, no declared origin: its place stands
+        let mut sk = make();
+        sk.dims.pop();
+        assert_eq!(place(&mut sk), (-0.017, 0.083));
+        let mut sk = make();
+        sk.dims[1].value = 0.0701;
+        assert_eq!(place(&mut sk), (-0.017, 0.083));
+        let mut sk = make();
+        sk.origin_external = false;
+        assert_eq!(place(&mut sk), (-0.017, 0.083));
+    }
+
+    #[test]
     fn the_numbering_needs_two_values_and_no_contradiction() {
         let mut sk = row(0.02, 0.0512);
         written(&mut sk);
@@ -325,6 +376,35 @@ fn construction_arc(sk: &Sketch, n: usize) -> bool {
 fn reference_points(sk: &Sketch) -> HashSet<u32> {
     sk.raw_point_ids.iter().flatten().copied()
         .filter(|id| sk.points.contains_key(id) && !sk.point_flags.contains_key(id)).collect()
+}
+
+/// Put the point standing for the model's origin at the origin. Its record can keep another
+/// place. It is the origin where the sketch declares it, no other point stands for outside
+/// geometry, and two or more distances of different values that name the point by record position
+/// all measure exactly from the origin and none from the place kept.
+fn settle_origin(sk: &mut Sketch) {
+    let refs: Vec<u32> = reference_points(sk).into_iter().collect();
+    let [pid] = refs[..] else { return };
+    let (x, y) = sk.points[&pid];
+    let drawn = sk.lines.iter().any(|&(a, b)| a == pid || b == pid)
+        || sk.arcs.iter().any(|&(a, b, c)| [a, b, c].contains(&pid))
+        || sk.circles.iter().any(|&(c, _)| c == pid);
+    if !sk.origin_external || drawn || x.abs().max(y.abs()) < 1e-9 { return; }
+    let Some(h) = sk.raw_point_ids.iter().position(|id| *id == Some(pid)) else { return };
+    let mut kept = sk.points.clone();
+    kept.entry(0).or_insert((0.0, 0.0));
+    let mut moved = kept.clone();
+    moved.insert(pid, (0.0, 0.0));
+    let mut values = HashSet::new();
+    for d in &sk.dims {
+        if !DISTANCES.contains(&d.cls.as_str()) || !d.value.is_finite() || d.value.abs() < 1e-9
+            || !d.handles.iter().any(|t| t.cls == "sgPointHandle" && t.id as usize == h) { continue; }
+        let Some(got) = record_operands(sk, &moved, d, 0, true) else { continue };
+        if measured_class(sk, &moved, &d.cls, d.value, &got).is_none_or(|k| k.is_empty())
+            || measured_class(sk, &kept, &d.cls, d.value, &got).is_some() { return; }
+        values.insert((d.value.abs() * 1e9).round() as i64);
+    }
+    if values.len() > 1 { sk.points.insert(pid, (0.0, 0.0)); }
 }
 
 /// The point standing for the model's origin: the one reference point lying there, or else a
@@ -443,6 +523,7 @@ fn retain_sketch_dimensions(feature: &mut Value) {
 
 pub fn sketch_feature(sk: &mut Sketch, fid: i64, constraints: bool) -> Value {
     sk.ensure_implicit_origin();
+    settle_origin(sk);
     let ([x, y, _n], t) = sk.plane().expect("a sketch with a plane");
     let mut pts: Vec<Value> = vec![json!({"fixed": true, "id": "origin", "pos": [0.0, 0.0]})];
     let mut index: IndexMap<u32, usize> = IndexMap::new();
@@ -981,8 +1062,8 @@ fn names_point(d: &crate::features::Dim) -> bool {
 }
 
 /// Under one numbering, (how many of the sketch's distances with or without points measure right,
-/// how many unwritten ones measure wrong). One value alone proves nothing.
-fn survey_operands(sk: &Sketch, p: &IndexMap<u32, (f64, f64)>, step: i64, pointed: bool, unwritten: &HashSet<&str>, raw: bool) -> (usize, usize) {
+/// how many unwritten ones measure wrong, how many different values are right).
+fn survey_operands(sk: &Sketch, p: &IndexMap<u32, (f64, f64)>, step: i64, pointed: bool, unwritten: &HashSet<&str>, raw: bool) -> (usize, usize, usize) {
     let (mut good, mut values, mut wrong) = (HashSet::new(), HashSet::new(), 0usize);
     for d in &sk.dims {
         if !DISTANCES.contains(&d.cls.as_str()) || !d.value.is_finite() || pointed != names_point(d) { continue; }
@@ -999,13 +1080,14 @@ fn survey_operands(sk: &Sketch, p: &IndexMap<u32, (f64, f64)>, step: i64, pointe
             wrong += 1;
         }
     }
-    (if values.len() > 1 { good.len() } else { 0 }, wrong)
+    (good.len(), wrong, values.len())
 }
 
 /// Whether the sketch's point handles are positions in its list of point records rather than
 /// point ids, by which its own distances measure right more often.
 fn points_by_position(sk: &Sketch, p: &IndexMap<u32, (f64, f64)>) -> bool {
-    let best = |raw| [0, 1, -1].into_iter().map(|step| survey_operands(sk, p, step, true, &HashSet::new(), raw).0).max().unwrap();
+    let best = |raw| [0, 1, -1].into_iter().map(|step| survey_operands(sk, p, step, true, &HashSet::new(), raw))
+        .map(|(good, _, values)| if values > 1 { good } else { 0 }).max().unwrap();
     let raw = best(true);
     raw >= 2 && raw > best(false)
 }
@@ -1016,14 +1098,17 @@ fn points_by_position(sk: &Sketch, p: &IndexMap<u32, (f64, f64)>) -> bool {
 /// distance is stored under does not always say along what it is measured, so its value decides,
 /// when it fits one way only. Read only where the sketch bears it out: two or more of its
 /// dimensions measure exactly their value this way, and no unwritten one measures something else.
+/// One value alone proves nothing, unless some measure wrong at every other step.
 fn record_position_dimensions(sk: &Sketch, p: &IndexMap<u32, (f64, f64)>, remaining: &[crate::features::Dim]) -> HashMap<String, (String, Operands)> {
     let names: HashSet<&str> = remaining.iter().map(|d| d.name.as_str()).collect();
     let mut out = HashMap::new();
     for pointed in [true, false] {
         // the step most dimensions agree on; the reader's own where they don't say
-        let ((good, wrong), step) = [0i64, 1, -1].into_iter().map(|step| (survey_operands(sk, p, step, pointed, &names, true), step))
-            .max_by_key(|&((good, wrong), step)| (good, std::cmp::Reverse(wrong), std::cmp::Reverse(step.abs()), step)).unwrap();
-        if good < 2 || wrong > 0 { continue; }
+        let votes = [0i64, 1, -1].map(|step| (survey_operands(sk, p, step, pointed, &names, true), step));
+        let ((good, wrong, values), step) = votes.into_iter()
+            .max_by_key(|&((good, wrong, _), step)| (good, std::cmp::Reverse(wrong), std::cmp::Reverse(step.abs()), step)).unwrap();
+        let alone = votes.iter().all(|&((_, w, _), s)| s == step || w > 0);
+        if good < 2 || wrong > 0 || (values < 2 && !alone) { continue; }
         for d in remaining {
             if !DISTANCES.contains(&d.cls.as_str()) || !d.value.is_finite() || pointed != names_point(d) { continue; }
             let Some(got) = record_operands(sk, p, d, step, true) else { continue };

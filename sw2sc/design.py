@@ -29,6 +29,34 @@ def _reference_points(sk):
     return {pid for pid in sk.raw_point_ids if pid in sk.points and pid not in sk.point_flags}
 
 
+def _settle_origin(sk):
+    """Put the point standing for the model's origin at the origin. Its record can keep another
+    place. It is the origin where the sketch declares it, no other point stands for outside
+    geometry, and two or more distances of different values that name the point by record position
+    all measure exactly from the origin and none from the place kept."""
+    refs = _reference_points(sk)
+    if not getattr(sk, "origin_external", False) or len(refs) != 1:
+        return
+    pid, = refs
+    drawn = {q for ends in (*sk.lines, *sk.arcs) for q in ends} | {c[0] for c in sk.circles}
+    if pid in drawn or max(abs(v) for v in sk.points[pid]) < 1e-9:
+        return
+    h = sk.raw_point_ids.index(pid)
+    kept, moved = {0: (0.0, 0.0), **sk.points}, {0: (0.0, 0.0), **sk.points, pid: (0.0, 0.0)}
+    values = set()
+    for _nm, cls, val, handles in sk.dims:
+        if cls not in _DISTANCES or not math.isfinite(val) or abs(val) < 1e-9 or ("sgPointHandle", h) not in handles:
+            continue
+        got = _record_operands(sk, moved, handles, 0)
+        if not got:
+            continue
+        if not _measured_class(sk, moved, cls, val, *got) or _measured_class(sk, kept, cls, val, *got) is not None:
+            return
+        values.add(round(abs(val) * 1e9))
+    if len(values) > 1:
+        sk.points = {**sk.points, pid: (0.0, 0.0)}
+
+
 def _external_origin_alias(sk):
     """The point standing for the model's origin: the one reference point lying there, or else a
     detached point for which the relation and both record orders agree."""
@@ -370,6 +398,7 @@ def sketch_feature(sk: Sketch, fid: int, constraints: bool = True) -> dict:
     """A SolidCraft sketch feature: the sketch on a custom plane (origin, x and y directions in
     model space, mm), its points and curves."""
     sk.ensure_implicit_origin()
+    _settle_origin(sk)
     if sk.plane is None:
         # the plane reference is undecoded: the sketch still carries its curves, dimensions and
         # relations, which live in the plane's own 2-D space, so it is written on the default
@@ -654,7 +683,7 @@ def _measured_class(sk: Sketch, P: dict, cls: str, val: float, points: list, lin
 
 def _survey_operands(sk: Sketch, P: dict, step: int, pointed: bool, unwritten=(), raw: bool = True) -> tuple:
     """Under one numbering, (how many of the sketch's distances with or without points measure
-    right, how many unwritten ones measure wrong). One value alone proves nothing."""
+    right, how many unwritten ones measure wrong, how many different values are right)."""
     good, wrong = set(), 0
     for nm, cls, val, handles in sk.dims:
         if cls not in _DISTANCES or not math.isfinite(val) or pointed != any(c == "sgPointHandle" for c, _h in handles):
@@ -665,13 +694,16 @@ def _survey_operands(sk: Sketch, P: dict, step: int, pointed: bool, unwritten=()
             good.add((tuple(sorted(set(handles))), round(val * 1e9)))
         elif got and kind is None and nm in unwritten:
             wrong += 1
-    return len(good) if len({v for _h, v in good}) > 1 else 0, wrong
+    return len(good), wrong, len({v for _h, v in good})
 
 
 def _points_by_position(sk: Sketch, P: dict) -> bool:
     """Whether the sketch's point handles are positions in its list of point records rather than
     point ids, by which its own distances measure right more often."""
-    by = {raw: max(_survey_operands(sk, P, step, True, (), raw)[0] for step in (0, 1, -1)) for raw in (True, False)}
+    def best(raw):
+        surveys = (_survey_operands(sk, P, step, True, (), raw) for step in (0, 1, -1))
+        return max(good if values > 1 else 0 for good, _w, values in surveys)
+    by = {raw: best(raw) for raw in (True, False)}
     return by[True] >= 2 and by[True] > by[False]
 
 
@@ -681,15 +713,18 @@ def _record_position_dimensions(sk: Sketch, P: dict, remaining: list) -> dict:
     curve record's number, for the whole sketch the same step off the reader's. The class a distance
     is stored under does not always say along what it is measured, so its value decides, when it
     fits one way only. Read only where the sketch bears it out: two or more of its dimensions measure
-    exactly their value this way, and no unwritten one measures something else.
+    exactly their value this way, and no unwritten one measures something else. One value alone
+    proves nothing, unless some measure wrong at every other step.
     Gives name -> (class as measured, point ids, curve ids)."""
     names = {nm for nm, _c, _v, _h in remaining}
     out = {}
     for pointed in (True, False):
         # the step most dimensions agree on; the reader's own where they don't say
-        votes = [(*_survey_operands(sk, P, step, pointed, names), step) for step in (0, 1, -1)]
-        good, wrong, step = max(votes, key=lambda v: (v[0], -v[1], -abs(v[2]), v[2]))
-        if good < 2 or wrong:
+        votes = {step: _survey_operands(sk, P, step, pointed, names) for step in (0, 1, -1)}
+        step = max(votes, key=lambda s: (votes[s][0], -votes[s][1], -abs(s), s))
+        good, wrong, values = votes[step]
+        alone = all(v[1] for s, v in votes.items() if s != step)
+        if good < 2 or wrong or values < 2 and not alone:
             continue
         for nm, cls, val, handles in remaining:
             if cls not in _DISTANCES or not math.isfinite(val) or pointed != any(c == "sgPointHandle" for c, _h in handles):
