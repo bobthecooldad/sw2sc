@@ -270,6 +270,23 @@ def solve(sw_edges: list, sc_edges: list, design_id: dict, sketch_curves: dict, 
         return []
     steps, stopped = [0], [False]
     blends = blends or {}
+    def kinds_fit(ref, face):
+        d = design_id.get(ref[1])
+        if d is None or face[1] != d:
+            return False
+        if ref[0] == "end":
+            return face[0] == "end"
+        return face[0] == ("blend" if d in blends else "side")
+
+    # each SolidWorks edge's possible SolidCraft edges, by kind and feature alone
+    # (an edge SolidWorks gives as one face twice, a cylinder's rim: any edge of that face)
+    pool = [[e for e in sc_edges if (kinds_fit(a, e[0][0]) and kinds_fit(b, e[0][1])) or
+             (kinds_fit(a, e[0][1]) and kinds_fit(b, e[0][0])) or
+             (a == b and (kinds_fit(a, e[0][0]) or kinds_fit(a, e[0][1])))] for a, b in sw_edges]
+    # (more edges that no edge of the body can be than may be left out end it here:
+    # `_partial_solutions` asks once for each edge and face, hundreds of times)
+    if sum(not p for p in pool) > max_skip:
+        return []
     solutions = []
     plain = lambda f: f if f[0] != "side" else ("side", f[1], f[2])  # noqa: E731
     touching = {frozenset(map(plain, fc)) for fc, _m, _n in (all_edges or sc_edges)}
@@ -319,19 +336,6 @@ def solve(sw_edges: list, sc_edges: list, design_id: dict, sketch_curves: dict, 
             return None       # start and end are two faces
         return {ref: face}
 
-    def kinds_fit(ref, face):
-        d = design_id.get(ref[1])
-        if d is None or face[1] != d:
-            return False
-        if ref[0] == "end":
-            return face[0] == "end"
-        return face[0] == ("blend" if d in blends else "side")
-
-    # each SolidWorks edge's possible SolidCraft edges, by kind and feature alone
-    # (an edge SolidWorks gives as one face twice, a cylinder's rim: any edge of that face)
-    pool = [[e for e in sc_edges if (kinds_fit(a, e[0][0]) and kinds_fit(b, e[0][1])) or
-             (kinds_fit(a, e[0][1]) and kinds_fit(b, e[0][0])) or
-             (a == b and (kinds_fit(a, e[0][0]) or kinds_fit(a, e[0][1])))] for a, b in sw_edges]
     work = [0]
 
     def matches(i, amap, used):

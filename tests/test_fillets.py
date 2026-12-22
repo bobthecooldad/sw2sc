@@ -304,6 +304,14 @@ class SolverTests(unittest.TestCase):
             self.assertEqual(solve(), [])
         self.assertEqual(len(looks), 6)     # it doesn't go on after the clock said so
 
+    def test_an_edge_that_can_be_none_ends_the_search_at_once(self):
+        side = lambda fid, n: ("side", fid, n)
+        sw = [(side(50, 7), side(50, 8)), (side(99, 1), side(50, 7))]       # feature 99 isn't built
+        args = (sw, box_edges(), {50: 2}, {2: ["l1", "l2", "l3", "l4"]})
+        with mock.patch.object(fillets.re, "finditer", side_effect=AssertionError("it went on")):
+            self.assertEqual(fillets.solve(*args), [])
+        self.assertTrue(fillets.solve(*args, max_skip=1))
+
     def test_impossible_selection_finds_nothing(self):
         # three side faces can't all meet the same entity's face on a 4-sided box... twice over
         sw = [(("side", 50, 7), ("side", 50, 8)), (("side", 50, 8), ("side", 50, 9)),

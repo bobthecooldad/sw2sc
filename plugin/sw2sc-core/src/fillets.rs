@@ -327,6 +327,24 @@ fn solve_skipping(
     if late() {
         return vec![];
     }
+    let kinds_fit = |r: &FaceRef, face: &ScFace| -> bool {
+        if !design_id.get(&r.fid).is_some_and(|ds| ds.contains(&face.1)) {
+            return false;
+        }
+        let d = face.1;
+        if !r.side {
+            return face.0 == "end";
+        }
+        face.0 == if blends.contains_key(&d) { "blend" } else { "side" }
+    };
+    let can_be = |(a, b): &Edge, (f1, f2): &ScPair| (kinds_fit(a, f1) && kinds_fit(b, f2))
+        || (kinds_fit(a, f2) && kinds_fit(b, f1))
+        || (a == b && (kinds_fit(a, f1) || kinds_fit(a, f2)));
+    // (an edge no edge of the body can be, by kind and feature alone: more than may be left out end
+    // it here. `candidates_less_one` asks once for each edge and face, hundreds of times)
+    if sw_edges.iter().filter(|e| !sc_edges.iter().any(|x| can_be(e, &x.0))).nth(max_skip).is_some() {
+        return vec![];
+    }
     let all_edges = if all_edges.is_empty() { sc_edges } else { all_edges };
     let touching: HashSet<(ScFace, ScFace)> = all_edges.iter().map(|(fc, _, _)| key_pair(&fc.0, &fc.1)).collect();
     // (face ref, face ref) pairs that must touch: an edge's end faces border its faces
@@ -418,16 +436,6 @@ fn solve_skipping(
         }
         Some(Some((*r, face)))
     };
-    let kinds_fit = |r: &FaceRef, face: &ScFace| -> bool {
-        if !design_id.get(&r.fid).is_some_and(|ds| ds.contains(&face.1)) {
-            return false;
-        }
-        let d = face.1;
-        if !r.side {
-            return face.0 == "end";
-        }
-        face.0 == if blends.contains_key(&d) { "blend" } else { "side" }
-    };
     // edges on a flange's whole end go before those on a numbered piece of it (`F10:end1:…#2`):
     // the walls a cut through the flange's far edge leaves, which SolidCraft numbers as pieces of
     // its end
@@ -447,17 +455,7 @@ fn solve_skipping(
     let pool: Vec<Vec<&PoolEdge>> = sw_edges
         .iter()
         // (an edge SolidWorks gives as one face twice, a cylinder's rim: any edge of that face)
-        .map(|(a, b)| {
-            numbered
-                .iter()
-                .filter(|e| {
-                    let (f1, f2) = (&e.edge.0 .0, &e.edge.0 .1);
-                    (kinds_fit(a, f1) && kinds_fit(b, f2))
-                        || (kinds_fit(a, f2) && kinds_fit(b, f1))
-                        || (a == b && (kinds_fit(a, f1) || kinds_fit(a, f2)))
-                })
-                .collect()
-        })
+        .map(|e| numbered.iter().filter(|x| can_be(e, &x.edge.0)).collect())
         .collect();
 
     struct Ctx<'a> {
@@ -1419,6 +1417,16 @@ mod tests {
         };
         assert_eq!(looks(0), 1);
         assert_eq!(looks(5), 6); // it doesn't go on after the clock said so
+        // nor start where more edges can be none of the body's than may be left out
+        let with_one_unbuilt = [&asked[..1], &[(FaceRef { side: true, fid: 99, v: 1 }, side(0))]].concat();
+        let looked = |max_skip: usize| {
+            let n = std::cell::Cell::new(0);
+            let late = || { n.set(n.get() + 1); false };
+            let found = super::solve_skipping(&with_one_unbuilt, &edges, &[(50, vec![2])].into(), &curves, None, &Default::default(), &[], &[], max_skip, false, &late);
+            (n.get(), found.is_empty())
+        };
+        assert_eq!(looked(0), (1, true));
+        assert!(!looked(1).1);
         // the evaluator's clock is the one it asks
         struct Late;
         impl crate::verify::Evaluator for Late {
