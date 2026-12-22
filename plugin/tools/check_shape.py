@@ -58,11 +58,12 @@ def pair_bodies(ours, theirs):
 
 
 def surfaces(cli, folder, design, reference, timeout=600):
-    """(problems, largest distance in mm) between the delivery's bodies and the saved solid's."""
+    """(problems, largest distance in mm) between the delivery's bodies and the saved solid's,
+    then the saved solid's bodies and the delivery's."""
     ours = common.evaluate(cli, common.write_design(folder / "shape.solidcraft", design))
     wrong = common.problems(ours)
     if wrong:
-        return wrong, None, ours["bodies"]
+        return wrong, None, ours["bodies"], ours["bodies"]
     theirs = common.evaluate(cli, common.write_design(folder / "saved.solidcraft", reference))
     if common.problems(theirs) or not theirs["bodies"]:
         raise common.CheckError("the saved solid does not open")
@@ -70,7 +71,7 @@ def surfaces(cli, folder, design, reference, timeout=600):
     if broken:  # faces were lost on the way in, so agreeing with it would prove nothing
         raise common.CheckError("the saved solid does not open as a solid: " + str(broken[0])[:200])
     if len(ours["bodies"]) != len(theirs["bodies"]):
-        return [f"{len(ours['bodies'])} bodies, the original has {len(theirs['bodies'])}"], None, theirs["bodies"]
+        return [f"{len(ours['bodies'])} bodies, the original has {len(theirs['bodies'])}"], None, theirs["bodies"], ours["bodies"]
     both = json.loads(json.dumps(design))
     number = max([both.get("next_id") or 0] + [f["id"] + 1 for f in both["features"]])
     for f in reference["features"]:
@@ -109,7 +110,18 @@ def surfaces(cli, folder, design, reference, timeout=600):
             worst = max((row["deviation"][k] for k in ("a_to_b", "b_to_a")), key=lambda d: d["max_mm"])
             details.append(f"{step['params']['a']}: surfaces up to {far:.3g} mm apart, near "
                            + "(" + ", ".join(f"{v:.2f}" for v in worst["at"]) + ")")
-    return details, largest, theirs["bodies"]
+    return details, largest, theirs["bodies"], ours["bodies"]
+
+
+def named_alike(reference, theirs, ours):
+    """The original with each body named as the delivered body it matches. SolidCraft picks the
+    hatching and colour of a cut face by the body's name, which says nothing about its shape."""
+    imports = [f for f in reference["features"] if f["type"] == "import"]
+    if len(imports) != 1 or len(theirs) != len(ours):
+        return reference
+    pairs = dict(pair_bodies([dict(b, name=j) for j, b in enumerate(theirs)], ours))
+    return dict(reference, features=[dict(f, body_names=[pairs[j] for j in range(len(theirs))]) if f is imports[0] else f
+                                     for f in reference["features"]])
 
 
 def plain(design):
@@ -183,8 +195,8 @@ def pictures(cli, folder, design, reference, bodies, jobs=3, keep=None):
 
 
 def check(cli, folder, design, reference, jobs=3, keep=None):
-    details, largest, bodies = surfaces(cli, folder, design, reference)
-    seen = pictures(cli, folder, design, reference, bodies, jobs, keep)
+    details, largest, bodies, ours = surfaces(cli, folder, design, reference)
+    seen = pictures(cli, folder, design, named_alike(reference, bodies, ours), bodies, jobs, keep)
     details += [f"{view} picture: {share:.3%} differs" for view, share in seen.items()]
     return {"status": "failed" if details else "verified", "details": details,
             "largest_distance_mm": largest, "views": len(CAMERAS) + len(SECTIONS), "views_differing": sorted(seen)}

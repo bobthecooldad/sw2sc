@@ -769,12 +769,14 @@ def _candidates(prefix: dict, fillet, feats: list, cli: str, tmp: str, known: li
         return []
     every = sc
     smooth = _smooth_pairs(prefix)
+    imports = {f["id"] for f in prefix["features"] if f.get("type") == "import"}
     def sharp(edge):
         a, b = edge[0]
         if a[0] == b[0] == "side" and a[1] == b[1]:
             # A periodic face's seam and two halves of the same numbered
-            # sheet face are not sharp edges.
-            if a[2] == b[2] or a[2].startswith("face:") and b[2].startswith("face:"):
+            # sheet face are not sharp edges. (An imported body's faces are all numbered: two
+            # of them are two faces.)
+            if a[2] == b[2] or a[1] not in imports and a[2].startswith("face:") and b[2].startswith("face:"):
                 return False
         return not (a[0] == b[0] == "side" and (a[1], frozenset((a[2], b[2]))) in smooth)
     sc = [e for e in sc if sharp(e)]
@@ -786,6 +788,11 @@ def _candidates(prefix: dict, fillet, feats: list, cli: str, tmp: str, known: li
         sk = sketches.get(f.get("sketch")) if isinstance(f.get("sketch"), int) else None
         if sk:
             curves[f["id"]] = [c["id"] for c in sk["sketch"]["curves"] if not c.get("construction")]
+    # an imported body's faces come from no sketch curve: its numbered faces stand for them
+    for fc, _mid, _name in sc:
+        for kind, fid, which in fc:
+            if fid in imports and kind == "side" and which not in curves.setdefault(fid, []):
+                curves[fid].append(which)
     blends = {f["id"]: f.get("edge_names", []) for f in prefix["features"] if f.get("type") in ("fillet", "chamfer")}
     out = solve(fillet.edges, sc, design_id, curves, known, blends, fillet.edge_ends, every)
     # A coplanar face can be absent from the ordinary solutions even when
