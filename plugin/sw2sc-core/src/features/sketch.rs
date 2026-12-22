@@ -451,7 +451,7 @@ fn read_sketch_once(
             }
         }
         sk.srec_geom = srec_geom;
-        sk.record_lines = record_lines(&entities_on(b, s, e, true), &sk.raw_point_ids, &sk.points);
+        sk.record_lines = record_lines(&entities_on(b, s, e, true, None), &sk.raw_point_ids, &sk.points);
     }
     let (segs, shift) = read_segments(b, sk, s, e, &partial, old);
     let mut on_ellipse: IndexMap<u16, Vec<u32>> = IndexMap::new();
@@ -3640,13 +3640,26 @@ fn record_lines(ents: &[Ent], raw_ids: &[Option<u32>], points: &IndexMap<u32, (f
 /// A sketch's point and curve records in order (see the Python `_entities`).
 /// Ported from cadkit-kernel crates/ck-sldprt/src/sketch.rs `entities`, MIT OR Apache-2.0.
 pub(super) fn entities(b: &[u8], s: usize, e: usize) -> Vec<Ent> {
-    entities_on(b, s, e, false)
+    entities_on(b, s, e, false, None)
+}
+
+/// `entities`, with each curve's segment number, the u32 before its id, which the region records
+/// name it by, and whether an arc or circle runs anticlockwise (the i32 sense is 1, else -1). A
+/// record drawn in a line style of its own (`FF*4 <u16> FF FF` for the FF*8) is then read too.
+pub(super) fn entities_numbered(b: &[u8], s: usize, e: usize) -> (Vec<Ent>, Vec<(u32, bool)>) {
+    let mut numbers = Vec::new();
+    (entities_on(b, s, e, true, Some(&mut numbers)), numbers)
+}
+
+/// (segment number, whether it runs anticlockwise) of the curve record with its head at h.
+fn segment(b: &[u8], h: usize, k: usize) -> (u32, bool) {
+    (if h >= 8 { u32_at(b, h - 8) } else { 0 }, u32_at(b, k + 16) != u32::MAX)
 }
 
 /// A curve on a model edge refers to that edge as a point on something outside does, with its ends
 /// further on: past an `F0 3F` and 8 zero bytes, a zero flag and a -1.0 eight bytes on, as in a
 /// plain construction curve. It counts as a point not located, unless `edges` asks for it.
-fn entities_on(b: &[u8], s: usize, e: usize, edges: bool) -> Vec<Ent> {
+fn entities_on(b: &[u8], s: usize, e: usize, edges: bool, mut numbers: Option<&mut Vec<(u32, bool)>>) -> Vec<Ent> {
     let e = e.min(b.len());
     let mut heads = Vec::new();
     let mut i = s.max(4);
@@ -3654,7 +3667,8 @@ fn entities_on(b: &[u8], s: usize, e: usize, edges: bool) -> Vec<Ent> {
         if j + 13 > e {
             break;
         }
-        if b[j + 2] <= 0x40 && b[j + 3] == 0 && (1..=8).contains(&b[j + 4]) && b[j + 5..j + 13] == [0xff; 8] {
+        let styled = numbers.is_some() && b[j + 5..j + 9] == [0xff; 4] && b[j + 10] == 0 && b[j + 11..j + 13] == [0xff; 2];
+        if b[j + 2] <= 0x40 && b[j + 3] == 0 && (1..=8).contains(&b[j + 4]) && (b[j + 5..j + 13] == [0xff; 8] || styled) {
             heads.push(j);
             i = j + 13;
         } else {
@@ -3698,6 +3712,9 @@ fn entities_on(b: &[u8], s: usize, e: usize, edges: bool) -> Vec<Ent> {
                 while let Some(q) = find_in(b, &[0xf0, 0x3f, 0, 0, 0, 0, 0, 0, 0, 0], o, end) {
                     let k = q + 10;
                     if k + 32 <= b.len() && b[k + 4..k + 6] == [0; 2] && b[k + 8..k + 16] == (-1.0f64).to_le_bytes() {
+                        if let Some(numbers) = numbers.as_deref_mut() {
+                            numbers.push(segment(b, h, k));
+                        }
                         edge = Some(Ent::E(u16_at(b, k), u16_at(b, k + 2), std::array::from_fn(|t| u16_at(b, k + 20 + 2 * t))));
                         break;
                     }
@@ -3731,6 +3748,9 @@ fn entities_on(b: &[u8], s: usize, e: usize, edges: bool) -> Vec<Ent> {
         } else if k + 32 <= b.len() {
             let tail: [u16; 6] = std::array::from_fn(|t| u16_at(b, k + 20 + 2 * t));
             out.push(Ent::S(pid, u16_at(b, k), u16_at(b, k + 2), u16_at(b, k + 4), tail));
+            if let Some(numbers) = numbers.as_deref_mut() {
+                numbers.push(segment(b, h, k));
+            }
         }
     }
     out
@@ -4671,7 +4691,7 @@ mod segment_tests {
             }
             b.extend(record(9, true, &curve(2, 0, flag, minus)));
             b.extend(record(1, false, &curve(0, 1, 1, -1.0)));
-            assert_eq!(record_lines(&entities_on(&b, 0, b.len(), true), &raw, &points), want);
+            assert_eq!(record_lines(&entities_on(&b, 0, b.len(), true, None), &raw, &points), want);
             // not asked for, it is the unlocated point it always was
             let located: Vec<bool> = entities(&b, 0, b.len()).iter().filter_map(|x| if let Ent::P(_, _, _, at) = x { Some(*at) } else { None }).collect();
             assert_eq!(located, [true, true, true, false]);

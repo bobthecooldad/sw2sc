@@ -22,6 +22,11 @@ Each release has a survey log in `logs/survey-<version>.md`.
 - Hide the sketches SolidWorks hides, read from the part's display states. A sketch hidden in only
   some of them stays shown, and so does every sketch where no state is recorded. Both converters.
 
+- Extrude the regions of a sketch that were picked, read from the extrude's own record, where the whole
+  sketch or guessed loops were tried before. Curves that only the record gives are added to the sketch,
+  and an arc runs the way its record says. A choice that does not read whole is left as before. Both
+  converters.
+
 ### Changed
 - Do not take a curve record for a point where the curve starts at the 31st point of its sketch. It
   moved the point with its number to the origin, and the curve was lost. Both converters.

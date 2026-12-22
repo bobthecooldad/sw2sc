@@ -1672,7 +1672,7 @@ def unsettled_arcs(sk: Sketch) -> list[int]:
     key = lambda pid: (round(P[pid][0], 9), round(P[pid][1], 9))  # noqa: E731
     out = []
     for n, (a, c, ctr) in enumerate(sk.arcs):
-        if n in sk.construction_arcs or n in sk.arc_construction or key(a) == key(c):
+        if n in sk.construction_arcs or n in sk.arc_construction or key(a) == key(c) or n in sk.arc_starts:
             continue
         cx, cy = P[ctr]
         tangent = False
@@ -1703,7 +1703,12 @@ def _record_lines(ents: list, raw_ids: list, points: dict) -> list:
     return out
 
 
-def _entities(b: bytes, s: int, e: int, edges: bool = False) -> list:
+def _segment(b: bytes, h: int, k: int) -> tuple:
+    """(segment number, whether it runs anticlockwise) of the curve record with its head at h."""
+    return struct.unpack_from("<I", b, h - 8)[0] if h >= 8 else 0, struct.unpack_from("<i", b, k + 16)[0] != -1
+
+
+def _entities(b: bytes, s: int, e: int, edges: bool = False, numbers: list | None = None) -> list:
     """A sketch's point and curve records in order. Ported from cadkit-kernel
     crates/ck-sldprt/src/sketch.rs `entities` (MIT OR Apache-2.0). Each record is a u32 id, then
     `FF FF <schema u8 <= 40> 00 <version 1..8> FF*8`, `00 00 80 BF` and, 20 bytes on, `80 BF`; then
@@ -1716,14 +1721,19 @@ def _entities(b: bytes, s: int, e: int, edges: bool = False) -> list:
     A curve on a model edge refers to that edge in the same way, with its ends further on: past an
     `F0 3F` and 8 zero bytes, a zero flag and a -1.0 eight bytes on, as in a plain construction
     curve. Such a record counts as a point not located, unless `edges` asks for it as "E".
-    Returns ("P", id, x, y, located) and ("S" or "E", id, a, c, flag, tail) tuples."""
+    Returns ("P", id, x, y, located) and ("S" or "E", id, a, c, flag, tail) tuples. `numbers` is given
+    each such curve's segment number, the u32 before its id, which the region records name it by, and
+    whether an arc or circle runs anticlockwise (the i32 sense is 1, else -1); a record drawn in a line
+    style of its own (`FF*4 <u16> FF FF` for the FF*8) is then read too."""
     heads = []
     i = max(s, 4)
     while True:
         i = b.find(b"\xff\xff", i, e)
         if i < 0 or i + 13 > e:
             break
-        if b[i + 2] <= 0x40 and b[i + 3] == 0 and 1 <= b[i + 4] <= 8 and b[i + 5:i + 13] == b"\xff" * 8:
+        if b[i + 2] <= 0x40 and b[i + 3] == 0 and 1 <= b[i + 4] <= 8 and (
+                b[i + 5:i + 13] == b"\xff" * 8 or numbers is not None and b[i + 5:i + 9] == b"\xff" * 4
+                and b[i + 10] == 0 and b[i + 11:i + 13] == b"\xff\xff"):
             heads.append(i)
             i += 13
         else:
@@ -1761,6 +1771,8 @@ def _entities(b: bytes, s: int, e: int, edges: bool = False) -> list:
                 k = r + 10
                 if k + 32 <= len(b) and b[k + 4:k + 6] == bytes(2) and b[k + 8:k + 16] == struct.pack("<d", -1.0):
                     out.append(("E", pid, *struct.unpack_from("<HHH", b, k), struct.unpack_from("<6H", b, k + 20)))
+                    if numbers is not None:
+                        numbers.append(_segment(b, h, k))
                     break
                 r += 2
             if r < 0:
@@ -1783,6 +1795,8 @@ def _entities(b: bytes, s: int, e: int, edges: bool = False) -> list:
         elif k + 32 <= len(b):
             a, c, flag = struct.unpack_from("<HHH", b, k)
             out.append(("S", pid, a, c, flag, struct.unpack_from("<6H", b, k + 20)))
+            if numbers is not None:
+                numbers.append(_segment(b, h, k))
     return out
 
 
@@ -3681,6 +3695,8 @@ def _arc_ends(sk: Sketch, a: int, c: int, ctr: int, index: int | None = None) ->
         matches = [n for n, (x, y, q) in enumerate(sk.arcs) if q == ctr and
                    ((x == a and y == c) or (x == c and y == a))]
         index = matches[0] if len(matches) == 1 else None
+    if index in sk.arc_starts:      # its record says which way it is drawn
+        return (a, c) if sk.arc_starts[index] == a else (c, a)
     return ends[::-1] if index is not None and index in getattr(sk, "_sweep_flips", ()) else ends
 
 
