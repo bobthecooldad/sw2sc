@@ -312,7 +312,10 @@ def _construction_arc(sk, n):
 
 
 def _sweep_path_curves(sk):
-    """Write the recorded path curves, including a sole full circle."""
+    """Write the recorded path curves, including a sole full circle. The sketch's own chain is the
+    path where it reads: a sketch can hold other curves besides."""
+    if sk.chain_curves:
+        return list(sk.chain_curves)
     curves = ([f"l{n + 1}" for n in range(len(sk.lines)) if n not in sk.construction] +
               [f"a{n + 1}" for n in range(len(sk.arcs)) if not _construction_arc(sk, n)] +
               [f"s{n + 1}" for n in range(len(sk.splines))] +

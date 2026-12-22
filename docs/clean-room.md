@@ -101,6 +101,11 @@ Record each new finding here.
   n→(0,−1,0); Right: (0,0,1), (0,1,0), (−1,0,0)). Feature ids come from each named record: the
   `FF FE FF` name, 7 zero bytes, a flag byte (0x40 or 0xC0), u16 id. The first plane record,
   before `moProfileFeature_c`, always says id 2 and is not the sketch's plane.
+- **What the chain names:** `moSketchChain_c` starts with a `u16` count and that many `u32` segment
+  numbers, the number before a curve record's id, in the order the curves run. In 289 of 299
+  sample sketches with a chain every number is one of the sketch's curve records; in 281 of those
+  the chain is one curve or each curve starts where the one before ends. A sweep's path is the chain of its path sketch, which can hold other
+  curves besides. The numbers were taken for point ids before.
 - **The 2 bytes after `moCompRefPlane_c`** (`2E 80 02 00` and so on) are the class tag of a
   common sub-record (the same one starts every folder and feature), not a plane reference.
 - **Dimension records** (`moSkDimHandleValG2_c`, `moSkDimHandleRadial_c`) start with the sketch

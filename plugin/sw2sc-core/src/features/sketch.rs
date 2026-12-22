@@ -57,8 +57,8 @@ pub fn region_curves(b: &[u8], s: usize, e: usize, tags: &Tags) -> Vec<(String, 
     out
 }
 
-/// The points a sketch's `moSketchChain_c` record names, in order: a `u16` count, then that many
-/// `u32` point ids.
+/// The curves a sketch's `moSketchChain_c` record names, in order: a `u16` count, then that many
+/// `u32` segment numbers, the number before a curve record's id.
 pub fn chain_points(b: &[u8], s: usize, e: usize) -> Vec<u32> {
     let mut out = Vec::new();
     let Some(i) = find_in(b, b"moSketchChain_c", s, e) else { return out };
