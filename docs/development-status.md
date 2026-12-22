@@ -5,6 +5,20 @@ lists open work and [clean-room notes](clean-room.md) describe the format eviden
 Keep detailed local diagnostics in the ignored working log. Describe inputs by their
 record structure and behavior. Avoid file-specific tests, identifiers and expectations.
 
+## 2026-12-22 — The command line is not the plugin
+
+- `convert_one` can finish a comparison it has begun after 300 s; the plugin stops for good there.
+  A public part of 49 features arrives with its tree from `convert_one` in 217 s on a quiet machine, and
+  as a plain solid from the plugin (`solidcraft-cli plugin test`). Count a slow part as delivered only
+  after it has been through the plugin. Which call uses the time there isn't measured yet.
+- Sample of 60 parts against the release branch, both judged by the current checks: whole trees
+  14 to 15 and none lost, from `convert_one`. Parts with shape, pictures and every dimension verified:
+  8 before. The sample was converted before the last merges; the parts that keep their tree were
+  converted again after them, with one more tree, and 12 of them now pass everything.
+- Of 457 parts, 344 are read fully (325 on the release branch) and none is lost. 62 fillets and
+  chamfers read better and 19 score lower: 14 full rounds, which this cannot judge, one that is right
+  by its geometry, and 4 chamfers along a split that isn't read.
+
 ## 2026-12-22 — Hidden sketches
 
 - Problem: a sketch no feature uses is drawn over the delivered part, also where the source
