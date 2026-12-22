@@ -119,7 +119,7 @@ def _apply_end_faces(edge_tags, blends, extrudes=frozenset(), unread=frozenset()
     named = resolve_end_faces(parts, blends, extrudes, unread)
     for n, (f, tagged, alt) in enumerate(edge_tags):
         def groups(refs, ends):
-            faces = [("end" if t in ends and v < 2 else "side", fd, v) for t, fd, v, _n in refs]
+            faces = [("end" if t in ends and v < 2 and fd not in blends else "side", fd, v) for t, fd, v, _n in refs]
             return [tuple(faces[i:i + 2]) for i in range(0, len(faces), 4)], \
                    [tuple(faces[i + 2:i + 4]) for i in range(0, len(faces), 4)]
         if tagged:

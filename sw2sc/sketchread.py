@@ -3130,6 +3130,8 @@ def resolve_end_faces(selections, blends, extrudes=frozenset(), unread=frozenset
     A sketch entity is never numbered 0, so a tag that names face 0 of an extrude (`extrudes`, the
     ids of the bosses and cuts) names ends, whatever its trailing words; only a feature that isn't
     read (`unread`) may number other faces of that class higher.
+    Two classes that name one face number of one extrude are different kinds of face, so where one
+    has numbered an extrude's sides above 1 the other names ends, even if it also names a fillet's.
     `selections`: per selection its references (tag, feature id, number, trailing word)."""
     refs_all = [r for refs in selections for r in refs]
     known = {t for t, fd, v, _n in refs_all if fd in blends or v > 1 and fd not in unread}
@@ -3137,10 +3139,13 @@ def resolve_end_faces(selections, blends, extrudes=frozenset(), unread=frozenset
     sides = (known | {t for t, _fd, v, _n in refs_all if v > 1}) - zero
     # (an entity's trailing word is a number of its own, an end face's next to nothing)
     wordy = {t for refs in selections for t, _fd, _v, nxt in refs if nxt >= 16}
+    numbered = {t for t, fd, v, _n in refs_all if fd in extrudes and v > 1}
+    shared = {fd for t, fd, v, _n in refs_all if t in numbered and fd in extrudes and v == 1}
+    twins = {t for t, fd, v, _n in refs_all if fd in shared and v == 1} - numbered
     out = []
     for refs in selections:
         small = {t for t, *_r in refs} - sides
-        out.append(small if len(small) == 1 else small - (wordy - zero))
+        out.append((small if len(small) == 1 else small - (wordy - zero)) | twins)
     return out
 
 

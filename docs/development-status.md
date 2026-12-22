@@ -56,8 +56,10 @@ record structure and behavior. Avoid file-specific tests, identifiers and expect
   371 extrusions have only flat faces square to their sketch under 40 and 81, and the other 9 are in
   one part whose sketch planes look misread. An earlier count of improved and worse fillets was made
   without this and is withdrawn. Counted again, against the release branch: 62 fillets and chamfers
-  read better and 20 score lower. Of those, 14 are full rounds, which this cannot judge, one is right by
-  its geometry, and 5 are in one part where one class number names both ends and fillet faces.
+  read better and 20 score lower. Of those, 14 are full rounds, which this cannot judge, and one is right
+  by its geometry. The other 5 were in one part where one class number names both ends and fillet faces.
+  Its fillet reads as before again, because another class already names the boss's side of that number.
+  Its 4 chamfers run along the faces of a split that isn't read, so their edges have no use yet.
 - Full round fillets have no size, only three lists of faces. Their edges are read from those, and
   the radius is half the distance between the edges. 30 of the 73 unread fillets in 20 parts are
   read this way, and 6 more parts are fully read. One of the six was rebuilt with its whole tree by

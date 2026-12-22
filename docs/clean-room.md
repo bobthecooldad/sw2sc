@@ -196,7 +196,9 @@ Record each new finding here.
   Compared with the faces of the saved solids of 199 parts, 491 of 510 such tags name one kind of
   face throughout. Face 0 of a boss or cut is an end in 270 of 271 cases, so a tag that names one is
   the end class, also where its references carry other trailing words or a feature that isn't read
-  numbers faces of that class higher.
+  numbers faces of that class higher. Two classes that name one face number of one boss or cut are
+  different kinds of face, so where one numbers sides above 1 the other names ends, even if it also
+  names faces of a fillet. This applies in 83 files and agrees with the other evidence in 82.
 - **Extrude end type, mid-plane only (F-035):** `moEndSpec_c` stores its type as a u32 sixteen bytes
   into the object (after the class declaration for its first object, or after its class token later).
   The record starts `00 00 01 00` in the checked mid-plane cases, followed by 12 zero bytes and
