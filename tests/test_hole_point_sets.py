@@ -6,6 +6,7 @@ import unittest
 from sw2sc import design, features
 from sw2sc.features import Feature, Sketch
 from sw2sc.planes import _plane_inside
+from sw2sc.spatial import SpatialPoint, SpatialSketch
 from sw2sc.sketchread import _read_sketch_once
 from sw2sc.verify import _hole_point_sets
 
@@ -196,6 +197,61 @@ class HoleWizardSlots(unittest.TestCase):
         features._slot_holes([sketch, f])
         self.assertEqual((f.kind, f.through_all, sk.construction), ("cut", True, {0, 1, 2}))
         self.assertEqual((len(sk.lines), [a[2] for a in sk.arcs]), (5, [9, 8]))
+
+
+class HolesPlacedByTheirProfile(unittest.TestCase):
+    """The hole's profile sketch: its origin where the first hole starts, its y axis along it."""
+    AXES = ((0.0, 0.0, 1.0), (0.6, 0.8, 0.0), (-0.8, 0.6, 0.0))
+    START = (0.03, 0.04, 0.01)
+
+    def feats(self, points3d, how="plane of the feature using it: face the sketch is on"):
+        prof = Sketch("P", 20)
+        prof.points.update({1: (0.0, 0.0), 2: (0.0, 0.012), 3: (0.002, 0.01)})
+        prof.lines += [(1, 2), (2, 3)]
+        prof.add_plane((features.FRONT, (0.0, 0.0, 0.0)), "plane feature 2")
+        prof.add_plane((self.AXES, self.START), how)
+        out = [Feature("hole", "Hole1", 1, "moHoleWzd_c")]
+        out[0].hole = {"diameter": 4.0}
+        if points3d is not None:
+            place = Feature("tbd", "S", 10, "mo3DProfileFeature_c")
+            place.placed3d = SpatialSketch(points=[SpatialPoint(i, 1, False, p, []) for i, p in enumerate(points3d)])
+            out.append(place)
+        return out + [Feature("sketch", "P", 20, "moProfileFeature_c", sketch=prof)]
+
+    def places(self, out):
+        hole = next(f for f in out if f.cls == "moHoleWzd_c")
+        sk = next(f.sketch for f in out if f.name == hole.profile)
+        (x, y, n), o = sk.planes[0][:2]
+        return n, [tuple(o[k] + u * x[k] + v * y[k] for k in range(3)) for u, v in (sk.points[p] for p in sk.placed_points)]
+
+    def check(self, out, want):
+        n, got = self.places(out)
+        # the plane faces out of the material: the hole runs along the profile's y
+        self.assertLess(math.dist(n, (-0.6, -0.8, 0.0)), 1e-12)
+        self.assertEqual(len(got), len(want))
+        for a, c in zip(got, want):
+            self.assertLess(math.dist(a, c), 1e-12)
+
+    def test_the_points_of_a_3d_sketch_square_to_the_profile(self):
+        second = (0.03 + 0.8 * 0.01, 0.04 - 0.6 * 0.01, 0.02)
+        for points in ([self.START], [self.START, second]):
+            self.check(features._place_holes(self.feats(points)), points)
+
+    def test_points_with_other_directions_are_not_forced_onto_one_plane(self):
+        out = features._place_holes(self.feats([self.START, (-0.03, 0.04, 0.01)]))
+        self.assertEqual(out[0].kind, "tbd")
+        # nor points the profile does not start at
+        out = features._place_holes(self.feats([(0.0, 0.0, 0.0)]))
+        self.assertEqual(out[0].kind, "tbd")
+
+    def test_a_hole_followed_by_its_profile_alone(self):
+        out = features._place_holes(self.feats(None))
+        self.check(out, [self.START])
+        self.assertIn("isn't read", out[0].sketch.planes[0][2])
+        # the plane written after the profile's records is its own, not the one before it
+        out = self.feats(None, "plane reference after it: face it is on (after its points)")
+        out[1].sketch.planes.insert(0, (features.FRONT, (1.0, 1.0, 1.0), "plane reference before it: face the sketch is on"))
+        self.check(features._place_holes(out), [self.START])
 
 
 if __name__ == '__main__':

@@ -1059,6 +1059,18 @@ and a recorded length matching the circumference. The edge interface does
 not identify the curve type, so this evidence only orders existing
 alternatives. Ambiguous contours remain unordered and the complete solid
 still has to pass the shape comparison.
+- **Hole Wizard slots:** in a hole's own data, two empty strings are followed by a u32 and a double.
+  The u32 is 1 for a slot, the double its length in metres; for a round hole it is 0 and the double
+  a default 0.01. In 121 holes with this record, the 4 with a 1 were the 4 slots. Among the numbers
+  after it is the distance between the end centres. It is the length less the hole's diameter in the
+  samples, so the length is end to end. The slot is centred on each placed point, along the sketch
+  entity centred there. In one part the end walls of the saved solid lie exactly there; in the other
+  three, saves of one design, the solid has no such walls, so they confirm nothing.
+- **A hole's profile sketch:** the plane read from a face for the second sketch after a hole has its
+  origin where the first hole starts and its y axis along that hole, into the material. Checked on
+  25 holes placed by a 3D sketch or with no placement sketch read: all 25 lay on a wall of the hole's
+  size in the saved solid. Of several planes read, the one after the sketch's records comes first,
+  then the one of the feature using it.
 - **What a mirror or pattern copies:** the object numbers in its list are aligned with the features
   using every feature tag, since `tag & 0x7FFF` is its class's number and the object that brought
   the class in has the next one. An extrude's class can be corrected from KeyWords, so the tag may

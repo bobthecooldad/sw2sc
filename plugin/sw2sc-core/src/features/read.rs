@@ -2737,7 +2737,16 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
                     }
                 }
             }
-            let placed = super::spatial::hole_placement(nm, r.offset, &sk3).or_else(|| sets.iter().find_map(|s| {
+            let held = super::spatial::hole_placement(nm, r.offset, &sk3, None);
+            let own: Vec<[f64; 3]> = if held.is_none() {
+                sk3.points.iter().filter(|p| p.id != super::spatial::NO_ID && p.kind == 1).map(|p| p.xyz).collect()
+            } else {
+                vec![]
+            };
+            if !own.is_empty() {
+                sets.insert(0, own.iter().map(|p| (*p, 2)).collect());
+            }
+            let placed = held.or_else(|| sets.iter().find_map(|s| {
                 let pts: Vec<[f64; 3]> = s.iter().map(|x| x.0).collect();
                 let mut sk = placement_from_3d(nm, r.offset, &pts)?;
                 for (k, (_, fl)) in s.iter().enumerate() {
@@ -2758,6 +2767,7 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
                     f.sketch = Some(sk);
                 }
             }
+            f.placed3d = Some(sk3.clone()).filter(|_| !own.is_empty());
         } else if is_3d {
             // a 3D sketch: a profile on a 3D surface (not a plane), used for sweep paths,
             // 3D patterns, etc. Its points are read from the record; the sketch is written
@@ -4420,11 +4430,69 @@ fn slot_lines(sk: &mut Sketch, size: Option<(f64, f64)>) -> Vec<usize> {
     made
 }
 
+/// The x and y axes and origin of a hole's profile sketch: the plane read from the face after its
+/// records, else the one of the feature using it, else the face it is on. Its origin is where the
+/// first hole starts and its y axis runs along that hole, into the material.
+fn profile_frame(sk: &Sketch) -> Option<(V3, V3, V3)> {
+    ["plane reference after it: face", "plane of the feature using it: face", "face it is on"].iter().find_map(|start| {
+        sk.planes.iter().find(|(_, how)| how.starts_with(start) && !how.contains("its offset in")).map(|(p, _)| (p.0[0], p.0[1], p.1))
+    })
+}
+
+/// Places a hole by its profile sketch's frame where its own placement sketch gives no plane: a 3D
+/// sketch whose points aren't held on a recorded one, or no placement sketch at all (the one
+/// sketch after the hole is then its profile, which has no placed point).
+fn place_by_profile(after: &mut [Feature]) {
+    let count = after.iter().take_while(|g| g.cls == SKETCH || g.cls == "mo3DProfileFeature_c").count();
+    if count == 0 || after[count - 1].kind != "sketch" {
+        return;
+    }
+    let Some(prof) = after[count - 1].sketch.as_ref() else { return };
+    let host = &after[0];
+    if (count == 1 && (host.placed3d.is_some() || host.cls != SKETCH || !prof.placed_points.is_empty() || prof.lines.is_empty()))
+        || (count == 2 && host.placed3d.is_none())
+    {
+        return;
+    }
+    let Some((x, y, o)) = profile_frame(prof) else { return };
+    let n = [-y[0], -y[1], -y[2]];
+    let v = [n[1] * x[2] - n[2] * x[1], n[2] * x[0] - n[0] * x[2], n[0] * x[1] - n[1] * x[0]];
+    let (mut sk, plane, how) = if count == 2 {
+        // its points, with the lines and dimensions that place them, on that plane
+        let sk3 = host.placed3d.as_ref().unwrap();
+        let away = |p: &V3| ((p[0] - o[0]).powi(2) + (p[1] - o[1]).powi(2) + (p[2] - o[2]).powi(2)).sqrt() > 1e-7;
+        if sk3.points.iter().filter(|p| p.id != super::spatial::NO_ID && p.kind == 1).all(|p| away(&p.xyz)) {
+            return;
+        }
+        let Some(sk) = super::spatial::hole_placement(&host.name, host.offset, sk3, Some((x, v, o))) else { return };
+        let plane = sk.planes[0].0;
+        (sk, plane, "square to the hole's profile sketch, at its start")
+    } else {
+        let mut sk = Sketch::new(&host.name, host.offset);
+        for (id, flag) in [(1, 0), (2, 2)] {
+            sk.points.insert(id, (0.0, 0.0));
+            sk.point_flags.insert(id, flag);
+        }
+        sk.placed_points.push(2);
+        (sk, ([x, v, n], o), "square to the hole's profile sketch, at its origin (its placement sketch isn't read)")
+    };
+    sk.planes.clear();
+    sk.add_plane(&plane, how, false);
+    sk.end = host.sketch.as_ref().map_or(0, |s| s.end);
+    let host = &mut after[0];
+    host.kind = "sketch".into();
+    host.reason = String::new();
+    host.sketch = Some(sk);
+    host.points3d = vec![];
+}
+
 fn place_holes(mut out: Vec<Feature>) -> Vec<Feature> {
     let holes: Vec<(String, usize)> = out.iter().filter(|x| x.kind == "hole").map(|x| (x.name.clone(), x.offset)).collect();
     for (name, off) in holes {
         let i = out.iter().position(|x| x.name == name && x.offset == off).unwrap();
         let after: Vec<usize> = (i + 1..(i + 3).min(out.len())).collect();
+        let end = (i + 3).min(out.len());
+        place_by_profile(&mut out[i + 1..end]);
         let ok = after.first().is_some_and(|&a| out[a].kind == "sketch" && !out[a].sketch.as_ref().unwrap().points.is_empty());
         if !ok {
             // holes on a face that isn't a plane (a cylinder's side): the placement sketch's
@@ -6036,6 +6104,53 @@ mod tests {
         let out = slot(sk);
         assert_eq!((out[1].kind.as_str(), out[1].reason.as_str()), ("tbd", "slot's place or direction not read"));
         assert!(out[0].sketch.as_ref().unwrap().lines.is_empty());
+    }
+
+    #[test]
+    fn a_hole_is_placed_by_its_profile_sketch() {
+        // the profile's origin is where the first hole starts, its y axis along the hole
+        let start = [0.03, 0.04, 0.01];
+        let feats = |points: Option<Vec<[f64; 3]>>| {
+            let mut prof = Sketch::new("P", 20);
+            for (k, q) in [(1, (0.0, 0.0)), (2, (0.0, 0.012)), (3, (0.002, 0.01))] {
+                prof.points.insert(k, q);
+            }
+            prof.lines.extend([(1, 2), (2, 3)]);
+            prof.add_plane(&(FRONT, [1.0; 3]), "plane reference before it: face the sketch is on", false);
+            prof.add_plane(&([[0.0, 0.0, 1.0], [0.6, 0.8, 0.0], [-0.8, 0.6, 0.0]], start), "plane reference after it: face it is on (after its points)", false);
+            let mut out = vec![Feature::new("hole", "Hole1", 1, "moHoleWzd_c")];
+            out[0].hole.insert("diameter".into(), serde_json::json!(4.0));
+            if let Some(points) = points {
+                let mut place = Feature::new("tbd", "S", 10, "mo3DProfileFeature_c");
+                let mut sk3 = crate::features::spatial::SpatialSketch::default();
+                for (id, xyz) in points.into_iter().enumerate() {
+                    sk3.points.push(crate::features::spatial::SpatialPoint { id: id as u32, kind: 1, shared: false, xyz, handles: vec![] });
+                }
+                place.placed3d = Some(sk3);
+                out.push(place);
+            }
+            let mut p = Feature::new("sketch", "P", 20, "moProfileFeature_c");
+            p.sketch = Some(prof);
+            out.push(p);
+            super::place_holes(out)
+        };
+        let second = [0.03 + 0.8 * 0.01, 0.04 - 0.6 * 0.01, 0.02];
+        for (points, want) in [(Some(vec![start]), vec![start]), (Some(vec![start, second]), vec![start, second]), (None, vec![start])] {
+            let out = feats(points);
+            let hole = out.iter().find(|f| f.cls == "moHoleWzd_c").unwrap();
+            let sk = out.iter().find(|f| Some(&f.name) == hole.profile.as_ref()).unwrap().sketch.as_ref().unwrap();
+            let ([x, y, n], o) = sk.planes[0].0;
+            assert!((n[0] + 0.6).abs() + (n[1] + 0.8).abs() + n[2].abs() < 1e-12);
+            assert_eq!(sk.placed_points.len(), want.len());
+            for (p, w) in sk.placed_points.iter().zip(&want) {
+                let (u, v) = sk.points[p];
+                assert!((0..3).all(|k| (o[k] + u * x[k] + v * y[k] - w[k]).abs() < 1e-12));
+            }
+        }
+        // points with other directions, or that the profile doesn't start at, aren't placed
+        for points in [vec![start, [-0.03, 0.04, 0.01]], vec![[0.0; 3]]] {
+            assert_eq!(feats(Some(points))[0].kind, "tbd");
+        }
     }
 
     #[test]
