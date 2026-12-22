@@ -19,8 +19,9 @@ record structure and behavior. Avoid file-specific tests, identifiers and expect
   Python and Rust changed together and write the same sketches on the parts compared.
 - Measured on that part: 62 of 77 dimensions respond (46 before), 7 make the model
   fail (19), 4 do nothing (6) and 3 are missing (6). One more is an angle stored as a
-  distance. It responds, but `check_dimensions.py` expects a length and reports a
-  wrong value. The converted shape stays within 0.0025 mm and all eleven pictures match.
+  distance, which also responds. `check_dimensions.py` refused it, and would have refused
+  any angle, because SolidCraft reports angles in radians. It now converts them, and knows
+  an angle kept as a distance by its two lines. Three generated models test this. The converted shape stays within 0.0025 mm and all eleven pictures match.
 - One dimension that responded now makes a fillet fail. It places the outline from the
   origin. Before, the outline stayed and the holes moved instead. All 7 failures are the
   same fillet, whose edges lie where two separately dimensioned sketches meet. Whether
