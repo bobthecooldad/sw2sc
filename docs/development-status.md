@@ -5,6 +5,21 @@ lists open work and [clean-room notes](clean-room.md) describe the format eviden
 Keep detailed local diagnostics in the ignored working log. Describe inputs by their
 record structure and behavior. Avoid file-specific tests, identifiers and expectations.
 
+## 2026-12-22 — Boss or cut from the record, and outlines completed again
+
+- An extrude's record says boss or cut (layout in clean-room.md). A thin cut has the mark of a boss: a first
+  version without that exception lost the tree of one part. 254 extrudes in 126 of 457 parts are now read as
+  the other kind. In most of these the search tried both kinds already, so of 60 parts opened in the plugin
+  none gained a tree and none of the 23 that had one lost it.
+- A tester reported sketches whose curves read in 0.19.0 and not since. No sketch here lost all its curves
+  except placement sketches of holes that now lie right. But outlines had lost single curves without a
+  note since the change that completes a line with one end from the free points: the sketch's curve
+  records, which gave them, were no longer read there. They are now, where every record reads and they
+  hold each curve read and one more for each such line.
+- Result: more curves in 76 sketches of 54 parts, no dimension lost. These 54 were rebuilt with both versions
+  and a 60 s limit: 6 trees instead of 5, none lost.
+- Not shown: that the tester's own part is among those this helps. Its message was not reproduced here.
+
 ## 2026-12-22 — More room inside the plugin's 300 s
 
 - Problem: the two public parts of 43 and 49 features needed most of the plugin's 300 s, up to 273 s.

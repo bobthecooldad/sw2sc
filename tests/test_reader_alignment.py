@@ -102,14 +102,51 @@ def test_one_ended_line_does_not_guess_ambiguous_or_shifted_endpoints():
     assert not sk.lines
 
 
-def test_curve_records_do_not_replace_valid_handles_for_a_one_ended_line(monkeypatch):
+def records(monkeypatch, *segs):
+    """A square's points 1 to 4 and a fifth in its middle, and curve records by point position."""
     import sw2sc.sketchread as reader
-    sk = Sketch("profile", 0, lines=[(1, 2)], problems=["line 9 has 1 end points"])
-    def unexpected_records(*_args):
-        pytest.fail("Valid handle geometry should be retained")
-    monkeypatch.setattr(reader, "_entities", unexpected_records)
-    _curves_from_records(b"", sk, 0, 0)
-    assert sk.lines == [(1, 2)]
+    at = [(0, 0), (1, 0), (1, 1), (0, 1), (.5, .5)]
+    free = (0, 0, 65535, 65535, 65535, 31)
+    ents = [("P", n + 1, x, y, True) for n, (x, y) in enumerate(at)]
+    ents += [("S", n + 1, a, c, flag, tail or free) for n, (a, c, flag, tail) in enumerate(segs)]
+    monkeypatch.setattr(reader, "_entities", lambda *_a, **_k: ents)
+    return {n + 1: xy for n, xy in enumerate(at)}
+
+
+SQUARE = [(0, 1, 1, None), (1, 2, 1, None), (2, 3, 1, None), (3, 0, 0, None)]
+
+
+def test_curve_records_add_what_a_one_ended_line_lacks(monkeypatch):
+    points = records(monkeypatch, *SQUARE)
+    sk = Sketch("profile", 0, points={k: points[k] for k in (1, 2, 3)}, lines=[(2, 3), (1, 2)],
+                curve_of={("line", 7): "l1", ("line", 8): "l2"}, problems=["line 5 has 1 end points", "line 6 has 1 end points"])
+    _curves_from_records(b"", sk, 0, 0, {5: [3], 6: [1]})
+    # the curves read keep their numbers, and each end's line takes that end's
+    assert sk.lines == [(2, 3), (1, 2), (3, 4), (4, 1)] and sk.construction == {3} and not sk.problems
+    assert sk.curve_of == {("line", 7): "l1", ("line", 8): "l2", ("line", 5): "l3", ("line", 6): "l4"}
+    assert sk.points[4] == (0, 1)
+
+
+def test_curve_records_do_not_replace_valid_handles_for_a_one_ended_line(monkeypatch):
+    points = records(monkeypatch, *SQUARE)
+    for lines, partial in (([(1, 3)], {9: [2]}),                         # a line no record has
+                           ([(1, 2), (2, 3), (3, 4)], {8: [1], 9: [4]})):   # fewer records than lines
+        sk = Sketch("profile", 0, points=dict(points), lines=list(lines), problems=[f"line {n} has 1 end points" for n in partial])
+        _curves_from_records(b"", sk, 0, 0, partial)
+        assert sk.lines == lines and len(sk.problems) == len(partial)
+
+
+def test_a_curve_record_puts_a_circle_round_its_centre(monkeypatch):
+    arc = lambda centre: (centre, 65534, 0, 0, 0, 0)  # noqa: E731
+    points = records(monkeypatch, (0, 1, 1, None), (2, 2, 1, arc(4)))
+    sk = Sketch("profile", 0, points=dict(points), circles=[(2, 1.0)], curve_of={("arc", 3): "c1"}, problems=["line 9 has 1 end points"])
+    _curves_from_records(b"", sk, 0, 0, {9: [1]})
+    assert sk.circles == [(5, pytest.approx(.5 ** .5))] and sk.lines == [(1, 2)] and sk.curve_of[("arc", 3)] == "c1"
+    # one that is an arc there: the records are taken as they are
+    points = records(monkeypatch, (0, 1, 1, None), (1, 2, 1, arc(4)))
+    sk = Sketch("profile", 0, points=dict(points), circles=[(4, 1.0)], problems=["line 9 has 1 end points"])
+    _curves_from_records(b"", sk, 0, 0, {9: [1]})
+    assert sk.arcs == [(2, 3, 5)] and not sk.circles and sk.lines == [(1, 2)]
 
 
 @pytest.mark.parametrize("old,visible_during_completion", [(False, False), (True, True)])

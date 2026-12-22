@@ -601,7 +601,7 @@ def _read_sketch_once(b: bytes, tags: dict, sk: Sketch, s: int, e: int, learned:
         if cls == "sgEllipseHandle":
             on_ellipse.setdefault(cid, []).append(pid)
     _read_ellipses(sk, on_ellipse)
-    _curves_from_records(b, sk, s, e)
+    _curves_from_records(b, sk, s, e, partial)
     raw_points = [x for x in _entities(b, s, e) if x[0] == "P" and x[4] and x[1] != 0xFFFFFFFF]
     for _t, pid, x, y, _located in raw_points:
         if not defer_raw and pid not in sk.points:
@@ -1854,16 +1854,65 @@ def _entities(b: bytes, s: int, e: int, edges: bool = False, numbers: list | Non
     return out
 
 
-def _curves_from_records(b: bytes, sk: Sketch, s: int, e: int) -> None:
+def _holds_the_reading(sk: Sketch, lines: list, arcs: list, circles: list, one_ended: int) -> bool:
+    """Whether curves from the records join every two points that a line or arc read from the
+    points' handles joins, and are at least one more for each line that has one end there. The kind
+    may differ: a handle's class can be taken for its neighbour's, and an arc with one end named
+    looks like a circle, where a record with a centre as far from both ends is an arc."""
+    pairs = {frozenset(c[:2]) for c in (*lines, *arcs)}
+    return (all(frozenset(c[:2]) in pairs for c in (*sk.lines, *sk.arcs))
+            and len(arcs) + len(circles) >= len(sk.circles)
+            and len(lines) + len(arcs) + len(circles) >= len(sk.lines) + len(sk.arcs) + len(sk.circles) + one_ended)
+
+
+def _add_missing(sk: Sketch, points: dict, lines: list, arcs: list, circles: list, cons: set, partial: dict) -> bool:
+    """Add the curves of the records that the points' handles did not give. False, with nothing
+    added, where a curve is of another kind there."""
+    pairs = lambda curves: {frozenset(c[:2]) for c in curves}  # noqa: E731
+    near = lambda c, r, d, q: math.dist(sk.points[c], points[d]) < TOL and abs(r - q) < TOL  # noqa: E731
+    other = [n for n, (c, r) in enumerate(sk.circles) if not any(near(c, r, d, q) for d, q in circles)]
+    new = [x for x in circles if not any(near(c, r, *x) for c, r in sk.circles)]
+    if not pairs(sk.lines) <= pairs(lines) or not pairs(sk.arcs) <= pairs(arcs):
+        return False
+    if other:   # one circle round another point: the record names its centre, the handle only a point on it
+        if len(other) != 1 or len(new) != 1 or not pairs(arcs) <= pairs(sk.arcs):
+            return False
+        sk.circles[other[0]] = new.pop()
+    have, had_arcs = pairs(sk.lines), pairs(sk.arcs)
+    ends = {cid: ps[0] for cid, ps in partial.items() if len(ps) == 1 and ("line", cid) not in sk.curve_of}
+    for n, ln in enumerate(lines):
+        if frozenset(ln) in have:
+            continue
+        have.add(frozenset(ln))
+        if n in cons:
+            sk.construction.add(len(sk.lines))
+        sk.lines.append(ln)
+        own = [cid for cid, p in ends.items() if p in ln]
+        if len(own) == 1:   # (the line this end belongs to: its number stays the handle's)
+            sk.curve_of[("line", own[0])] = f"l{len(sk.lines)}"
+            del ends[own[0]]
+    sk.arcs.extend(a for a in arcs if frozenset(a[:2]) not in had_arcs)
+    sk.circles.extend(new)
+    for p, xy in points.items():
+        sk.points.setdefault(p, xy)
+    return True
+
+
+def _curves_from_records(b: bytes, sk: Sketch, s: int, e: int, partial: dict | None = None) -> None:
     """Where reading the curves from the points' handles leaves some unread (none read, an arc
     with no centre, a curve with too many points), the sketch's curve records are read instead
     (after cadkit-kernel crates/ck-sldprt/src/sketch.rs `build_sketch`, MIT OR Apache-2.0): each
     names its ends, and an arc or circle its centre, as positions in the point list. Kept only
-    where every record reads: its points located, an arc's ends as far from its centre."""
+    where every record reads: its points located, an arc's ends as far from its centre.
+    Where the only thing wrong is lines with one end, the records also have to hold every curve
+    read, and one that starts at each such end; the ends are looked for among the free points
+    otherwise (`_complete_one_ended`). What was read then stays, with its numbers, and only the
+    curves it lacks are added, unless a record has another kind for one. `partial`: the points of
+    each line that has not two ends."""
     bad = [pr for pr in sk.problems if re.fullmatch(r"arc \d+: no centre found .*|(line|arc) \d+ has \d+ (end )?points", pr)]
     one_ended = lambda pr: bool(re.fullmatch(r"line \d+ has 1 end points", pr))  # noqa: E731
-    if (((sk.lines or sk.arcs or sk.circles) and all(one_ended(pr) for pr in bad))
-            or sk.ellipses or sk.conics):
+    settled = bool(sk.lines or sk.arcs or sk.circles) and all(one_ended(pr) for pr in bad)
+    if settled and not bad or sk.ellipses or sk.conics:
         return
     ents = _entities(b, s, e)
     pts = [x for x in ents if x[0] == "P"]
@@ -1917,6 +1966,12 @@ def _curves_from_records(b: bytes, sk: Sketch, s: int, e: int) -> None:
             curve_of[("line", cid)] = f"l{len(lines)}"
     if not (lines or arcs or circles):
         return
+    if settled:
+        if not _holds_the_reading(sk, lines, arcs, circles, len(bad)):
+            return
+        if _add_missing(sk, points, lines, arcs, circles, cons, partial or {}):
+            sk.problems = [pr for pr in sk.problems if pr not in bad]
+            return
     sk.points, sk.lines, sk.arcs, sk.circles = points, lines, arcs, circles
     sk.construction, sk.curve_of = cons, curve_of
     sk.problems = [pr for pr in sk.problems if pr not in bad]

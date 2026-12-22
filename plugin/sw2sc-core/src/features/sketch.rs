@@ -465,7 +465,7 @@ fn read_sketch_once(
         }
     }
     read_ellipses(sk, &on_ellipse);
-    curves_from_records(b, sk, s, e);
+    curves_from_records(b, sk, s, e, &partial);
     let raw_points: Vec<(u32, f64, f64)> = entities(b, s, e).iter().filter_map(|x| {
         if let Ent::P(pid, x, y, true) = x {
             (*pid != 0xFFFF_FFFF).then_some((*pid, *x, *y))
@@ -3992,17 +3992,84 @@ fn entities_on(b: &[u8], s: usize, e: usize, edges: bool, mut numbers: Option<&m
     out
 }
 
+fn joined(a: u32, b: u32) -> (u32, u32) {
+    (a.min(b), a.max(b))
+}
+
+/// Whether curves from the records join every two points that a line or arc read from the points'
+/// handles joins, and are at least one more for each line that has one end there. The kind may
+/// differ (see the Python `_holds_the_reading`).
+fn holds_the_reading(sk: &Sketch, lines: &[(u32, u32)], arcs: &[(u32, u32, u32)], circles: &[(u32, f64)], one_ended: usize) -> bool {
+    let pairs: HashSet<(u32, u32)> = lines.iter().map(|l| joined(l.0, l.1)).chain(arcs.iter().map(|a| joined(a.0, a.1))).collect();
+    sk.lines.iter().map(|l| joined(l.0, l.1)).chain(sk.arcs.iter().map(|a| joined(a.0, a.1))).all(|p| pairs.contains(&p))
+        && arcs.len() + circles.len() >= sk.circles.len()
+        && lines.len() + arcs.len() + circles.len() >= sk.lines.len() + sk.arcs.len() + sk.circles.len() + one_ended
+}
+
+/// Add the curves of the records that the points' handles did not give; what was read keeps its
+/// numbers. False, with nothing added, where a curve is of another kind there (see the Python
+/// `_add_missing`).
+#[allow(clippy::too_many_arguments)]
+fn add_missing(
+    sk: &mut Sketch, points: &IndexMap<u32, (f64, f64)>, lines: &[(u32, u32)], arcs: &[(u32, u32, u32)], circles: &[(u32, f64)],
+    cons: &std::collections::BTreeSet<usize>, partial: &IndexMap<u16, Vec<u32>>,
+) -> bool {
+    let of_lines = |v: &[(u32, u32)]| -> HashSet<(u32, u32)> { v.iter().map(|l| joined(l.0, l.1)).collect() };
+    let of_arcs = |v: &[(u32, u32, u32)]| -> HashSet<(u32, u32)> { v.iter().map(|a| joined(a.0, a.1)).collect() };
+    let near = |c: (u32, f64), d: (u32, f64)| {
+        let (p, q) = (sk.points[&c.0], points[&d.0]);
+        (p.0 - q.0).hypot(p.1 - q.1) < TOL && (c.1 - d.1).abs() < TOL
+    };
+    let other: Vec<usize> = (0..sk.circles.len()).filter(|&n| !circles.iter().any(|d| near(sk.circles[n], *d))).collect();
+    let mut new: Vec<(u32, f64)> = circles.iter().filter(|d| !sk.circles.iter().any(|c| near(*c, **d))).copied().collect();
+    let (mut have, had_arcs) = (of_lines(&sk.lines), of_arcs(&sk.arcs));
+    if !have.is_subset(&of_lines(lines)) || !had_arcs.is_subset(&of_arcs(arcs)) {
+        return false;
+    }
+    // one circle round another point: the record names its centre, the handle only a point on it
+    if !other.is_empty() {
+        if other.len() != 1 || new.len() != 1 || !of_arcs(arcs).is_subset(&had_arcs) {
+            return false;
+        }
+        sk.circles[other[0]] = new.pop().unwrap();
+    }
+    let mut ends: Vec<(u16, u32)> =
+        partial.iter().filter(|(cid, ps)| ps.len() == 1 && !sk.curve_of.contains_key(&("line".to_string(), **cid))).map(|(cid, ps)| (*cid, ps[0])).collect();
+    for (n, l) in lines.iter().enumerate() {
+        if !have.insert(joined(l.0, l.1)) {
+            continue;
+        }
+        if cons.contains(&n) {
+            sk.construction.insert(sk.lines.len());
+        }
+        sk.lines.push(*l);
+        // (the line this end belongs to: its number stays the handle's)
+        let own: Vec<usize> = (0..ends.len()).filter(|&k| ends[k].1 == l.0 || ends[k].1 == l.1).collect();
+        if let [k] = own[..] {
+            sk.curve_of.insert(("line".into(), ends.remove(k).0), format!("l{}", sk.lines.len()));
+        }
+    }
+    sk.arcs.extend(arcs.iter().filter(|a| !had_arcs.contains(&joined(a.0, a.1))));
+    sk.circles.extend(new);
+    for (p, xy) in points {
+        sk.points.entry(*p).or_insert(*xy);
+    }
+    true
+}
+
 /// Where the handle reading leaves curves unread, the sketch's curve records instead (see the
 /// Python `_curves_from_records`). After cadkit-kernel crates/ck-sldprt/src/sketch.rs
 /// `build_sketch`, MIT OR Apache-2.0.
-fn curves_from_records(b: &[u8], sk: &mut Sketch, s: usize, e: usize) {
+fn curves_from_records(b: &[u8], sk: &mut Sketch, s: usize, e: usize, partial: &IndexMap<u16, Vec<u32>>) {
     static BAD: OnceLock<regex::Regex> = OnceLock::new();
     let re = BAD.get_or_init(|| regex::Regex::new(r"^(?:arc \d+: no centre found .*|(line|arc) \d+ has \d+ (end )?points)$").unwrap());
     let bad: Vec<String> = sk.problems.iter().filter(|p| re.is_match(p)).cloned().collect();
-    // (nor where the only trouble is a line read with one end, which `complete_one_ended` closes
-    // from the handles, nor beside an ellipse, which the records don't hold as one)
+    // (where the only trouble is lines read with one end, the records also have to hold every curve
+    // read, and one more for each such line; else `complete_one_ended` closes them. Nor beside an
+    // ellipse, which the records don't hold as one)
     let read = !sk.lines.is_empty() || !sk.arcs.is_empty() || !sk.circles.is_empty();
-    if (read && bad.iter().all(|p| is_one_end(p))) || !sk.ellipses.is_empty() || !sk.conics.is_empty() {
+    let settled = read && bad.iter().all(|p| is_one_end(p));
+    if (settled && bad.is_empty()) || !sk.ellipses.is_empty() || !sk.conics.is_empty() {
         return;
     }
     let ents = entities(b, s, e);
@@ -4071,6 +4138,15 @@ fn curves_from_records(b: &[u8], sk: &mut Sketch, s: usize, e: usize) {
     }
     if lines.is_empty() && arcs.is_empty() && circles.is_empty() {
         return;
+    }
+    if settled {
+        if !holds_the_reading(sk, &lines, &arcs, &circles, bad.len()) {
+            return;
+        }
+        if add_missing(sk, &points, &lines, &arcs, &circles, &cons, partial) {
+            sk.problems.retain(|p| !bad.contains(p));
+            return;
+        }
     }
     sk.points = points;
     sk.lines = lines;
@@ -5473,6 +5549,59 @@ mod centre_tests {
         sk.points.insert(5, (0.0, 0.0));
         symmetric_points(&mut sk);
         assert_eq!(sk.points[&5], (0.0, 0.0));
+    }
+}
+
+#[cfg(test)]
+mod missing_curve_tests {
+    use super::*;
+
+    /// A square's points 1 to 4 and a fifth in its middle.
+    fn points() -> IndexMap<u32, (f64, f64)> {
+        [(1, (0.0, 0.0)), (2, (1.0, 0.0)), (3, (1.0, 1.0)), (4, (0.0, 1.0)), (5, (0.5, 0.5))].into_iter().collect()
+    }
+    const SQUARE: [(u32, u32); 4] = [(1, 2), (2, 3), (3, 4), (4, 1)];
+
+    #[test]
+    fn records_add_what_a_one_ended_line_lacks() {
+        let mut sk = Sketch::new("profile", 0);
+        sk.points = points().into_iter().take(3).collect();
+        sk.lines = vec![(2, 3), (1, 2)];
+        sk.curve_of = [(("line".to_string(), 7), "l1".to_string()), (("line".to_string(), 8), "l2".to_string())].into_iter().collect();
+        let partial: IndexMap<u16, Vec<u32>> = [(5, vec![3]), (6, vec![1])].into_iter().collect();
+        assert!(holds_the_reading(&sk, &SQUARE, &[], &[], 2));
+        assert!(add_missing(&mut sk, &points(), &SQUARE, &[], &[], &[3].into(), &partial));
+        // the curves read keep their numbers, and each end's line takes that end's
+        assert_eq!(sk.lines, [(2, 3), (1, 2), (3, 4), (4, 1)]);
+        assert_eq!(sk.construction, [3].into());
+        let of = |n: u16| sk.curve_of[&("line".to_string(), n)].as_str();
+        assert_eq!([of(7), of(8), of(5), of(6)], ["l1", "l2", "l3", "l4"]);
+        assert_eq!(sk.points[&4], (0.0, 1.0));
+    }
+
+    #[test]
+    fn records_that_lack_a_curve_read_are_not_taken() {
+        let mut sk = Sketch::new("profile", 0);
+        sk.points = points();
+        sk.lines = vec![(1, 3)];
+        assert!(!holds_the_reading(&sk, &SQUARE, &[], &[], 1));
+        sk.lines = vec![(1, 2), (2, 3), (3, 4)];
+        assert!(holds_the_reading(&sk, &SQUARE, &[], &[], 1));
+        assert!(!holds_the_reading(&sk, &SQUARE, &[], &[], 2));
+    }
+
+    #[test]
+    fn a_record_puts_a_circle_round_its_centre() {
+        let mut sk = Sketch::new("profile", 0);
+        sk.points = points();
+        sk.circles = vec![(2, 1.0)];
+        let none = IndexMap::new();
+        // an arc there: nothing is added
+        assert!(!add_missing(&mut sk, &points(), &[(1, 2)], &[(2, 3, 5)], &[], &Default::default(), &none));
+        assert!(sk.lines.is_empty() && sk.circles == [(2, 1.0)]);
+        let r = 0.5f64.sqrt();
+        assert!(add_missing(&mut sk, &points(), &[(1, 2)], &[], &[(5, r)], &Default::default(), &none));
+        assert_eq!((sk.circles, sk.lines), (vec![(5, r)], vec![(1, 2)]));
     }
 }
 

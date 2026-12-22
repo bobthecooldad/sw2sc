@@ -30,6 +30,10 @@ Each release has a survey log in `logs/survey-<version>.md`.
 - Read whether an extrude adds or removes material from its own record. Its class number, type or name,
   used before, could say the wrong one. Both converters.
 
+- Complete an outline from the sketch's own curve records where a line has only one end named by the
+  points. The missing curve was looked for among the free points before, and often left out without a
+  note. The curves already read keep their numbers and dimensions. Both converters.
+
 ### Changed
 - The plugin rebuilds large parts in less time, so more of them arrive with their feature tree inside
   its 300 s. It no longer has SolidCraft build a design again only to ask something else about it, and
