@@ -924,6 +924,17 @@ bytes after the version, it has `FF FF FF FF`, a u16 (4 in the ones seen) and `F
 record also holds the id of the next one, which shows where one was passed over. Left out, every
 line after it was numbered one too low.
 
+A reference (handle) in files saved by SolidWorks 2012 is 8 bytes, class number, u16 number and
+`FF FF FF FF`; later files add four zero bytes. It is the same in the operands of a dimension, in relations and
+in the list of curves through a point. All five older saves of the public test parts have it, and
+three other public files. No file tried mixes the two. In a draft, the count of its face points follows
+16 zero bytes, but 12 in those files where the last reference ends in a plain number. One later file
+has 12 as well; in all of them the list ends 6 zero bytes before the end of the record.
+
+A parameter record has `FF FF FF FF` and six zero bytes before its value (since 2015 with an empty text
+field among them), and two zero bytes in files saved by 2012. Then come three zero bytes and the
+parameter's own number, a u32. No file tried mixes the two; the older one was seen in five different parts.
+
 The class number is one per kind all through a file: in thirteen saves of the public files, the
 distances between two points with one number all run along one axis, or are all straight, wherever
 the points tell the two apart. So where both axes measure the value, the number gives the axis.

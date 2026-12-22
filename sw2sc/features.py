@@ -384,6 +384,7 @@ class Sketch:
     name: str
     offset: int
     end: int = 0                                     # one past the sketch's records (its feature boundary)
+    short_handles: bool = False                      # references of 8 bytes, not 12 (see sketchread._short_handles)
     points: dict = field(default_factory=dict)       # id -> (x, y) in metres, sketch plane
     point_order: list = field(default_factory=list)   # original record order, kept when contours remove points
     lines: list = field(default_factory=list)         # (point id, point id)

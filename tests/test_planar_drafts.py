@@ -167,12 +167,12 @@ def test_consumed_mixed_neutral_also_tries_the_sides_extrusion_ends():
     assert len(candidates) == 8
 
 
-def draft_record(reverse=0, form=3, count=2, points=((0.01, 0.0, 0.005), (0.0, 0.01, 0.005))):
+def draft_record(reverse=0, form=3, count=2, points=((0.01, 0.0, 0.005), (0.0, 0.01, 0.005)), zeros=20):
     b = b"\x09" + header() + ref(8, 1, 0)
     b += struct.pack("<10d", -1, 1, 1, -1, 0, 0, 0.002, 0, 0, 1) + bytes(58)
     b += struct.pack("<IBIHIH", reverse, 0, form, 0, 1, count)
     b += header() + ref(7, 3, 0xffffffff) + header() + ref(7, 4, 0xffffffff)
-    return b + bytes(20) + struct.pack("<I", 2) + b"".join(struct.pack("<3d", *p) for p in points)
+    return b + bytes(zeros) + struct.pack("<I", 2) + b"".join(struct.pack("<3d", *p) for p in points)
 
 
 def test_recorded_draft_reads_plane_direction_and_points():
@@ -180,6 +180,7 @@ def test_recorded_draft_reads_plane_direction_and_points():
         b = draft_record(**kw)
         return recorded_draft(b, 1, len(b))
     assert read() == ([[10, 0, 5], [0, 10, 5]], [0, 0, 2], [0, 0, 1], [7, 7])
+    assert read(zeros=12) == read()                     # the older form
     assert read(reverse=1)[2] == [0, 0, -1]
     assert read(reverse=2) is None                      # unknown direction word
     assert read(form=1) is None                         # another form of draft

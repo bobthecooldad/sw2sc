@@ -128,6 +128,7 @@ fn read_sketch_once(
     force: &Tags,
     old: bool,
 ) -> (Tags, IndexMap<u32, IndexMap<u16, Vec<u32>>>) {
+    sk.short_handles = short_handles(b, s, e);
     let mut tags = base.clone();
     if let Some(l) = learned.as_deref() {
         tags.extend(l.iter().map(|(k, v)| (*k, v.clone())));
@@ -209,7 +210,7 @@ fn read_sketch_once(
             } else if let Some(t) = tag {
                 unknown.entry((t, cid)).or_default().push(pid); // a handle whose class isn't known
             }
-            k += 10;
+            k += if sk.short_handles { 6 } else { 10 };
         }
         if n_on == 0 {
             plain.push(pid);
@@ -516,6 +517,9 @@ fn read_sketch_once(
         }
     }
     sk.counts = whole_numbers(b, s, e);
+    // a size under the name of a number of copies is what the name stood for earlier
+    let counts = &sk.counts;
+    sk.dims.retain(|d| !counts.contains_key(&d.name));
     current_dimensions(b, &tags, sk, s, e);
     sk.origin_external = find_in(b, ORIGIN_NAME, s, e).is_some();
     recover_dimension_lines(sk);
@@ -3026,6 +3030,16 @@ pub fn param_value(b: &[u8], s: usize) -> Option<f64> {
     if b.get(i..i + 4) != Some(&[0xff; 4][..]) {
         return None;
     }
+    // The older layout (SolidWorks 2012) has 4 zero bytes fewer. Three zero bytes and the parameter's
+    // own number follow the value in both; a round value starts with zero bytes, and then only the
+    // place of that number tells them apart. A number of copies in the newer layout has its u32 where
+    // the older one has the double's exponent.
+    if let Some(v) = b.get(i + 4..i + 25) {
+        let zero = |r: std::ops::Range<usize>| v[r].iter().all(|x| *x == 0);
+        if zero(0..6) && zero(10..13) && !zero(13..17) && zero(17..21) && (v[9] != 0 || zero(6..10)) {
+            return Some(f64_at(b, i + 6));
+        }
+    }
     let mut j = i + 8;
     if b.get(j..j + 3) == Some(&[0xff, 0xfe, 0xff][..]) {
         j += 4 + 2 * *b.get(j + 3)? as usize;
@@ -3067,9 +3081,31 @@ fn rel_head() -> &'static Regex {
     R.get_or_init(|| Regex::new(r"(?s-u)([\x00-\xff])\x00\x00\x00\x02\x00\x00\x00(?:\x00\x00){1,2}\xfe\xff\x00\x00").unwrap())
 }
 
-fn handle_re() -> &'static Regex {
-    static R: OnceLock<Regex> = OnceLock::new();
-    R.get_or_init(|| Regex::new(r"(?s-u)([\x00-\xff][\x80-\xff])([\x00-\xff]{2})\xff\xff\xff\xff\x00\x00\x00\x00").unwrap())
+fn handle_re(short: bool) -> &'static Regex {
+    static R: OnceLock<[Regex; 2]> = OnceLock::new();
+    &R.get_or_init(|| [
+        Regex::new(r"(?s-u)([\x00-\xff][\x80-\xff])([\x00-\xff]{2})\xff\xff\xff\xff\x00\x00\x00\x00").unwrap(),
+        Regex::new(r"(?s-u)([\x00-\xff][\x80-\xfe]|\xff\xff)([\x00-\xff]{2})\xff\xff\xff\xff").unwrap(),
+    ])[short as usize]
+}
+
+/// Whether references in these records are 8 bytes, `<class tag> <u16 id> FF FF FF FF`, as files
+/// saved by SolidWorks 2012 have them. Later ones add 4 zero bytes. Told by where two follow each
+/// other, as the two operands of a dimension or the curves through a point do; a sketch without
+/// such a pair (circles alone) goes by the rest of the file, as no file mixes the two.
+fn short_handles(b: &[u8], s: usize, e: usize) -> bool {
+    static R: OnceLock<[Regex; 2]> = OnceLock::new();
+    let [two, two_short] = R.get_or_init(|| [
+        Regex::new(r"(?s-u)(?:[\x00-\xff][\x80-\xfe][\x00-\xff]{2}\xff{4}\x00{4}){2}").unwrap(),
+        Regex::new(r"(?s-u)(?:[\x00-\xff][\x80-\xfe][\x00-\xff]{2}\xff{4}){2}").unwrap(),
+    ]);
+    let Some(r) = b.get(s..e.min(b.len())) else { return false };
+    !two.is_match(r) && (two_short.is_match(r) || !two.is_match(b) && two_short.is_match(b))
+}
+
+/// Whether a reference of the given size starts at k: a class tag, a number and its filling.
+fn handle_at(b: &[u8], k: usize, short: bool) -> bool {
+    b[k + 1] & 0x80 != 0 && b[k + 4..k + 8] == [0xff; 4] && if short { b[k + 1] != 0xff } else { b[k + 8..k + 12] == [0; 4] }
 }
 
 pub(super) fn parameter_records(b: &[u8], s: usize, e: usize) -> Vec<(usize, String)> {
@@ -3190,7 +3226,8 @@ fn legacy_dimension_lines(b: &[u8], tags: &Tags, j: usize, end: usize,
     Vec::new()
 }
 
-pub(super) fn dimension_handles(b: &[u8], tags: &Tags, j: usize, end: usize, parameters: &[(usize, String)]) -> Vec<Handle> {
+pub(super) fn dimension_handles(b: &[u8], tags: &Tags, j: usize, end: usize, parameters: &[(usize, String)], short: bool) -> Vec<Handle> {
+    let size = if short { 8 } else { 12 };
     let mut end = parameters.iter().filter(|(at, _)| *at > j).map(|(at, _)| *at).min().unwrap_or(end).min(end).min(b.len());
     if j < end {
         if let Some(m) = rel_head().find(&b[j..end]) {
@@ -3199,14 +3236,14 @@ pub(super) fn dimension_handles(b: &[u8], tags: &Tags, j: usize, end: usize, par
     }
     let mut handles = Vec::new();
     let mut k = j;
-    while k + 12 <= end && k + 12 <= b.len() {
-        if b[k + 1] & 0x80 != 0 && b[k + 4..k + 8] == [0xff; 4] && b[k + 8..k + 12] == [0u8; 4] {
+    while k + size <= end && k + size <= b.len() {
+        if handle_at(b, k, short) {
             let mut cname = tags.get(&(u16_at(b, k) as u32)).cloned().unwrap_or_default();
             if cname == "moOriginProfileFeature_c" {
                 cname = "sgPointHandle".into();
             }
             handles.push(Handle { cls: cname, id: u16_at(b, k + 2) as u32 });
-            k += 12;
+            k += size;
         } else {
             if !handles.is_empty() {
                 break;
@@ -3217,13 +3254,13 @@ pub(super) fn dimension_handles(b: &[u8], tags: &Tags, j: usize, end: usize, par
     handles
 }
 
-/// The first run of 12-byte handles from j, (class tag, number), where it is a run of two.
-fn two_handles(b: &[u8], j: usize, end: usize) -> Vec<(u32, u32)> {
-    let (mut out, mut k) = (Vec::new(), j);
-    while k + 12 <= end.min(b.len()) {
-        if b[k + 1] & 0x80 != 0 && b[k + 4..k + 12] == [0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0] {
+/// The first run of handles from j, (class tag, number), where it is a run of two.
+fn two_handles(b: &[u8], j: usize, end: usize, short: bool) -> Vec<(u32, u32)> {
+    let (mut out, mut k, size) = (Vec::new(), j, if short { 8 } else { 12 });
+    while k + size <= end.min(b.len()) {
+        if handle_at(b, k, short) {
             out.push((u16_at(b, k) as u32, u16_at(b, k + 2) as u32));
-            k += 12;
+            k += size;
         } else if !out.is_empty() {
             break;
         } else {
@@ -3306,7 +3343,7 @@ fn current_dimensions(b: &[u8], tags: &Tags, sk: &mut Sketch, s: usize, e: usize
         let j = parameters[n].0;
         let end = parameters.get(n + 1).map_or(e, |p| p.0).min(j + 400);
         if j < s + 10 || b[j - 8..j - 4] != [0; 4] { continue; }
-        let handles = two_handles(b, j, end);
+        let handles = two_handles(b, j, end, sk.short_handles);
         let Some(v) = param_value(b, j - 2).filter(|v| *v != 0.0 && v.is_finite()) else { continue };
         if handles.is_empty() { continue; }
         let mut operands: Vec<Handle> = handles.iter().map(|&(tag, id)| Handle {
@@ -3379,7 +3416,7 @@ fn read_dimensions(b: &[u8], raw_tags: &Tags, declared: &Tags, sk: &mut Sketch, 
             for rel in rel_head().captures_iter(&b[s..e]) {
                 let start = s + rel.get(0).unwrap().end();
                 let end = e.min(start + 200);
-                for h in handle_re().captures_iter(&b[start..end]) {
+                for h in handle_re(sk.short_handles).captures_iter(&b[start..end]) {
                     let tag = u16_at(b, start + h.get(1).unwrap().start()) as u32;
                     if !matches!(raw_tags.get(&tag).map(String::as_str), Some("sgPointHandle" | "sgLineHandle" | "sgArcHandle")) {
                         unknown.insert(tag);
@@ -3432,7 +3469,7 @@ fn read_dimensions(b: &[u8], raw_tags: &Tags, declared: &Tags, sk: &mut Sketch, 
             continue;
         }
         if let Some(Some(cls)) = boundaries.iter().filter(|(at, _)| *at <= j - 10).map(|(_, cls)| cls).last() {
-            let handles = dimension_handles(b, tags, j, e, &parameters);
+            let handles = dimension_handles(b, tags, j, e, &parameters, sk.short_handles);
             let count = |kind: &str| handles.iter().filter(|h| h.cls == kind).count();
             let compatible = match cls.as_str() {
                 "sgPntPntDist" | "sgPntPntHorDist" | "sgPntPntVertDist" => count("sgPointHandle") >= 2,
@@ -3459,7 +3496,7 @@ fn read_dimensions(b: &[u8], raw_tags: &Tags, declared: &Tags, sk: &mut Sketch, 
         if nm.is_empty() {
             continue;
         }
-        let handles = dimension_handles(b, tags, j, end, &parameters);
+        let handles = dimension_handles(b, tags, j, end, &parameters, sk.short_handles);
         found.insert(nm, (cls.clone(), v, handles));
     }
     let order = if sk.point_order.is_empty() { sk.points.keys().copied().collect::<Vec<_>>() } else { sk.point_order.clone() };
@@ -3474,7 +3511,7 @@ fn read_dimensions(b: &[u8], raw_tags: &Tags, declared: &Tags, sk: &mut Sketch, 
         if found.contains_key(nm) {
             continue;
         }
-        let handles = dimension_handles(b, tags, j, e, &parameters);
+        let handles = dimension_handles(b, tags, j, e, &parameters, sk.short_handles);
         let kinds: Vec<&str> = handles.iter().map(|h| h.cls.as_str()).collect();
         let Some(v) = param_value(b, j.saturating_sub(2)) else { continue };
         if kinds == ["sgPointHandle", "sgPointHandle"] {
@@ -3711,7 +3748,7 @@ fn read_relations(b: &[u8], tags: &Tags, sk: &mut Sketch, s: usize, e: usize) {
         let end = if n + 1 < heads.len() { heads[n + 1].0 } else { e.min(mend + 200) };
         let (mut groups, mut cur): (Vec<Vec<Handle>>, Vec<Handle>) = (vec![], vec![]);
         let hi = end.min(mend + 200);
-        for at in finditer(handle_re(), b, mend, hi) {
+        for at in finditer(handle_re(sk.short_handles), b, mend, hi) {
             let tag = u16_at(b, at) as u32;
             let hid = u16_at(b, at + 2) as u32;
             if tag == 0xFFFF {
@@ -3758,6 +3795,7 @@ fn point_mark(b: &[u8], k: usize) -> bool {
 /// gives a curve class, those tags take the curve classes in the order the stream brings them in.
 pub fn handle_tags_file(b: &[u8], tags: &Tags, recs: &[crate::archive::Record]) -> Tags {
     let curve = |c: Option<&String>| matches!(c.map(|s| s.as_str()), Some("sgLineHandle") | Some("sgArcHandle"));
+    let size = if short_handles(b, 0, b.len()) { 8 } else { 12 };
     let mut seen: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
     let mut from = 0;
     while let Some(i) = find_in(b, &[0xff, 0xff, 0x1f, 0x00], from, b.len()) {
@@ -3770,7 +3808,7 @@ pub fn handle_tags_file(b: &[u8], tags: &Tags, recs: &[crate::archive::Record]) 
         }
         let mut k = j + 22;
         for _ in 0..16 {
-            if k + 12 > b.len() {
+            if k + size > b.len() {
                 break;
             }
             let t = u16_at(b, k) as u32;
@@ -3778,7 +3816,7 @@ pub fn handle_tags_file(b: &[u8], tags: &Tags, recs: &[crate::archive::Record]) 
                 break;
             }
             seen.insert(t);
-            k += 12;
+            k += size;
         }
     }
     let mut out = Tags::new();
@@ -4272,6 +4310,102 @@ mod tests {
     }
 
     #[test]
+    fn references_of_eight_bytes_are_read_like_those_of_twelve() {
+        let (p, l) = (0x8010u16, 0x8020u16);
+        let read = |zeros: usize| {
+            let handle = |tag: u16, id: u16| [&tag.to_le_bytes()[..], &id.to_le_bytes(), &[0xff; 4], &vec![0; zeros]].concat();
+            let mut raw = Vec::new();
+            // a triangle: each point lists the two lines it is on
+            for (id, (x, y), on) in [(1u32, (0.0f64, 0.0f64), [1, 3]), (2, (0.05, 0.0), [1, 2]), (3, (0.0, 0.03), [2, 3])] {
+                raw.extend(id.to_le_bytes());
+                raw.extend([0xff, 0xff, 0x1f, 0, 1]);
+                raw.extend([0xff; 8]);
+                raw.extend([0, 0, 0x80, 0xbf]);
+                raw.extend([0; 16]);
+                raw.extend([0x80, 0xbf, 0, 0, 4, 0]);
+                raw.extend([0; 18]);
+                raw.extend([0xf0, 0x3f, 0x1e, 0]);
+                raw.extend(x.to_le_bytes());
+                raw.extend(y.to_le_bytes());
+                raw.extend([0, 0, 2, 0]);
+                for n in on { raw.extend(handle(l, n)); }
+                raw.extend([0, 0, 0xfe, 0xff, 0xff, 0xff]);
+                raw.extend([0; 40]);
+            }
+            for (name, v, ids) in [("D1", 0.05, [0, 1]), ("D2", 0.03, [0, 2])] {
+                raw.extend([0x99, 0x87, 0, 0, 0, 0, 0x88, 0x88, 4, 0x80]);
+                raw.extend(parameter(name, v));
+                for id in ids { raw.extend(handle(p, id)); }
+                raw.extend([1, 0, 1, 0, 1, 0]);
+            }
+            raw.extend([1, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0xfe, 0xff, 0, 0]);
+            raw.extend(handle(l, 1));
+            raw.extend([0; 8]);
+            raw.extend([0xff; 8]);
+            raw.extend([0; 40]);
+            let tags: Tags = [(p as u32, "sgPointHandle".to_string()), (l as u32, "sgLineHandle".to_string())].into();
+            let mut sk = Sketch::new("S", 0);
+            sk.end = raw.len();
+            read_sketch(&raw, &tags, &mut sk, 0, raw.len(), None, false);
+            assert_eq!(sk.short_handles, zeros == 0);
+            assert_eq!(sk.relations.len(), 1);
+            assert_eq!(sk.relations[0].groups.iter().map(|g| g.iter().map(|h| (h.cls.as_str(), h.id)).collect::<Vec<_>>()).collect::<Vec<_>>(), [[("line", 1)]]);
+            let mut lines: Vec<_> = sk.lines.iter().map(|&(a, b)| (a.min(b), a.max(b))).collect();
+            lines.sort();
+            (lines, sk.dims.iter().map(|d| (d.name.clone(), d.value)).collect::<Vec<_>>())
+        };
+        let want = (vec![(1, 2), (1, 3), (2, 3)], vec![("D1".to_string(), 0.05), ("D2".to_string(), 0.03)]);
+        assert_eq!(read(4), want);
+        assert_eq!(read(0), want);
+    }
+
+    #[test]
+    fn a_round_value_is_read_in_the_older_parameter_layout_too() {
+        let record = |zeros: usize, value: &[u8], number: u32| {
+            let mut out = vec![4, 0x80, 0xff, 0xfe, 0xff, 2, b'D', 0, b'1', 0];
+            out.extend([0; 8]);
+            out.extend([0xff; 4]);
+            out.extend(vec![0; zeros]);
+            out.extend(value);
+            out.extend([0; 3]);
+            out.extend(number.to_le_bytes());
+            out.extend([0; 14]);
+            out
+        };
+        for v in [0.5f64, 0.25, 0.0, -0.125, 2.0, 0.0127] {
+            for zeros in [2, 6] {
+                assert_eq!(param_value(&record(zeros, &v.to_le_bytes(), 47), 0), Some(v), "{zeros}");
+            }
+        }
+        // a number of copies in the newer layout is not taken for a size of the older one
+        let copies = record(6, &5u32.to_le_bytes(), 47);
+        assert!(param_value(&copies, 0).unwrap().abs() < 1e-80);
+        // cut off after the value, as before
+        assert_eq!(param_value(&record(6, &0.5f64.to_le_bytes(), 47)[..36], 0), Some(0.5));
+    }
+
+    #[test]
+    fn an_earlier_size_under_the_name_of_a_number_of_copies_is_dropped() {
+        let read = |records: &[Vec<u8>]| {
+            let raw = [b"\xff\xff\x01\0\x0c\0sgPntPntDist\0\0\0\0\x88\x88\x04\x80".to_vec(), records.concat()].concat();
+            let mut sk = Sketch::new("S", 0);
+            sk.end = raw.len();
+            read_sketch(&raw, &Tags::new(), &mut sk, 0, raw.len(), None, false);
+            (sk.dims.iter().map(|d| (d.name.clone(), d.value)).collect::<Vec<_>>(), sk.counts.get("D1").copied())
+        };
+        let mut size = parameter("D1", 0.016);
+        for id in [0u16, 1] {
+            size.extend([0x10, 0x80]);
+            size.extend(id.to_le_bytes());
+            size.extend([0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0]);
+        }
+        let copies = [vec![0x99, 0x87, 0, 0, 0, 0, 0x88, 0x88, 4, 0x80], parameter("D1", f64::from_le_bytes([5, 0, 0, 0, 0, 0, 0, 0x37]))].concat();
+        assert_eq!(read(&[size.clone()]), (vec![("D1".to_string(), 0.016)], None));
+        assert_eq!(read(&[size.clone(), copies.clone()]), (vec![], Some(5)));
+        assert_eq!(read(&[copies, size]).1, None); // the last record is the current one
+    }
+
+    #[test]
     fn the_last_record_of_a_dimension_is_its_current_state() {
         // a run per name: (value, handles); 0x8010 names a point here, 0x8020 a line
         let state = |name: &str, value: f64, handles: [(u16, u16); 2]| {
@@ -4458,7 +4592,7 @@ mod tests {
         raw.extend([0; 4]);
         let parameters = parameter_records(&raw, 0, raw.len());
         let tags = [(0x80c9, "sgArcHandle".to_string())].into();
-        let handles = dimension_handles(&raw, &tags, parameters[0].0, raw.len(), &parameters);
+        let handles = dimension_handles(&raw, &tags, parameters[0].0, raw.len(), &parameters, false);
         assert_eq!(handles, [Handle { cls: "sgArcHandle".into(), id: 8 }]);
     }
 
