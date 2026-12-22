@@ -4,6 +4,7 @@ import os
 import struct
 import tempfile
 import unittest
+import unittest.mock
 
 from sw2sc import features, ribs, verify
 from sw2sc.features import Feature, Sketch
@@ -88,6 +89,29 @@ class ReadTests(unittest.TestCase):
                 self.assertEqual((feats, f.profile), ([prof, f], "Sketch1<2>"))
                 self.assertAlmostEqual(f.thin_mm, 6.0)
                 self.assertEqual(ribs.open_chain(prof.sketch), ["l1"])
+
+    def test_separate_lines_are_one_wall_each(self):
+        # three lines apart, all used or the two its sketch's record selects; the ends' middle on
+        # the second line, then off it
+        def selected(p, q):
+            return b"\x01\x00\x00\x00\xff\xff\xff\xff" + struct.pack("<2I", p, q) + b"\x01\x00\x00\x00\x05\x00\x00\x00\xff\xfe\xff\x00"
+        across_x = (((0.0, 1.0, 0.0), (0.0, 0.0, 1.0), (1.0, 0.0, 0.0)), (0.0, 0.0, 0.0), "test")
+        for head, walls in ((bytes(60), ["l1", "l2", "l3"]), (selected(2, 1) + selected(3, 4), ["l1", "l2"])):
+            for writes, x, kind, why in ((False, 0.02, "tbd", "aren't written yet"), (True, 0.02, "rib", ""),
+                                         (True, 0.023, "tbd", "beside their lines")):
+                b = head + record(7, 0.006, (x - 0.003, 0.02, 0.0, x + 0.003, 0.02, 0.0))
+                prof = sketch("Sketch3", 7, [(0.01 * (i // 2 + 1), 0.04 * (i % 2)) for i in range(6)],
+                              [(1, 2), (3, 4), (5, 6)], (across_x, FRONT))
+                f = Feature("rib", "Rib1", len(head), "moRib_c")
+                with unittest.mock.patch.object(ribs, "WRITES_WALLS", writes):
+                    ribs.read_rib(f, b, len(head), len(b), [("D1", "")], [prof], None)
+                self.assertEqual(f.rib_walls, walls)
+                ribs.finish([prof, f], b)
+                self.assertEqual(f.kind, kind)
+                self.assertIn(why, f.reason)
+                if kind == "rib":
+                    self.assertEqual(prof.sketch.planes[0], FRONT)
+        self.assertIsNone(ribs.separate_lines(profile().sketch, None))      # two that meet are a chain
 
     def test_what_it_cannot_write_says_why(self):
         for args, kw, why in ((across(-0.003, 0.003), {"dims": ("D1", "D2")}, "draft"),

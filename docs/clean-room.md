@@ -723,6 +723,11 @@ other parts with 30 ribs; no outside code or documentation was used.
   public design, whose first rib selects three of four lines and whose second selects the fourth; there
   the ends of the second rib's thickness lie either side of that line's middle.
 
+- **A rib of separate lines:** its sketch, or the lines its sketch's selections name, are lines of
+  which no two meet, and there is one wall on each. Its one thickness has its two ends either side of
+  one of the lines. Seen in two ribs of one design; the saved solid has the wall read for the middle
+  line. The readers note the lines, but the rib stays out until the writer makes one wall per line.
+
 Not found in the record: which way the wall fills and whether its ends run on to the body. The
 rebuild tries both of each. A rib with any dimension besides D1 is left unread. The saved solids were
 used only to check this reading.

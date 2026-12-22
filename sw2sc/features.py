@@ -482,6 +482,7 @@ class Feature:
     chamfer_mm2: float | None = None
     hole: dict = field(default_factory=dict)  # a hole's sizes (mm, degrees) by SolidCraft's names
     points3d: list = field(default_factory=list)  # a hole's placement points (metres) where they aren't on one plane
+    rib_walls: list = field(default_factory=list)  # a rib drawn as separate lines, one wall each: their ids
     placed3d: object = None                          # a hole's 3D placement sketch where the plane of its points isn't read
     hole_axes: list = field(default_factory=list)  # for each placement point, its hole's axis in the solid, oriented into the material
     alt_kind: str | None = None  # an extrude whose name says the other kind (boss / cut): tried too

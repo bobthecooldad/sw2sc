@@ -488,6 +488,8 @@ pub struct Feature {
     pub rib: Option<[[f64; 3]; 2]>,
     /// A rib whose record names no sketch read: it takes the one before it.
     pub rib_unnamed: bool,
+    /// A rib drawn as separate lines, one wall each: their ids.
+    pub rib_walls: Vec<String>,
     /// A sweep's path sketch (its profile sketch is `profile`).
     pub path: Option<String>,
     /// A helical sweep's recorded pitch in mm and number of turns.
