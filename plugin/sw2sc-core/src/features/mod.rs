@@ -278,6 +278,10 @@ pub struct Sketch {
     /// curve was read through them (where the sketch lies is judged without them).
     pub raw_only: HashSet<u32>,
     pub srec_geom: HashMap<(String, u16), (u32, u32, Option<u32>)>,
+    /// (first end, last end, on a model edge) at each curve-record position; None for no line read.
+    pub record_lines: Vec<Option<(u32, u32, bool)>>,
+    /// Ends of model edges its dimensions measure from.
+    pub outside_points: HashSet<u32>,
     pub srec_of: HashMap<(String, u16), String>,
     /// An external Point1@Origin declaration is present.
     pub origin_external: bool,
@@ -437,6 +441,8 @@ pub struct Feature {
     pub angle_deg: f64,
     /// SolidWorks' id of the feature (what face references name).
     pub fid: u32,
+    /// Hidden in every display state SolidWorks saved.
+    pub hidden: bool,
     /// A fillet's radius, a chamfer's distance.
     pub radius_mm: Option<f64>,
     /// A fillet that replaces the face between its two edges; it has no size.

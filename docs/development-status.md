@@ -5,6 +5,22 @@ lists open work and [clean-room notes](clean-room.md) describe the format eviden
 Keep detailed local diagnostics in the ignored working log. Describe inputs by their
 record structure and behavior. Avoid file-specific tests, identifiers and expectations.
 
+## 2026-12-22 — Hidden sketches
+
+- Problem: a sketch no feature uses is drawn over the delivered part, also where the source
+  hides it. On one public part this was the only difference in the pictures.
+- Change: the display states name each feature as shown or hidden. A sketch hidden in every
+  display state is hidden in the design. Which state is the active one is not read, so a
+  sketch hidden in only some stays shown. Any record that reads otherwise hides nothing.
+- Evidence, in 11 public files saved by 2018: all have one shown and one hidden state object.
+  No solid feature is hidden in any. In two files a sketch no feature uses is shown in the first
+  state, and the saved preview draws it: a rectangle with its four corner points, and an arc
+  with two arrowheads. In the second of them another such sketch, a cross, is hidden and not
+  in the preview. The first part's two are hidden in both of its states and not in its preview.
+- Measured: hiding the recorded sketches in that part's delivered file makes all eleven
+  pictures match, where ten differed. The older files compared name no feature in their display
+  states, so nothing is hidden in them.
+
 ## 2026-12-22 — Dimensions named by record position
 
 - Problem: on the public part with the fullest feature tree, 6 of 77 dimensions were
@@ -34,8 +50,8 @@ record structure and behavior. Avoid file-specific tests, identifiers and expect
   before the change.
 - The surfaces of that second part match within 0.0025 mm, but six of eleven pictures
   differ by up to 0.09%. The cause is two source sketches no feature uses, a circle and
-  four lines, which SolidCraft draws over the part. Without them all eleven match. Whether
-  the source hides them is not read.
+  four lines, which SolidCraft draws over the part. Without them all eleven match. The source
+  hides both, which is read since (see "Hidden sketches").
 - The free movement left in the sketches of the 11 public 2018 parts fell from 3501 to
   3164 degrees, with no sketch in conflict. Two sketches have one or two more: each lost
   a relation that had been given to a line the file does not name. Most sketches are

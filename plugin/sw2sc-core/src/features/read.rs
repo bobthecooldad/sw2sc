@@ -2877,6 +2877,10 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
             last_sketch = Some(out.len() - 1);
         }
     }
+    let hidden = crate::visibility::hidden_features(sw.streams.get(crate::visibility::STREAM).map_or(&[][..], |b| b));
+    for f in &mut out {
+        f.hidden = hidden.contains(&f.fid);
+    }
     shared_sketches(&mut out);
     // the first sketch with no plane reference at all: the three standard planes, for the
     // rebuild check to choose between (see the Python)

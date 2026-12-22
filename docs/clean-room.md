@@ -1143,3 +1143,20 @@ still has to pass the shape comparison.
   pattern (which way round it is not settled: one public example). The edge or axis named is stored after `C7 CF FF FF`
   twice, four zero bytes, the code 7000 and 16 bytes: length, point, direction. Found by comparing
   the frames with the hole positions of public parts.
+
+### Display states
+
+`ThirdPtyStore/VisualStates` names the features that have a state of their own. Each record is:
+class `moCompFeature_c` (its declaration, then its class number with the top bit set), a class
+number, 43 zero bytes, 16 bytes of FF, 8 zero bytes, u32 feature id, u32 stamp, u32 number of
+display states. Per display state follow u32 its number from 1, u32 2, the visual properties
+object and the visual state object, each an object number or a new object written out.
+Records of faces and bodies have the same start under another class number.
+
+`visStateVisualStateAttribute_c` is five u32: 1, a value, 6, 1, 0. The value is 1 for shown and 0
+for hidden. Found by comparing files: in 11 public files saved by 2018 each has exactly one object
+of either value, no solid feature names the 0 in all states, and most reference planes do. In two
+of them a sketch used by no feature names the 1 for the first state, and the saved preview draws
+it: a rectangle with its corner points, and an arc with two arrowheads. A cross in the second
+file, and two sketches in a third, name the 0 throughout and are not in the previews.
+Which display state is active is not decoded.

@@ -22,4 +22,5 @@ pub mod colours;
 pub mod convert;
 pub mod props;
 pub mod mates;
+pub mod visibility;
 pub mod assembly;

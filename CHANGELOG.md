@@ -16,6 +16,8 @@ Each release has a survey log in `logs/survey-<version>.md`.
 - Read full round fillets, which have no size, from their three lists of faces, and write each with
   half the distance between its edges as the radius. The radius is a number, so it does not follow
   a later change of width. Both converters.
+- Hide the sketches SolidWorks hides, read from the part's display states. A sketch hidden in only
+  some of them stays shown, and so does every sketch where no state is recorded. Both converters.
 
 ### Changed
 - Read more sketch dimensions and relations by the place of their points in the sketch's list of

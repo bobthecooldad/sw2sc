@@ -413,6 +413,8 @@ class Sketch:
     relations_written: int = 0                        # relations written as constraints
     raw_point_ids: list = field(default_factory=list)  # point id at each point-record position
     srec_geom: dict = field(default_factory=dict)      # (kind, curve-record id) -> (pa, pc)
+    record_lines: list = field(default_factory=list)   # (pa, pc, on a model edge) or None at each curve-record position
+    outside_points: set = field(default_factory=set)   # ends of model edges its dimensions measure from
     srec_of: dict = field(default_factory=dict)        # (kind, curve-record id) -> emitted curve id
     origin_external: bool = False                   # an external Point1@Origin declaration is present
     diameter_names: set = field(default_factory=set)  # dimension names shown with MOD-DIAM
@@ -473,6 +475,7 @@ class Feature:
     depth_sides_mm: list = field(default_factory=list)  # a both-ways extrude's sides: [(name, sign, mm)]
     angle_deg: float = 360.0     # a revolve's angle
     fid: int = 0                 # SolidWorks' id of the feature (what face references name)
+    hidden: bool = False         # hidden in every display state SolidWorks saved
     radius_mm: float | None = None   # a fillet's radius, a chamfer's distance
     full_round: bool = False         # a fillet that replaces the face between its two edges; it has no size
     variable_radii_mm: list = field(default_factory=list)  # named radii of a variable fillet
@@ -1506,6 +1509,10 @@ def read(sw) -> list[Feature] | None:
         f.bbox_center_mm = _bbox_center_mm(b, recs, rec_offsets, r.offset, end)
         f.fid = _fid(b, r)
         out.append(f)
+    from .visibility import STREAM as display_states, hidden_features
+    hidden = hidden_features(sw.streams.get(display_states) or b"")
+    for f in out:
+        f.hidden = f.fid in hidden
     _shared_sketches(out)
     # the first sketch with no plane reference at all: the three standard planes, for the
     # rebuild check to choose between (a part's first sketch is nearly always on one)
