@@ -3228,8 +3228,8 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                 }
                 if let Some(span) = pick(&format!("span:{}", f.name)).and_then(Value::as_f64).or(default_span) {
                     g["extent"] = json!({"convention": "total_distance", "direction": d, "distance": repr(round(span, 9))});
-                    if f.kind == "cut" && f.end_type == Some(2) && span == 0.0 {
-                        // up to next, by going all the way
+                    if f.kind == "cut" && matches!(f.end_type, Some(2..=5)) && span == 0.0 {
+                        // up to a face, by going all the way
                         g["extent"]["distance"] = json!("0");
                         g["extent"]["through_all"] = json!(true);
                     }

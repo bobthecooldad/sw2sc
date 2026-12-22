@@ -17,8 +17,11 @@ Each release has a survey log in `logs/survey-<version>.md`.
   a later change of width. Both converters.
 
 ### Changed
-- Rebuild a cut that ends at the next face where that face is round or slanted. Only level faces were
-  tried since the end condition is read, so such a part fell back to a plain solid. Both converters.
+- Rebuild a cut that ends at the next face, or up to a surface, where that face is round or slanted or
+  is not found. Only faces it could name were tried since the end condition is read, so such a part
+  fell back to a plain solid. Both converters.
+- Tell an extrude's end faces from its sides in fillet and chamfer selections by the class that names
+  its face 0, whatever else that class's references carry. Both converters.
 - Go past all sketch plane choices a stopped rebuild rules out in one step, in both searches. They
   were passed over one by one, which could use up the whole time limit.
 - Give up at once on an extrusion whose profile does not close however it is drawn, in both

@@ -2242,10 +2242,10 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                     pl = sk_f.planes[min((planes or {}).get(f.profile, 0), len(sk_f.planes) - 1)]
                     end_spans = sorted(end_spans, key=lambda s: -int(0.5 + _outline_on_edges(
                         sk_f, pl, s[1] if s[0] == "positive" else -s[1], ref_edges)))
-                if f.kind == "cut":
-                    # a round or slanted face can be the next one, which no length to a level face
-                    # reaches: where only one wall is in the way, that is through all (span 0)
-                    end_spans += [("positive", 0.0), ("negative", 0.0)]
+            if f.kind == "cut" and f.end_type in (2, 3, 4, 5) and not first:
+                # the face it ends at can be round or slanted, or not be found: where nothing lies
+                # beyond it, that is through all (span 0)
+                end_spans = end_spans + [(o, 0.0) for o in ("positive", "negative", "symmetric")]
             # a boss through all reaches as far as the body does (SolidCraft's through all, made
             # for cuts, runs past it): the distance from its sketch plane to the body's box
             spans = {}
@@ -2357,7 +2357,8 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                                                   for off in ([None, f.depth_mm, -f.depth_mm] if t is not None and f.end_type == 5 and f.depth_mm else [None]) for p in ops
                                                   for o, s_, s2 in order_ways(f, p, [
                                                       (o, s_, s2) for o in (("symmetric",) if f.mid_plane else directions)
-                                                      for s_ in _extrude_spans(f, o, end_spans, spans) for s2 in [None] + starts], normal, own_start)
+                                                      for s_ in _extrude_spans(f, o, end_spans, spans) if t is None or s_ != 0
+                                                      for s2 in [None] + starts], normal, own_start)
                                                   for d2 in drops for outer in outlines)
             for opt, op, to, off, side, sp, st, dr, fl, outer in _extrude_attempts(
                     f, named_spans, named_pairs, ops, sides, drops, outlines, attempts, prefer_pair):

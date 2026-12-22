@@ -13,6 +13,15 @@ record structure and behavior. Avoid file-specific tests, identifiers and expect
   all the way through, after the level faces; the saved solid still decides. The part is delivered
   whole again, with shape and dimensions verified, in 11 s (18 s before the regression).
 - Of 457 parts, 35 extrusions in all have this end condition, and 11 fully read parts have one.
+- Cuts up to a surface that is not found had the same fault: they were left out, where going all the
+  way through, from one side or both, had matched before. A second part is delivered whole again.
+- Fillet selections: in the saved solids kinds 40 and 74 are the end and side faces of the first
+  extrusion only; every later boss or cut has 81 and 83. Shown on 103 public parts by geometry: 362 of
+  371 extrusions have only flat faces square to their sketch under 40 and 81, and the other 9 are in
+  one part whose sketch planes look misread. An earlier count of improved and worse fillets was made
+  without this and is withdrawn. Counted again, against the release branch: 62 fillets and chamfers
+  read better and 20 score lower. Of those, 14 are full rounds, which this cannot judge, one is right by
+  its geometry, and 5 are in one part where one class number names both ends and fillet faces.
 - Full round fillets have no size, only three lists of faces. Their edges are read from those, and
   the radius is half the distance between the edges. 30 of the 73 unread fillets in 20 parts are
   read this way, and 6 more parts are fully read. One of the six was rebuilt with its whole tree by
