@@ -75,6 +75,13 @@ record structure and behavior. Avoid file-specific tests, identifiers and expect
   found. Regions cut off by an edge of the model have no counterpart in the sketch. A hole
   that a sketch line crosses is filled when its region is written. Revolves are not looked at.
 - The regions add curves and settle arc directions only in the sketches of extrudes that pick them.
+- Follow-up: an outline picked whole can be named by all its curves, and only one named by a single
+  curve was read. In 6 extrudes of the 457 parts the choice came out short of such an outline, so the
+  right tree could not be found. The count in front of the numbers is now read, and 8 more extrudes
+  get their choice from it. In 11 such an outline is noticed but does not match one outline of the
+  sketch; these are tried as before. Outlines that are all the sketch has (13 extrudes) are no
+  longer a choice. Of the sample of 60 parts, the 15 that had a tree before the regions were read
+  keep it, with the same check results. No part gains a tree from this follow-up yet.
 
 ## 2026-12-22 — Hidden sketches
 

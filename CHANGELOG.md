@@ -24,8 +24,8 @@ Each release has a survey log in `logs/survey-<version>.md`.
 
 - Extrude the regions of a sketch that were picked, read from the extrude's own record, where the whole
   sketch or guessed loops were tried before. Curves that only the record gives are added to the sketch,
-  and an arc runs the way its record says. A choice that does not read whole is left as before. Both
-  converters.
+  and an arc runs the way its record says. A choice that does not read whole is left as before. An
+  outline picked whole is read whether one of its curves names it or all of them do. Both converters.
 
 ### Changed
 - The plugin rebuilds large parts in less time, so more of them arrive with their feature tree inside
