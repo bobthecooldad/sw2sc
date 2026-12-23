@@ -15,6 +15,11 @@ Each release has a survey log in `logs/survey-<version>.md`.
   model edge. Both converters.
 - A sketch relation that is no longer in force is no longer written, nor joined to the one before it. Both converters.
 - A sketch's relations now say by which numbering they name its points, where its dimensions don't. Both converters.
+- A sketch relation can also name its lines and arcs by their place among the curve records, as it does its points.
+  Where that is a sketch's way, many of its relations were not written, mirror relations above all, and changing a
+  size could then fail. Both converters.
+- The place where two curves meet (a virtual sharp) is no longer pinned, so a size measured from it can change.
+  Both converters.
 - Read whether a boss merges with the bodies it touches. One that doesn't is written as a body of its own.
   Before, every boss after the first was joined. Both converters.
 - Rounds and chamfers on faces a mirror or pattern copied are matched with those copies. SolidWorks gives all

@@ -571,6 +571,7 @@ def _read_sketch_once(b: bytes, tags: dict, sk: Sketch, s: int, e: int, learned:
             sk.points[x[1]] = (x[2], x[3])
             raw_added.add(x[1])
     sk.raw_point_ids = raw_ids
+    sk.unattached = _unattached_points(b, s, e)
     # the curve records' own id space: relation handles sometimes number curves by these cids
     # rather than by the point handles' curve ids (measured on the samples)
     srec_geom = {}
@@ -1816,6 +1817,15 @@ def _point_mark(b: bytes, k: int) -> bool:
     if k + 18 > len(b) or b[k] & 0xE3 != 2 or b[k + 1] or _curve_starts_at_30(b, k):
         return False
     return b[k] == 0x1E or all(v == 0 or 1e-30 < abs(v) < 1000 for v in struct.unpack_from("<dd", b, k + 2))
+
+
+def _unattached_points(b: bytes, s: int, e: int) -> set:
+    """Ids whose first record, one of those `_entities` reads, refers to no other object: it has `00 00`
+    where the record of a model vertex or of the origin has the object's class."""
+    first = {}
+    for m in re.finditer(rb"(.{4})\xff\xff[\x00-\x40]\x00[\x01-\x08]\xff{8}\x00\x00\x80\xbf.{16}\x80\xbf(..)", b[max(s - 4, 0):e], re.S):
+        first.setdefault(int.from_bytes(m[1], "little"), m[2] == b"\x00\x00")
+    return {pid for pid, plain in first.items() if plain}
 
 
 def _entities(b: bytes, s: int, e: int, edges: bool = False, numbers: list | None = None) -> list:

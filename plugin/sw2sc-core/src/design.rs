@@ -803,6 +803,16 @@ pub fn sketch_feature(sk: &mut Sketch, fid: i64, constraints: bool) -> Value {
         .filter(|id| sk.point_flags.get(*id) == Some(&0))
         .filter_map(|id| index.get(id).copied()).collect();
     markers.extend(spline_samples.iter().filter_map(|id| index.get(id).copied()));
+    // where two curves meet (a virtual sharp) moves with them, unless its record refers to a vertex
+    let met: HashSet<u64> = cons.iter_mut().filter_map(|c| {
+        let own = c.as_object_mut()?.remove("meet").is_some();
+        c["p"].as_u64().filter(|p| own && *p > 0)
+    }).collect();
+    for pid in sk.unattached.difference(&sk.fixed_points.iter().copied().collect()) {
+        if let Some(i) = index.get(pid).filter(|i| met.contains(&(**i as u64))) {
+            pts[*i]["fixed"] = json!(false);
+        }
+    }
     for pid in &sk.outside_points {     // the sketch cannot move another feature's edge
         pts[index[pid]]["fixed"] = json!(true);
     }
@@ -2796,8 +2806,8 @@ fn relation_constraints_mode(sk: &mut Sketch, index: &IndexMap<u32, usize>, curv
                 && as_.iter().all(|a| ((ps[0].1 .0 - a.1 .0 .0).hypot(ps[0].1 .1 - a.1 .0 .1) - a.1 .1).abs() < T)
             {
                 // a point at two curves' intersection: on both lines and/or arcs
-                con = Some(ls.iter().map(|l| json!({"type": "point_on_curve", "p": ps[0].0, "c": l.0}))
-                    .chain(as_.iter().map(|a| json!({"type": "point_on_curve", "p": ps[0].0, "c": a.0})))
+                con = Some(ls.iter().map(|l| json!({"type": "point_on_curve", "p": ps[0].0, "c": l.0, "meet": true}))
+                    .chain(as_.iter().map(|a| json!({"type": "point_on_curve", "p": ps[0].0, "c": a.0, "meet": true})))
                     .collect());
             } else if t == 11 && ps.len() == 2 && ls.len() == 1 {
                 let (a, b) = (ps[0].1, ps[1].1);
@@ -2986,15 +2996,77 @@ fn relation_point_modes(sk: &Sketch, index: &IndexMap<u32, usize>, curves: &[Val
     first(votes.iter().position(|v| *v == best).unwrap())
 }
 
+/// Curves by (kind, handle), as `Sketch::curve_of` holds them.
+type CurveTable = IndexMap<(String, u16), String>;
+
+/// The curves the relations name, a handle taken as the curve's place among the sketch's curve
+/// records. A line only its record holds is drawn as construction.
+fn curves_by_place(sk: &mut Sketch, index: &IndexMap<u32, usize>, curves: &mut Vec<Value>) -> CurveTable {
+    let named: std::collections::BTreeSet<(String, u32)> = sk.relations.iter().flat_map(|r| r.groups.iter().flatten())
+        .filter(|h| h.cls != "point").map(|h| (h.cls.clone(), h.id)).collect();
+    let mut out = CurveTable::new();
+    for (kind, h) in named {
+        let key = (kind, h as u16);
+        if key.0 == "line" {
+            let Some(line) = sk.record_lines.get(h as usize).copied().flatten() else { continue };
+            if !index.contains_key(&line.0) || !index.contains_key(&line.1) { continue; }
+            let at = record_line(sk, line, index, curves);
+            out.insert(key, curves[at]["id"].as_str().unwrap().to_string());
+        } else if key.0 == "arc" {
+            let Some((centre, q, _)) = sk.record_circles.get(h as usize).copied().flatten() else { continue };
+            if !index.contains_key(&centre) || !index.contains_key(&q) { continue; }
+            let r = dist(sk.points[&centre], sk.points[&q]);
+            let arc = sk.arcs.iter().position(|a| a.2 == centre && (a.0 == q || a.1 == q)).map(|n| format!("a{}", n + 1));
+            let round = || sk.circles.iter().position(|c| c.0 == centre && (c.1 - r).abs() < 1e-9).map(|n| format!("c{}", n + 1));
+            if let Some(cid) = arc.or_else(round) { out.insert(key, cid); }
+        }
+    }
+    out
+}
+
+/// Whether reading the relations' points in this mode takes each by its place among the point records.
+fn points_by_place(sk: &Sketch, mode: &str) -> bool {
+    let own = |h: &crate::features::Handle| sk.raw_point_ids.get(h.id as usize).copied().flatten() == Some(h.id + 1 + sk.handle_shift);
+    matches!(mode, "position" | "rawpos")
+        || mode == "offset" && sk.relations.iter().flat_map(|r| r.groups.iter().flatten()).filter(|h| h.cls == "point").all(own)
+}
+
+/// `curves_by_place` where the sketch's relations number curves that way: at least two more of
+/// those that name a curve hold exactly than with the usual numbers. `mode`: how they number points.
+fn placed_curves(sk: &mut Sketch, index: &IndexMap<u32, usize>, curves: &mut Vec<Value>, mode: &str) -> Option<CurveTable> {
+    let count = |sk: &Sketch, drawn: &[Value], table: CurveTable| {
+        let mut trial = sk.clone();
+        trial.curve_of = table;
+        let mut n = 0;
+        for rel in &sk.relations {
+            for g in rel.groups.iter().filter(|g| g.iter().any(|h| h.cls != "point")) {
+                trial.relations = vec![crate::features::Relation { kind: rel.kind, groups: vec![g.clone()] }];
+                let got = relation_constraints_mode(&mut trial, index, drawn, mode, 1e-9, 0, false, None);
+                n += got.iter().any(|c| c["type"] != "point_on_curve" || {
+                    let curve = &drawn[c["c"].as_u64().unwrap() as usize];
+                    curve.get("a") != Some(&c["p"]) && curve.get("b") != Some(&c["p"])
+                }) as usize;
+            }
+        }
+        n
+    };
+    let (mut trial, mut drawn) = (sk.clone(), curves.clone());
+    let table = curves_by_place(&mut trial, index, &mut drawn);
+    if table.is_empty() || count(&trial, &drawn, table) < count(sk, curves, sk.curve_of.clone()) + 2 { return None; }
+    Some(curves_by_place(sk, index, curves))
+}
+
 fn relation_constraints(sk: &mut Sketch, index: &IndexMap<u32, usize>, curves: &mut Vec<Value>) -> Vec<Map<String, Value>> {
     // (constraints, the shift their curve handles were read at, whether they name a curve)
     let mut found: Vec<(Vec<Map<String, Value>>, i64, bool)> = Vec::new();
     let mut skipped = 0;
     sk.relations_written = 0;
+    let modes = relation_point_modes(sk, index, curves);
+    let placed = if points_by_place(sk, modes[0]) { placed_curves(sk, index, curves, modes[0]) } else { None };
     // curve records a relation references, materialized as construction lines from the file's
     // own endpoints (after the dimensions are written, so they cannot disturb them); the
     // relation's own geometry check then decides whether its handle means such a record
-    {
+    if placed.is_none() {
         let mut want: std::collections::BTreeSet<(String, u16)> = std::collections::BTreeSet::new();
         for rel in &sk.relations {
             for g in &rel.groups {
@@ -3028,7 +3100,6 @@ fn relation_constraints(sk: &mut Sketch, index: &IndexMap<u32, usize>, curves: &
         }
     }
     let shifts = curve_shifts(sk);
-    let modes = relation_point_modes(sk, index, curves);
     let mut retry = Vec::new();
     for rel in sk.relations.clone() {
         // Horizontal and vertical groups can name several independent lines.
@@ -3045,7 +3116,18 @@ fn relation_constraints(sk: &mut Sketch, index: &IndexMap<u32, usize>, curves: &
             let mut written: Option<Vec<Map<String, Value>>> = None;
             let mut shift = 0;
             let mut ambiguous = false;
+            if let Some(table) = &placed {
+                let mut trial = sk.clone();
+                trial.relations = vec![crate::features::Relation { kind: rel.kind, groups: vec![grp.clone()] }];
+                trial.curve_of = table.clone();
+                written = [1e-9, 5e-5].into_iter()
+                    .map(|tol| relation_constraints_mode(&mut trial, index, curves, modes[0], tol, 0, false, None))
+                    .find(|cons| !cons.is_empty());
+            }
             'tables: for stable in [false, true] {
+                if placed.is_some() {
+                    break;
+                }
                 // the point handles' curve ids first; the curve records' own ids only when
                 // nothing validates (a relation's handle can use either numbering)
                 if stable && sk.srec_of.is_empty() {
@@ -3092,7 +3174,7 @@ fn relation_constraints(sk: &mut Sketch, index: &IndexMap<u32, usize>, curves: &
             // a relation can number one curve by the point handles and another by the curve
             // records (measured on the samples): every mixed assignment is tried, and only one
             // may validate across all of them
-            if written.is_none() && !ambiguous {
+            if written.is_none() && !ambiguous && placed.is_none() {
                 let cvs: Vec<(String, u16)> = grp.iter().filter(|h| h.cls == "line" || h.cls == "arc").map(|h| (h.cls.clone(), h.id as u16)).collect();
                 if cvs.len() >= 2 {
                     let avail: Vec<Vec<bool>> = cvs.iter().map(|kh| {
@@ -3137,7 +3219,7 @@ fn relation_constraints(sk: &mut Sketch, index: &IndexMap<u32, usize>, curves: &
             if let Some(cons) = written {
                 found.push((cons, shift, grp.iter().any(|h| h.cls != "point")));
                 sk.relations_written += 1;
-            } else if !ambiguous && matches!(kind, 4 | 5 | 6 | 7 | 8 | 9 | 11 | 12 | 13 | 14 | 25 | 26 | 27 | 28 | 56 | 57)
+            } else if !ambiguous && placed.is_none() && matches!(kind, 4 | 5 | 6 | 7 | 8 | 9 | 11 | 12 | 13 | 14 | 25 | 26 | 27 | 28 | 56 | 57)
                 && grp.iter().all(|h| relation_operand_resolves(sk, h, &shifts)) {
                 retry.push((kind, grp));
             } else {
@@ -5766,6 +5848,56 @@ mod tests {
         // one that holds can be chance
         sk.relations.pop();
         assert_eq!(relation_point_modes(&sk, &index, &[]), POINT_MODES);
+    }
+
+    #[test]
+    fn relations_can_number_curves_by_their_place_among_the_records() {
+        let mut sk = Sketch::new("S", 0);
+        sk.points.extend([(1, (0.0, 0.0)), (2, (0.01, 0.007)), (3, (0.05, 0.0)), (4, (0.03, 0.02)), (5, (0.06, 0.007)), (6, (0.0, 0.02))]);
+        sk.raw_point_ids = vec![Some(1), Some(3), Some(2), Some(5), Some(4), Some(6)];
+        sk.lines = vec![(1, 3), (1, 6)];
+        sk.curve_of.extend([(("line".to_string(), 0), "l1".to_string()), (("line".to_string(), 1), "l2".to_string())]);
+        sk.record_lines = vec![Some((6, 1, false, false)), Some((1, 3, false, false)), Some((4, 5, false, false))];
+        let relation = |kind, of: &[(&str, u32)]| crate::features::Relation {
+            kind, groups: vec![of.iter().map(|&(cls, id)| crate::features::Handle { cls: cls.into(), id }).collect()] };
+        sk.relations = vec![relation(25, &[("point", 0), ("point", 1)]), relation(25, &[("point", 2), ("point", 3)]),
+            relation(5, &[("line", 0)]), relation(4, &[("line", 1)]), relation(9, &[("point", 4), ("line", 2)])];
+        let index: IndexMap<u32, usize> = sk.points.keys().enumerate().map(|(n, id)| (*id, n)).collect();
+        let mut curves = vec![json!({"id": "l1", "type": "line", "a": 0, "b": 2}), json!({"id": "l2", "type": "line", "a": 0, "b": 5})];
+        let cons = json!(relation_constraints(&mut sk, &index, &mut curves));
+        for want in [json!({"type": "vertical", "l": 1}), json!({"type": "horizontal", "l": 0}), json!({"type": "point_on_curve", "p": 3, "c": 2})] {
+            assert!(cons.as_array().unwrap().contains(&want), "{want} in {cons}");
+        }
+        // a line only its record holds is drawn as construction
+        assert!(sk.lines[2] == (4, 5) && sk.construction.iter().eq([&2]) && sk.relations_skipped == 0);
+        // points whose ids run in order say nothing of the numbering: the curves decide
+        sk.raw_point_ids = vec![Some(1), Some(2), Some(3)];
+        sk.relations = vec![relation(9, &[("point", 0), ("line", 0)])];
+        assert!(points_by_place(&sk, "offset") && !points_by_place(&sk, "direct"));
+        sk.raw_point_ids = vec![Some(2), Some(1), Some(3)];
+        assert!(!points_by_place(&sk, "offset"));
+    }
+
+    #[test]
+    fn the_place_two_curves_meet_moves_with_them() {
+        let fixed = |unattached: &[u32], related: bool| {
+            let mut sk = Sketch::new("S", 0);
+            sk.planes.push((([[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]], [0., 0., 0.]), "synthetic".into()));
+            sk.points.extend([(1, (0.001, 0.0)), (2, (0.01, 0.0)), (3, (0.02, 0.01)), (4, (0.02, 0.03)), (5, (0.02, 0.0))]);
+            sk.raw_point_ids = (1..6).map(Some).collect();
+            sk.point_flags.extend((1..5).map(|id| (id, 0)));
+            sk.unattached = unattached.iter().copied().collect();
+            sk.lines = vec![(1, 2), (3, 4)];
+            sk.curve_of.extend([(("line".to_string(), 0), "l1".to_string()), (("line".to_string(), 1), "l2".to_string())]);
+            let of = [("line", 0), ("line", 1), ("point", 4)].map(|(cls, id)| crate::features::Handle { cls: cls.into(), id }).to_vec();
+            if related { sk.relations = vec![crate::features::Relation { kind: 13, groups: vec![of] }]; }
+            let made = sketch_feature(&mut sk, 1, true);
+            assert!(made["sketch"]["constraints"].as_array().unwrap().iter().all(|c| c.get("meet").is_none()));
+            made["sketch"]["points"].as_array().unwrap().iter().find(|p| p["id"] == "p5").unwrap()["fixed"] == true
+        };
+        assert!(!fixed(&[1, 2, 3, 4, 5], true));
+        assert!(fixed(&[1, 2, 3, 4], true));        // its record refers to a vertex
+        assert!(fixed(&[1, 2, 3, 4, 5], false));
     }
 
     #[test]

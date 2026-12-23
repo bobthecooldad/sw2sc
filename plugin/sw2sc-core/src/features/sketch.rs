@@ -424,6 +424,7 @@ fn read_sketch_once(
             }
         }
         sk.raw_point_ids = raw_ids;
+        sk.unattached = unattached_points(b, s, e);
         // the curve records' own id space: relation handles sometimes number curves by these
         // cids rather than by the point handles' curve ids (measured on the samples)
         let mut srec_geom: HashMap<(String, u16), (u32, u32, Option<u32>)> = HashMap::new();
@@ -4049,6 +4050,19 @@ pub(super) fn entities_numbered(b: &[u8], s: usize, e: usize) -> (Vec<Ent>, Vec<
 /// (segment number, whether it runs anticlockwise) of the curve record with its head at h.
 fn segment(b: &[u8], h: usize, k: usize) -> (u32, bool) {
     (if h >= 8 { u32_at(b, h - 8) } else { 0 }, u32_at(b, k + 16) != u32::MAX)
+}
+
+/// Ids whose first record, one of those `entities` reads, refers to no other object: it has `00 00`
+/// where the record of a model vertex or of the origin has the object's class.
+fn unattached_points(b: &[u8], s: usize, e: usize) -> HashSet<u32> {
+    static HEAD: OnceLock<regex::bytes::Regex> = OnceLock::new();
+    let re = HEAD.get_or_init(|| regex::bytes::Regex::new(
+        r"(?s-u)(.{4})\xff\xff[\x00-\x40]\x00[\x01-\x08]\xff{8}\x00\x00\x80\xbf.{16}\x80\xbf(..)").unwrap());
+    let mut first: HashMap<u32, bool> = HashMap::new();
+    for m in re.captures_iter(&b[s.saturating_sub(4)..e.min(b.len())]) {
+        first.entry(u32_at(&m[1], 0)).or_insert(m[2] == [0, 0]);
+    }
+    first.into_iter().filter(|x| x.1).map(|x| x.0).collect()
 }
 
 /// A curve on a model edge refers to that edge as a point on something outside does, with its ends

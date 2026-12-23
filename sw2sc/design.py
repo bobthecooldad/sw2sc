@@ -467,6 +467,11 @@ def sketch_feature(sk: Sketch, fid: int, constraints: bool = True) -> dict:
     cons, params = sketch_constraints(sk, index, curves) if constraints else ([], [])
     markers = {index[pid] for pid in sk.circle_markers if sk.point_flags.get(pid) == 0 and pid in index}
     markers.update(index[pid] for pid in spline_samples if pid in index)
+    # where two curves meet (a virtual sharp) moves with them, unless its record refers to a vertex
+    met = {c["p"] for c in cons if c.pop("meet", False)}
+    for pid in sk.unattached - sk.fixed_points:
+        if index.get(pid, 0) in met - {0}:
+            pts[index[pid]]["fixed"] = False
     for pid in sk.outside_points:       # the sketch cannot move another feature's edge
         pts[index[pid]]["fixed"] = True
     _prune_circle_markers(pts, curves, cons, markers)
@@ -1910,7 +1915,7 @@ def _relation_constraints_mode(sk: Sketch, index: dict, curves: list, point_mode
                     and all(on_line(Pp[0][2], l[2]) for l in L) \
                     and all(abs(math.dist(Pp[0][2], a[2][0]) - a[2][1]) < T for a in A):
                 # a point at two curves' intersection: on both lines and/or arcs
-                con = [{"type": "point_on_curve", "p": Pp[0][1], "c": x[1]} for x in L + A]
+                con = [{"type": "point_on_curve", "p": Pp[0][1], "c": x[1], "meet": True} for x in L + A]
             elif t == 11 and len(Pp) == 2 and len(L) == 1:
                 a, b = Pp[0][2], Pp[1][2]
                 m = ((a[0] + b[0]) / 2, (a[1] + b[1]) / 2)
@@ -2255,6 +2260,62 @@ def _relation_point_modes(sk: Sketch, index: dict, curves: list) -> tuple:
     return (lead,) + tuple(m for m in _POINT_MODES if m != lead)
 
 
+def _curves_by_place(sk: Sketch, index: dict, curves: list) -> dict:
+    """{(kind, handle): curve id} for the curves the relations name, a handle taken as the curve's
+    place among the sketch's curve records. A line only its record holds is drawn as construction."""
+    out = {}
+    for kind, h in sorted({tuple(x) for _t, groups in sk.relations for g in groups for x in g if x[0] != "point"}):
+        rows = sk.record_lines if kind == "line" else sk.record_circles if kind == "arc" else []
+        row = rows[h] if 0 <= h < len(rows) else None
+        if row is None or any(q not in index for q in row[:2]):
+            continue
+        a, b, edge = row[:3]
+        if kind == "line":
+            n = None if edge else next((n for n, ends in enumerate(sk.lines) if set(ends) == {a, b}), None)
+            out[kind, h] = f"l{n + 1}" if n is not None else _recovered_line(sk, curves, index, a, b)
+            if edge:
+                sk.outside_points |= {a, b} - {q for n, ends in enumerate(sk.lines) if n not in sk.construction for q in ends} \
+                    - {q for ends in sk.arcs for q in ends} - {c[0] for c in sk.circles}
+            continue
+        r = math.dist(sk.points[a], sk.points[b])
+        n = next((n for n, (p, q, ctr) in enumerate(sk.arcs) if ctr == a and b in (p, q)), None)
+        c = next((n for n, (ctr, radius) in enumerate(sk.circles) if ctr == a and abs(radius - r) < 1e-9), None)
+        if n is not None or c is not None:
+            out[kind, h] = f"a{n + 1}" if n is not None else f"c{c + 1}"
+    return out
+
+
+def _points_by_place(sk: Sketch, mode: str) -> bool:
+    """Whether reading the relations' points in this mode takes each by its place among the point records."""
+    raw, shift = sk.raw_point_ids, 1 + getattr(sk, "handle_shift", 0)
+    return mode in ("position", "rawpos") or mode == "offset" and all(
+        h < len(raw) and raw[h] == h + shift for _t, groups in sk.relations for g in groups for k, h in g if k == "point")
+
+
+def _placed_curves(sk: Sketch, index: dict, curves: list, mode: str) -> dict | None:
+    """`_curves_by_place` where the sketch's relations number curves that way: at least two more of
+    those that name a curve hold exactly than with the usual numbers. `mode`: how they number points."""
+    import copy
+
+    def count(trial, drawn, table):
+        trial, n = copy.copy(trial), 0
+        trial.curve_of = table
+        for kind, groups in sk.relations:
+            for g in groups:
+                if any(k != "point" for k, _h in g):
+                    trial.relations = [(kind, [g])]
+                    got = _relation_constraints_mode(trial, index, drawn, mode)
+                    n += any(c["type"] != "point_on_curve" or
+                             c["p"] not in (drawn[c["c"]].get("a"), drawn[c["c"]].get("b")) for c in got)
+        return n
+    trial, drawn = copy.copy(sk), list(curves)
+    trial.lines, trial.construction, trial.outside_points = list(sk.lines), set(sk.construction), set(sk.outside_points)
+    table = _curves_by_place(trial, index, drawn)
+    if not table or count(trial, drawn, table) < count(sk, curves, sk.curve_of) + 2:
+        return None
+    return _curves_by_place(sk, index, curves)
+
+
 def relation_constraints(sk: Sketch, index: dict, curves: list) -> list:
     import copy
     out = []        # (constraints, kind, group, the shift their curve handles were read at)
@@ -2264,11 +2325,13 @@ def relation_constraints(sk: Sketch, index: dict, curves: list) -> list:
     dropped = collections.Counter()
     sk.relations_dropped = dropped
     sk.missing_handles = collections.Counter()
+    modes = _relation_point_modes(sk, index, curves)
+    placed = _placed_curves(sk, index, curves, modes[0]) if _points_by_place(sk, modes[0]) else None
     # curve records a relation references, materialized as construction lines from the file's
     # own endpoints (after the dimensions are written, so they cannot disturb them); the
     # relation's own geometry check then decides whether its handle means such a record
     want = set()
-    for _t, groups in sk.relations:
+    for _t, groups in sk.relations if not placed else ():
         for g in groups:
             for kind, hid in g:
                 if kind in ("line", "arc"):
@@ -2293,13 +2356,19 @@ def relation_constraints(sk: Sketch, index: dict, curves: list) -> list:
     # Dimension and relation recovery above may have resolved previously missing
     # handles. Rank shifts again using the current record table.
     sk._curve_shift_cache = None
-    modes = _relation_point_modes(sk, index, curves)
     import itertools
     for kind, groups in sk.relations:
         for group in itertools.chain.from_iterable(_relation_subgroups(kind, g) for g in groups):
             cons, shift = None, 0
             amb = 0   # how many readings validated at one tier: >1 means the file is ambiguous
-            for stable in (False, True):
+            matches = {}
+            for tol in _tol_tiers(kind) if placed else ():
+                trial = copy.copy(sk)
+                trial.relations, trial.curve_of = [(kind, [group])], placed
+                cons = _relation_constraints_mode(trial, index, curves, modes[0], tol) or None
+                if cons:
+                    break
+            for stable in (False, True) if not placed else ():
                 # the point handles' curve ids first; the curve records' own ids only when
                 # nothing validates (a relation's handle can use either numbering)
                 if stable and not sk.srec_of:
@@ -2333,7 +2402,7 @@ def relation_constraints(sk: Sketch, index: dict, curves: list) -> list:
             # a relation can number one curve by the point handles and another by the curve
             # records (measured on the samples): every mixed assignment is tried, and only one
             # may validate across all of them
-            if cons is None and not matches:
+            if cons is None and not matches and not placed:
                 cvs = [(k2, h2) for k2, h2 in group if k2 in ("line", "arc")]
                 if len(cvs) >= 2:
                     import itertools
@@ -2384,7 +2453,7 @@ def relation_constraints(sk: Sketch, index: dict, curves: list) -> list:
                 for h in unresolved:
                     if h[0] in ("line", "arc"):
                         sk.missing_handles[(h[0], h[1])] += 1
-            if reason == "geometry":
+            if reason == "geometry" and not placed:
                 # the file's curve numbering can drift WITHIN a sketch, so one global shift
                 # cannot serve every relation (measured on the Idea parts: their horiz/vert
                 # groups hold exactly at cdelta +2/-4 while the sketch's resolve-votes rank

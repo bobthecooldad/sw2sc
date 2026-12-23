@@ -15,7 +15,12 @@ record structure and behavior. Avoid file-specific tests, identifiers and expect
 - Fixed generically in both converters: relations no longer in force, the record in force of a dimension, and
   the numbering of the points relations name. Also construction circles only a record holds, sizes by the circle's
   place, and angles to model edges: in every fifth local part 1115 of 1175 dimensions read are written, 1082 before.
-  The delivered trees have not been checked again yet.
+- That build's plugin run on SolidCraft 0.69.1 gave 21 trees from 28 such parts, 20 with the right shape. With the
+  check below, 34 dimensions still fail in 18 of the 21, against 84 in 27 trees before. Two trees pass on every
+  dimension; a third passes but has none.
+- Since then relations also name curves by record place, and virtual sharps are not pinned. Measured on the sketches
+  alone, not yet in delivered trees: the failing sketch dimensions of 11 of the 18 trees now change. In 6 of them
+  SolidCraft's solver still refuses to make one dimension smaller.
 - The check now looks closer before it says a dimension does nothing. It compares the solid's corners and round
   edges, which show a symmetrical move, and the body right after the dimension's own feature, which a later feature
   may hide (outcome `hidden`). Two right and three wrong control models were added; all wrong ones are rejected.

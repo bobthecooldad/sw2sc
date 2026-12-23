@@ -321,6 +321,53 @@ class SavedSketchGeometryTests(unittest.TestCase):
         sk.relations = level[:1]
         assert design._relation_point_modes(sk, index, []) == design._POINT_MODES
 
+    def test_relations_can_number_curves_by_their_place_among_the_records(self):
+        from sw2sc import design
+        sk = features.Sketch("S", 0)
+        sk.points = {1: (0., 0.), 2: (.01, .007), 3: (.05, 0.), 4: (.03, .02), 5: (.06, .007), 6: (0., .02)}
+        sk.raw_point_ids = [1, 3, 2, 5, 4, 6]
+        sk.lines, sk.curve_of = [(1, 3), (1, 6)], {("line", 0): "l1", ("line", 1): "l2"}
+        sk.record_lines = [(6, 1, False, False), (1, 3, False, False), (4, 5, False, False)]
+        sk.relations = [(25, [[("point", 0), ("point", 1)]]), (25, [[("point", 2), ("point", 3)]]),
+                        (5, [[("line", 0)]]), (4, [[("line", 1)]]), (9, [[("point", 4), ("line", 2)]])]
+        index = {pid: n for n, pid in enumerate(sk.points)}
+        curves = [{"id": "l1", "type": "line", "a": 0, "b": 2}, {"id": "l2", "type": "line", "a": 0, "b": 5}]
+        cons = design.relation_constraints(sk, index, curves)
+        assert {"type": "vertical", "l": 1} in cons and {"type": "horizontal", "l": 0} in cons
+        # a line only its record holds is drawn as construction
+        assert {"type": "point_on_curve", "p": 3, "c": 2} in cons and sk.lines[2] == (4, 5) and sk.construction == {2}
+        assert sk.relations_skipped == 0
+        # points whose ids run in order say nothing of the numbering: the curves decide
+        sk.raw_point_ids = [1, 2, 3]
+        sk.relations = [(9, [[("point", 0), ("line", 0)]])]
+        assert design._points_by_place(sk, "offset") and not design._points_by_place(sk, "direct")
+        sk.raw_point_ids = [2, 1, 3]
+        assert not design._points_by_place(sk, "offset")
+
+    def test_the_place_two_curves_meet_moves_with_them(self):
+        from sw2sc import design, sketchread
+
+        def fixed(**changes):
+            sk = features.Sketch("S", 0)
+            sk.planes = [(((1., 0., 0.), (0., 1., 0.), (0., 0., 1.)), (0., 0., 0.), "plane")]
+            sk.points = {1: (.001, 0.), 2: (.01, 0.), 3: (.02, .01), 4: (.02, .03), 5: (.02, 0.)}
+            sk.raw_point_ids, sk.point_flags, sk.unattached = [1, 2, 3, 4, 5], {1: 0, 2: 0, 3: 0, 4: 0}, {1, 2, 3, 4, 5}
+            sk.lines, sk.curve_of = [(1, 2), (3, 4)], {("line", 0): "l1", ("line", 1): "l2"}
+            sk.relations = [(13, [[("line", 0), ("line", 1), ("point", 4)]])]
+            for name, value in changes.items():
+                setattr(sk, name, value)
+            made = design.sketch_feature(sk, 1)["sketch"]
+            assert not any("meet" in c for c in made["constraints"])
+            return next(p["fixed"] for p in made["points"] if p["id"] == "p5")
+        assert not fixed()
+        assert fixed(unattached={1, 2, 3, 4})       # its record refers to a vertex
+        assert fixed(relations=[])
+
+        def record(pid, refers):
+            return pid.to_bytes(4, "little") + b"\xff\xff\x1f\x00\x03" + b"\xff" * 8 + b"\x00\x00\x80\xbf" + bytes(16) + b"\x80\xbf" + refers
+        raw = record(7, bytes(2)) + bytes(30) + record(8, b"\x81\x85") + bytes(30) + record(7, b"\x81\x85")
+        assert sketchread._unattached_points(raw, 4, len(raw)) == {7}
+
     def test_a_relation_no_longer_in_force_only_ends_the_one_before(self):
         import struct
 

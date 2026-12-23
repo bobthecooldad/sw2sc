@@ -299,6 +299,8 @@ pub struct Sketch {
     pub measured: Vec<Dim>,
     /// Ends of model edges its dimensions measure from.
     pub outside_points: HashSet<u32>,
+    /// Points whose record refers to nothing outside the sketch.
+    pub unattached: HashSet<u32>,
     pub srec_of: HashMap<(String, u16), String>,
     /// An external Point1@Origin declaration is present.
     pub origin_external: bool,

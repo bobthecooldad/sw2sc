@@ -1098,7 +1098,10 @@ centre and sweep evidence.
 Read from public parts, by comparing records with each other. A 3D sketch keeps
 its geometry in model space, in metres. Each entity starts with a 32-bit id,
 `FF FF`, `1F 00` or `07 00`, and a -1.0 float at byte 13. Id `FFFFFFFF` marks a
-scratch entity. A referenced model entity has non-zero bytes at 35. The body
+scratch entity. A referenced model entity has non-zero bytes at 35. (In planar
+sketches too: a point there with zeros at 35 is the sketch's own, such as the
+place where two curves meet that a relation of kind 13 holds, though it has no
+point flags either. A model vertex names an `sgExtEnt_c` object.) The body
 follows a 1.0 double (and eight zero bytes in the checked layout):
 
 - point: `0E 00`, x, y, z as doubles, a 16-bit kind (1 a sketch point, 0 a
@@ -1112,6 +1115,13 @@ Points, lines, arcs and planes are counted apart. The class tags of the handles
 can drift, so the kind each tag stands for is taken from the assignment that
 satisfies the most recorded relations, dimensions and curve ends. A tied
 assignment stays unread.
+
+Relations of planar sketches can number both points and curves this way. Their
+own geometry says when. Where no point id is missing or out of order, a point's
+place and its id less one are the same number, so the points alone can't tell.
+In every eighth local part 55 of 391 sketches have more relations written so,
+and none has fewer. The constraints written there, dimensions apart, went from
+1887 to 2143.
 
 Relation kinds seen: 64, 65 and 50 hold a line along model X, Y and Z. 9 is
 coincident, 10 concentric and 13 a point on two curves. A dimension can have

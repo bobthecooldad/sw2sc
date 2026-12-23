@@ -429,6 +429,7 @@ class Sketch:
     counts: dict = field(default_factory=dict)         # name -> whole number its parameter record holds (copies in a pattern)
     patterns: list = field(default_factory=list)       # SolidCraft sketch patterns written
     outside_points: set = field(default_factory=set)   # ends of model edges its dimensions measure from
+    unattached: set = field(default_factory=set)       # points whose record refers to nothing outside the sketch
     srec_of: dict = field(default_factory=dict)        # (kind, curve-record id) -> emitted curve id
     origin_external: bool = False                   # an external Point1@Origin declaration is present
     diameter_names: set = field(default_factory=set)  # dimension names shown with MOD-DIAM
