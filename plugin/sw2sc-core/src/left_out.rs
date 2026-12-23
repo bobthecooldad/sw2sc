@@ -91,6 +91,12 @@ impl Round {
     }
 }
 
+/// The most these rounds can change a volume by (mm3), as `explains` allows; None where an edge has
+/// no length.
+pub fn most(rounds: &[Round]) -> Option<f64> {
+    rounds.iter().flat_map(|r| r.edges.iter().map(move |e| Some(e["length"].as_f64()? * r.per_mm))).sum()
+}
+
 /// How much smaller an eased fillet is made to be compared: cutting two solids from each other that
 /// are 0.0001 mm apart fails in SolidCraft.
 pub fn compare_less(size: f64) -> f64 {
@@ -189,6 +195,15 @@ mod tests {
         // nothing to go by
         assert!(!explains(&[round], &on(&[]), 12000.0));
         assert!(!explains(&[(f64::NAN, round.1)], &on(&edge), 12000.0));
+    }
+
+    #[test]
+    fn the_most_a_round_can_change_a_volume_by() {
+        let edges = vec![line([0.0, 0.0, 10.0], [40.0, 0.0, 10.0]), line([0.0, 30.0, 10.0], [40.0, 30.0, 10.0])];
+        assert!((most(&[Round::whole(edges.clone(), 2.0)]).unwrap() - 0.55 * 4.0 * 80.0).abs() < 1e-9);
+        assert!((most(&[Round::smaller(edges[..1].to_vec(), 2.0, 0.01)]).unwrap() - 0.55 * (4.0 - 1.99f64.powi(2)) * 40.0).abs() < 1e-9);
+        assert_eq!(most(&[]), Some(0.0));
+        assert_eq!(most(&[Round::whole(vec![json!({})], 2.0)]), None);
     }
 
     #[test]

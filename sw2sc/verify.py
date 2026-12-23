@@ -829,6 +829,11 @@ def _only_rounds_differ(cli, d, placed, tmp, ref, ref_path):
             choices.append([(at, s, _left_out.whole(e, size)) for s in sets for e in [picked(s[1])] if e])
     if len(choices) != len(gone):
         return None
+    # volumes further apart than any such round makes: not worth cutting the solids from each other,
+    # which can take SolidCraft minutes
+    allowed = _left_out.most(fixed) + sum(max((_left_out.most([w]) for _at, _s, w in c), default=0.0) for c in choices)
+    if abs(r["volume"] - ref["volume"]) > allowed + _left_out.SHAPE_REL * max(ref["volume"], 1.0):
+        return None
     path = write("rounds.solidcraft", probe)
     extra = _difference_pieces(cli, path, ref_path)
     lacking = None if extra is None else _difference_pieces(cli, ref_path, path)

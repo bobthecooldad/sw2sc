@@ -538,7 +538,8 @@ impl Ctx<'_> {
     /// for that, as SolidCraft can't cut solids from each other that lie so close. Where one of the
     /// other edge sets a round left out may be on fits instead, the design with it is given.
     fn only_rounds_differ(&mut self, d: &Value, placed: &Value) -> Option<Option<Value>> {
-        use crate::left_out::{compare_less, explains, Round, EASE_MM};
+        use crate::left_out::{compare_less, explains, most, Round, EASE_MM};
+        use crate::verify::SHAPE_REL;
         let r = self.ev.evaluate(placed)?;
         let volume = self.rf.as_ref()?.volume?;
         if !r.errors.is_empty() || r.volume.is_none_or(|v| v <= 0.0) {
@@ -577,6 +578,17 @@ impl Ctx<'_> {
             }
         }
         if open.len() != self.left_out.len() || fixed.is_empty() && open.is_empty() {
+            return None;
+        }
+        // volumes further apart than any such round makes: not worth cutting the solids from each
+        // other, which can take SolidCraft minutes
+        let own = |sets: &[(Value, Vec<Value>)], size: f64| sets.iter().filter_map(|s| most(&[Round::whole(s.1.clone(), size)])).fold(0.0, f64::max);
+        let allowed = most(&fixed)? + open.iter().map(|o| own(&o.2, o.1)).sum::<f64>() + SHAPE_REL * volume.max(1.0);
+        let apart = (r.volume? - volume).abs();
+        if std::env::var_os("SW2SC_TRACE").is_some() {
+            eprintln!("trace: without {:?}: {apart:.4} mm3 from the part, {allowed:.4} allowed", self.left_out.iter().map(|x| &x.0).collect::<Vec<_>>());
+        }
+        if apart > allowed {
             return None;
         }
         let reference = self.reference.clone();

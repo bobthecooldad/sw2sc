@@ -44,6 +44,12 @@ class Explained(unittest.TestCase):
         self.assertFalse(left_out.explains([(3.4, one[1])], less, 12000.0))
         self.assertFalse(left_out.explains([one], [], 12000.0))
 
+    def test_the_most_a_round_can_change_a_volume_by(self):
+        edges = [line([0, 0, 10], [40, 0, 10]), line([0, 30, 10], [40, 30, 10])]
+        self.assertAlmostEqual(left_out.most([left_out.whole(edges, 2.0)]), 0.55 * 4 * 80)
+        self.assertAlmostEqual(left_out.most([left_out.smaller(edges[:1], 2.0, 0.01)]), 0.55 * (4 - 1.99 ** 2) * 40)
+        self.assertEqual(left_out.most([]), 0)
+
     def test_a_refusal_for_width_is_told_from_others(self):
         wide = "not supported yet: the fillet is larger than the faces beside its edges allow: the ball is as wide as a face it rolls on"
         large = "not supported yet: the fillet is larger than the faces beside its edges allow"
@@ -156,6 +162,14 @@ class Rebuilt(unittest.TestCase):
             with mock.patch.object(verify, "TIME_BUDGET", 30), mock.patch.object(verify, "evaluate", refusing(verify.evaluate)):
                 self.assertIsNone(verify.rebuild(feats, ref, "t", CLI))
             self.assertEqual(verify.left_out(), [])
+
+    def test_solids_too_far_apart_are_not_cut_from_each_other(self):
+        feats, ref = plate((25, 15), [5, 15, 8])   # a pocket of 360 mm3; the fillet makes 88 at most
+        ref["features"][-1].update(length="15", width="12")
+        with mock.patch.object(verify, "TIME_BUDGET", 30), mock.patch.object(verify, "evaluate", refusing(verify.evaluate)), \
+                mock.patch.object(verify, "_difference_pieces") as cut:
+            self.assertIsNone(verify.rebuild(feats, ref, "t", CLI))
+        cut.assert_not_called()
 
 
 if __name__ == "__main__":

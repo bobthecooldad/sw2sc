@@ -81,6 +81,11 @@ def smaller(edges, size, less) -> tuple:
     return edges, size, 0.55 * (size * size - (size - less) ** 2)
 
 
+def most(rounds) -> float:
+    """The most these rounds can change a volume by (mm3), as `explains` allows."""
+    return sum(e["length"] * per_mm for edges, _size, per_mm in rounds for e in edges)
+
+
 def compare_less(size: float) -> float:
     """How much smaller an eased fillet is made to be compared: cutting two solids from each other
     that are 0.0001 mm apart fails in SolidCraft."""
