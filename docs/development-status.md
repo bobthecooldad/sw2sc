@@ -13,8 +13,8 @@ record structure and behavior. Avoid file-specific tests, identifiers and expect
   kept suppressed, within the limits in the changelog. A part delivered so is reported as not the original shape.
 - Not verified: the tester's own part, which is not here. No local part has this refusal, so this rests on
   generated parts, among them wrong ones that must be refused.
-- Old files name faces by number (layout in clean-room.md). Of 48 unread fillets and chamfers in 14 parts, the
-  edges or the size of 31 are now read. No part becomes fully read by it: each has other unread features.
+- Old files name faces by number (layout in clean-room.md). Of 48 unread fillets and chamfers in 13 parts, 33
+  are now read, and 2 more give their radius only. No part becomes fully read by it: each has other unread features.
 - Not read: fillets between two faces, chamfers whose distance has no name, and numbers of faces first written
   outside a fillet or chamfer.
 
