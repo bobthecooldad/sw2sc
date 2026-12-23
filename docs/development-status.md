@@ -11,7 +11,9 @@ record structure and behavior. Avoid file-specific tests, identifiers and expect
   wrong places: a direction was not read and a spacing of 2 inches was read as 1.9. Older files store a
   pattern's dimension without the empty text before its value, and a named line 8 bytes nearer its name.
 - Result: 9 of 457 parts are read differently, and that part now gets its whole tree, shape verified, in
-  `convert_one` (277 s with five other parts running). Its pictures and dimensions are not checked yet.
+  `convert_one` (277 s with five other parts running). The plugin delivers the tree in 143 s. The separate
+  checks of the delivered model still fail: 10 problems in the shape and picture check, with surfaces up to
+  0.0025 mm apart, and 13 in the check of its 86 dimensions.
 - The check that the features left can still add what a build is short of was switched off for every part
   without a scale feature. It now runs, and allows for rounds that fill inside corners. In the first of the
   two passes of the search, an estimate of what rounds and holes of known size are likely to add or take also
