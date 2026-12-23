@@ -662,6 +662,7 @@ def _read_sketch_once(b: bytes, tags: dict, sk: Sketch, s: int, e: int, learned:
     _equal_circles(sk)
     _recover_pattern_circles(sk, curves)
     _recorded_arc_centres(sk)
+    _construction_rounds(sk, on_edges, raw_ids)
     sk.ensure_implicit_origin()
     return tags, listed
 
@@ -1751,6 +1752,56 @@ def _record_circles(ents: list, raw_ids: list, points: dict) -> list:
             read = r > 1e-9 and abs(r - r2) < 1e-9
         out.append((ids[0], ids[1], tag == "E") if read else None)
     return out
+
+
+def _construction_rounds(sk: Sketch, ents: list, raw_ids: list) -> None:
+    """Add the construction circles and arcs only a curve record holds: the points' own list of
+    curves leaves some out. They bound no profile, but dimensions and relations name them. Each
+    gets the number that list would give it, where the other curves' numbers say how it counts."""
+    P = sk.points
+    near = lambda p, q: math.dist(P[p], P[q]) < 1e-9  # noqa: E731
+    same = lambda one, two: all(any(near(p, q) for q in two) for p in one) and all(any(near(p, q) for p in one) for q in two)  # noqa: E731
+
+    def drawn(ends, pk):
+        if pk is None:
+            return next((f"l{n + 1}" for n, ln in enumerate(sk.lines) if set(ln) == set(ends)), None)
+        if ends[0] == ends[1]:
+            r = math.dist(P[pk], P[ends[0]])
+            return next((f"c{n + 1}" for n, (c, radius) in enumerate(sk.circles) if near(c, pk) and abs(radius - r) < 1e-9), None)
+        return next((f"a{n + 1}" for n, (a, c, ctr) in enumerate(sk.arcs) if near(ctr, pk) and same((a, c), ends)), None)
+    number = {}
+    for (kind, h), cid in sk.curve_of.items():
+        number.setdefault((kind, cid), h)
+    steps, new = Counter(), []
+    for tag, rid, a, c, flag, tail in (x for x in ents if x[0] == "S"):
+        rounded = tail[1] == 0xFFFE
+        ids = [raw_ids[k] if k < len(raw_ids) else None for k in ((a, c, tail[0]) if rounded else (a, c))]
+        if any(q not in P for q in ids) or not rounded and ids[0] == ids[1]:
+            continue
+        ends, pk = tuple(ids[:2]), ids[2] if rounded else None
+        if rounded:
+            r, r2 = (math.dist(P[pk], P[q]) for q in ends)
+            if r < TOL or abs(r - r2) >= 1e-9:
+                continue
+        cid, kind = drawn(ends, pk), "arc" if rounded else "line"
+        if cid:
+            if (kind, cid) in number:
+                steps[number[kind, cid] - rid] += 1
+        elif rounded and flag == 0:
+            if ends[0] == ends[1]:
+                sk.circles.append((pk, r))
+                sk.construction_circles.add(len(sk.circles) - 1)
+                cid = f"c{len(sk.circles)}"
+            else:
+                sk.arcs.append((*ends, pk))
+                sk.construction_arcs.add(len(sk.arcs) - 1)
+                cid = f"a{len(sk.arcs)}"
+            new.append((rid, cid))
+    if steps:
+        step = max(steps, key=lambda d: (steps[d], -abs(d), d))
+        for rid, cid in new:
+            if 0 <= rid + step <= 0xFFFF:
+                sk.curve_of.setdefault(("arc", rid + step), cid)
 
 
 def _segment(b: bytes, h: int, k: int) -> tuple:
@@ -3243,9 +3294,10 @@ def _shown_dimensions(b: bytes, tags: dict, sk: Sketch, s: int, e: int) -> None:
         round_one = len(handles) == 1 and bool(re.match(r"\s*(?:R|Ø|DIA|<MOD-DIAM>)", text, re.I))
         known_kinds = ("sgPointHandle", "sgLineHandle", "sgArcHandle")
         handles = [(k if k in known_kinds else "sgArcHandle" if round_one else "sgPointHandle", h) for k, h in handles]
-        kinds = [k for k, _h in handles]
+        kinds, exact = [k for k, _h in handles], False
         if angle:
             cls = "sgAnglDim" if kinds == ["sgLineHandle"] * 2 else None
+            exact = cls and _measured_as(sk, kinds, [h for _k, h in handles], v) == cls
         elif round_one:
             cls = "sgCircleDim" if kinds == ["sgArcHandle"] else None
         elif len(handles) == 2:
@@ -3253,7 +3305,8 @@ def _shown_dimensions(b: bytes, tags: dict, sk: Sketch, s: int, e: int) -> None:
             apart = _circles_apart(sk, handles, v)
             cls = apart and ("sgPntPntDist" if apart[0][0] == "sgArcHandle" else
                              _measured_as(sk, [k for k, _h in apart], [h for _k, h in apart], v))
-            if cls in (None, "sgAnglDim"):
+            exact = cls not in (None, "sgAnglDim")
+            if not exact:
                 cls = ("sgPntPntDist", "sgPntLineDist", "sgLLDist")[kinds.count("sgLineHandle")]
             else:
                 handles = apart
@@ -3261,6 +3314,9 @@ def _shown_dimensions(b: bytes, tags: dict, sk: Sketch, s: int, e: int) -> None:
             cls = None
         if not cls:
             continue
+        sk.measured.pop(nm, None)
+        if exact:
+            sk.measured[nm] = (cls, handles)
         if nm in known:
             sk.dims[known[nm]] = (nm, cls, v, handles)
         else:

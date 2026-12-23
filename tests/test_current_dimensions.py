@@ -68,6 +68,37 @@ def test_the_state_in_force_is_the_one_whose_value_is_shown():
     assert shown({"D1": "40"}, None) == wrong
 
 
+def test_construction_rounds_only_their_records_hold_take_sizes_and_edges_take_angles():
+    from sw2sc import design
+    sk = features.Sketch("S", 0)
+    sk.points = {1: (0., 0.), 2: (.01, 0.), 3: (.03, 0.), 4: (.04, 0.), 5: (0., .03), 6: (.01, -.02), 7: (.02, -.01)}
+    raw = sk.raw_point_ids = [1, 2, 3, 4, 5, 6, 7]
+    sk.lines, sk.curve_of = [(1, 3)], {("line", 0): "l1"}
+    straight, round_ = (0, 0xFFFF, 0, 0, 0, 0), (0, 0xFFFE, 0, 0, 0, 0)       # (the centre is the first point)
+    ents = [("S", 1, 0, 2, 1, straight), ("S", 2, 1, 1, 0, round_), ("S", 3, 2, 4, 0, round_),
+            ("S", 4, 3, 3, 1, round_), ("E", 9, 5, 6, 0, straight)]
+    sketchread._construction_rounds(sk, ents, raw)
+    # one that isn't construction is left to the readers of the profile
+    assert (sk.circles, sk.construction_circles, sk.arcs, sk.construction_arcs) == ([(1, .01)], {0}, [(3, 5, 1)], {0})
+    assert sk.curve_of == {("line", 0): "l1", ("arc", 1): "c1", ("arc", 2): "a1"}
+    sketchread._construction_rounds(sk, ents, raw)
+    assert (len(sk.circles), len(sk.arcs)) == (1, 1)
+
+    sk.record_lines, sk.record_circles = sketchread._record_lines(ents, raw, sk.points), sketchread._record_circles(ents, raw, sk.points)
+    sk.dims = [("D1", "sgCircleDim", .02, [("sgArcHandle", 0)]), ("D2", "sgCircleDim", .03, [("sgArcHandle", 1)]),
+               ("D3", "sgAnglDim", math.pi / 4, [("sgLineHandle", 0), ("sgLineHandle", 4)])]
+    sk.measured = {"D3": ("sgAnglDim", sk.dims[2][3])}
+    out = design.sketch_feature(sk, 1)["sketch"]
+    got = {c["param"]: c for c in out["constraints"] if c.get("param")}
+    name = lambda n: out["curves"][n]["id"]
+    assert [(got[f"S_{d}"]["type"], name(got[f"S_{d}"]["c"])) for d in ("D1", "D2")] == [("diameter", "c1"), ("radius", "a1")]
+    assert (got["S_D3"]["type"], {name(got["S_D3"][k]) for k in "ab"}) == ("angle", {"l1", "l2"})
+    assert [p["fixed"] for p in out["points"] if p["id"] in ("p6", "p7")] == [True, True]
+    # a size that doesn't fit the circle at its place: the sketch numbers them some other way
+    sk.dims[0] = ("D1", "sgCircleDim", .05, [("sgArcHandle", 0)])
+    assert design._record_rounds(sk, sk.points) == {}
+
+
 def test_the_unit_lengths_are_shown_in():
     raw = state("D1", .0508, (P, 0), (P, 1)) + state("D2", .00635, (P, 0), (P, 1))
     unit = lambda *shown: sketchread._shown_unit(raw, [(0, len(raw), list(shown))])

@@ -762,6 +762,45 @@ def _record_line_dimensions(sk: Sketch, P: dict) -> dict:
     return out if right > wrong else {}
 
 
+def _angle_fit(one: tuple, two: tuple, val: float) -> tuple | None:
+    """How an angle (rad) is the turn between two lines, each its two ends: (the second first, to the
+    reversed line). Line records may run in either direction; SolidCraft's angle can reverse the
+    order and can measure to the reversed line."""
+    if min(math.dist(*one), math.dist(*two)) <= 1e-9:
+        return None
+    way = [math.atan2(b[1] - a[1], b[0] - a[0]) for a, b in (one, two)]
+    for swap, flip in ((False, False), (True, False), (False, True), (True, True)):
+        turn = way[0] - way[1] if swap else way[1] - way[0]
+        if abs(math.remainder(turn - val - (math.pi if flip else 0), 2 * math.pi)) < 1e-9:
+            return swap, flip
+    return None
+
+
+def _record_rounds(sk: Sketch, P: dict) -> dict:
+    """Radius and diameter dimensions that name their circle or arc by its place among the records of
+    those: name -> (radius or diameter, curve id). Only where every one of the sketch fits so."""
+    out = {}
+    for nm, cls, val, handles in sk.dims:
+        if cls != "sgCircleDim" or [c for c, _h in handles] != ["sgArcHandle"]:
+            continue
+        h = handles[0][1]
+        ring = sk.record_circles[h] if h < len(sk.record_circles) else None
+        if ring is None:
+            return {}
+        centre, q, edge = ring
+        r = math.dist(P[centre], P[q])
+        kind = next((k for k, times in (("radius", 1), ("diameter", 2)) if abs(times * r - abs(val)) < 1e-9), None)
+        if kind is None:
+            return {}
+        if edge:
+            continue                        # nothing here the sketch could move
+        near = lambda c, radius: math.dist(P[c], P[centre]) < 1e-9 and abs(radius - r) < 1e-9  # noqa: E731
+        cid = next((f"a{n + 1}" for n, (a, c, ctr) in enumerate(sk.arcs) if q in (a, c) and near(ctr, math.dist(P[ctr], P[a]))), None)             or next((f"c{n + 1}" for n, (c, radius) in enumerate(sk.circles) if near(c, radius)), None)
+        if cid:
+            out[nm] = kind, cid
+    return out
+
+
 def _record_line_reading(sk: Sketch, P: dict, cls: str, val: float, handles: list) -> tuple | bool | None:
     """One distance read so, whether it is a diameter, and whether a line of it needs the reading;
     False where it measures something else, None where it names anything not read. A diameter is
@@ -838,13 +877,15 @@ def sketch_constraints(sk: Sketch, index: dict, curves: list) -> tuple[list, lis
     sk.outside_points = set()
     by_record = _record_line_dimensions(sk, P)
     # what the reader found a dimension's last record to measure exactly comes before any search
-    between, gaps = {}, {}
+    between, gaps, turns, rounds = {}, {}, {}, _record_rounds(sk, P)
     for nm, _cls, val, _handles in sk.dims:
         kind, operands = sk.measured.get(nm, ("", []))
         if operands and operands[0][0] == "sgArcHandle":
             gaps[nm] = [sk.record_circles[h] for _c, h in operands]
         elif kind in ("sgPntPntDist", "sgPntPntHorDist", "sgPntPntVertDist"):
             between[nm] = (kind, *(sk.raw_point_ids[h] for _c, h in operands))
+        elif kind == "sgAnglDim":
+            turns[nm] = [sk.record_lines[h] for _c, h in operands]
         elif reading := _record_line_reading(sk, P, kind, val, operands):
             by_record[nm] = reading[:3]
     sk.dims_skipped = []
@@ -943,19 +984,37 @@ def sketch_constraints(sk: Sketch, index: dict, curves: list) -> tuple[list, lis
         turn = math.atan2(ways[1][1], ways[1][0]) - math.atan2(ways[0][1], ways[0][0])
         return any(abs(math.remainder(s * turn - val, math.pi)) < 1e-9 for s in (1, -1))
 
+    def record_line(line):
+        """The place of a line read by its record; one on a model edge is drawn as construction."""
+        a, b, edge, _axis = line
+        n = None if edge else next((n for n, ends in enumerate(sk.lines) if set(ends) == {a, b}), None)
+        cid = f"l{n + 1}" if n is not None else _recovered_line(sk, curves, index, a, b)
+        if edge:
+            sk.outside_points.update({a, b} - drawn)
+        return next(n for n, c in enumerate(curves) if c["id"] == cid)
+
+    def write_turn(nm, val, lines):
+        """An angle between two lines read by their records."""
+        if all(edge for _a, _b, edge, _axis in lines) or any(q not in index for ln in lines for q in ln[:2]):
+            return False                    # nothing here the sketch could move
+        at = [record_line(ln) for ln in lines]
+        fit = at[0] != at[1] and _angle_fit(*(tuple(P[q] for q in sk.lines[int(curves[n]["id"][1:]) - 1]) for n in at), val)
+        if not fit:
+            return False
+        swap, flip = fit
+        pname = param_name(sk.name, nm)
+        cons.append({"type": "angle", "a": at[swap], "b": at[not swap], "flip": flip,
+                     "id": f"k{len(cons) + 1}", "param": pname, "value": val})
+        params.append({"name": pname, "expr": f"{round(math.degrees(val), 9)} deg", "model": True, "unit": "deg"})
+        return True
+
     def write_record_line(nm, mm, reading):
         """One distance to or between lines read by record positions, as constraints and parameters."""
         points, lines, diameter = reading[:3]
         pi = pidx(points[0] if points else lines[0][0])
         if pi is None:
             return False
-        at = []
-        for a, b, edge, _axis in lines:
-            n = None if edge else next((n for n, ends in enumerate(sk.lines) if set(ends) == {a, b}), None)
-            cid = f"l{n + 1}" if n is not None else _recovered_line(sk, curves, index, a, b)
-            at.append(next(n for n, c in enumerate(curves) if c["id"] == cid))
-            if edge:
-                sk.outside_points.update({a, b} - drawn)
+        at = [record_line(ln) for ln in lines]
         if len(at) == 2:
             cons.append({"type": "parallel", "a": at[0], "b": at[1], "id": f"k{len(cons) + 1}"})
         pname = param_name(sk.name, nm)
@@ -1018,6 +1077,13 @@ def sketch_constraints(sk: Sketch, index: dict, curves: list) -> tuple[list, lis
         con = None
         shifts = _curve_shifts(sk)
 
+        if not phase2 and nm in rounds and rounds[nm][1] in cindex:
+            pname = param_name(sk.name, nm)
+            cons.append({"type": rounds[nm][0], "c": cindex[rounds[nm][1]], "id": f"k{len(cons) + 1}",
+                         "param": pname, "value": round(mm, 9)})
+            params.append({"name": pname, "expr": repr(round(mm, 9)), "model": True, "unit": "mm"})
+            return True
+
         if nm in vertical:
             pid = vertical[nm]
             pi = pidx(pid)
@@ -1034,6 +1100,8 @@ def sketch_constraints(sk: Sketch, index: dict, curves: list) -> tuple[list, lis
         if not phase2 and nm in by_record and write_record_line(nm, mm, by_record[nm]):
             return True
         if not phase2 and nm in gaps and write_gap(nm, abs(mm), gaps[nm]):
+            return True
+        if not phase2 and nm in turns and write_turn(nm, val, turns[nm]):
             return True
         if not phase2 and nm in between:
             kind, a, b = between[nm]
@@ -1235,23 +1303,10 @@ def sketch_constraints(sk: Sketch, index: dict, curves: list) -> tuple[list, lis
             cids = [sk.curve_of[c] for c in crv]
             if (math.isfinite(val) and 0 < val < 2 * math.pi and cids[0] != cids[1]
                     and all(cid.startswith("l") and cid in cindex for cid in cids)):
-                directions = []
-                for cid in cids:
-                    a, b = sk.lines[int(cid[1:]) - 1]
-                    pa, pb = P[a], P[b]
-                    if math.dist(pa, pb) <= 1e-9:
-                        break
-                    directions.append(math.atan2(pb[1] - pa[1], pb[0] - pa[0]))
-                if len(directions) == 2:
-                    turn = directions[1] - directions[0]
-                    # Line records may run in either direction. SolidCraft's angle
-                    # can reverse the order and can measure to the reversed line.
-                    for swap, flip in ((False, False), (True, False), (False, True), (True, True)):
-                        actual = -turn if swap else turn
-                        if abs(math.remainder(actual - val - (math.pi if flip else 0), 2 * math.pi)) < 1e-9:
-                            a, b = cids[::-1] if swap else cids
-                            con = {"type": "angle", "a": cindex[a], "b": cindex[b], "flip": flip}
-                            break
+                fit = _angle_fit(*(tuple(P[q] for q in sk.lines[int(cid[1:]) - 1]) for cid in cids), val)
+                if fit:
+                    a, b = cids[::-1] if fit[0] else cids
+                    con = {"type": "angle", "a": cindex[a], "b": cindex[b], "flip": fit[1]}
         elif cls == "sgLLDist" and len(crv) == 2 and all(c in sk.curve_of for c in crv):
             cids = [sk.curve_of[c] for c in crv]
             if cids[0] != cids[1] and all(cid.startswith("l") and cid in cindex for cid in cids):

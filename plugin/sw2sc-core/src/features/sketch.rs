@@ -460,6 +460,7 @@ fn read_sketch_once(
         sk.record_circles = record_circles(&on_edges, &sk.raw_point_ids, &sk.points);
     }
     let (segs, shift) = read_segments(b, sk, s, e, &partial, old);
+    let on_edges = entities_on(b, s, e, true, None);
     let mut on_ellipse: IndexMap<u16, Vec<u32>> = IndexMap::new();
     for (t, c, cid, pid) in &entries {
         let nm = c.clone().or_else(|| t.and_then(|t| tags.get(&t).cloned())).unwrap_or_default();
@@ -548,6 +549,7 @@ fn read_sketch_once(
     equal_circles(sk);
     recover_pattern_circles(sk, &curves);
     recorded_arc_centres(sk);
+    construction_rounds(sk, &on_edges);
     let used: HashSet<u32> = sk
         .lines
         .iter()
@@ -3441,8 +3443,10 @@ fn shown_dimensions(b: &[u8], tags: &Tags, sk: &mut Sketch, s: usize, e: usize) 
             }
         }
         let lines = handles.iter().filter(|h| h.cls == "sgLineHandle").count();
+        let mut exact = false;
         let cls = if angle {
             if handles.len() != 2 || lines != 2 { continue; }
+            exact = measured_as(sk, &handles, v) == Some("sgAnglDim");
             "sgAnglDim"
         } else if round_one {
             if handles[0].cls != "sgArcHandle" { continue; }
@@ -3452,13 +3456,15 @@ fn shown_dimensions(b: &[u8], tags: &Tags, sk: &mut Sketch, s: usize, e: usize) 
             let apart = circles_apart(sk, &handles, v);
             let cls = apart.as_ref().and_then(|on| if on[0].cls == "sgArcHandle" { Some("sgPntPntDist") } else { measured_as(sk, on, v) });
             match (cls.filter(|c| *c != "sgAnglDim"), apart) {
-                (Some(cls), Some(on)) => { handles = on; cls }
+                (Some(cls), Some(on)) => { handles = on; exact = true; cls }
                 _ => ["sgPntPntDist", "sgPntLineDist", "sgLLDist"][lines],
             }
         } else {
             continue;
         };
         let dim = Dim { name: nm.clone(), cls: cls.into(), value: v, handles };
+        sk.measured.retain(|m| m.name != *nm);
+        if exact { sk.measured.push(dim.clone()); }
         match known.get(nm) {
             Some(n) => sk.dims[*n] = dim,
             None => sk.dims.push(dim),
@@ -3971,6 +3977,59 @@ fn record_circles(ents: &[Ent], raw_ids: &[Option<u32>], points: &IndexMap<u32, 
         let (r, r2) = ((u.0 - m.0).hypot(u.1 - m.1), (v.0 - m.0).hypot(v.1 - m.1));
         (r > 1e-9 && (r - r2).abs() < 1e-9).then_some((pk, pa, edge))
     }).collect()
+}
+
+/// Add the construction circles and arcs only a curve record holds: the points' own list of curves
+/// leaves some out. They bound no profile, but dimensions and relations name them. Each gets the
+/// number that list would give it, where the other curves' numbers say how it counts.
+fn construction_rounds(sk: &mut Sketch, ents: &[Ent]) {
+    let apart = |sk: &Sketch, p: u32, q: u32| (sk.points[&p].0 - sk.points[&q].0).hypot(sk.points[&p].1 - sk.points[&q].1);
+    let drawn = |sk: &Sketch, (a, c): (u32, u32), pk: Option<u32>| -> Option<String> {
+        let near = |p: u32, q: u32| apart(sk, p, q) < 1e-9;
+        let Some(pk) = pk else { return sk.lines.iter().position(|l| *l == (a, c) || *l == (c, a)).map(|n| format!("l{}", n + 1)) };
+        if a == c {
+            let r = apart(sk, pk, a);
+            return sk.circles.iter().position(|&(m, radius)| near(m, pk) && (radius - r).abs() < 1e-9).map(|n| format!("c{}", n + 1));
+        }
+        sk.arcs.iter().position(|&(x, y, m)| near(m, pk) && [x, y].iter().all(|p| near(*p, a) || near(*p, c))
+            && [a, c].iter().all(|q| near(x, *q) || near(y, *q))).map(|n| format!("a{}", n + 1))
+    };
+    let mut number: HashMap<(String, String), i64> = HashMap::new();
+    for ((kind, h), cid) in &sk.curve_of {
+        number.entry((kind.clone(), cid.clone())).or_insert(*h as i64);
+    }
+    let (mut steps, mut new): (HashMap<i64, usize>, Vec<(u32, String)>) = Default::default();
+    for x in ents {
+        let Ent::S(rid, a, c, flag, tail) = x else { continue };
+        let at = |k: u16| sk.raw_point_ids.get(k as usize).copied().flatten().filter(|p| sk.points.contains_key(p));
+        let (Some(pa), Some(pc)) = (at(*a), at(*c)) else { continue };
+        let rounded = tail[1] == 0xFFFE;
+        let pk = if rounded { at(tail[0]) } else { None };
+        if rounded && pk.is_none() || !rounded && pa == pc { continue; }
+        let r = pk.map_or(0.0, |pk| apart(sk, pk, pa));
+        if pk.is_some_and(|pk| r < TOL || (r - apart(sk, pk, pc)).abs() >= 1e-9) { continue; }
+        if let Some(cid) = drawn(sk, (pa, pc), pk) {
+            if let Some(h) = number.get(&(if rounded { "arc" } else { "line" }.to_string(), cid)) {
+                *steps.entry(h - *rid as i64).or_default() += 1;
+            }
+        } else if let (Some(pk), 0) = (pk, *flag) {
+            if pa == pc {
+                sk.circles.push((pk, r));
+                sk.construction_circles.insert(sk.circles.len() - 1);
+                new.push((*rid, format!("c{}", sk.circles.len())));
+            } else {
+                sk.arcs.push((pa, pc, pk));
+                sk.construction_arcs.insert(sk.arcs.len() - 1);
+                new.push((*rid, format!("a{}", sk.arcs.len())));
+            }
+        }
+    }
+    let Some((step, _)) = steps.into_iter().max_by_key(|&(d, n)| (n, -d.abs(), d)) else { return };
+    for (rid, cid) in new {
+        if let Ok(h) = u16::try_from(rid as i64 + step) {
+            sk.curve_of.entry(("arc".into(), h)).or_insert(cid);
+        }
+    }
 }
 
 /// A sketch's point and curve records in order (see the Python `_entities`).
@@ -5347,6 +5406,25 @@ mod segment_tests {
         assert_eq!(read(&[state("D1", 0.01, [(c, 0), (c, 2)]), state("D2", 0.1, [(c, 1), (c, 2)]), state("D3", 0.1, [(c, 1), (0x8010, 0)])].concat()),
                    [want("D1", "sgArcHandle", 0, 2), want("D2", "sgPointHandle", 5, 3), want("D3", "sgPointHandle", 5, 0)]);
         assert_eq!(read(&state("D1", 0.02, [(c, 0), (c, 2)])), []);
+    }
+
+    #[test]
+    fn construction_circles_and_arcs_only_their_records_hold() {
+        let mut sk = Sketch::new("S", 0);
+        sk.points.extend([(1, (0.0, 0.0)), (2, (0.01, 0.0)), (3, (0.03, 0.0)), (4, (0.04, 0.0)), (5, (0.0, 0.03))]);
+        sk.raw_point_ids = (1..=5).map(Some).collect();
+        sk.lines = vec![(1, 3)];
+        sk.curve_of.insert(("line".into(), 0), "l1".into());
+        let (straight, round) = ([0, 0xFFFF, 0, 0, 0, 0], [0, 0xFFFE, 0, 0, 0, 0]);
+        let ents = [Ent::S(1, 0, 2, 1, straight), Ent::S(2, 1, 1, 0, round), Ent::S(3, 2, 4, 0, round), Ent::S(4, 3, 3, 1, round)];
+        for _ in 0..2 {
+            construction_rounds(&mut sk, &ents);
+            // one that isn't construction is left to the readers of the profile
+            assert_eq!((&sk.circles, &sk.arcs), (&vec![(1, 0.01)], &vec![(3, 5, 1)]));
+            assert!(sk.construction_circles.contains(&0) && sk.construction_arcs.contains(&0));
+            let numbers: Vec<_> = sk.curve_of.iter().map(|((_, h), c)| (*h, c.as_str())).collect();
+            assert_eq!(numbers, [(0, "l1"), (1, "c1"), (2, "a1")]);
+        }
     }
 
     #[test]

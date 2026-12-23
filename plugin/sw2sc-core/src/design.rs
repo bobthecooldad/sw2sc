@@ -1288,23 +1288,75 @@ fn record_line_reading(sk: &Sketch, p: &IndexMap<u32, (f64, f64)>, d: &crate::fe
     Some(Some(((points, lines, diameter), needed)))
 }
 
+/// The place of a line read by its record; one on a model edge is drawn as construction.
+fn record_line(sk: &mut Sketch, (a, b, edge, _): (u32, u32, bool, bool), index: &IndexMap<u32, usize>, curves: &mut Vec<Value>) -> usize {
+    let drawn = drawn_points(sk);
+    let own = if edge { None } else { sk.lines.iter().position(|&l| l == (a, b) || l == (b, a)) };
+    let cid = match own {
+        Some(n) => format!("l{}", n + 1),
+        None => recovered_line(sk, curves, (a, b), (index[&a], index[&b])),
+    };
+    if edge { sk.outside_points.extend([a, b].into_iter().filter(|q| !drawn.contains(q))); }
+    curves.iter().position(|c| c["id"] == cid.as_str()).unwrap()
+}
+
+/// How an angle (rad) is the turn between two lines, each its two ends: (the second first, to the
+/// reversed line). Line records may run in either direction; SolidCraft's angle can reverse the
+/// order and can measure to the reversed line.
+fn angle_fit(one: [(f64, f64); 2], two: [(f64, f64); 2], val: f64) -> Option<(bool, bool)> {
+    if dist(one[0], one[1]).min(dist(two[0], two[1])) <= 1e-9 { return None; }
+    let way = |[a, b]: [(f64, f64); 2]| (b.1 - a.1).atan2(b.0 - a.0);
+    let turn = way(two) - way(one);
+    [(false, false), (true, false), (false, true), (true, true)].into_iter().find(|&(swap, flip)| {
+        let delta = if swap { -turn } else { turn } - val - if flip { std::f64::consts::PI } else { 0.0 };
+        delta.sin().atan2(delta.cos()).abs() < 1e-9
+    })
+}
+
+/// An angle between two lines read by their records.
+#[allow(clippy::too_many_arguments)]
+fn write_turn(sk: &mut Sketch, name: &str, val: f64, lines: &[(u32, u32, bool, bool); 2], p: &IndexMap<u32, (f64, f64)>,
+              index: &IndexMap<u32, usize>, curves: &mut Vec<Value>, cons: &mut Vec<Value>, params: &mut Vec<Value>) -> bool {
+    // two edges: nothing here the sketch could move
+    if lines.iter().all(|l| l.2) || lines.iter().any(|l| !index.contains_key(&l.0) || !index.contains_key(&l.1)) { return false; }
+    let at = lines.map(|line| record_line(sk, line, index, curves));
+    let ends = at.map(|n| {
+        let (a, b) = sk.lines[curves[n]["id"].as_str().unwrap()[1..].parse::<usize>().unwrap() - 1];
+        [p[&a], p[&b]]
+    });
+    let Some((swap, flip)) = (at[0] != at[1]).then(|| angle_fit(ends[0], ends[1], val)).flatten() else { return false };
+    let pname = param_name(&sk.name, name);
+    cons.push(json!({"type": "angle", "a": at[swap as usize], "b": at[!swap as usize], "flip": flip,
+                     "id": format!("k{}", cons.len() + 1), "param": pname, "value": val}));
+    params.push(json!({"name": pname, "expr": format!("{} deg", repr(round(val.to_degrees(), 9))), "model": true, "unit": "deg"}));
+    true
+}
+
+/// Radius and diameter dimensions that name their circle or arc by its place among the records of
+/// those: name -> (radius or diameter, curve id). Only where every one of the sketch fits so.
+fn record_rounds(sk: &Sketch, p: &IndexMap<u32, (f64, f64)>) -> HashMap<String, (&'static str, String)> {
+    let mut out = HashMap::new();
+    for d in sk.dims.iter().filter(|d| d.cls == "sgCircleDim" && d.handles.len() == 1 && d.handles[0].cls == "sgArcHandle") {
+        let Some((centre, q, edge)) = sk.record_circles.get(d.handles[0].id as usize).copied().flatten() else { return HashMap::new() };
+        let r = dist(p[&centre], p[&q]);
+        let Some((kind, _)) = [("radius", 1.0), ("diameter", 2.0)].into_iter().find(|(_, times)| (times * r - d.value.abs()).abs() < 1e-9)
+            else { return HashMap::new() };
+        if edge { continue; }   // nothing here the sketch could move
+        let near = |c: u32, radius: f64| dist(p[&c], p[&centre]) < 1e-9 && (radius - r).abs() < 1e-9;
+        let arc = sk.arcs.iter().position(|&(a, c, ctr)| (q == a || q == c) && near(ctr, dist(p[&ctr], p[&a]))).map(|n| format!("a{}", n + 1));
+        let cid = arc.or_else(|| sk.circles.iter().position(|&(c, radius)| near(c, radius)).map(|n| format!("c{}", n + 1)));
+        if let Some(cid) = cid { out.insert(d.name.clone(), (kind, cid)); }
+    }
+    out
+}
+
 /// One distance to or between lines read by record positions, measured from sketch point `from`,
 /// as constraints and parameters.
 #[allow(clippy::too_many_arguments)]
 fn write_record_line(sk: &mut Sketch, name: &str, mm: f64, (_, lines, diameter): &LineReading, from: Option<usize>,
                      index: &IndexMap<u32, usize>, curves: &mut Vec<Value>, cons: &mut Vec<Value>, params: &mut Vec<Value>) -> bool {
     let Some(from) = from else { return false };
-    let drawn = drawn_points(sk);
-    let mut at = Vec::new();
-    for &(a, b, edge, _) in lines {
-        let own = if edge { None } else { sk.lines.iter().position(|&l| l == (a, b) || l == (b, a)) };
-        let cid = match own {
-            Some(n) => format!("l{}", n + 1),
-            None => recovered_line(sk, curves, (a, b), (index[&a], index[&b])),
-        };
-        at.push(curves.iter().position(|c| c["id"] == cid.as_str()).unwrap());
-        if edge { sk.outside_points.extend([a, b].into_iter().filter(|q| !drawn.contains(q))); }
-    }
+    let at: Vec<usize> = lines.iter().map(|line| record_line(sk, *line, index, curves)).collect();
     if at.len() == 2 {
         cons.push(json!({"type": "parallel", "a": at[0], "b": at[1], "id": format!("k{}", cons.len() + 1)}));
     }
@@ -1672,6 +1724,8 @@ fn run_dims(sk: &mut Sketch, dims: &[crate::features::Dim], index: &IndexMap<u32
     // what the reader found a dimension's last record to measure exactly comes before any search
     let mut between: HashMap<String, (String, u32, u32)> = HashMap::new();
     let mut gaps: HashMap<String, [(u32, u32, bool); 2]> = HashMap::new();
+    let mut turns: HashMap<String, [(u32, u32, bool, bool); 2]> = HashMap::new();
+    let rounds = if phase2 { HashMap::new() } else { record_rounds(sk, &p) };
     for m in sk.measured.iter().filter(|m| !phase2 && dims.iter().any(|d| d.name == m.name)) {
         if m.handles[0].cls == "sgArcHandle" {
             let ring = |h: &Handle| sk.record_circles.get(h.id as usize).copied().flatten();
@@ -1681,6 +1735,9 @@ fn run_dims(sk: &mut Sketch, dims: &[crate::features::Dim], index: &IndexMap<u32
             if let [Some(a), Some(b)] = [at(&m.handles[0]), at(&m.handles[1])] {
                 between.insert(m.name.clone(), (m.cls.clone(), a, b));
             }
+        } else if m.cls == "sgAnglDim" {
+            let line = |h: &Handle| sk.record_lines.get(h.id as usize).copied().flatten();
+            if let [Some(a), Some(b)] = [line(&m.handles[0]), line(&m.handles[1])] { turns.insert(m.name.clone(), [a, b]); }
         } else if let Some(Some((reading, _))) = record_line_reading(sk, &p, m) {
             by_record.insert(m.name.clone(), reading);
         }
@@ -1711,6 +1768,12 @@ fn run_dims(sk: &mut Sketch, dims: &[crate::features::Dim], index: &IndexMap<u32
         }
         let mm = val * 1000.0;
         let mut con: Option<Map<String, Value>> = None;
+        if let Some((kind, c)) = rounds.get(&d.name).and_then(|(kind, cid)| Some((kind, *cindex.get(cid)?))) {
+            let pname = param_name(&sk.name, &d.name);
+            cons.push(json!({"type": kind, "c": c, "id": format!("k{}", cons.len() + 1), "param": pname, "value": round(mm, 9)}));
+            params.push(json!({"name": pname, "expr": repr(round(mm, 9)), "model": true, "unit": "mm"}));
+            continue;
+        }
         if let Some(pid) = vertical.get(&d.name).copied() {
             if let Some(pi) = pidx(pid) {
                 let (first, second) = if p[&pid].0 >= 0.0 { (0, pi) } else { (pi, 0) };
@@ -1728,6 +1791,7 @@ fn run_dims(sk: &mut Sketch, dims: &[crate::features::Dim], index: &IndexMap<u32
             if write_record_line(sk, &d.name, mm, reading, from, index, curves, cons, params) { continue; }
         }
         if gaps.get(&d.name).is_some_and(|rings| write_gap(sk, &d.name, mm.abs(), rings, &p, index, curves, cons, params)) { continue; }
+        if turns.get(&d.name).is_some_and(|lines| write_turn(sk, &d.name, val, lines, &p, index, curves, cons, params)) { continue; }
         if let Some((kind, a, b)) = between.get(&d.name) {
             // along one axis two classes fit: the one it is stored under stands
             let stored = if DISTANCES[..3].contains(&cls) { point_distance(cls, val, *a, *b, &p, pidx) } else { None };
@@ -2013,23 +2077,8 @@ fn run_dims(sk: &mut Sketch, dims: &[crate::features::Dim], index: &IndexMap<u32
                 && cids[0] != cids[1] && cids.iter().all(|cid| cid.starts_with('l') && cindex.contains_key(cid)) {
                 let lines = cids.clone().map(|cid| cid[1..].parse::<usize>().ok().and_then(|n| sk.lines.get(n.saturating_sub(1)).copied()));
                 if let [Some((a0, b0)), Some((a1, b1))] = lines {
-                    if dist(p[&a0], p[&b0]) > 1e-9 && dist(p[&a1], p[&b1]) > 1e-9 {
-                        let directions = [(a0, b0), (a1, b1)].map(|(a, b)| {
-                            let (pa, pb) = (p[&a], p[&b]);
-                            (pb.1 - pa.1).atan2(pb.0 - pa.0)
-                        });
-                        let turn = directions[1] - directions[0];
-                        // Line records can run in either direction. Match the saved
-                        // angle to the line order and SolidCraft's reversed ray.
-                        for (swap, flip) in [(false, false), (true, false), (false, true), (true, true)] {
-                            let actual = if swap { -turn } else { turn };
-                            let delta = actual - val - if flip { std::f64::consts::PI } else { 0.0 };
-                            if delta.sin().atan2(delta.cos()).abs() < 1e-9 {
-                                let (a, b) = if swap { (&cids[1], &cids[0]) } else { (&cids[0], &cids[1]) };
-                                con = Some(obj(json!({"type": "angle", "a": cindex[a], "b": cindex[b], "flip": flip})));
-                                break;
-                            }
-                        }
+                    if let Some((swap, flip)) = angle_fit([p[&a0], p[&b0]], [p[&a1], p[&b1]], val) {
+                        con = Some(obj(json!({"type": "angle", "a": cindex[&cids[swap as usize]], "b": cindex[&cids[!swap as usize]], "flip": flip})));
                     }
                 }
             }
@@ -5672,6 +5721,38 @@ fn both_ways_depth2(f: &Feature) -> Option<f64> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sizes_and_angles_read_by_record_positions() {
+        let mut sk = Sketch::new("S", 0);
+        sk.points.extend([(1, (0.0, 0.0)), (2, (0.01, 0.0)), (3, (0.03, 0.0)), (5, (0.0, 0.03)), (6, (0.01, -0.02)), (7, (0.02, -0.01))]);
+        sk.lines = vec![(1, 3)];
+        sk.circles = vec![(1, 0.01)];
+        sk.arcs = vec![(3, 5, 1)];
+        sk.record_circles = vec![Some((1, 2, false)), Some((1, 3, false))];
+        sk.record_lines = vec![Some((1, 3, false, false)), Some((6, 7, true, true))];
+        let dim = |name: &str, cls: &str, value: f64, handles: &[(&str, u32)]| crate::features::Dim {
+            name: name.into(), cls: cls.into(), value,
+            handles: handles.iter().map(|(cls, id)| crate::features::Handle { cls: (*cls).into(), id: *id }).collect() };
+        let angle = dim("D3", "sgAnglDim", std::f64::consts::FRAC_PI_4, &[("sgLineHandle", 0), ("sgLineHandle", 1)]);
+        sk.dims = vec![dim("D1", "sgCircleDim", 0.02, &[("sgArcHandle", 0)]), dim("D2", "sgCircleDim", 0.03, &[("sgArcHandle", 1)]), angle.clone()];
+        sk.measured = vec![angle];
+        let p = sk.points.clone();
+        let rounds = record_rounds(&sk, &p);
+        assert_eq!((&rounds["D1"], &rounds["D2"]), (&("diameter", "c1".to_string()), &("radius", "a1".to_string())));
+        let index: IndexMap<u32, usize> = p.keys().enumerate().map(|(n, id)| (*id, n)).collect();
+        let mut curves = vec![json!({"id": "l1", "type": "line", "a": 0, "b": 2})];
+        let (mut cons, mut params) = (Vec::new(), Vec::new());
+        let lines = [sk.record_lines[0].unwrap(), sk.record_lines[1].unwrap()];
+        assert!(write_turn(&mut sk, "D3", std::f64::consts::FRAC_PI_4, &lines, &p, &index, &mut curves, &mut cons, &mut params));
+        assert_eq!((cons[0]["type"].as_str(), curves[1]["id"].as_str(), params[0]["expr"].as_str()), (Some("angle"), Some("l2"), Some("45.0 deg")));
+        assert!(sk.outside_points.contains(&6) && sk.outside_points.contains(&7) && sk.construction.contains(&1));
+        // two edges have nothing the sketch could move
+        assert!(!write_turn(&mut sk, "D3", 1.0, &[lines[1], lines[1]], &p, &index, &mut curves, &mut cons, &mut params));
+        // a size that doesn't fit the circle at its place: the sketch numbers them some other way
+        sk.dims[0].value = 0.05;
+        assert!(record_rounds(&sk, &p).is_empty());
+    }
+
     #[test]
     fn relations_say_how_their_points_are_numbered() {
         let mut sk = Sketch::new("S", 0);

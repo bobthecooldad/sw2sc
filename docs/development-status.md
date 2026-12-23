@@ -13,8 +13,10 @@ record structure and behavior. Avoid file-specific tests, identifiers and expect
   symmetrical move, one a later feature hides, or one that seems to drive reference geometry only. Those still
   count as failures.
 - Fixed generically in both converters: relations no longer in force, the record in force of a dimension, and
-  the numbering of the points relations name. The delivered trees have not been checked again yet.
-- Open: dimensions to model edges a sketch only refers to, arcs not read, and a check that sees the 34.
+  the numbering of the points relations name. Also construction circles only a record holds, sizes by the circle's
+  place, and angles to model edges: in every fifth local part 1115 of 1175 dimensions read are written, 1082 before.
+  The delivered trees have not been checked again yet.
+- Open: a check that sees the 34, and offsets, now most of what stays unwritten.
 
 ## 2026-12-23 — Fully read parts that stayed solids
 

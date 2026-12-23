@@ -987,6 +987,11 @@ place in the whole list. A distance (`sgPntPntDist`) whose two handles are circl
 the gap between them, the difference of their radii; one of them can lie on a model edge, where
 its record names the centre and one point on the circle. Other circles in a distance stand for their centres.
 
+The points' own list of curves leaves some construction circles and arcs out; their curve records are read all
+the same (flag 0). In every fifth local part 21 circles were missing so. A dimension or relation names one by its place
+among the round curves. With them, and sizes and angles read by place, 33 more dimensions there are written and none
+is lost.
+
 ### Number of copies in a sketch pattern
 
 The number of copies (`sgCircularPattCntDim`, `sgLinearPattCntDim`) is a parameter record like a

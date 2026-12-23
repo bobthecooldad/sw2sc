@@ -9,6 +9,10 @@ Each release has a survey log in `logs/survey-<version>.md`.
 - A sketch dimension is now read from the record whose value SolidWorks shows for it, and as an angle where that
   has a degree sign. An earlier state, or another dimension that once had its name, was read before in some
   sketches, and some were not read at all. Both converters.
+- Construction circles and arcs that only a curve record holds are now drawn, so the sizes and relations that name
+  them are written. Both converters.
+- A radius or diameter finds its circle or arc by its place among the records, and an angle can be measured to a
+  model edge. Both converters.
 - A sketch relation that is no longer in force is no longer written, nor joined to the one before it. Both converters.
 - A sketch's relations now say by which numbering they name its points, where its dimensions don't. Both converters.
 - Read whether a boss merges with the bodies it touches. One that doesn't is written as a body of its own.
