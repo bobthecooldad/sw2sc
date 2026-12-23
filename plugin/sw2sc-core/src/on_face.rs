@@ -10,6 +10,11 @@ type V3 = [f64; 3];
 /// How far (mm) a sketch's plane may lie from the face it was drawn on.
 const OFF_MM: f64 = 1e-4;
 
+/// This step only starts in the first half of the time a part has, and is dropped when three
+/// quarters of it are gone: a tree that is right must not be lost to it.
+const START: f64 = 0.5 * TIME_BUDGET;
+const STOP: f64 = 0.75 * TIME_BUDGET;
+
 fn v3(v: &Value) -> Option<V3> {
     let a = v.as_array().filter(|a| a.len() == 3)?;
     Some([a[0].as_f64()?, a[1].as_f64()?, a[2].as_f64()?])
@@ -48,6 +53,7 @@ pub fn only_face(faces: &Value, plane: &Value) -> Option<Value> {
 /// `tree` with each such sketch on its face, where it still builds `reference`. None where nothing
 /// changes. A sketch whose face doesn't hold it keeps its fixed plane.
 pub fn attach(reference: &Value, tree: &Value, feats: &[Feature], ev: &mut dyn Evaluator) -> Option<Value> {
+    if ev.now() >= START { return None; }
     let list = tree["features"].as_array()?;
     let mut found: Vec<(usize, Value)> = Vec::new();
     for (i, g) in list.iter().enumerate().skip(1) {
@@ -57,7 +63,7 @@ pub fn attach(reference: &Value, tree: &Value, feats: &[Feature], ev: &mut dyn E
         let drawn = feats.iter().filter(|f| Some(f.name.as_str()) == g["name"].as_str()).filter_map(|f| f.sketch.as_ref())
             .any(|sk| drawn_on_a_face(sk, &o, &cross(&x, &y)));
         if !drawn { continue; }
-        if ev.now() >= TIME_BUDGET { return None; }
+        if ev.now() >= STOP { return None; }
         let mut before = tree.clone();
         before["features"] = json!(&list[..i]);
         if let Some(on) = ev.faces(&before).and_then(|f| only_face(&f, plane)) { found.push((i, on)); }
@@ -77,10 +83,10 @@ pub fn attach(reference: &Value, tree: &Value, feats: &[Feature], ev: &mut dyn E
         // one of them loses its face: each by itself
         out = tree.clone();
         for one in &found {
-            if ev.now() >= TIME_BUDGET { break; }
+            if ev.now() >= STOP { return None; }
             let trial = with(&out, std::slice::from_ref(one));
             if holds(&trial, ev) { out = trial; }
         }
     }
-    (out != *tree && ev.now() < TIME_BUDGET && ev.shape_matches(reference, &out)).then_some(out)
+    (out != *tree && ev.now() < STOP && ev.shape_matches(reference, &out)).then_some(out)
 }

@@ -79,22 +79,34 @@ fn a_pocket_stays_under_the_top_of_a_thicker_plate() {
     assert!((volume(&mut ev, &thicker) - (20.0 * 20.0 * 8.0 - 25.0)).abs() < 1e-6);
 }
 
-/// Its faces are the plate's; a design with a sketch on a face never builds.
-struct Loses;
+/// Its faces are the plate's; a design with a sketch on a face never builds, or always does.
+/// `at`: the seconds gone when asked, `slow` more after each look at faces.
+struct Host { loses: bool, at: std::cell::Cell<f64>, slow: f64 }
 
-impl Evaluator for Loses {
+impl Evaluator for Host {
     fn evaluate(&mut self, d: &Value) -> Option<sw2sc_core::verify::Eval> {
         let lost = d["features"].as_array()?.iter().any(|f| f["plane"]["type"] == "face");
-        Some(sw2sc_core::verify::Eval { volume: Some(1.0), errors: if lost { vec!["the reference no longer exists".into()] } else { vec![] }, ..Default::default() })
+        Some(sw2sc_core::verify::Eval { volume: Some(1.0), area: Some(6.0), lo: Some([0.0; 3]), hi: Some([1.0; 3]), com: Some([0.5; 3]), errors: if lost && self.loses { vec!["the reference no longer exists".into()] } else { vec![] }, ..Default::default() })
     }
     fn edges(&mut self, _d: &Value) -> Option<Value> { None }
-    fn faces(&mut self, _d: &Value) -> Option<Value> { Some(json!([{"name": "F2:top", "point": [1.0, 1.0, 5.0], "plane_normal": Z}])) }
+    fn faces(&mut self, _d: &Value) -> Option<Value> { self.at.set(self.at.get() + self.slow); Some(json!([{"name": "F2:top", "point": [1.0, 1.0, 5.0], "plane_normal": Z}])) }
     fn difference_volume(&mut self, _a: &Value, _b: &Value) -> Option<f64> { Some(0.0) }
-    fn now(&self) -> f64 { 0.0 }
+    fn now(&self) -> f64 { self.at.get() }
 }
+
+fn host(loses: bool, at: f64, slow: f64) -> Host { Host { loses, at: std::cell::Cell::new(at), slow } }
 
 #[test]
 fn a_sketch_whose_face_is_lost_keeps_its_plane() {
     let tree = plate("5");
-    assert!(attach(&tree, &tree, &feats("face it is on"), &mut Loses).is_none());
+    assert!(attach(&tree, &tree, &feats("face it is on"), &mut host(true, 0.0, 0.0)).is_none());
+}
+
+#[test]
+fn a_late_or_slow_part_keeps_its_tree_as_it_is() {
+    let tree = plate("5");
+    let tried = |at: f64, slow: f64| attach(&tree, &tree, &feats("face it is on"), &mut host(false, at, slow)).is_some();
+    assert!(tried(10.0, 100.0));
+    assert!(!tried(160.0, 0.0));
+    assert!(!tried(140.0, 100.0));
 }

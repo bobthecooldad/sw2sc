@@ -26,7 +26,7 @@ Each release has a survey log in `logs/survey-<version>.md`.
 - A sketch drawn on a face now moves with that face when an earlier size changes. Every sketch was written on a
   fixed plane, so a thicker plate left a cut below its top. Only a sketch the file records as drawn on a face is put
   on one, only where exactly one flat face lies in its plane, and only where the solid stays the same. Others keep
-  their fixed plane. Both converters.
+  their fixed plane. Both converters. The plugin leaves this out where a part has used half its time.
 - Read whether a boss merges with the bodies it touches. One that doesn't is written as a body of its own.
   Before, every boss after the first was joined. Both converters.
 - Rounds and chamfers on faces a mirror or pattern copied are matched with those copies. SolidWorks gives all
