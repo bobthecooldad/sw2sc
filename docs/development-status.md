@@ -5,6 +5,19 @@ lists open work and [clean-room notes](clean-room.md) describe the format eviden
 Keep detailed local diagnostics in the ignored working log. Describe inputs by their
 record structure and behavior. Avoid file-specific tests, identifiers and expectations.
 
+## 2026-12-23 — Fillets SolidCraft refuses, and fillets of old files
+
+- A tester's part stopped at a fillet SolidCraft refuses because it is as wide as a round face beside its edge.
+  Generated cases show the same on 0.68.0 and 0.69.1 for an open edge, at radii from 0.2 to 400 mm. One
+  0.0001 mm smaller builds, so such a fillet is now written that much smaller. Others that never build are
+  kept suppressed, within the limits in the changelog. A part delivered so is reported as not the original shape.
+- Not verified: the tester's own part, which is not here. No local part has this refusal, so this rests on
+  generated parts, among them wrong ones that must be refused.
+- Old files name faces by number (layout in clean-room.md). Of 48 unread fillets and chamfers in 14 parts, the
+  edges or the size of 31 are now read. No part becomes fully read by it: each has other unread features.
+- Not read: fillets between two faces, chamfers whose distance has no name, and numbers of faces first written
+  outside a fillet or chamfer.
+
 ## 2026-12-23 — Pattern dimensions in older files, and a volume check that never ran
 
 - An older file of the public part with 49 features built a solid of the right volume with patterned holes in

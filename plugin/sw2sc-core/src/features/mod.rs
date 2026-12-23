@@ -20,6 +20,7 @@ pub mod sketch;
 pub mod splines;
 mod sources;
 pub mod spatial;
+pub mod written_faces;
 
 
 use indexmap::IndexMap;

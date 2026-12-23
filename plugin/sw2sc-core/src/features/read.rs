@@ -1807,6 +1807,12 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
     let mut last_sketch: Option<usize> = None; // index into out
     let fids: HashSet<u32> = named.iter().map(|x| fid(b, &x.1)).collect();
     let rec_offsets: Vec<usize> = recs.iter().map(|x| x.offset).collect();
+    // the rounds of an old file, which names a face by number once it has been written
+    let spans: Vec<(usize, usize)> = named.iter().enumerate()
+        .filter(|(_, (_, r, nm))| r.cls == CHAMFER || r.cls != "VarFillet_c" && is_fillet_class(&r.cls, kw_saved_types.get(nm).map(String::as_str)))
+        .map(|(n, (_, r, _))| (r.offset, named.get(n + 1).map_or(b.len(), |x| x.1.offset)))
+        .collect();
+    let old_edges = super::written_faces::edges(b, &spans, &fids, &tags);
     for n in 0..named.len() {
         let (k0, ref r, ref nm) = named[n];
         // A bitmap is embedded in its sketch's records. It can precede the
@@ -2380,6 +2386,9 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
                 let d = kw_feature_own(&kw, nm).and_then(|i| kw_dims(&i).into_iter().find(|d| d.0 == "D1")).map(|d| unescape(&d.1));
                 rad = d.and_then(|t| kw_length(Some(t.trim().trim_start_matches('R')), b, r.offset, end, &mut unit)).map(|mm| mm / 1000.0);
             }
+            if rad.is_none() && cls != CHAMFER {
+                rad = super::written_faces::shown_radius(b, r.offset, end);
+            }
             let (groups, mut tagged) = edge_refs_tagged(b, &recs, k, end, &fids, fid(b, r), r.offset, true, false, f.kind == "fillet", false);
             f.edges = groups.iter().map(|g| (g[0], g[1])).collect();
             f.edge_ends = groups.iter().map(|g| (g[2], g[3])).collect();
@@ -2403,6 +2412,12 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
                     f.edge_ends = groups.iter().map(|g| (g[2], g[3])).collect();
                     (tagged, alt_tagged) = (round_tagged, vec![]);
                 }
+            }
+            if let Some(old) = old_edges.get(&r.offset).filter(|_| !f.full_round) {
+                f.edges = old.iter().map(|q| (q[0], q[1])).collect();
+                f.edge_ends = old.iter().map(|q| (q[2], q[3])).collect();
+                f.edge_alternatives.clear();
+                (tagged, alt_tagged) = (vec![], vec![]);
             }
             edge_tags.push((r.offset, tagged, alt_tagged));
             if f.kind == "chamfer" {

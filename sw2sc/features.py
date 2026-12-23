@@ -19,7 +19,7 @@ import struct
 from dataclasses import dataclass, field, replace
 from itertools import takewhile
 
-from . import archive, combines, ribs, sheetread
+from . import archive, combines, ribs, sheetread, written_faces
 
 STREAM = "Contents/Config-0-ResolvedFeatures"
 _CONFIG_STREAM = re.compile(r"^Contents/Config-(\d+)-ResolvedFeatures$")
@@ -976,6 +976,11 @@ def read(sw) -> list[Feature] | None:
     unit: list = [None]  # the unit KeyWords shows lengths in (as mm), once a value has shown it
     fids = {_fid(b, r) for _k, r, _nm in named}
     rec_offsets = [x.offset for x in recs]
+    # the rounds of an old file, which names a face by number once it has been written
+    starts = [r.offset for _k, r, _nm in named] + [len(b)]
+    old_edges = written_faces.edges(b, [(r.offset, starts[n + 1]) for n, (_k, r, nm) in enumerate(named)
+                                        if r.cls == CHAMFER or r.cls != "VarFillet_c"
+                                        and _is_fillet_class(r.cls, kw_feature_types.get(nm))], fids, tags)
     for n, (k, r, nm) in enumerate(named):
         # LOOP PREVENTION: stop after MAX_FEATURE_ITERATIONS if no features are being added
         _feature_iteration += 1
@@ -1169,6 +1174,8 @@ def read(sw) -> list[Feature] | None:
                 d1 = next((v for n, v in sheetread.own_dims(kw, nm) if n == "D1"), None)
                 mm = _kw_length(d1.strip().lstrip("R"), b, r.offset, end, unit) if d1 is not None else None
                 rad = mm / 1000 if mm is not None else None
+            if rad is None and r.cls != CHAMFER:
+                rad = written_faces.shown_radius(b, r.offset, end)
             tagged, alt_tagged = [], []
             groups = _edge_refs(b, recs, k, end, fids, _fid(b, r), r.offset, tagged=tagged, own_faces_first=f.kind == "fillet")
             f.edges = [g[:2] for g in groups]
@@ -1189,6 +1196,10 @@ def read(sw) -> list[Feature] | None:
                 if groups:
                     f.full_round, f.edge_alternatives, tagged, alt_tagged = True, [], round_tagged, []
                     f.edges, f.edge_ends = [g[:2] for g in groups], [g[2:] for g in groups]
+            if r.offset in old_edges and not f.full_round:
+                f.edges = [q[:2] for q in old_edges[r.offset]]
+                f.edge_ends = [q[2:] for q in old_edges[r.offset]]
+                f.edge_alternatives, tagged, alt_tagged = [], [], []
             edge_tags.append((f, tagged, alt_tagged))
             if f.kind == "chamfer":
                 # a chamfer: D1 its distance; D2 its angle (an angle parameter, radians) or a

@@ -190,6 +190,16 @@ Record each new finding here.
   side, an end, the other side, the other end). Some fillets list the faces before the edges; the
   selection is then the edge lists up to the first one repeated. Checked on the public NIST
   parts: in the fillets read right before, the edge lists give the same edges.
+- **Faces named by number in old files:** each object is written in full once, and later uses give only its
+  number: a u16 below 0x8000. Each class name written and each object takes the next number of the stream. A
+  selection is the round's own faces, a u16 count, then that many lists of four words, each a face or a number.
+  Between the class tag and the feature reference stands a number too, where newer files have two zero bytes.
+  A feature reference can hold a save record with the folder and name of a file; later ones give its number.
+  The edges the round made follow, each with the number of its list. From our own byte comparison: in one
+  file with 28 fillets the numbers resolve in 24, and two stay out because the faces they name are first
+  written elsewhere. A radius dimension also shows its value after the text `R`:
+  `FF FF FF FF`, the value, `08 00 00 00 10 00 00 00`, 8 bytes, the value again. It equals the named size
+  in all 449 fillets that have one size and both.
 - **Full round fillets:** a `Fillet_c` that KeyWords lists without any dimension has exactly three of
   those face lists, each headed `<n> 00 00 00 00 03 00 00`: one side, the other side and the face
   between them, each with the faces around it in order. The third borders both others, which gives
