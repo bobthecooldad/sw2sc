@@ -186,8 +186,8 @@ fn class_before(b: &[u8], p: usize, name: &[u8]) -> Option<usize> {
     (b[p - 1] >= 0x80).then_some(p - 2)
 }
 
-/// Whether the list of outlines whose first has its count at p picks the sketch they belong to,
-/// whole, whichever are named: `<u16 kind> <suObArray class> <u16 count> <moSketchChain_c class>`
+/// Whether the list of outlines whose first has its count at p picks none of them, whichever are
+/// named, only the sketch they belong to: `<u16 kind> <suObArray class> <u16 count> <moSketchChain_c class>`
 /// goes before it, and the kind is 2 there, 1 where it picks the outlines.
 fn whole_sketch(b: &[u8], p: usize) -> bool {
     let kind = || {
@@ -197,9 +197,9 @@ fn whole_sketch(b: &[u8], p: usize) -> bool {
     kind().is_some_and(|k| u16_at(b, k) == 2)
 }
 
-/// The outlines picked in b[start..end], in order, each as the segment numbers it is named by, or
-/// None where the whole sketch is picked.
-fn picked_outlines(b: &[u8], start: usize, end: usize) -> Option<Vec<Vec<u32>>> {
+/// The outlines picked in b[start..end], in order, each as the segment numbers it is named by; none
+/// where the list only names the sketch they belong to.
+fn picked_outlines(b: &[u8], start: usize, end: usize) -> Vec<Vec<u32>> {
     let (mut out, mut p, end) = (Vec::new(), start, end.min(b.len()));
     while p + 22 <= end {
         let x = &b[p..p + 22];
@@ -210,7 +210,7 @@ fn picked_outlines(b: &[u8], start: usize, end: usize) -> Option<Vec<Vec<u32>>> 
                     let at = p - 4 * n;
                     if u16_at(b, at - 2) as usize == n {
                         if out.is_empty() && whole_sketch(b, at - 2) {
-                            return None;
+                            return out;
                         }
                         out.push((0..n).map(|k| u32_at(b, at + 4 * k)).collect());
                         break;
@@ -225,7 +225,7 @@ fn picked_outlines(b: &[u8], start: usize, end: usize) -> Option<Vec<Vec<u32>>> 
             p += 1;
         }
     }
-    Some(out)
+    out
 }
 
 /// The edges of a region as closed runs, each edge naming the ones before and after it. An outline
@@ -697,8 +697,7 @@ fn read_regions(b: &[u8], feats: &mut [Feature]) {
         }
         let Some(own) = feats.iter().rposition(|g| g.kind == "sketch" && g.sketch.is_some() && Some(&g.name) == f.profile.as_ref()) else { continue };
         let start = feats.iter().map(|g| g.offset).filter(|x| *x < f.offset).max().unwrap_or(0);
-        // (the whole sketch has the regions picked with it too)
-        let Some(outlines) = picked_outlines(b, start, f.offset) else { continue };
+        let outlines = picked_outlines(b, start, f.offset);
         let none = || (!outlines.is_empty()).then(|| Ok((feats[own].fid, Vec::new())));
         let Some(got) = picked_contours(b, start, f.offset, &ids).or_else(none) else { continue };
         let got = got.and_then(|(id, contours)| {
@@ -732,7 +731,9 @@ pub fn area(sk: &Sketch, regions: &[Region]) -> f64 {
 
 /// The regions as a SolidCraft profile: by their curves where each is a whole closed loop of the
 /// sketch, else with the side of each curve too, which tells apart the regions the same curves bound.
-pub fn profiles(sk: &Sketch, regions: &[Region]) -> Value {
+/// `by_curves` leaves the sides out: a region where one curve ends partway along another can be one
+/// SolidCraft knows by its curves only.
+pub fn profiles(sk: &Sketch, regions: &[Region], by_curves: bool) -> Value {
     let loops: Vec<Vec<&str>> = regions.iter().map(|r| {
         let mut out: Vec<&str> = Vec::new();
         for (c, _) in r {
@@ -744,7 +745,7 @@ pub fn profiles(sk: &Sketch, regions: &[Region]) -> Value {
     }).collect();
     let whole: Vec<BTreeSet<String>> = design::loops(sk).into_iter().map(|(ids, _)| ids.into_iter().collect()).collect();
     let closed = loops.iter().all(|l| whole.contains(&l.iter().map(|c| c.to_string()).collect()));
-    if closed || regions.iter().flatten().any(|(_, side)| side.is_none()) {
+    if by_curves || closed || regions.iter().flatten().any(|(_, side)| side.is_none()) {
         return json!({"type": "curves", "loops": loops});
     }
     let sided: Vec<Vec<Value>> = loops.iter().zip(regions).map(|(l, r)| l.iter().map(|c| {
@@ -919,8 +920,9 @@ mod tests {
     fn the_part_of_one_circle_outside_the_other() {
         let (sk, boss) = part(&CROSSED, &crossed(1), &[vec![(2, 2, 1, LEFT), (1, 1, 2, RIGHT)]], two, 0);
         assert_eq!(boss.regions, region(&[("c1", "inside"), ("c2", "outside")]));
-        assert_eq!(profiles(&sk, boss.regions.as_ref().unwrap()), json!({"type": "sided_curves", "loops": [
+        assert_eq!(profiles(&sk, boss.regions.as_ref().unwrap(), false), json!({"type": "sided_curves", "loops": [
             [{"curve": "c1", "side": "inside"}, {"curve": "c2", "side": "outside"}]]}));
+        assert_eq!(profiles(&sk, boss.regions.as_ref().unwrap(), true), json!({"type": "curves", "loops": [["c1", "c2"]]}));
     }
 
     #[test]
@@ -933,7 +935,7 @@ mod tests {
     fn a_whole_loop_goes_by_its_curves() {
         let points = [(0.0, 0.0), (0.01, 0.0), (0.05, 0.0), (0.06, 0.0)];
         let (sk, boss) = part(&points, &crossed(1), &[vec![(2, 2, 2, LEFT)]], two, 0);
-        assert_eq!(profiles(&sk, boss.regions.as_ref().unwrap()), json!({"type": "curves", "loops": [["c2"]]}));
+        assert_eq!(profiles(&sk, boss.regions.as_ref().unwrap(), false), json!({"type": "curves", "loops": [["c2"]]}));
     }
 
     #[test]
@@ -1097,6 +1099,10 @@ mod tests {
                 let (_, boss) = with(&points, &crossed(1), &list, two);
                 assert_eq!(boss.regions.map(|r| r.len()), want.map(|r| r.len()), "{kind}");
             }
+            let mut list = outlines(&[&[1]]);
+            list.splice(..2, [&[2, 0], &class[..]].concat());
+            let picked = [Record::choice(&[vec![(2, 2, 2, LEFT)]], &[], false), list].concat();
+            assert_eq!(with(&points, &crossed(1), &picked, two).1.regions, region(&[("c2", "inside")]));
         }
     }
 

@@ -310,6 +310,8 @@ struct Ctx<'a> {
     patience: f64,
     /// Profiles the kernel found no closed region in (`profile_key`), in this constraint mode.
     unclosed: HashSet<String>,
+    /// The features whose picked regions SolidCraft knows only by their curves, without sides.
+    by_curves: HashSet<String>,
     /// The extrusions some way of whose profile did not fail so, in this constraint mode.
     closed: HashSet<String>,
     /// An extrusion no way of whose profile closes, whatever was built before it: this constraint
@@ -340,6 +342,13 @@ fn profile_key(f: &Feature, choices: &Choices, picks: &Picks) -> String {
 /// Whether SolidCraft found no closed region in this profile.
 fn never_closes(f: &Feature, r: &Eval) -> bool {
     f.profile.as_ref().is_some_and(|p| r.errors.iter().any(|e| e.starts_with(&format!("{p} has no closed profiles"))))
+}
+
+/// Whether SolidCraft has no region with the sides this profile gives: it knows some by their curves alone.
+fn sides_unknown(f: &Feature, r: &Eval) -> bool {
+    f.regions.is_some() && r.errors.iter().any(|e| {
+        ["inside", "outside", "left of", "right of", "both sides of"].iter().any(|side| e.starts_with(&format!("unknown profile {side} `")))
+    })
 }
 
 /// Python's `round(x, 6)` as a key part.
@@ -994,7 +1003,7 @@ pub fn rebuild_placed(feats: &mut Vec<Feature>, reference: &Value, name: &str, e
         reference: reference.clone(),
         ref_planes: None, dead_ends: HashMap::new(), missed: HashMap::new(), ref_edges: None, ref_edge_lengths: Vec::new(),
         solid: false, solid_wanted: false, first_until: deadline - 0.6 * budget, deep_at: deadline - budget, patience: 0.1 * budget,
-        unclosed: HashSet::new(), closed: HashSet::new(), hopeless: None,
+        unclosed: HashSet::new(), by_curves: HashSet::new(), closed: HashSet::new(), hopeless: None,
         left_out: vec![], left_out_sets: HashMap::new(), instead: None, refused_until: deadline - 0.5 * budget,
     };
     // a part with a surface cut discards pieces the box check can't foresee: the relaxed pass
@@ -4786,13 +4795,21 @@ fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Pick
                 if nth >= unflipped {
                     p_to = p_to.with(&format!("flipside:{}", f.name), json!(true));
                 }
+                let by_curves = format!("curves:{}", f.name);
+                if ctx.by_curves.contains(&f.name) {
+                    p_to = p_to.with(&by_curves, json!(true));
+                }
                 // (a profile that doesn't close fails every way: once is enough, and what is left
                 // of its other side is no profile either)
                 let drawn = profile_key(&f, &c2, &p_to);
                 if ctx.unclosed.contains(&drawn) {
                     continue;
                 }
-                let (_d, r) = ctx.prefix(&c2, &p_to, &f.name);
+                let (_d, mut r) = ctx.prefix(&c2, &p_to, &f.name);
+                if r.as_ref().is_some_and(|r| sides_unknown(&f, r)) && ctx.by_curves.insert(f.name.clone()) {
+                    p_to = p_to.with(&by_curves, json!(true));
+                    r = ctx.prefix(&c2, &p_to, &f.name).1;
+                }
                 if r.as_ref().is_some_and(|r| never_closes(&f, r)) {
                     ctx.unclosed.insert(drawn);
                     continue;
@@ -6466,7 +6483,7 @@ mod rebuild_tests {
                 unsupported: HashMap::new(), reach: None, deepest: 0, fails: HashMap::new(),
                 reference: json!({}), ref_planes: None, dead_ends: HashMap::new(), missed: HashMap::new(), ref_edges: None, ref_edge_lengths: Vec::new(),
                 solid: false, solid_wanted: false, first_until: 0.0, deep_at: 0.0, patience: 0.0,
-                unclosed: HashSet::new(), closed: HashSet::new(), hopeless: None,
+                unclosed: HashSet::new(), by_curves: HashSet::new(), closed: HashSet::new(), hopeless: None,
                 left_out: vec![], left_out_sets: HashMap::new(), instead: None, refused_until: 0.0,
             };
             ctx.planes = [("Sketch2".to_string(), 0), ("Sketch3".to_string(), 0)].into();
@@ -6974,7 +6991,7 @@ mod rebuild_tests {
             unsupported: HashMap::new(), reach: None, deepest: 0, fails: HashMap::new(),
             reference: json!({}), ref_planes: None, dead_ends: HashMap::new(), missed: HashMap::new(), ref_edges: None, ref_edge_lengths: Vec::new(),
             solid: false, solid_wanted: false, first_until: 0.0, deep_at: 0.0, patience: 0.0,
-            unclosed: HashSet::new(), closed: HashSet::new(), hopeless: None, left_out: vec![], left_out_sets: HashMap::new(), instead: None, refused_until: 0.0,
+            unclosed: HashSet::new(), by_curves: HashSet::new(), closed: HashSet::new(), hopeless: None, left_out: vec![], left_out_sets: HashMap::new(), instead: None, refused_until: 0.0,
         };
         split_face_tools(&mut ctx, &split, &Choices::new(), &Picks::new())
     }
@@ -7137,7 +7154,7 @@ mod rebuild_tests {
             unsupported: HashMap::new(), reach: None, deepest: 0, fails: HashMap::new(),
             reference, ref_planes: None, dead_ends: HashMap::new(), missed: HashMap::new(), ref_edges: None, ref_edge_lengths: Vec::new(),
             solid: false, solid_wanted: false, first_until: 0.0, deep_at: 0.0, patience: 0.0,
-            unclosed: HashSet::new(), closed: HashSet::new(), hopeless: None, left_out: vec![], left_out_sets: HashMap::new(), instead: None, refused_until: 0.0,
+            unclosed: HashSet::new(), by_curves: HashSet::new(), closed: HashSet::new(), hopeless: None, left_out: vec![], left_out_sets: HashMap::new(), instead: None, refused_until: 0.0,
         };
         let as_found = ctx.judge(&json!({"id": "candidate"}));
         // the same evidence decides where the design is placed for delivery first, and the placed
@@ -7408,6 +7425,11 @@ mod both_ways_spans_tests {
         assert!(never_closes(&f, &failed("Sketch2 has no closed profiles: 2 ends of its curves touch no other curve")));
         assert!(!never_closes(&f, &failed("Sketch1 has no closed profiles: 2 ends of its curves touch no other curve")));
         assert!(!never_closes(&f, &failed("through all needs a body to cut")));
+        let g = Feature { regions: Some(vec![]), ..f.clone() };
+        for (m, want) in [("unknown profile inside `a1`, right of `l1` in Sketch2", true), ("unknown profile left of `l1` in Sketch2", true),
+                          ("unknown profile `l1` in Sketch2", false), ("through all needs a body to cut", false)] {
+            assert_eq!((sides_unknown(&g, &failed(m)), sides_unknown(&f, &failed(m))), (want, false), "{m}");
+        }
     }
 
     #[test]

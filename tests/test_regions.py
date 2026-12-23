@@ -106,6 +106,7 @@ class RegionTests(unittest.TestCase):
         self.assertEqual(boss.regions, [[("c1", "inside"), ("c2", "outside")]])
         self.assertEqual(regions.profiles(sk, boss.regions), {"type": "sided_curves", "loops": [
             [{"curve": "c1", "side": "inside"}, {"curve": "c2", "side": "outside"}]]})
+        self.assertEqual(regions.profiles(sk, boss.regions, True), {"type": "curves", "loops": [["c1", "c2"]]})
 
     def test_a_clockwise_circle_has_its_inside_on_the_right(self):
         edges = [(2, 2, 1, RIGHT), (1, 1, 2, LEFT)]
@@ -132,7 +133,7 @@ class RegionTests(unittest.TestCase):
     def test_a_list_of_outlines_can_pick_the_whole_sketch(self):
         points = [(0.0, 0.0), (0.01, 0.0), (0.05, 0.0), (0.06, 0.0)]
         for classes in ((declared("suObArray"), declared("moSketchChain_c")), (b"\x10\x91", b"\x12\x91")):
-            for kind, picked, want in ((1, [], [[("c1", "inside")]]), (2, [], None), (2, [alone(2, LEFT)], None)):
+            for kind, picked, want in ((1, [], [[("c1", "inside")]]), (2, [], None), (2, [alone(2, LEFT)], [[("c2", "inside")]])):
                 b, feats = part(points, crossed(), picked, circles=[(1, 0.01), (3, 0.01)], outlines=(1,))
                 at = b.rindex(b"\x10\x90")
                 head = struct.pack("<H", kind) + classes[0] + b"\x01\0" + classes[1]

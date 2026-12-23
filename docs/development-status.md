@@ -36,7 +36,8 @@ record structure and behavior. Avoid file-specific tests, identifiers and expect
   are now arcs. The records also keep curves deleted since, in parts that already work too, so a curve only they
   have is not added.
 - The list of outlines a boss or cut picks has a kind before it. In 105 local features it is 1, the outlines
-  named; in 17 it is 2, and those take the whole sketch whichever outline is named. One is 3, not understood.
+  named; in 17 it is 2, and the outline named is no choice: regions picked with it stand (checked on one part by
+  volume), else the whole sketch is used. One is 3, not understood.
 - Open: rounds SolidCraft calls larger than the faces beside them although their edges are now named.
 
 ## 2026-12-23 — Fillets SolidCraft refuses, and fillets of old files

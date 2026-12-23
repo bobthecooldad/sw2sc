@@ -51,7 +51,7 @@ _box = {"relax": False, "blocked": False}
 # profiles the kernel found no closed region in (`_profile_key`), the extrusions some way of whose
 # profile did not fail so, and one no way of whose profile closes: that constraint mode can't make
 # the part, whatever is built before it
-_shut = {"unclosed": set(), "closed": set(), "hopeless": None}
+_shut = {"unclosed": set(), "by_curves": set(), "closed": set(), "hopeless": None}
 
 
 # how far the search got and what SolidCraft said of each feature (`_refused_round`): the errors by
@@ -998,7 +998,7 @@ def rebuild(feats: list, reference: dict, name: str, cli: str | None = None, pla
         # A conflicting extrude can justify trying alternative sketch frames.
         conflicting_extrude = any(getattr(f, "alt_kind", None) for f in extr)
         for constraints in (True, "dimensions", False):  # preserve dimensions if relations prevent a match
-            _shut.update(unclosed=set(), closed=set(), hopeless=None)
+            _shut.update(unclosed=set(), by_curves=set(), closed=set(), hopeless=None)
             if relax_first:
                 _box["relax"] = True
                 found = _search(name, feats, extr, revs, sk_list, options, rev_opts, path, cli, ref, constraints, ref_path)
@@ -1364,6 +1364,13 @@ def _profile_key(f, choices, picked) -> tuple:
     parts = [(k, repr(v)) for k, v in picked.items() if k.endswith(profile) or k in own]
     parts += [(k, repr(sorted(v))) for k, v in choices.items() if k.endswith(profile) and k.startswith(("arcs:", "sweeps:"))]
     return f.name, tuple(sorted(parts))
+
+
+def _sides_unknown(f, r) -> bool:
+    """Whether SolidCraft has no region with the sides this profile gives: it knows some by their
+    curves alone."""
+    sides = tuple(f"unknown profile {side} `" for side in ("inside", "outside", "left of", "right of", "both sides of"))
+    return bool(getattr(f, "regions", None) is not None and r and any(str(e).startswith(sides) for e in r.get("errors") or []))
 
 
 def _never_closes(f, r) -> bool:
@@ -2933,12 +2940,18 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                     p_to = dict(p_to, **{"thin:" + f.name: side})
                 if fl:
                     p_to = dict(p_to, **{"flipside:" + f.name: True})
+                if f.name in _shut["by_curves"]:
+                    p_to = dict(p_to, **{"curves:" + f.name: True})
                 # (a profile that doesn't close fails every way: once is enough, and what is left of
                 # its other side is no profile either)
                 drawn = _profile_key(f, c2, p_to)
                 if drawn in _shut["unclosed"]:
                     continue
                 _d, r = _prefix(name, feats, c2, planes, constraints, p_to, f.name, cli, tmp)
+                if _sides_unknown(f, r) and f.name not in _shut["by_curves"]:
+                    _shut["by_curves"].add(f.name)
+                    p_to = dict(p_to, **{"curves:" + f.name: True})
+                    _d, r = _prefix(name, feats, c2, planes, constraints, p_to, f.name, cli, tmp)
                 if _never_closes(f, r):
                     _shut["unclosed"].add(drawn)
                     continue

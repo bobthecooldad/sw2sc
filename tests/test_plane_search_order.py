@@ -107,6 +107,16 @@ def test_whether_a_profile_closes_depends_on_how_it_is_drawn_alone():
     assert not verify._never_closes(f, {"errors": []}) and not verify._never_closes(f, None)
 
 
+def test_a_region_solidcraft_knows_only_by_its_curves():
+    from types import SimpleNamespace
+    f = SimpleNamespace(regions=[[("a1", "inside")]])
+    for message, want in (("unknown profile inside `a1`, right of `l1` in Sketch2", True), ("unknown profile left of `l1` in Sketch2", True),
+                          ("unknown profile `l1` in Sketch2", False), ("through all needs a body to cut", False)):
+        assert verify._sides_unknown(f, {"errors": [message]}) is want
+        assert not verify._sides_unknown(SimpleNamespace(regions=None), {"errors": [message]})
+    assert not verify._sides_unknown(f, None)
+
+
 def test_a_reference_without_volume_stops_a_tree_that_makes_a_solid():
     f = lambda *kinds: [Feature(k, k, 0, "") for k in kinds]  # noqa: E731
     solid = {"features": [{"type": "import", "step": "#1=MANIFOLD_SOLID_BREP('',#2);"}]}

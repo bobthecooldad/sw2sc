@@ -4154,7 +4154,7 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                 let all = to.is_some_and(|t| t.as_str() == Some("all"));
                 let mut g = extrude_feature(f, nid, ids[&prof], &d, &op, &profiles, to.filter(|_| !all));
                 if let Some(regions) = &f.regions {     // the record says which parts of the sketch
-                    g["profiles"] = crate::features::regions::profiles(sk, regions);
+                    g["profiles"] = crate::features::regions::profiles(sk, regions, pick(&format!("curves:{}", f.name)).is_some());
                 }
                 if all {
                     g["extent"] = json!({"convention": "total_distance", "direction": d, "distance": "0", "through_all": true});

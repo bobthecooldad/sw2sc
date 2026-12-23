@@ -25,7 +25,8 @@ extrude's own record, as `<class> <u16 count> <count u32 segment numbers> 01 00 
 the sketch picks nothing. Outlines that are all the sketch has are no choice.
 
 The list of outlines is `<u16 kind> <suObArray class> <u16 count>` and the outlines, the class of each
-`moSketchChain_c`. Kind 1 picks them. Kind 2 picks the sketch they belong to, whole, whichever are named.
+`moSketchChain_c`. Kind 1 picks them. Kind 2 picks none of them, whichever are named: the regions picked with it
+stand, and without any the whole sketch is used.
 
 Nothing is guessed: a record that does not read whole, or names a curve the sketch reader did not
 read, is reported and leaves the feature as it was."""
@@ -145,9 +146,9 @@ def picked_contours(b: bytes, start: int, end: int, sketches: set):
     return known[0], out
 
 
-def picked_outlines(b: bytes, start: int, end: int) -> list | None:
-    """The outlines picked in b[start:end], in order, each as the segment numbers it is named by, or
-    None where the whole sketch is picked."""
+def picked_outlines(b: bytes, start: int, end: int) -> list:
+    """The outlines picked in b[start:end], in order, each as the segment numbers it is named by; none
+    where the list only names the sketch they belong to."""
     out: list = []
     for m in _OUTLINE_END.finditer(b, start, end):
         if struct.unpack("<H", m[1])[0] != len(out):
@@ -157,7 +158,7 @@ def picked_outlines(b: bytes, start: int, end: int) -> list | None:
             at = m.start() - 4 * n
             if struct.unpack_from("<H", b, at - 2)[0] == n:
                 if not out and _WHOLE_SKETCH.search(b, max(start, at - 50), at - 2):
-                    return None
+                    return []
                 out.append(list(struct.unpack_from(f"<{n}I", b, at)))
                 break
             if b[at + 2:at + 4] != b"\0\0":
@@ -448,8 +449,6 @@ def _read_regions(b: bytes, feats: list) -> None:
         start = max((x for x in offsets if x < f.offset), default=0)
         got = picked_contours(b, start, f.offset, set(by_id))
         outlines = picked_outlines(b, start, f.offset)
-        if outlines is None:        # (it has the regions picked with it too)
-            continue
         if got is None:
             if not outlines:
                 continue
@@ -489,14 +488,15 @@ def area(sk, regions: list) -> float:
     return sum((x[2] - x[0]) * (x[3] - x[1]) for x in boxes)
 
 
-def profiles(sk, regions: list) -> dict:
+def profiles(sk, regions: list, by_curves: bool = False) -> dict:
     """The regions as a SolidCraft profile: by their curves where each is a whole closed loop of
     the sketch, else with the side of each curve too, which tells apart the regions the same
-    curves bound."""
+    curves bound. `by_curves` leaves the sides out: a region where one curve ends partway along
+    another can be one SolidCraft knows by its curves only."""
     from .sketchread import _loops
     loops = [list(dict.fromkeys(c for c, _side in r)) for r in regions]
     whole = {frozenset(ids) for ids, _poly in _loops(sk)}
-    if all(frozenset(loop) in whole for loop in loops) or any(side is None for r in regions for _c, side in r):
+    if by_curves or all(frozenset(loop) in whole for loop in loops) or any(side is None for r in regions for _c, side in r):
         return {"type": "curves", "loops": loops}
     return {"type": "sided_curves", "loops": [
         [{"curve": c, "side": sides[0] if len(sides) == 1 else "both"} for c, sides in _sides(r).items()] for r in regions]}

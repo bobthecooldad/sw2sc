@@ -2572,7 +2572,7 @@ def design(name: str, feats: list[Feature], choices: dict, planes: dict | None =
             region = (fillets or {}).get("line_region:" + f.profile)
             if f.regions:       # the record says which parts of the sketch
                 from .regions import profiles as region_profiles
-                profiles = region_profiles(sk_of[f.profile], f.regions)
+                profiles = region_profiles(sk_of[f.profile], f.regions, bool((fillets or {}).get("curves:" + f.name)))
             elif region is not None:
                 from .line_regions import line_regions
                 plan = line_regions(sk_of[f.profile])
