@@ -2422,6 +2422,12 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
             edge_tags.push((r.offset, tagged, alt_tagged));
             if f.kind == "chamfer" {
                 rad = find_in(b, &d1, r.offset, end).and_then(|j| param_value(b, j));
+                if rad.is_none() {
+                    let d = kw_feature_own(&kw, nm).and_then(|i| kw_dims(&i).into_iter().find(|d| d.0 == "D1")).map(|d| unescape(&d.1));
+                    if let Some(t) = d.filter(|t| shown_number(t).is_some() && !t.contains('/')) {
+                        rad = super::written_faces::shown_distance(b, r.offset, end, |mm| shown_as(Some(&t), mm));
+                    }
+                }
                 let j2 = find_in(b, &d2n, r.offset, end);
                 let d2 = j2.and_then(|j| param_value(b, j));
                 let owner = j2.and_then(|j| recs.iter().filter(|x| x.offset <= j).next_back());

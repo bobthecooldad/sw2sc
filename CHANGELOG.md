@@ -11,7 +11,8 @@ Each release has a survey log in `logs/survey-<version>.md`.
   stay in the tree suppressed, only where every difference from the part's own solid lies at their edges and is
   no larger than they can make. The report names them and says the shape is not the original. Both converters.
 - Read the edges of fillets and chamfers in old files, which write a face in full once and name it by a number
-  after that, and the radius of a fillet whose dimension has a name of its own or is another one's. Both converters.
+  after that, the radius of a fillet whose dimension has a name of its own or is another one's, and the distance
+  of a chamfer that has no name in the record. Both converters.
 - Read the spacing and direction of linear patterns in older files, which store both without the
   empty text and with a shorter lead than newer ones. Both converters.
 - A search is given up where the features left cannot make up what the build has too little of. This check

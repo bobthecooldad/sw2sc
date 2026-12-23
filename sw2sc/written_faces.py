@@ -18,6 +18,7 @@ _FACE = re.compile(rb"[\x00-\xff][\x80-\xff][\x00-\xff][\x00-\x7f](?=[\x00-\xff]
 _MADE = re.compile(rb"\xff{16}\x00{9,24}", re.S)       # inside the record of an edge that was made
 _MADE_LIST = re.compile(rb"[\x00-\xff][\x80-\xff]\x01\x00{7}\x04\x00\x00\x00\x00\x05\x00\x00", re.S)
 _SHOWN = re.compile(rb"\xff{4}([\x00-\xff]{8})\x08\x00\x00\x00\x10\x00\x00\x00[\x00-\xff]{8}\1", re.S)
+_SHOWN_TWICE = re.compile(rb"(?=\xff{4}([\x00-\xff]{8})\x08\x00\x00\x00\x10\x00\x00\x00[\x00-\xff]{8}([\x00-\xff]{8}))", re.S)
 _RADIUS_MARK = b"\xff\xfe\xff\x01R\x00"
 _MAX_EDGES = 400
 
@@ -300,6 +301,19 @@ def edges(b: bytes, spans: list, fids: set, tags: dict) -> dict:
             if all(q[0] != q[1] for q in quads):
                 out[s] = quads
     return out
+
+
+def shown_distance(b: bytes, s: int, e: int, listed) -> float | None:
+    """A chamfer's distance (m) as its dimension shows it, for one whose size is not under its name
+    D1: the one value shown (its two copies may differ in the last digits) for which `listed(mm)`
+    says that KeyWords lists it. None for several."""
+    found: list = []
+    for m in _SHOWN_TWICE.finditer(b, s, e):
+        v, w = struct.unpack("<d", m[1])[0], struct.unpack("<d", m[2])[0]
+        if 1e-7 < w < 10 and abs(v - w) <= 1e-9 * w and listed(w * 1000) \
+                and not any(abs(w - x) <= 1e-9 * w for x in found):
+            found.append(w)
+    return found[0] if len(found) == 1 else None
 
 
 def shown_radius(b: bytes, s: int, e: int) -> float | None:

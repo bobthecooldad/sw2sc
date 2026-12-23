@@ -145,3 +145,17 @@ def test_the_radius_its_dimension_shows():
     assert wf.shown_radius(b, 0, len(b)) == 0.003
     for b in (shown(0.003, 0.004), shown(), shown(0.003, mark=b""), shown(-1.0)):
         assert wf.shown_radius(b, 0, len(b)) is None
+
+
+def test_the_distance_its_dimension_shows():
+    def distance(*pairs):
+        b = bytes(50)
+        for v, w in pairs:
+            b += b"\xff" * 4 + struct.pack("<d", v) + b"\x08\0\0\0\x10\0\0\0\1\0\0\0\1\0\0\0" + struct.pack("<d", w) + bytes(12)
+        return wf.shown_distance(b, 0, len(b), lambda mm: abs(mm - 0.5) < 0.05)
+    assert distance((0.0005000000000000001, 0.0005)) == 0.0005
+    # another dimension's value beside it; two that could both be meant; none listed
+    assert distance((0.02, 0.02), (0.0005, 0.0005), (0.0005, 0.0005)) == 0.0005
+    assert distance((0.0005, 0.0005), (0.00052, 0.00052)) is None
+    assert distance((0.02, 0.02)) is None
+    assert distance((0.0005, 0.0006)) is None

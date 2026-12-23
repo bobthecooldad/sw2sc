@@ -386,6 +386,24 @@ pub fn edges(b: &[u8], spans: &[(usize, usize)], fids: &HashSet<u32>, tags: &Tag
     }).collect()
 }
 
+/// A chamfer's distance (m) as its dimension shows it, for one whose size is not under its name D1:
+/// the one value shown (its two copies may differ in the last digits) for which `listed(mm)` says
+/// that KeyWords lists it. None for several.
+pub fn shown_distance(b: &[u8], s: usize, e: usize, listed: impl Fn(f64) -> bool) -> Option<f64> {
+    let b = b.get(s..e.min(b.len()))?;
+    let mut found: Option<f64> = None;
+    for w in b.windows(36).filter(|w| w[..4] == [0xff; 4] && w[12..20] == [8, 0, 0, 0, 16, 0, 0, 0]) {
+        let (v, again) = (f64::from_le_bytes(w[4..12].try_into().ok()?), f64::from_le_bytes(w[28..36].try_into().ok()?));
+        if 1e-7 < again && again < 10.0 && (v - again).abs() <= 1e-9 * again && listed(again * 1000.0) {
+            if found.is_some_and(|x| (x - again).abs() > 1e-9 * again) {
+                return None;
+            }
+            found = found.or(Some(again));
+        }
+    }
+    found
+}
+
 /// The radius (m) as its dimension shows it, for one whose size has another name than D1 or is
 /// another dimension's. None where the feature shows no radius, or several values.
 pub fn shown_radius(b: &[u8], s: usize, e: usize) -> Option<f64> {
@@ -579,6 +597,27 @@ mod tests {
         let mut w = Writer::new(700);
         let span = w.round(28, &[[A, B, TOP, BOTTOM]], None);
         assert!(edges(&w.b, &[span], &[26, 28].into(), &tags()).is_empty());
+    }
+
+    #[test]
+    fn the_distance_its_dimension_shows() {
+        let shown = |values: &[(f64, f64)]| {
+            let mut b = vec![0; 50];
+            for (v, w) in values {
+                b.extend([0xff; 4]);
+                b.extend(v.to_le_bytes());
+                b.extend([8, 0, 0, 0, 16, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]);
+                b.extend(w.to_le_bytes());
+                b.extend([0; 12]);
+            }
+            shown_distance(&b, 0, b.len(), |mm| (mm - 0.5).abs() < 0.05)
+        };
+        assert_eq!(shown(&[(0.0005000000000000001, 0.0005)]), Some(0.0005));
+        // another dimension's value beside it; two that could both be meant; none listed
+        assert_eq!(shown(&[(0.02, 0.02), (0.0005, 0.0005), (0.0005, 0.0005)]), Some(0.0005));
+        assert_eq!(shown(&[(0.0005, 0.0005), (0.00052, 0.00052)]), None);
+        assert_eq!(shown(&[(0.02, 0.02)]), None);
+        assert_eq!(shown(&[(0.0005, 0.0006)]), None);
     }
 
     #[test]

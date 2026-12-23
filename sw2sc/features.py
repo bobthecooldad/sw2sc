@@ -1206,6 +1206,10 @@ def read(sw) -> list[Feature] | None:
                 # second distance
                 j = b.find(b"\xff\xfe\xff\x02D\x001\x00", r.offset, end)
                 rad = _param_value(b, j) if j >= 0 else None
+                if rad is None:
+                    d1 = next((v for n, v in sheetread.own_dims(kw, nm) if n == "D1"), None)
+                    if d1 and re.search(r"\d", d1) and "/" not in d1:
+                        rad = written_faces.shown_distance(b, r.offset, end, lambda mm: _shown_as(d1, mm))
                 j2 = b.find(b"\xff\xfe\xff\x02D\x002\x00", r.offset, end)
                 d2 = _param_value(b, j2) if j2 >= 0 else None
                 owner = [x for x in recs if x.offset <= j2][-1:] if j2 >= 0 and recs else []
