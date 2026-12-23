@@ -531,6 +531,25 @@ fn numbered_curves(b: &[u8], sk: &mut Sketch, start: usize) -> BTreeMap<u32, Str
     out
 }
 
+/// Lines every record of which says construction (its flag is 0) are construction lines.
+fn mark_construction(b: &[u8], sk: &mut Sketch, start: usize) {
+    let (records, _) = entities_numbered(b, start, sk.end);
+    let points: Vec<Option<(f64, f64)>> = records.iter().filter_map(|x| if let Ent::P(_, x, y, located) = x { Some(located.then_some((*x, *y))) } else { None }).collect();
+    let at = |n: u16| points.get(n as usize).copied().flatten();
+    let drawn: Vec<_> = records.iter().filter_map(|x| match x {
+        Ent::S(_, a, c, flag, tail) if tail[1] != 0xFFFE => Some((at(*a)?, at(*c)?, *flag)),
+        _ => None,
+    }).collect();
+    for (n, line) in sk.lines.iter().enumerate() {
+        let (Some(&u), Some(&v)) = (sk.points.get(&line.0), sk.points.get(&line.1)) else { continue };
+        let near = |p, q| dist(p, q) < 1e-7;
+        let mut flags = drawn.iter().filter(|(p, q, _)| near(u, *p) && near(v, *q) || near(u, *q) && near(v, *p)).map(|x| x.2).peekable();
+        if flags.peek().is_some() && flags.all(|flag| flag == 0) {
+            sk.construction.insert(n);
+        }
+    }
+}
+
 /// Take an arc whose centre can be either of two points (`Sketch::alt_centres`) as its own record
 /// draws it: the record has its centre, and is taken where that is as far from both ends.
 fn settle_centres(b: &[u8], sk: &mut Sketch, start: usize) {
@@ -567,6 +586,7 @@ pub(super) fn read(b: &[u8], feats: &mut [Feature]) {
     for f in feats.iter_mut().filter(|f| f.kind == "sketch") {
         let start = f.offset;
         if let Some(sk) = f.sketch.as_mut() {
+            mark_construction(b, sk, start);
             settle_centres(b, sk, start);
         }
     }
@@ -849,6 +869,16 @@ mod tests {
         assert_eq!(design::arc_ends(&sk, 2, 3, 1), (3, 2));
         assert!(design::short_arcs(&sk).is_empty());
         assert_eq!(boss.regions, region(&[("l1", "left"), ("a1", "inside")]));
+    }
+
+    #[test]
+    fn a_line_its_records_call_construction_is_construction() {
+        // a square with its diagonals: one is construction, the other is drawn over a real line
+        let points = [(0.0, 0.0), (0.01, 0.0), (0.01, 0.01), (0.0, 0.01)];
+        let line = |number, a, c, flag| drawn(number, a, c, None, 1, false, flag);
+        let curves = [line(1, 0, 1, 1), line(2, 1, 2, 1), line(3, 2, 3, 1), line(4, 3, 0, 1), line(0, 2, 0, 0), line(0, 1, 3, 0), line(5, 3, 1, 1)];
+        let (sk, _) = part(&points, &curves, &[], |sk| sk.lines = vec![(1, 2), (2, 3), (3, 4), (4, 1), (1, 3), (2, 4)], 0);
+        assert_eq!(sk.construction, BTreeSet::from([4]));
     }
 
     #[test]

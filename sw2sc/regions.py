@@ -321,6 +321,23 @@ def numbered_curves(b: bytes, sk, start: int) -> dict:
     return out
 
 
+def mark_construction(b: bytes, sk, start: int) -> None:
+    """Lines every record of which says construction (its flag is 0) are construction lines."""
+    from .sketchread import _entities
+    records = _entities(b, start, sk.end)
+    points = [x for x in records if x[0] == "P"]
+    at = lambda n: points[n][2:4] if n < len(points) and points[n][4] else None  # noqa: E731
+    drawn = [(at(a), at(c), flag) for kind, _cid, a, c, flag, tail in (x for x in records if x[0] == "S") if tail[1] != 0xFFFE]
+    drawn = [x for x in drawn if x[0] is not None and x[1] is not None]
+    for n, (u, v) in enumerate(sk.lines):
+        if n in sk.construction or u not in sk.points or v not in sk.points:
+            continue
+        near = lambda pid, q: math.dist(sk.points[pid], q) < 1e-7  # noqa: E731
+        flags = {flag for p, q, flag in drawn if near(u, p) and near(v, q) or near(u, q) and near(v, p)}
+        if flags == {0}:
+            sk.construction = set(sk.construction) | {n}
+
+
 def settle_centres(b: bytes, sk, start: int) -> None:
     """Take an arc whose centre can be either of two points (`Sketch.alt_centres`) as its own record
     draws it: the record has its centre, and is taken where that is as far from both ends."""
@@ -356,6 +373,7 @@ def read(b: bytes, feats: list) -> None:
     (`Sketch.numbered`)."""
     for f in feats:
         if f.kind == "sketch" and f.sketch:
+            mark_construction(b, f.sketch, f.offset)
             settle_centres(b, f.sketch, f.offset)
     _read_regions(b, feats)
     starts = {f.name: f.offset for f in feats if f.kind == "sketch" and f.sketch}

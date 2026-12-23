@@ -129,6 +129,13 @@ class RegionTests(unittest.TestCase):
         self.assertEqual(_arc_ends(sk, 2, 3, 1, 0), (3, 2))
         self.assertEqual(boss.regions, [[("l1", "left"), ("a1", "inside")]])
 
+    def test_a_line_its_records_call_construction_is_construction(self):
+        # a square with its diagonals: one is construction, the other is drawn over a real line
+        points = [(0.0, 0.0), (0.01, 0.0), (0.01, 0.01), (0.0, 0.01)]
+        curves = [curve(1, 0, 1), curve(2, 1, 2), curve(3, 2, 3), curve(4, 3, 0), curve(0, 2, 0, flag=0), curve(0, 1, 3, flag=0), curve(5, 3, 1)]
+        sk, _boss = self.read(points, curves, [], lines=[(1, 2), (2, 3), (3, 4), (4, 1), (1, 3), (2, 4)])
+        self.assertEqual(sk.construction, {4})
+
     def test_an_arc_between_two_centres_takes_the_one_its_record_has(self):
         # a chord with an arc; the handles left its centre open between (0, 3) and (0, -8)
         points = [(-0.004, 0.0), (0.004, 0.0), (0.0, 0.003)]
