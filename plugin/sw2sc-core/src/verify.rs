@@ -202,9 +202,12 @@ pub const BOUNDARY_MM: f64 = 0.01;
 ///
 /// A flat, cylindrical, conical, spherical or toroidal face must be on the same surface; one that
 /// is free-form in either solid is told by its area and its centre, its edges being compared too.
+///
+/// How many bodies hold those faces isn't asked: the part's own solid can come in as one body
+/// where the part has several, which no boolean here compares.
 pub fn same_boundary<E: Evaluator + ?Sized>(ev: &mut E, reference: &Value, candidate: &Value) -> bool {
     let (Some(a), Some(b)) = (ev.evaluate(candidate), ev.evaluate(reference)) else { return false };
-    if !same(Some(&a), Some(&b)) || !same_volume(Some(&a), Some(&b)) || !b.volume.is_some_and(|v| v > 0.0) || a.names.len() != b.names.len() {
+    if !same(Some(&a), Some(&b)) || !same_volume(Some(&a), Some(&b)) || !b.volume.is_some_and(|v| v > 0.0) {
         return false;
     }
     let (Some(lo), Some(hi)) = (b.lo, b.hi) else { return false };

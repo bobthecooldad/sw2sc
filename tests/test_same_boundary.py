@@ -62,6 +62,9 @@ def test_the_boundary_check_needs_the_measurements_to_agree(monkeypatch, tmp_pat
     monkeypatch.setattr(verify, "_design_edges", lambda *_: [line((0, 0, 0), (10, 0, 0)), line((10, 0, 0), (10, 5, 0))])
     ref, cand = str(tmp_path / "ref"), str(tmp_path / "cand")
     assert verify.same_boundary("cli", ref, cand)
+    # the part's own solid can hold two bodies as one
+    numbers["cand"] = dict(good, bodies=["b", "c"])
+    assert verify.same_boundary("cli", ref, cand)
     for change in ({"volume": 100.01}, {"area": 161.0}, {"com": [5.1, 2.5, 1]}, {"errors": ["x"]}):
         numbers["cand"] = dict(good, **change)
         assert not verify.same_boundary("cli", ref, cand)

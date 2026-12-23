@@ -21,6 +21,54 @@ impl Evaluator for NoDifference {
     fn now(&self) -> f64 { self.0.now() }
 }
 
+/// Two 1 mm cubes, the second at `x`, listed as `bodies` bodies; with `turned`, one edge elsewhere.
+struct Cubes;
+
+impl Evaluator for Cubes {
+    fn evaluate(&mut self, d: &Value) -> Option<Eval> {
+        let names = (0..d["bodies"].as_u64()?).map(|n| format!("Body{n}")).collect();
+        Some(Eval { volume: Some(2.0), area: Some(12.0), lo: Some([0.0; 3]), hi: Some([6.0, 1.0, 1.0]), com: Some([3.0, 0.5, 0.5]), names, ..Default::default() })
+    }
+    fn faces(&mut self, d: &Value) -> Option<Value> {
+        let mut out = Vec::new();
+        for x in [0.0, d["x"].as_f64()?] {
+            for axis in 0..3 {
+                for side in [0.0, 1.0] {
+                    let (mut at, mut normal) = ([x + 0.5, 0.5, 0.5], [0.0; 3]);
+                    at[axis] += side - 0.5;
+                    normal[axis] = 1.0;
+                    out.push(json!({"surface_type": "plane", "area": 1.0, "centroid": at, "exact": true, "plane_normal": normal}));
+                }
+            }
+        }
+        out.truncate(d["faces"].as_u64().unwrap_or(12) as usize);
+        Some(Value::Array(out))
+    }
+    fn edges(&mut self, d: &Value) -> Option<Value> {
+        let mut out = Vec::new();
+        for x in [0.0, d["x"].as_f64()?] {
+            for (a, b) in [([0.0, 0.0], [0.0, 1.0]), ([0.0, 1.0], [1.0, 1.0]), ([1.0, 1.0], [1.0, 0.0]), ([1.0, 0.0], [0.0, 0.0])] {
+                let y = if d["turned"] == true { 0.5 } else { 0.0 };
+                out.push(json!({"start": [x + a[0], a[1], y], "end": [x + b[0], b[1], y], "length": 1.0,
+                                "mid": [x + (a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0, y]}));
+            }
+        }
+        Some(Value::Array(out))
+    }
+    fn difference_volume(&mut self, _target: &Value, _tool: &Value) -> Option<f64> { None }
+    fn now(&self) -> f64 { 0.0 }
+}
+
+#[test]
+fn a_part_of_two_bodies_is_the_solid_that_holds_both_as_one() {
+    let solid = json!({"bodies": 1, "x": 5.0});
+    assert!(same_boundary(&mut Cubes, &solid, &json!({"bodies": 2, "x": 5.0})));
+    // the second body elsewhere, a face missing, other edges: the totals alone would accept each
+    for wrong in [json!({"bodies": 2, "x": 4.9}), json!({"bodies": 2, "x": 5.0, "faces": 11}), json!({"bodies": 2, "x": 5.0, "turned": true})] {
+        assert!(!same_boundary(&mut Cubes, &solid, &wrong), "{wrong}");
+    }
+}
+
 fn box_design(move_by: f64) -> serde_json::Value {
     let mut sk = Sketch::new("Sketch1", 0);
     for (k, (x, y)) in [(1, (0.0, 0.0)), (2, (10.0, 0.0)), (3, (10.0, 10.0)), (4, (0.0, 10.0))] {
