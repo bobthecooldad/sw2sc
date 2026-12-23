@@ -2509,7 +2509,7 @@ fn with_fillets(ctx: &mut Ctx, choices: &Choices, picks: &Picks, sink: &mut Sink
     }
     let f = ctx.by_fname(&pending).unwrap().clone();
     let known = picks.known.clone();
-    let cands = fillets::candidates(&d, &f, ctx.feats, ctx.ev, known.as_deref().map(|v| v.as_slice()));
+    let cands = fillets::candidates(&d, &f, ctx.feats, ctx.ev, known.as_deref().map(|v| v.as_slice()), &[]);
     for (edges, amaps) in cands.into_iter().take(fillets::choice_limit(&f)) {
         if ctx.late() {
             return false;
@@ -5133,7 +5133,7 @@ fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Pick
                     o.remove("pending");
                 }
                 let known = picks.known.clone();
-                let mut cands = fillets::candidates(&d, &f, ctx.feats, ctx.ev, known.as_deref().map(|v| v.as_slice()));
+                let mut cands = fillets::candidates(&d, &f, ctx.feats, ctx.ev, known.as_deref().map(|v| v.as_slice()), &[]);
                 if cands.is_empty() {
                     // (one of them, or a face SolidWorks names, gone: as a fillet's)
                     cands = fillets::candidates_less_one(&d, &f, ctx.feats, ctx.ev, known.as_deref().map(|v| v.as_slice()));
@@ -6193,7 +6193,8 @@ fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Pick
             } else if f.kind == "sheetcorner" {
                 sheet_corner_candidates(ctx, &d)
             } else {
-                fillets::candidates(&d, &f, ctx.feats, ctx.ev, known.as_deref().map(|v| v.as_slice()))
+                load_ref_edges(ctx);
+                fillets::candidates(&d, &f, ctx.feats, ctx.ev, known.as_deref().map(|v| v.as_slice()), ctx.ref_edges.as_deref().unwrap_or(&[]))
             };
             if cands.is_empty() && (f.kind == "fillet" || f.kind == "chamfer") {
                 // none: one of the edges SolidWorks names may be gone before the fillet (a corner
@@ -6225,8 +6226,7 @@ fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Pick
             }
             if cands.len() > 1 && (f.kind == "fillet" || f.kind == "chamfer") {
                 load_ref_edges(ctx);
-                let middles: Vec<[f64; 3]> = ctx.ref_edges.iter().flatten().map(|e| e.2).collect();
-                fillets::rounded_first(&mut cands, &middles);
+                fillets::rounded_first(&mut cands, ctx.ref_edges.as_deref().unwrap_or(&[]));
             }
             // an edge flange: where its bend starts on the edge, and which way it bends
             let mut opts: Vec<Option<Value>> = vec![None];

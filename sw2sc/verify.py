@@ -3439,7 +3439,7 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
         if d.pop("pending", None) != f.name:
             return
         flips = [False, True] if f.kind == "chamfer" and (f.chamfer_mm2 is not None or abs(f.chamfer_deg - 45) > 1e-6) else [False]
-        found = fillets.rounded_first(fillets.candidates(d, f, feats, cli, tmp, picked.get("")), ref_edges)
+        found = fillets.rounded_first(fillets.candidates(d, f, feats, cli, tmp, picked.get(""), ref_edges), ref_edges)
         if f.name in rounds_gone:
             # SolidCraft can't build it: kept suppressed, on the edges that fit best
             found = [x for x in found if x[0]]

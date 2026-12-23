@@ -510,8 +510,43 @@ fn chain_curves(b: &[u8], sk: &mut Sketch, start: usize) -> Vec<String> {
     out
 }
 
-/// Give each extrude the regions its record picks (`Feature::regions`).
+/// The sketch's curves by the number their records carry, which is also the number of the side face
+/// an extrude or a revolve makes from the curve. Only where one record has the number and it is one
+/// curve as read, no other number's.
+fn numbered_curves(b: &[u8], sk: &mut Sketch, start: usize) -> BTreeMap<u32, String> {
+    let (points, by_number) = numbered(b, start, sk.end);
+    let drawn = |s: &Sketch| (s.lines.len(), s.arcs.len(), s.circles.len());
+    let before = drawn(sk);
+    let mut out: BTreeMap<u32, String> = BTreeMap::new();
+    for (&number, got) in by_number.iter().filter(|(n, got)| **n != 0 && got.len() == 1) {
+        let found = curve(sk, &got[0], &points);
+        if drawn(sk) != before { // a curve the handles did not give
+            sk.lines.truncate(before.0);
+            sk.arcs.truncate(before.1);
+            sk.circles.truncate(before.2);
+        } else if let Some((kind, n, _)) = found {
+            out.insert(number, format!("{kind}{}", n + 1));
+        }
+    }
+    let all: Vec<String> = out.values().cloned().collect();
+    out.retain(|_, c| all.iter().filter(|x| *x == c).count() == 1);
+    out
+}
+
+/// Give each extrude the regions its record picks (`Feature::regions`), the sketches of each sweep
+/// the curves of their chain, and each profile its curves by number (`Sketch::numbered`).
 pub(super) fn read(b: &[u8], feats: &mut [Feature]) {
+    read_regions(b, feats);
+    let profiles: BTreeSet<String> = feats.iter().filter(|f| matches!(f.kind.as_str(), "boss" | "cut" | "revolve" | "revcut")).filter_map(|f| f.profile.clone()).collect();
+    for name in profiles {
+        let Some(f) = feats.iter_mut().rev().find(|g| g.kind == "sketch" && g.sketch.is_some() && g.name == name) else { continue };
+        let start = f.offset;
+        let sk = f.sketch.as_mut().unwrap();
+        sk.numbered = numbered_curves(b, sk, start);
+    }
+}
+
+fn read_regions(b: &[u8], feats: &mut [Feature]) {
     let sketches: BTreeMap<u32, usize> = feats.iter().enumerate().filter(|(_, f)| f.kind == "sketch" && f.sketch.is_some())
         .map(|(n, f)| (f.fid, n)).collect();
     let ids: BTreeSet<u32> = sketches.keys().copied().collect();
@@ -780,6 +815,20 @@ mod tests {
         assert_eq!(design::arc_ends(&sk, 2, 3, 1), (3, 2));
         assert!(design::short_arcs(&sk).is_empty());
         assert_eq!(boss.regions, region(&[("l1", "left"), ("a1", "inside")]));
+    }
+
+    #[test]
+    fn a_profile_has_its_curves_by_their_records_numbers() {
+        // a square and a circle; number 3 is on two records, and 5 is a line the handles did not give
+        let points = [(0.0, 0.0), (0.01, 0.0), (0.01, 0.01), (0.0, 0.01), (0.05, 0.0), (0.055, 0.0)];
+        let line = |number, a, c| drawn(number, a, c, None, 1, false, 1);
+        let curves = [line(17, 1, 2), line(4, 0, 1), line(3, 2, 3), line(3, 3, 0), line(5, 0, 2), drawn(9, 5, 5, Some(4), 1, false, 1)];
+        let (sk, _) = part(&points, &curves, &[], |sk| {
+            sk.lines = vec![(1, 2), (2, 3), (3, 4), (4, 1)];
+            sk.circles = vec![(5, 0.005)];
+        }, 0);
+        assert_eq!(sk.numbered, BTreeMap::from([(17, "l2".into()), (4, "l1".into()), (9, "c1".into())]));
+        assert_eq!(sk.lines.len(), 4);
     }
 
     #[test]

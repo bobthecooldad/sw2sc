@@ -879,7 +879,24 @@ def _merged_face_edges(prefix, feats, sc, faces, wanted, records=None):
     return out
 
 
-def _candidates(prefix: dict, fillet, feats: list, cli: str, tmp: str, known: list | None = None) -> list:
+def _numbered_faces(fillet, feats: list, design_id: dict) -> dict:
+    """The side faces a round names, by the number SolidWorks gives a face: that of the sketch curve
+    it is made from (`Sketch.numbered`)."""
+    by_fid = {f.fid: f for f in feats}
+    sketches = {f.name: f.sketch for f in feats if f.kind == "sketch" and f.sketch}
+    out = {}
+    for ref in {r for e in [*fillet.edges, *(fillet.edge_ends or ())] for r in e}:
+        kind, fid, number = ref
+        source = by_fid.get(fid)
+        sk = sketches.get(source.profile) if kind == "side" and source is not None and fid in design_id else None
+        curve = sk.numbered.get(number) if sk is not None else None
+        if curve is not None:
+            out[ref] = ("side", design_id[fid], curve)
+    return out
+
+
+def _candidates(prefix: dict, fillet, feats: list, cli: str, tmp: str, known: list | None = None,
+                part_edges: list | None = None) -> list:
     """The edge sets the fillet `fillet` could round in the design `prefix` (everything before
     it), each with the assignments of SolidWorks faces that reach it. Smooth edges (an arc running on
     from a line) are no fillet's: they are left out."""
@@ -905,6 +922,10 @@ def _candidates(prefix: dict, fillet, feats: list, cli: str, tmp: str, known: li
         a, b = edge[0]
         return a[0] == b[0] == "side" and (a[1], frozenset((a[2], b[2]))) in smooth
     not_seams = [e for e in sc if sharp(e)]
+    if part_edges:
+        # the search keeps so many answers: those on edges the part no longer has first
+        there = _still_there(part_edges)
+        not_seams.sort(key=lambda e: there(e[1]))
     sc = [e for e in not_seams if not drawn_smooth(e)]
     by_name = {f["name"]: f for f in prefix["features"]}
     design_id = {f.fid: by_name[f.name]["id"] for f in feats if f.name in by_name}
@@ -928,11 +949,16 @@ def _candidates(prefix: dict, fillet, feats: list, cli: str, tmp: str, known: li
     joined = any(f.fid in wanted and f.kind == "boss" and
                  any(g.get("name") == f.name and g.get("operation") == "join" for g in prefix.get("features", []))
                  for f in feats)
-    # as earlier rounds left the faces; then without them, as those may have been another set that
-    # only looks right; then with the edges the sketch draws smooth too, as a sketch with several
+    # the side faces by the numbers of their curves' records, where those say; then as earlier rounds
+    # left the faces; then without them, as those may have been another set that only looks right; then with the edges the sketch draws smooth too, as a sketch with several
     # outlines can have a pair of curves that is smooth in one place and not in another
     out = []
-    for bound, offered in [(known, sc)] + [(None, sc)] * bool(known) + [(None, not_seams)] * (len(not_seams) > len(sc)):
+    tries = [(known, sc)] + [(None, sc)] * bool(known) + [(None, not_seams)] * (len(not_seams) > len(sc))
+    numbered = _numbered_faces(fillet, feats, design_id)
+    if numbered:
+        agree = [{**k, **numbered} for k in known or () if all(k.get(r, face) == face for r, face in numbered.items())]
+        tries = [(agree, sc)] * bool(agree) + [([numbered], sc)] + [([numbered], not_seams)] * (len(not_seams) > len(sc)) + tries
+    for bound, offered in tries:
         if out:
             break
         out = solve(fillet.edges, offered, design_id, curves, bound, blends, fillet.edge_ends, every)
@@ -1082,17 +1108,18 @@ def _smooth_pairs(design: dict) -> set:
     return out
 
 
-def candidates(prefix: dict, fillet, feats: list, cli: str, tmp: str, known: list | None = None) -> list:
+def candidates(prefix: dict, fillet, feats: list, cli: str, tmp: str, known: list | None = None,
+               part_edges: list | None = None) -> list:
     """Try the original selection and any explicitly grouped alternatives."""
     from dataclasses import replace
     from .verify import MAX_FILLET_CHOICES
-    result = _candidates(prefix, fillet, feats, cli, tmp, known)
+    result = _candidates(prefix, fillet, feats, cli, tmp, known, part_edges)
     if getattr(fillet, "edge_alternatives", ()):
         result = result[:MAX_FILLET_CHOICES]
     for edges, ends in getattr(fillet, "edge_alternatives", ()):
         alt = replace(fillet, edges=edges, edge_ends=ends, edge_lines=[], edge_alternatives=[])
         limit = len(result) + MAX_FILLET_CHOICES
-        for choice in _candidates(prefix, alt, feats, cli, tmp, known):
+        for choice in _candidates(prefix, alt, feats, cli, tmp, known, part_edges):
             if len(result) >= limit:
                 break
             if not any(choice[0] == old[0] for old in result):
@@ -1100,23 +1127,32 @@ def candidates(prefix: dict, fillet, feats: list, cli: str, tmp: str, known: lis
     return result
 
 
-def rounded_first(solutions: list, part_edges: list) -> list:
-    """Edge sets the part no longer has, first. An edge the fillet or chamfer took away isn't an
-    edge of the finished part, so a set with edges that are still there (same middle, mm) is
-    likely another place the names fit too. This only orders the sets. `part_edges`: (start,
-    end, middle, ...) of each edge of the part's own solid."""
-    if len(solutions) < 2 or not part_edges:
-        return solutions
+def _still_there(part_edges: list):
+    """Whether an edge with a middle (mm) is an edge of the finished part. A whole circle may start
+    anywhere on it, so its middle is any point as far from its centre. `part_edges`: (start, end,
+    middle, ...) of each edge of the part's own solid."""
     tol = 1e-3
     cells: dict = {}
     for e in part_edges:
         cells.setdefault(tuple(math.floor(x / tol) for x in e[2]), []).append(e[2])
+    circles = {(tuple((a + b) / 2 for a, b in zip(e[0], e[2])), math.dist(e[0], e[2]) / 2) for e in part_edges
+               if e[0] and e[1] and math.dist(e[0], e[1]) < 1e-6 < math.dist(e[0], e[2])}
 
     def there(mid):
         key = [math.floor(x / tol) for x in mid]
-        return any(math.dist(mid, m) <= tol for off in itertools.product((-1, 0, 1), repeat=3)
-                   for m in cells.get(tuple(k + o for k, o in zip(key, off)), ()))
+        return (any(math.dist(mid, m) <= tol for off in itertools.product((-1, 0, 1), repeat=3)
+                    for m in cells.get(tuple(k + o for k, o in zip(key, off)), ()))
+                or any(abs(math.dist(mid, c) - r) <= tol for c, r in circles))
+    return there
 
+
+def rounded_first(solutions: list, part_edges: list) -> list:
+    """Edge sets the part no longer has, first. An edge the fillet or chamfer took away isn't an
+    edge of the finished part, so a set with edges that are still there is likely another place
+    the names fit too. This only orders the sets."""
+    if len(solutions) < 2 or not part_edges:
+        return solutions
+    there = _still_there(part_edges)
     most = max(len(edges) for edges, _maps in solutions)
     return sorted(solutions, key=lambda s: most - len(s[0]) + sum(there(mid) for mid, _name in s[0]))
 

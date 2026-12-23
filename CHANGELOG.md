@@ -17,6 +17,10 @@ Each release has a survey log in `logs/survey-<version>.md`.
 - Where a round's edges can't all be named, they are searched for again without what earlier rounds took the
   faces for, and with the edges the sketch draws smooth. An edge SolidWorks has in two pieces can be one whole
   edge, and a pad of several outlines keeps its faces' names where they lie flush with another's. Both converters.
+- The search for a round's or chamfer's edges starts from edges the finished part no longer has, and knows a whole
+  circle wherever it starts: a plate with many like holes used up the search on the wrong end. Both converters.
+- A side face a round or chamfer names is now read, not searched for: its number is that of the record of the
+  sketch curve it was made from. The search is kept for faces with no such record. Both converters.
 - A Hole Wizard slot may lie outside the body and cut nothing, where no other way gives the part. Both converters.
 - A round face that SolidCraft and the file cut open along different lines no longer counts as a different
   shape. Both converters.

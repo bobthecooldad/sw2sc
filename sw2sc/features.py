@@ -404,6 +404,7 @@ class Sketch:
     centre_of: dict = field(default_factory=dict)     # point id -> recorded count of curves centred there
     region: list = field(default_factory=list)        # (kind, curve id) the file's region names
     chain: list = field(default_factory=list)         # the segment numbers of the curves a chain record names, in order
+    numbered: dict = field(default_factory=dict)      # segment number -> curve id, a profile's (see regions.numbered_curves)
     chain_curves: list = field(default_factory=list)  # those curves, for a sweep's path (see regions.chain_curves)
     arcs: list = field(default_factory=list)          # (start id, end id, centre id)
     splines: list = field(default_factory=list)       # ordered interpolating point ids

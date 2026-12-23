@@ -302,9 +302,38 @@ def chain_curves(b: bytes, sk, start: int) -> list:
     return out
 
 
+def numbered_curves(b: bytes, sk, start: int) -> dict:
+    """The sketch's curves by the number their records carry, which is also the number of the side
+    face an extrude or a revolve makes from the curve. Only where one record has the number and it
+    is one curve as read, no other number's."""
+    points, by_number = _numbered(b, start, sk.end)
+    drawn = lambda s: (len(s.lines), len(s.arcs), len(s.circles))  # noqa: E731
+    out, before = {}, drawn(sk)
+    for number, got in by_number.items():
+        if not number or len(got) != 1:
+            continue
+        curve = _curve(sk, got[0][0], points, got[0][1])
+        if drawn(sk) != before:     # a curve the handles did not give
+            for curves, n in zip((sk.lines, sk.arcs, sk.circles), before):
+                del curves[n:]
+        elif curve is not None:
+            out[number] = curve[0]
+    several = {c for c in out.values() if sum(c == x for x in out.values()) > 1}
+    return {number: c for number, c in out.items() if c not in several}
+
+
 def read(b: bytes, feats: list) -> None:
-    """Give each extrude the regions its record picks (`Feature.regions`), and the sketches of each
-    sweep the curves of their chain (`Sketch.chain_curves`)."""
+    """Give each extrude the regions its record picks (`Feature.regions`), the sketches of each
+    sweep the curves of their chain (`Sketch.chain_curves`), and each profile its curves by number
+    (`Sketch.numbered`)."""
+    _read_regions(b, feats)
+    starts = {f.name: f.offset for f in feats if f.kind == "sketch" and f.sketch}
+    sketches = {f.name: f.sketch for f in feats if f.kind == "sketch" and f.sketch}
+    for name in {f.profile for f in feats if f.kind in ("boss", "cut", "revolve", "revcut") and f.profile in sketches}:
+        sketches[name].numbered = numbered_curves(b, sketches[name], starts[name])
+
+
+def _read_regions(b: bytes, feats: list) -> None:
     offsets = sorted(f.offset for f in feats)
     sketches = {f.name: f for f in feats if f.kind == "sketch" and f.sketch}
     by_id = {f.fid: f for f in feats if f.kind == "sketch" and f.sketch}

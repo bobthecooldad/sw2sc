@@ -252,6 +252,8 @@ pub struct Sketch {
     pub region: Vec<(String, u16)>,
     /// The segment numbers of the curves a chain record names, in order.
     pub chain: Vec<u32>,
+    /// A profile's curves by segment number (see `regions::numbered_curves`).
+    pub numbered: std::collections::BTreeMap<u32, String>,
     /// Those curves, for a sweep's path (see `regions::chain_curves`).
     pub chain_curves: Vec<String>,
     /// (start id, end id, centre id)
