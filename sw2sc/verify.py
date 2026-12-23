@@ -2489,9 +2489,9 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
 
     takes_only = [_only_takes_away(feats[feats.index(f) + 1:]) for f in order]
     holes_after = [_holes_only(feats[feats.index(f) + 1:], feats) for f in order]
-    gone = {n for n, _m in _REFUSED["left"]}
+    rounds_gone = {n for n, _m in _REFUSED["left"]}
     for k, f in enumerate(order):
-        if f.name in gone:   # what a round left out would add or take stays missing to the end
+        if f.name in rounds_gone:   # what a round left out would add or take stays missing to the end
             fill = _rounds_fill(f, ext / 2) if ext else None
             for i in range(k + 1, len(order) + 1):
                 adds[i] = None if adds[i] is None or fill is None else adds[i] + fill
@@ -3321,7 +3321,7 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
             return
         flips = [False, True] if f.kind == "chamfer" and (f.chamfer_mm2 is not None or abs(f.chamfer_deg - 45) > 1e-6) else [False]
         found = fillets.rounded_first(fillets.candidates(d, f, feats, cli, tmp, picked.get("")), ref_edges)
-        if f.name in gone:
+        if f.name in rounds_gone:
             # SolidCraft can't build it: kept suppressed, on the edges that fit best
             found = [x for x in found if x[0]]
             once = [{n: m for m, n in edges} for edges, _amaps in found[:fillets.choice_limit(f)]]
