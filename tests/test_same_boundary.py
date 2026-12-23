@@ -40,6 +40,17 @@ def test_edges_pair():
     assert not verify.edges_pair(edges, [line(a, c), line(b, d), line(c, a), line(d, b), ring(2)], 0.01)
 
 
+def test_the_slit_of_a_round_face_is_no_edge(monkeypatch):
+    from sw2sc import fillets
+
+    def records(_design, _cli, _tmp, records):
+        records += [{"start": [0, 0, 0], "end": [5, 0, 0], "mid": [2.5, 0, 0], "length": 5.0, "name": name}
+                    for name in ("F3:side:c1", "F3:side:c1|F3:top", None)]
+    monkeypatch.setattr(fillets, "body_edges", records)
+    assert len(verify._design_edges("cli", {}, "tmp")) == 3
+    assert len(verify._design_edges("cli", {}, "tmp", False)) == 2
+
+
 def test_the_boundary_check_needs_the_measurements_to_agree(monkeypatch, tmp_path):
     from sw2sc import fillets
     good = {"volume": 100.0, "area": 160.0, "lo": [0, 0, 0], "hi": [10, 5, 2], "errors": [], "com": [5, 2.5, 1], "bodies": ["b"]}

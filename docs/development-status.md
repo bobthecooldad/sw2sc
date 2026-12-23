@@ -5,6 +5,20 @@ lists open work and [clean-room notes](clean-room.md) describe the format eviden
 Keep detailed local diagnostics in the ignored working log. Describe inputs by their
 record structure and behavior. Avoid file-specific tests, identifiers and expectations.
 
+## 2026-12-23 — Fully read parts that stayed solids
+
+- Each fully read local part that stays a solid was rebuilt for 60 s and sorted by where the search ends. Four
+  faults were found that way and fixed: a boss's Merge result setting was not read, a sweep's path kept its old
+  number in the delivered design, the edge search tried holes and slots on a plate's outline first, and faces
+  were compared by the line that cuts a round one open.
+- Merge result is a number just before the object that holds the end of a boss: 8 bytes before its tag up to
+  file version 9000, 12 from version 10000. 1 merges, 0 stays a body of its own. 41 of 457 local parts have
+  such a boss; none of them was a tree before. Only bosses are read, not revolves or sweeps.
+- A mirror's or pattern's copied faces all carry one number from 32768 up, or a few. What tells the few apart
+  is not known, so they are not told apart.
+- Open: a part that ends in one refused chamfer or fillet, a boss or cut that builds but never as the part, and
+  a slot whose cut takes nothing from the solid.
+
 ## 2026-12-23 — Fillets SolidCraft refuses, and fillets of old files
 
 - A tester's part stopped at a fillet SolidCraft refuses because it is as wide as a round face beside its edge.

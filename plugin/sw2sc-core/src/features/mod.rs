@@ -492,6 +492,8 @@ pub struct Feature {
     pub sheets: Vec<(String, [f64; 3])>,
     /// An extrude whose name says the other kind (boss / cut): tried too.
     pub alt_kind: Option<String>,
+    /// A boss that doesn't join the bodies it touches.
+    pub own_body: bool,
     /// An extrude of a sketch with no curves of its own: a face of the body's outline (chosen in the rebuild).
     pub from_face: bool,
     /// A mirror's (or shell's) face.

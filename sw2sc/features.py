@@ -507,6 +507,7 @@ class Feature:
     placed3d: object = None                          # a hole's 3D placement sketch where the plane of its points isn't read
     hole_axes: list = field(default_factory=list)  # for each placement point, its hole's axis in the solid, oriented into the material
     alt_kind: str | None = None  # an extrude whose name says the other kind (boss / cut): tried too
+    own_body: bool = False       # a boss that doesn't join the bodies it touches
     from_face: bool = False      # an extrude of a sketch with no curves of its own: a face of the body's outline
     mirror_face: tuple | None = None  # a mirror's face: (side|end, feature id, entity|0/1)
     mirror_planes: list = field(default_factory=list)  # planes its record names: frames

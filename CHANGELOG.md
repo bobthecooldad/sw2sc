@@ -6,6 +6,16 @@ Each release has a survey log in `logs/survey-<version>.md`.
 ## [Unreleased]
 
 ### Added
+- Read whether a boss merges with the bodies it touches. One that doesn't is written as a body of its own.
+  Before, every boss after the first was joined. Both converters.
+- Rounds and chamfers on faces a mirror or pattern copied are matched with those copies. SolidWorks gives all
+  the copies one number, or a few, so the sets of copied edges that fit are tried. Both converters.
+- A part with a sweep can come out as a tree. The sweep's path was left behind when the features were numbered
+  anew for the delivered design, so no such part passed its last check. Both converters.
+- The search for a round's edges matches each outline with one of as many sides first. A plate with every rim
+  of its outline, slots and holes rounded ran out of time before. Both converters.
+- A round face that SolidCraft and the file cut open along different lines no longer counts as a different
+  shape. Both converters.
 - Keep the editable tree where SolidCraft can't build a fillet or chamfer. A fillet that is exactly as wide as
   a round face beside its edge is made 0.0001 mm smaller, and its dimension keeps its value. Up to three others
   stay in the tree suppressed, only where every difference from the part's own solid lies at their edges and is

@@ -2558,7 +2558,7 @@ def design(name: str, feats: list[Feature], choices: dict, planes: dict | None =
                 if sides:
                     d, span = "symmetric", sides["symmetric"]
             if op is None:
-                op = "new_body" if first else ("cut" if f.kind == "cut" else "join")
+                op = "new_body" if first or f.own_body and f.kind == "boss" else ("cut" if f.kind == "cut" else "join")
             if f.end_type in (2, 3, 4, 5) and span is None and "to:" + f.name not in (fillets or {}):
                 d = pend_tail(out, nid)
                 skip(f.name, "its extrude needs a resolved end reference")

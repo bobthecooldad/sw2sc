@@ -246,12 +246,12 @@ pub fn faces_pair(reference: &Value, candidate: &Value, tol: f64) -> bool {
 }
 
 /// Whether the edges of the two lists are the same lines: each has its like in the other, and those
-/// left over are as long together. Left over may be what no shape shows: where a round face is slit,
-/// where a closed edge begins, a vertex more on an edge.
+/// left over are as long together. Left over may be what no shape shows: where a closed edge begins,
+/// a vertex more on an edge. An edge one face alone has is left out: a round face is slit there.
 pub fn edges_pair(reference: &Value, candidate: &Value, tol: f64) -> bool {
     // (a closed edge lies where its centre is: it may start anywhere)
     let list = |v: &Value| -> Option<Vec<([[f64; 3]; 3], f64)>> {
-        v.as_array()?.iter().map(|e| {
+        v.as_array()?.iter().filter(|e| e["name"].as_str().is_none_or(|n| n.is_empty() || n.contains('|'))).map(|e| {
             let (s, m, t) = (v3_of(&e["start"])?, v3_of(&e["mid"])?, v3_of(&e["end"])?);
             let length = e["length"].as_f64().filter(|l| l.is_finite())?;
             let c = std::array::from_fn(|k| (s[k] + m[k]) / 2.0);

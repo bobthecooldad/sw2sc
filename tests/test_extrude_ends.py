@@ -172,3 +172,43 @@ def test_a_second_depth_the_other_way_makes_two_sides():
     assert sides(ORIGIN, (0.0, 0.0, -0.005)) == (True, [(1, 20.0), (-1, 5.0)])
     assert sides(ORIGIN, (0.0, 0.0, 0.005)) == (False, [])
     assert sides((0.1, 0.0, 0.0), (0.1, 0.0, -0.005)) == (False, [])
+
+
+def from_end(before, tag=None, following=b"\x88\x82\x04\x80\xff\xfe\xff\1S\0"):
+    """A record's end: `before` its `moFromEndSpec_c` object (declared, or with `tag`), then the next object."""
+    start = extrudeends._FROM_END if tag is None else tag.to_bytes(2, "little")
+    return b"\7" * 16 + before.rjust(12, b"\0") + start + bytes(20) + extrudeends._WEIGHT + bytes(4) + following
+
+
+@pytest.mark.parametrize("on", [b"\1" + bytes(7), b"\1" + bytes(11)])
+def test_a_boss_that_stays_its_own_body_says_so(on):
+    # (a tag's record counts where another object follows it; one that says it alone doesn't)
+    records = [from_end(on), from_end(on, 0x8586), from_end(b"", 0x8586), from_end(b"", 0x8586, b"\t" * 12),
+               from_end(b"", 0x8111, b"\t" * 12), from_end(b"\2" + bytes(7), 0x8586)]
+    b, feats = b"", []
+    for r in records:
+        feats.append(extrude("boss", len(b)))
+        b += r
+    extrudeends._annotate_merges(b, feats, extrudeends._own_offsets(feats))
+    assert [f.own_body for f in feats] == [False, False, True, True, False, False]
+    feats[2].kind = "cut"
+    extrudeends._annotate_merges(b, feats, extrudeends._own_offsets(feats))
+    assert not feats[2].own_body
+
+
+def test_a_boss_that_does_not_merge_is_a_body_of_its_own():
+    """A boss whose record says it doesn't merge stays a body of its own; a cut always cuts."""
+    from sw2sc import features
+
+    def made(kind, own_body):
+        feats = []
+        for i, r in enumerate((.006, .002)):
+            disc = features.Sketch(f"S{i}", 0, points={2: (0., 0.)}, circles=[(2, r)])
+            disc.add_plane((features.FRONT, (0., 0., 0.)), "test")
+            feats.append(features.Feature("sketch", disc.name, i, "moProfileFeature_c", sketch=disc))
+            feats.append(features.Feature(kind if i else "boss", f"E{i}", i, "moExtrusion_c", profile=f"S{i}", depth_mm=10.))
+        feats[3].own_body = own_body
+        return features.design("t", feats, {})["features"][3]
+    assert made("boss", True)["operation"] == "new_body" and made("boss", True)["body_names"] == ["E1"]
+    assert made("boss", False)["operation"] == "join"
+    assert made("cut", True)["operation"] == "cut"

@@ -26,6 +26,7 @@ _FACE = re.compile(r"F(\d+):(?:side:([A-Za-z]+\d+)|(start|top|bottom|end)|blend\
 _NUMBERED_FACE = re.compile(r"F(\d+):face:(\d+)(?:#\[[^\]]*\])?(?:#\d+)?$")
 _PAST_FACE = re.compile(r"F(\d+):(past\d+)(?::[^#|]*)?(?:#\[[^\]]*\])?(?:#\d+)?$")
 _SHEET_FACE = re.compile(r"F(\d+):(top|bottom|end0|end1|far|near|bend\.[a-z0-9]+)(?::([A-Za-z]+\d+|F\d+:[^#|]+))?(?:#\[[^\]]*\])?(?:#\d+)?$")
+_COPIED_FACE = re.compile(r"(F\d+:.+)@F(\d+)\.(\d+)(?:#\[.*\])?(?:#\d+)?")
 _CUT_FACE = re.compile(r"#\[F(\d+):side:([A-Za-z]+\d+)\]")
 _PIECE_NUMBER = re.compile(r"~\d+$")
 _TAB_FACE = re.compile(r"#\[F(\d+):past\d+:[^\],]*\]$")
@@ -91,6 +92,12 @@ def _faces(name: str, design: dict | None = None):
             else:
                 face = ("bend", fid, what + ":" + curve)
             out.append(face)
+            continue
+        # a face a mirror or pattern copied (`F8:side:l4@F9.1`): SolidWorks names it as a side of the
+        # mirror or pattern, whichever kind of face it copies
+        m = _COPIED_FACE.fullmatch(part)
+        if m and m[1].count("[") == m[1].count("]"):
+            out.append(("side", int(m[2]), f"{m[1]}@{m[3]}"))
             continue
         m = _FACE.match(part)
         if not m:
@@ -278,11 +285,24 @@ def solve(sw_edges: list, sc_edges: list, design_id: dict, sketch_curves: dict, 
             return face[0] == "end"
         return face[0] == ("blend" if d in blends else "side")
 
+    # SolidWorks gives the faces a mirror or pattern copied one number for all of them or several, so
+    # such a reference can be any of its copies and is bound to none. Beside one, a face can be a
+    # copy of its own (`F8:side:l1@1` for a side of F8)
+    copiers = {f[1] for e in sc_edges for f in e[0] if "@" in f[2]}
+    copied = {r for e in sw_edges for r in e if r[0] == "side" and design_id.get(r[1]) in copiers}
+
+    def copy_of(ref, face, beside):
+        d = design_id.get(ref[1])
+        return (ref[0] == "side" and "@" in face[2] and d is not None and
+                (face[1] == d or beside in copied and face[2].startswith(f"F{d}:side:")))
+
+    def pair_fits(a, f1, b, f2):
+        return (kinds_fit(a, f1) or copy_of(a, f1, b)) and (kinds_fit(b, f2) or copy_of(b, f2, a))
+
     # each SolidWorks edge's possible SolidCraft edges, by kind and feature alone
     # (an edge SolidWorks gives as one face twice, a cylinder's rim: any edge of that face)
-    pool = [[e for e in sc_edges if (kinds_fit(a, e[0][0]) and kinds_fit(b, e[0][1])) or
-             (kinds_fit(a, e[0][1]) and kinds_fit(b, e[0][0])) or
-             (a == b and (kinds_fit(a, e[0][0]) or kinds_fit(a, e[0][1])))] for a, b in sw_edges]
+    pool = [[e for e in sc_edges if pair_fits(a, e[0][0], b, e[0][1]) or pair_fits(a, e[0][1], b, e[0][0]) or
+             (a == b and a not in copied and (kinds_fit(a, e[0][0]) or kinds_fit(a, e[0][1])))] for a, b in sw_edges]
     # (more edges that no edge of the body can be than may be left out end it here:
     # `_partial_solutions` asks once for each edge and face, hundreds of times)
     if sum(not p for p in pool) > max_skip:
@@ -298,6 +318,28 @@ def solve(sw_edges: list, sc_edges: list, design_id: dict, sketch_curves: dict, 
                 if x != y and x[0] == y[0] == "side":
                     borders.setdefault(x, set()).add(y)
                     borders.setdefault(y, set()).add(x)
+    # the outline a side is of, as the number of the feature's sides that meet one after another (1:
+    # a closed curve's, a hole's or a disc's), and in SolidWorks whether its edges name all of it
+    meets: dict = {}
+    for pair in touching:
+        if len(pair) == 2 and all(f[0] == "side" for f in pair) and len({f[1] for f in pair}) == 1:
+            for f in pair:
+                meets.setdefault(f, set()).update(pair - {f})
+    own = {r: {b for b in bs if b[1] == r[1]} for r, bs in borders.items()}
+
+    def reached(start, graph):
+        everything, left = {start}, [start]
+        while left:
+            new = graph.get(left.pop(), set()) - everything
+            everything |= new
+            left += new
+        return everything
+
+    outline = {}
+    for r in {r for e in sw_edges for r in e if r[0] == "side"} if ends else ():
+        group = reached(r, own)
+        outline[r] = len(group), (r not in borders if len(group) == 1 else all(len(own[x]) > 1 for x in group))
+    outline_of = {plain(f): len(reached(plain(f), meets)) for es in pool for e in es for f in e[0]}
     # a curve whose face comes in pieces (SolidCraft's `#[...]` names) can be several SolidWorks
     # entities: SolidWorks drew collinear lines where the sketch as read has one
     pieces: dict = {}
@@ -306,8 +348,10 @@ def solve(sw_edges: list, sc_edges: list, design_id: dict, sketch_curves: dict, 
             pieces.setdefault((int(m.group(1)), m.group(2)), set()).add(m.group(3))
     split = {k: len(v) for k, v in pieces.items()}   # a curve in n pieces hosts up to n entities
 
-    def fits(ref, face, amap):
+    def fits(ref, face, amap, beside):
         """The bindings `ref -> face` adds to `amap`, or None if it can't."""
+        if copy_of(ref, face, beside):
+            return {}
         kind, fid, v = ref
         d = design_id.get(fid)
         if d is None or face[1] != d:
@@ -337,6 +381,8 @@ def solve(sw_edges: list, sc_edges: list, design_id: dict, sketch_curves: dict, 
         return {ref: face}
 
     work = [0]
+    place = {name: k for k, name in enumerate(dict.fromkeys(e[2] for e in sc_edges))}
+    alike = [frozenset(e) if copied.intersection(e) else None for e in sw_edges]
 
     def matches(i, amap, used):
         a, b = sw_edges[i]
@@ -344,15 +390,15 @@ def solve(sw_edges: list, sc_edges: list, design_id: dict, sketch_curves: dict, 
         for fc, mid, name in pool[i]:
             work[0] += 1
             for f1, f2 in ((fc[0], fc[1]), (fc[1], fc[0])):
-                b1 = fits(a, f1, amap)
+                b1 = fits(a, f1, amap, b)
                 if b1 is None:
                     continue
-                if a == b:
+                if a == b and a not in copied:
                     # SolidWorks gives one face for it (a cylinder's rim between its end and its
                     # side): an edge of that face, the other face left open
                     b2 = {}
                 else:
-                    b2 = fits(b, f2, {**amap, **b1})
+                    b2 = fits(b, f2, {**amap, **b1}, a)
                     if b2 is None:
                         continue
                 if name in used:
@@ -363,8 +409,17 @@ def solve(sw_edges: list, sc_edges: list, design_id: dict, sketch_curves: dict, 
                     if not shared:
                         continue
                 out.append(((mid, name), {**b1, **b2}))
-        # faces no other entity has first: sharing a split curve is the exception
-        out.sort(key=lambda o: sum(1 for r, fc in o[1].items() if fc in amap.values()))
+        # faces no other entity has first: sharing a split curve is the exception. Then those of an
+        # outline with as many sides: a hole's rim or a slot's on a plate's outline is found wrong
+        # only once the outline runs out of edges, after thousands of steps
+        def unlike(binds):
+            count = 0
+            for r, fc in binds.items():
+                if r in outline:
+                    n, whole = outline[r]
+                    count += outline_of[plain(fc)] != n if whole else outline_of[plain(fc)] < n
+            return count
+        out.sort(key=lambda o: (sum(1 for r, fc in o[1].items() if fc in amap.values()), unlike(o[1])))
         return out
 
     def walk(left, amap, used, picked):
@@ -384,6 +439,9 @@ def solve(sw_edges: list, sc_edges: list, design_id: dict, sketch_curves: dict, 
             if best is None or len(opts) < len(best[1]):
                 best = (i, opts)
         i, opts = best
+        # edges SolidWorks names alike, on copied faces: in the body's order, not in every order
+        last = max((place[e[1]] for j, e in picked.items() if alike[i] and alike[j] == alike[i]), default=-1)
+        opts = [o for o in opts if place[o[0][1]] > last]
         rest = [j for j in left if j != i]
         for e, binds in opts:
             walk(rest, {**amap, **binds}, used | {e[1]}, {**picked, i: e})
@@ -832,10 +890,12 @@ def _candidates(prefix: dict, fillet, feats: list, cli: str, tmp: str, known: li
         sk = sketches.get(f.get("sketch")) if isinstance(f.get("sketch"), int) else None
         if sk:
             curves[f["id"]] = [c["id"] for c in sk["sketch"]["curves"] if not c.get("construction")]
-    # an imported body's faces come from no sketch curve: its numbered faces stand for them
+    # an imported body's faces come from no sketch curve, nor do a mirror's or pattern's copies: its
+    # numbered faces, and the copies, stand for them
+    copies = {f["id"] for f in prefix["features"] if f.get("type") in ("mirror", "pattern")}
     for fc, _mid, _name in sc:
         for kind, fid, which in fc:
-            if fid in imports and kind == "side" and which not in curves.setdefault(fid, []):
+            if (fid in imports or fid in copies) and kind == "side" and which not in curves.setdefault(fid, []):
                 curves[fid].append(which)
     blends = {f["id"]: f.get("edge_names", []) for f in prefix["features"] if f.get("type") in ("fillet", "chamfer")}
     out = solve(fillet.edges, sc, design_id, curves, known, blends, fillet.edge_ends, every)

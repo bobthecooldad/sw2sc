@@ -392,3 +392,52 @@ class RecordTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_a_plates_holes_and_slots_are_matched_with_their_like(monkeypatch):
+    """A plate's outline, its slots and its holes, all rounded at once: the holes are found among
+    the closed curves and the slots among the outlines of four, not tried on the plate's outline first."""
+    from sw2sc import fillets, verify
+    loops = [list(range(1, 11)), [11, 12, 13, 14], [15, 16, 17, 18], [19], [20], [21]]
+    asked, ends, body = [], [], []
+    side = lambda v: ("side", 50, v)  # noqa: E731
+    for v, name in ((0, "top"), (1, "bottom")):
+        for ring in reversed(loops):   # (the holes come first in SolidWorks' list, last in the body's)
+            for i, s in enumerate(ring):
+                asked.append((("end", 50, v), side(s)))
+                ends.append((side(ring[i - 1]), side(ring[(i + 1) % len(ring)])))
+        body += [((("end", 2, name), ("side", 2, f"l{s}")), [0, 0, 0], f"F2:{name}|F2:side:l{s}") for s in range(1, 22)]
+    both = body + [((("side", 2, f"l{s}"), ("side", 2, f"l{ring[(i + 1) % len(ring)]}")), [0, 0, 0], f"F2:side:l{s}|F2:side:l{i}+")
+                   for ring in loops if len(ring) > 1 for i, s in enumerate(ring)]
+    looks = []
+    monkeypatch.setattr(verify, "past_deadline", lambda: looks.append(1) or len(looks) > 40)
+    found = fillets.solve(asked, body, {50: 2}, {2: [f"l{k}" for k in range(1, 22)]}, ends=ends, all_edges=both)
+    assert found and len(found[0][0]) == 42
+
+
+def test_a_round_on_copied_faces_is_offered_their_edges(monkeypatch):
+    """A round can name the faces a mirror or pattern copied, each a side of that mirror or pattern."""
+    from sw2sc import fillets
+    from sw2sc.features import Feature
+    pair = fillets._faces
+    assert pair("F4:start|F8:side:l4#[F2:top]@F9.1#[F4:top]") == (("end", 4, "start"), ("side", 9, "F8:side:l4#[F2:top]@1"))
+    assert pair("F8:start@F9.2|F31:point:p1:bore:side:1@F8.1@F9.2~2")[1] == ("side", 9, "F31:point:p1:bore:side:1@F8.1@2")
+    # (a face beside a copied one is its own)
+    assert pair("F4:start#[F13:side:c2@F15.1]|F4:side:l1")[0] == ("end", 4, "start")
+    names = ["F4:top|F4:side:l1", "F4:top|F8:side:l1@F9.1", "F4:top|F8:side:l2@F9.1", "F8:side:l1@F9.1|F8:side:l2@F9.1", "F8:side:l1@F9.1|F8:side:l3@F9.1"]
+    edges = [(pair(n), [0, 0, 0], n) for n in names]
+    monkeypatch.setattr(fillets, "body_edges", lambda _p, _c, _t, raw, _r: raw.extend((e[1], e[2]) for e in edges) or edges)
+    monkeypatch.setattr(fillets, "body_faces", lambda *_a: [])
+    monkeypatch.setattr(fillets, "_smooth_pairs", lambda _p: set())
+    def feat(kind, name, fid):
+        f = Feature(kind, name, 0, "")
+        f.fid = fid
+        return f
+    round_, cap = feat("fillet", "Fillet1", 70), ("end", 40, 1)
+    copy, own = ("side", 50, 33333), ("side", 45, 1)     # (one number for every face copied)
+    round_.edges = [(copy, copy), (own, copy), (cap, copy)]
+    round_.edge_ends = [(cap, cap), (cap, cap), (copy, copy)]
+    prefix = {"features": [{"id": 4, "name": "Boss", "type": "extrude"}, {"id": 8, "name": "Cut", "type": "extrude"},
+                           {"id": 9, "name": "Mirror", "type": "mirror", "features": [8]}]}
+    found = fillets.candidates(prefix, round_, [feat("boss", "Boss", 40), feat("cut", "Cut", 45), feat("mirror", "Mirror", 50)], None, None)
+    assert sorted(sorted(n for _m, n in s[0]) for s in found) == [[names[1], *names[3:]], [names[2], *names[3:]]]

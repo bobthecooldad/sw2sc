@@ -123,4 +123,8 @@ fn a_boundary_is_compared_face_by_face_and_edge_by_edge() {
     assert!(!edges_pair(&edges, &json!([line(a, b), line(b, c), line(c, [0.0, 6.0, 0.0]), line(d, a), ring(2.0)]), 0.01));
     assert!(!edges_pair(&edges, &json!([line(a, b), line(b, c), line(c, d), line(d, a)]), 0.01));
     assert!(!edges_pair(&edges, &json!([line(a, c), line(b, d), line(c, a), line(d, b), ring(2.0)]), 0.01));
+    // the slit of a round face is no edge: it may be anywhere on it
+    let slit = |x: f64| { let mut e = line([x, 0.0, 0.0], [x, 5.0 + x, 0.0]); e["name"] = json!("F3:side:c1"); e };
+    let with = |x: f64| { let mut v = edges.clone(); (0..6).for_each(|_| v.as_array_mut().unwrap().push(slit(x))); v };
+    assert!(edges_pair(&with(1.0), &with(2.0), 0.01));
 }

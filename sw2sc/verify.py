@@ -639,7 +639,7 @@ def faces_pair(reference: list, candidate: list, tol: float) -> bool:
 def edges_pair(reference: list, candidate: list, tol: float) -> bool:
     """Whether the edges (start, end, mid, length) of the two lists are the same lines: each has
     its like in the other, and those left over are as long together. Left over may be what no shape
-    shows: where a round face is slit, where a closed edge begins, a vertex more on an edge."""
+    shows: where a closed edge begins, a vertex more on an edge."""
     def listed(edges):
         out = []
         for start, end, mid, length in edges:
@@ -685,7 +685,7 @@ def same_boundary(cli: str, reference_path: str, candidate_path: str) -> bool:
             ours = json.load(fh)
         with tempfile.TemporaryDirectory(prefix="sw2sc-boundary-") as tmp:
             return faces_pair(fillets.body_faces(theirs, cli, tmp) or [], fillets.body_faces(ours, cli, tmp) or [], tol) \
-                and edges_pair(_design_edges(cli, theirs, tmp), _design_edges(cli, ours, tmp), tol)
+                and edges_pair(_design_edges(cli, theirs, tmp, False), _design_edges(cli, ours, tmp, False), tol)
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return False
 
@@ -1165,13 +1165,15 @@ def _line_length(sk):
                if n not in sk.construction and p in sk.points and q in sk.points)
 
 
-def _design_edges(cli, design, tmp):
-    """Every edge of the design's bodies as (start, end, mid, length), mm."""
+def _design_edges(cli, design, tmp, seams=True):
+    """Every edge of the design's bodies as (start, end, mid, length), mm. Without `seams`, not
+    those one face alone has: a round face is slit there, a place no shape shows."""
     from . import fillets
     records = []
     fillets.body_edges(design, cli, tmp, records=records)
     return [(r["start"], r["end"], r["mid"], r.get("length")) for r in records
-            if all(isinstance(r.get(k), list) and len(r[k]) == 3 for k in ("start", "end", "mid"))]
+            if all(isinstance(r.get(k), list) and len(r[k]) == 3 for k in ("start", "end", "mid"))
+            and (seams or not r.get("name") or "|" in r["name"])]
 
 
 def _reference_edges(cli, ref_path):

@@ -4128,7 +4128,7 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                     Some(a) => (a[0].as_str().unwrap_or("positive").to_string(), a.get(1).and_then(Value::as_str).map(String::from)),
                     None => ("positive".to_string(), None),
                 };
-                let op = op.unwrap_or_else(|| if first { "new_body".into() } else if f.kind == "cut" { "cut".into() } else { "join".into() });
+                let op = op.unwrap_or_else(|| if first || f.own_body && f.kind == "boss" { "new_body".into() } else if f.kind == "cut" { "cut".into() } else { "join".into() });
                 if matches!(f.end_type, Some(2..=5)) && pick(&format!("to:{}", f.name)).is_none() && pick(&format!("span:{}", f.name)).is_none() {
                     return pending(name, feats, planes, choices, constraints, &selected, &face_of, loose_curves(out, &ids, &sk_of), nid, &f.name.clone());
                 }
@@ -5906,6 +5906,30 @@ mod tests {
             assert_eq!(d["features"][2]["extent"]["distance"], "Boss_D1");
             assert!(d["features"][2]["extent"].get("to_ref").is_none());
         }
+    }
+
+    /// A boss whose record says it doesn't merge stays a body of its own; a cut always cuts.
+    #[test]
+    fn a_boss_that_does_not_merge_is_a_body_of_its_own() {
+        let made = |kind: &str, own_body: bool| {
+            let mut feats = Vec::new();
+            for (i, r) in [0.006, 0.002].into_iter().enumerate() {
+                let mut round = Sketch::new(&format!("S{i}"), 0);
+                round.points.insert(2, (0.0, 0.0));
+                round.circles.push((2, r));
+                round.add_plane(&(crate::features::FRONT, [0.0; 3]), "test", false);
+                let mut sketch = Feature::new("sketch", &round.name, i, crate::features::SKETCH);
+                (sketch.fid, sketch.sketch) = (2 * i as u32 + 1, Some(round));
+                let mut f = Feature::new(if i == 0 { "boss" } else { kind }, &format!("E{i}"), i, crate::features::BOSS);
+                (f.fid, f.profile, f.depth_mm, f.own_body) = (2 * i as u32 + 2, Some(format!("S{i}")), Some(10.0), i == 1 && own_body);
+                feats.extend([sketch, f]);
+            }
+            let d = design("case", &mut feats, &Choices::new(), &HashMap::new(), true, &Picks::new(), None);
+            (d["features"][3]["operation"].clone(), d["features"][3]["body_names"].clone())
+        };
+        assert_eq!(made("boss", true), (json!("new_body"), json!(["E1"])));
+        assert_eq!(made("boss", false).0, "join");
+        assert_eq!(made("cut", true).0, "cut");
     }
 
     #[test]

@@ -36,8 +36,20 @@
 //! The first point lies on the sketch's plane and the second on the end face, so together they
 //! give the plane and the signed direction. The second can sit a little to one side: only its
 //! distance along the plane's normal equals the depth.
+//!
+//! Whether a boss joins the bodies it touches ("Merge result") is a u32 just before its record's
+//! `moFromEndSpec_c` object, 1 where it does:
+//!
+//! ```text
+//! -12  u32 the setting, then eight zero bytes (files saved by 2017 or later, version 10000)
+//! -8   u32 the setting, then four zero bytes (older ones)
+//! +0   the class declaration, or its class tag, then twenty zero bytes
+//! ```
+//!
+//! That object is the extrusion's last. All of a file's later ones carry the same tag, which is
+//! told from other tags by what follows such a record: the start of another named object.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::{feature_stream, Feature, Frame, Sketch, V3};
 use crate::swfile::SwFile;
@@ -115,6 +127,74 @@ fn annotate_from(b: &[u8], feats: &mut [Feature]) {
         }
     }
     annotate_depths(b, feats, &offsets);
+    annotate_merges(b, feats, &offsets);
+}
+
+const FROM_END: &[u8] = b"\xff\xff\x01\x00\x0f\x00moFromEndSpec_c";
+/// 1e-5, or eight zero bytes, near the object's end.
+const WEIGHT: [u8; 8] = [0xf1, 0x68, 0xe3, 0x88, 0xb5, 0xf8, 0xe4, 0x3e];
+
+/// Whether a class declaration, or the tags and the name of an object, start at `p`.
+fn named_object_at(b: &[u8], p: usize) -> bool {
+    let Some(x) = b.get(p..p + 7) else { return false };
+    if x[..2] == [0xff, 0xff] {
+        return x[3] == 0 && x[5] == 0 && x[6].is_ascii_alphabetic();
+    }
+    x[1] >= 0x80 && x[3] >= 0x80 && x[4..] == [0xff, 0xfe, 0xff]
+}
+
+/// Each place in the range that has the layout before and after a `moFromEndSpec_c` object: (its
+/// tag, None at a declaration; whether another object follows it; the setting).
+fn from_ends(b: &[u8], start: usize, end: usize) -> Vec<(Option<u16>, bool, bool)> {
+    let mut out = Vec::new();
+    let stop = b.len().min(end + 41);
+    let small = |q: usize| matches!(b.get(q..q + 4), Some([0 | 1, 0, 0, 0]));
+    let mut p = start + 14;
+    while p + 20 <= stop {
+        // (the zero bytes may go on, never start earlier: the tag's second byte isn't zero)
+        if let Some(k) = b[p..p + 20].iter().rposition(|x| *x != 0) {
+            p += k + 1;
+            continue;
+        }
+        let declared = p >= FROM_END.len() && b[p - FROM_END.len()..p] == *FROM_END;
+        let at = p - if declared { FROM_END.len() } else { 2 };
+        let tag = (!declared).then(|| u16::from_le_bytes([b[at], b[at + 1]]));
+        if at >= start + 12 && at < end && tag.is_none_or(|t| t > 0x8000 && t < 0xffff) {
+            let head = &b[at - 12..at];
+            let one = |x: &[u8]| x[0] == 1 && x[1..].iter().all(|v| *v == 0);
+            let merged = one(&head[4..]) || one(head);
+            if merged || head.iter().all(|v| *v == 0) {
+                let follows = [p + 20, p + 24].into_iter().any(|q| {
+                    (q == p + 20 || small(p + 20))
+                        && b.get(q..q + 8).is_some_and(|x| *x == WEIGHT || *x == [0; 8])
+                        && (small(q + 8) || b.get(q + 8..q + 12) == Some(&[0xff; 4]))
+                        && named_object_at(b, q + 12)
+                });
+                out.push((tag, follows, merged));
+            }
+        }
+        while p < b.len() && b[p] == 0 {
+            p += 1;
+        }
+    }
+    out
+}
+
+/// Mark the bosses that don't join the bodies they touch.
+fn annotate_merges(b: &[u8], feats: &mut [Feature], offsets: &BTreeSet<usize>) {
+    let found: Vec<(usize, Vec<(Option<u16>, bool, bool)>)> = feats.iter().enumerate()
+        .filter(|(_, f)| matches!(f.kind.as_str(), "boss" | "cut"))
+        .map(|(i, f)| (i, from_ends(b, f.offset, offsets.range(f.offset + 1..).next().copied().unwrap_or(b.len()))))
+        .collect();
+    let mut counts: BTreeMap<u16, usize> = BTreeMap::new();
+    for tag in found.iter().flat_map(|(_, ends)| ends).filter(|e| e.1).filter_map(|e| e.0) {
+        *counts.entry(tag).or_default() += 1;
+    }
+    let usual = counts.iter().min_by_key(|(tag, n)| (usize::MAX - **n, **tag)).map(|(tag, _)| *tag);
+    for (i, ends) in found {
+        let said = ends.iter().rfind(|e| e.0.is_none() || e.0 == usual).map(|e| e.2);
+        feats[i].own_body = feats[i].kind == "boss" && said == Some(false);
+    }
 }
 
 fn f64_at(b: &[u8], p: usize) -> f64 {
@@ -348,6 +428,42 @@ pub fn order_ways(f: &Feature, operation: Option<&str>, ways: &mut [Way], normal
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A record's end: `before` its `moFromEndSpec_c` object (declared, or with `tag`), then `next`.
+    fn from_end(before: &[u8], tag: Option<u16>, next: &[u8]) -> Vec<u8> {
+        let mut b = vec![7; 16];
+        b.extend([vec![0; 12 - before.len().min(12)], before.to_vec()].concat());
+        b.extend(tag.map_or(FROM_END.to_vec(), |t| t.to_le_bytes().to_vec()));
+        b.extend([0; 20]);
+        b.extend(WEIGHT);
+        b.extend([0; 4]);
+        b.extend(next);
+        b
+    }
+
+    #[test]
+    fn a_boss_that_stays_its_own_body_says_so() {
+        let name = [0x88, 0x82, 0x04, 0x80, 0xff, 0xfe, 0xff, 1, b'S', 0];
+        let (older, newer): (&[u8], &[u8]) = (&[1, 0, 0, 0, 0, 0, 0, 0], &[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        for on in [older, newer] {
+            // (a tag's record counts where another object follows it; one that says it alone doesn't)
+            let records = [from_end(on, None, &name), from_end(on, Some(0x8586), &name), from_end(&[0; 12], Some(0x8586), &name),
+                from_end(&[0; 12], Some(0x8586), &[9; 12]), from_end(&[0; 12], Some(0x8111), &[9; 12]), from_end(&[2, 0, 0, 0, 0, 0, 0, 0], Some(0x8586), &name)];
+            let mut b = Vec::new();
+            let mut feats = Vec::new();
+            for (i, r) in records.iter().enumerate() {
+                feats.push(Feature::new("boss", &format!("B{i}"), b.len(), "moExtrusion_c"));
+                b.extend(r);
+            }
+            feats.push(Feature::new("sketch", "S", b.len(), "moProfileFeature_c"));
+            let offsets = own_offsets(&feats);
+            annotate_merges(&b, &mut feats, &offsets);
+            assert_eq!(feats.iter().map(|f| f.own_body).collect::<Vec<_>>(), [false, false, true, true, false, false, false]);
+            feats[2].kind = "cut".into();
+            annotate_merges(&b, &mut feats, &offsets);
+            assert!(!feats[2].own_body);
+        }
+    }
 
     fn spec(flag: u8, kind: u8, depth: bool) -> Vec<u8> {
         let mut d = vec![0x12, 0x80, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, flag, 0, 0, 0, 0, 0, kind, 0, 0, 0, 0, 0, 0, 0];

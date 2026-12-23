@@ -452,7 +452,7 @@ fn placed(design: &Value, built: &Value, feats: &[Feature]) -> Value {
 }
 
 /// The rebuilt features, renumbered after the part's own ids and placed in its component. Every
-/// reference a feature makes to another feature follows the renumbering: its sketch, a hole's
+/// reference a feature makes to another feature follows the renumbering: its sketch, a sweep's path, a hole's
 /// sketch, a fillet's edge names (`renamed_edge`), and a mirror's or pattern's repeated features.
 pub fn renumbered_features(built: &Value, base_id: i64) -> Vec<Value> {
     let bf = built["features"].as_array().cloned().unwrap_or_default();
@@ -461,8 +461,10 @@ pub fn renumbered_features(built: &Value, base_id: i64) -> Vec<Value> {
     for f in &bf {
         let mut g = f.clone();
         g["id"] = json!(remap[&f["id"].as_i64().unwrap_or(0)]);
-        if let Some(s) = g.get("sketch").and_then(Value::as_i64) {
-            g["sketch"] = json!(remap.get(&s).copied().unwrap_or(s));
+        for key in ["sketch", "path_sketch"] {
+            if let Some(s) = g.get(key).and_then(Value::as_i64) {
+                g[key] = json!(remap.get(&s).copied().unwrap_or(s));
+            }
         }
         if let Some(s) = g.get("points").and_then(|p| p.get("sketch")).and_then(Value::as_i64) {
             g["points"]["sketch"] = json!(remap.get(&s).copied().unwrap_or(s)); // a hole's sketch
@@ -503,6 +505,14 @@ fn renamed_edge(name: &str, remap: &HashMap<i64, i64>) -> String {
 #[cfg(test)]
 mod report_tests {
     use super::renamed_edge;
+
+    #[test]
+    fn a_sweeps_path_is_renumbered_like_its_sketch() {
+        let built = serde_json::json!({"features": [{"id": 1, "type": "sketch"}, {"id": 2, "type": "sketch"},
+            {"id": 3, "type": "sweep", "sketch": 1, "path_sketch": 2}]});
+        let out = super::renumbered_features(&built, 4);
+        assert_eq!((&out[2]["id"], &out[2]["sketch"], &out[2]["path_sketch"]), (&serde_json::json!(6), &serde_json::json!(4), &serde_json::json!(5)));
+    }
 
     #[test]
     fn every_feature_in_an_edges_name_is_renumbered() {
