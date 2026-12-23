@@ -18,9 +18,12 @@ record structure and behavior. Avoid file-specific tests, identifiers and expect
 - That build's plugin run on SolidCraft 0.69.1 gave 21 trees from 28 such parts, 20 with the right shape. With the
   check below, 34 dimensions still fail in 18 of the 21, against 84 in 27 trees before. Two trees pass on every
   dimension; a third passes but has none.
-- Since then relations also name curves by record place, and virtual sharps are not pinned. Measured on the sketches
-  alone, not yet in delivered trees: the failing sketch dimensions of 11 of the 18 trees now change. In 6 of them
-  SolidCraft's solver still refuses to make one dimension smaller.
+- Since then relations also name curves by record place, and virtual sharps are not pinned. In the next plugin run
+  23 of the 28 parts arrive as trees, 21 with the right shape; one of the two new ones is up to 0.0025 mm off. Only
+  one more tree passes the dimension check. The relations gained are right, but don't settle the other dimensions.
+- Of those that still fail, in 6 near-copies the source's own relations leave half the outline loose: those that tied
+  it are marked as not in force. When the size changes, SolidCraft's solver refuses, or folds the outline and the
+  fillet on it fails. In 3 more the profile hangs on such relations too. No constraints are made up for either.
 - The check now looks closer before it says a dimension does nothing. It compares the solid's corners and round
   edges, which show a symmetrical move, and the body right after the dimension's own feature, which a later feature
   may hide (outcome `hidden`). Two right and three wrong control models were added; all wrong ones are rejected.
@@ -28,8 +31,9 @@ record structure and behavior. Avoid file-specific tests, identifiers and expect
   curve without it (`plugin/tools/source_freedom.py`). The old rule followed links, called two dimensions that do
   change the solid references, and could not judge a sketch with circles. A right and a wrong control were added.
   On the earlier run's trees the new rule accepts 2 of 36 silent sketch dimensions and none of 158 that respond.
-- Open: sketches whose profile hangs on relations marked as not in force, where the check rightly stays unsure, and
-  offsets, now most of what stays unwritten.
+- Open: sketches whose profile hangs on relations marked as not in force, where the check rightly stays unsure;
+  offsets, now most of what stays unwritten; and relations whose handle tag has no class in the table (about 4 of 92
+  local parts), where a tag means one kind throughout a part.
 
 ## 2026-12-23 — Fully read parts that stayed solids
 
