@@ -24,6 +24,7 @@ class Equations:
     def __init__(self, sketch):
         self.at = {p[0]: (p[1], p[2]) for p in sketch["points"]}
         self.raw, self.lines, self.rounds = (sketch.get(k) or [] for k in ("raw_points", "record_lines", "record_rounds"))
+        self.arcs = sketch["arcs"]
         self.rows = []
 
     def names(self, kind, h):
@@ -32,6 +33,10 @@ class Equations:
         if got is None or KIND.get(kind, kind) == POINTS and got not in self.at:
             raise Unknown(f"{kind} {h}")
         return KIND.get(kind, kind), got if isinstance(got, int) else tuple(got)
+
+    def ends_of(self, centre, on):
+        """The two ends of the arc with this centre and this point on it; none of a whole circle."""
+        return next(({a, b} for a, b, c in self.arcs if c == centre and on in (a, b)), set())
 
     def add(self, points, what, *more):
         """`what` of the places of these points, and of `more`, is 0."""
@@ -56,11 +61,19 @@ class Equations:
             self.first_that_holds((points, level), (points, plumb))
         elif kind == 6 and shape == (0, 1, 1):
             (a, b, *_), (c, q, *_) = lines[0], rounds[0]
-            self.add((a, b, c, q), lambda a, b, c, q: abs(off(c, a, b)) - math.dist(c, q))
+            touch = next((p for p in (a, b) if p in self.ends_of(c, q)), None)
+            if touch is None:
+                self.add((a, b, c, q), lambda a, b, c, q: abs(off(c, a, b)) - math.dist(c, q))
+            else:       # where they meet at an end the distance alone would leave that end loose
+                self.add((c, touch, a, b), along)
         elif kind == 6 and shape == (0, 0, 2):
             (c, q, *_), (d, r, *_) = rounds
-            self.first_that_holds(((c, q, d, r), lambda c, q, d, r: math.dist(c, d) - math.dist(c, q) - math.dist(d, r)),
-                                  ((c, q, d, r), lambda c, q, d, r: math.dist(c, d) - abs(math.dist(c, q) - math.dist(d, r))))
+            touch = next(iter(self.ends_of(c, q) & self.ends_of(d, r)), None)
+            if touch is None:
+                self.first_that_holds(((c, q, d, r), lambda c, q, d, r: math.dist(c, d) - math.dist(c, q) - math.dist(d, r)),
+                                      ((c, q, d, r), lambda c, q, d, r: math.dist(c, d) - abs(math.dist(c, q) - math.dist(d, r))))
+            else:
+                self.add((touch, c, d), off)
         elif kind == 7 and shape[1] > 1 and not points and not rounds:
             for ln in lines[1:]:
                 self.add((*lines[0][:2], *ln[:2]), across)
@@ -77,6 +90,11 @@ class Equations:
         elif kind == 12 and shape == (1, 1, 0):
             for i in (0, 1):
                 self.add((points[0], *lines[0][:2]), lambda p, a, b, i=i: p[i] - (a[i] + b[i]) / 2)
+        elif kind == 12 and shape == (1, 0, 1):     # the middle of an arc, as far from one end as from the other
+            c, q, *_ = rounds[0]
+            a, b = self.ends_of(c, q)
+            self.add((points[0], c, q), lambda p, c, q: math.dist(p, c) - math.dist(q, c))
+            self.add((points[0], a, b), lambda p, a, b: math.dist(p, a) - math.dist(p, b))
         elif kind == 14 and shape[1] > 1 and not points and not rounds:
             for ln in lines[1:]:
                 self.add((*lines[0][:2], *ln[:2]), lambda a, b, c, d: math.dist(a, b) - math.dist(c, d))

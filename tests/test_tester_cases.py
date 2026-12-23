@@ -72,6 +72,20 @@ def test_a_dimension_the_profile_does_without_is_told_apart():
     assert not spare("D2", construction_circles=[])
 
 
+def test_a_line_that_runs_into_its_arc_is_settled():
+    # a line from the origin, 10 long and level, an arc of radius 5 that goes on from its end, whose own
+    # end is level with its centre, and a loose construction line with a length
+    sketch = {"points": [[1, 0, 0], [2, 0.01, 0], [3, 0.015, 0.005], [4, 0.01, 0.005], [5, 0.02, 0.02], [6, 0.03, 0.02]],
+              "raw_points": [1, 2, 3, 4, 5, 6], "record_lines": [[1, 2, False, True], [5, 6, False, False]], "record_rounds": [[4, 2, False]],
+              "lines": [[1, 2], [5, 6]], "construction": [1], "arcs": [[2, 3, 4]], "arc_construction": [], "circles": [], "construction_circles": [],
+              "relations": [[4, [[["line", 0]]]], [6, [[["line", 0], ["arc", 0]]]], [4, [[["point", 2], ["point", 3]]]]],
+              "dims": [["D1", "sgPntPntDist", 0.01, [["sgPointHandle", 0], ["sgPointHandle", 1]]],
+                       ["D2", "sgCircleDim", 0.005, [["sgArcHandle", 0]]],
+                       ["D3", "sgPntPntDist", 0.01, [["sgPointHandle", 4], ["sgPointHandle", 5]]]]}
+    assert [d[0] for d in sketch["dims"] if source_freedom.shapes_nothing(sketch, d[0])] == ["D3"]
+    assert not source_freedom.shapes_nothing(dict(sketch, relations=sketch["relations"][:1] + sketch["relations"][2:]), "D3")
+
+
 def test_a_parameter_counts_as_used_through_another():
     design = {"params": [{"name": "D", "expr": "4"}, {"name": "R", "expr": "D / 2"}, {"name": "E", "expr": "4"}],
               "features": [{"type": "sketch", "sketch": {"constraints": [{"param": "R"}]}}]}
