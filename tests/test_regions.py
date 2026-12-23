@@ -132,8 +132,8 @@ class RegionTests(unittest.TestCase):
     def test_a_list_of_outlines_can_pick_the_whole_sketch(self):
         points = [(0.0, 0.0), (0.01, 0.0), (0.05, 0.0), (0.06, 0.0)]
         for classes in ((declared("suObArray"), declared("moSketchChain_c")), (b"\x10\x91", b"\x12\x91")):
-            for kind, want in ((1, [[("c1", "inside")]]), (2, None)):
-                b, feats = part(points, crossed(), [], circles=[(1, 0.01), (3, 0.01)], outlines=(1,))
+            for kind, picked, want in ((1, [], [[("c1", "inside")]]), (2, [], None), (2, [alone(2, LEFT)], None)):
+                b, feats = part(points, crossed(), picked, circles=[(1, 0.01), (3, 0.01)], outlines=(1,))
                 at = b.rindex(b"\x10\x90")
                 head = struct.pack("<H", kind) + classes[0] + b"\x01\0" + classes[1]
                 feats[1].offset += len(head) - 2

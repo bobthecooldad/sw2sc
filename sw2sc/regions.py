@@ -145,9 +145,9 @@ def picked_contours(b: bytes, start: int, end: int, sketches: set):
     return known[0], out
 
 
-def picked_outlines(b: bytes, start: int, end: int) -> list:
-    """The outlines picked in b[start:end], in order, each as the segment numbers it is named by; none
-    where the whole sketch is."""
+def picked_outlines(b: bytes, start: int, end: int) -> list | None:
+    """The outlines picked in b[start:end], in order, each as the segment numbers it is named by, or
+    None where the whole sketch is picked."""
     out: list = []
     for m in _OUTLINE_END.finditer(b, start, end):
         if struct.unpack("<H", m[1])[0] != len(out):
@@ -157,7 +157,7 @@ def picked_outlines(b: bytes, start: int, end: int) -> list:
             at = m.start() - 4 * n
             if struct.unpack_from("<H", b, at - 2)[0] == n:
                 if not out and _WHOLE_SKETCH.search(b, max(start, at - 50), at - 2):
-                    return []
+                    return None
                 out.append(list(struct.unpack_from(f"<{n}I", b, at)))
                 break
             if b[at + 2:at + 4] != b"\0\0":
@@ -448,6 +448,8 @@ def _read_regions(b: bytes, feats: list) -> None:
         start = max((x for x in offsets if x < f.offset), default=0)
         got = picked_contours(b, start, f.offset, set(by_id))
         outlines = picked_outlines(b, start, f.offset)
+        if outlines is None:        # (it has the regions picked with it too)
+            continue
         if got is None:
             if not outlines:
                 continue

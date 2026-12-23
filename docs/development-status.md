@@ -35,6 +35,8 @@ record structure and behavior. Avoid file-specific tests, identifiers and expect
   construction: 520 such lines were read as part of the outline, and are not now. Five arcs read as full circles
   are now arcs. The records also keep curves deleted since, in parts that already work too, so a curve only they
   have is not added.
+- The list of outlines a boss or cut picks has a kind before it. In 105 local features it is 1, the outlines
+  named; in 17 it is 2, and those take the whole sketch whichever outline is named. One is 3, not understood.
 - Open: rounds SolidCraft calls larger than the faces beside them although their edges are now named.
 
 ## 2026-12-23 — Fillets SolidCraft refuses, and fillets of old files

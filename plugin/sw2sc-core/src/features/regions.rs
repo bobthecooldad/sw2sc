@@ -197,9 +197,9 @@ fn whole_sketch(b: &[u8], p: usize) -> bool {
     kind().is_some_and(|k| u16_at(b, k) == 2)
 }
 
-/// The outlines picked in b[start..end], in order, each as the segment numbers it is named by; none
-/// where the whole sketch is.
-fn picked_outlines(b: &[u8], start: usize, end: usize) -> Vec<Vec<u32>> {
+/// The outlines picked in b[start..end], in order, each as the segment numbers it is named by, or
+/// None where the whole sketch is picked.
+fn picked_outlines(b: &[u8], start: usize, end: usize) -> Option<Vec<Vec<u32>>> {
     let (mut out, mut p, end) = (Vec::new(), start, end.min(b.len()));
     while p + 22 <= end {
         let x = &b[p..p + 22];
@@ -210,7 +210,7 @@ fn picked_outlines(b: &[u8], start: usize, end: usize) -> Vec<Vec<u32>> {
                     let at = p - 4 * n;
                     if u16_at(b, at - 2) as usize == n {
                         if out.is_empty() && whole_sketch(b, at - 2) {
-                            return out;
+                            return None;
                         }
                         out.push((0..n).map(|k| u32_at(b, at + 4 * k)).collect());
                         break;
@@ -225,7 +225,7 @@ fn picked_outlines(b: &[u8], start: usize, end: usize) -> Vec<Vec<u32>> {
             p += 1;
         }
     }
-    out
+    Some(out)
 }
 
 /// The edges of a region as closed runs, each edge naming the ones before and after it. An outline
@@ -697,7 +697,8 @@ fn read_regions(b: &[u8], feats: &mut [Feature]) {
         }
         let Some(own) = feats.iter().rposition(|g| g.kind == "sketch" && g.sketch.is_some() && Some(&g.name) == f.profile.as_ref()) else { continue };
         let start = feats.iter().map(|g| g.offset).filter(|x| *x < f.offset).max().unwrap_or(0);
-        let outlines = picked_outlines(b, start, f.offset);
+        // (the whole sketch has the regions picked with it too)
+        let Some(outlines) = picked_outlines(b, start, f.offset) else { continue };
         let none = || (!outlines.is_empty()).then(|| Ok((feats[own].fid, Vec::new())));
         let Some(got) = picked_contours(b, start, f.offset, &ids).or_else(none) else { continue };
         let got = got.and_then(|(id, contours)| {
