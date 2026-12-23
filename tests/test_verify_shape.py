@@ -94,7 +94,8 @@ class ShapeDifferenceTests(unittest.TestCase):
             with mock.patch.object(verify, "_difference_volume", return_value=None):
                 self.assertTrue(verify.same_shape(cli, reference, same))
                 self.assertFalse(verify.same_shape(cli, reference, shifted))
-            with mock.patch.object(verify, "_difference_volume", side_effect=[2000.0, 0.0]):
+            with mock.patch.object(verify, "same_boundary", return_value=False), \
+                    mock.patch.object(verify, "_difference_volume", side_effect=[2000.0, 0.0]):
                 self.assertFalse(verify.same_shape(cli, reference, same))
 
     def test_shape_rejects_inconsistent_volumes_when_booleans_report_zero(self):

@@ -5,7 +5,8 @@ use std::sync::Mutex;
 use sw2sc_core::cli::CliEvaluator;
 use sw2sc_core::design::{design, Choices, Picks};
 use sw2sc_core::features::{Feature, Sketch, FRONT};
-use sw2sc_core::verify::{same, same_shape, same_shape_by_faces, Eval, Evaluator};
+use serde_json::{json, Value};
+use sw2sc_core::verify::{edges_pair, faces_pair, same, same_boundary, same_shape, same_shape_by_faces, Eval, Evaluator};
 
 // CliEvaluator uses a process-specific scratch directory.
 static CLI_TEST: Mutex<()> = Mutex::new(());
@@ -89,7 +90,37 @@ fn orthogonal_holes_are_not_the_same_solid() {
     assert!(same(Some(&a), Some(&b)), "the metric filter alone accepts both: {a:?} {b:?}");
     assert!(!same_shape(&mut ev, &reference, &rotated));
     assert!(!same_shape_by_faces(&mut ev, &reference, &rotated));
+    assert!(same_boundary(&mut ev, &reference, &reference));
+    assert!(!same_boundary(&mut ev, &reference, &rotated));
     let mut without_booleans = NoDifference(ev);
     assert!(same_shape(&mut without_booleans, &reference, &reference));
     assert!(!same_shape(&mut without_booleans, &reference, &rotated));
+}
+
+#[test]
+fn a_boundary_is_compared_face_by_face_and_edge_by_edge() {
+    let face = |kind: &str, area: f64, at: [f64; 3]| json!({"surface_type": kind, "area": area, "centroid": at, "plane_normal": if kind == "plane" { json!([0.0, 0.0, 1.0]) } else { Value::Null }, "exact": true, "name": "x", "index": 0, "point": at});
+    let part = json!([face("plane", 9.6, [0.0, 0.0, 1.0]), face("spline", 0.416, [5.0, 1.0, 0.0])]);
+    // the round SolidCraft computes lies some thousandths from the saved one and is of another kind
+    assert!(faces_pair(&part, &json!([face("other", 0.416001, [5.003, 1.0, 0.0]), face("plane", 9.60001, [0.0, 0.0, 1.0])]), 0.01));
+    // a round elsewhere, of another size, a face more, a flat face that isn't flat or is turned
+    assert!(!faces_pair(&part, &json!([face("other", 0.416, [5.03, 1.0, 0.0]), face("plane", 9.6, [0.0, 0.0, 1.0])]), 0.01));
+    assert!(!faces_pair(&part, &json!([face("other", 0.42, [5.0, 1.0, 0.0]), face("plane", 9.6, [0.0, 0.0, 1.0])]), 0.01));
+    assert!(!faces_pair(&part, &json!([part[0], part[1], part[1]]), 0.01));
+    assert!(!faces_pair(&part, &json!([part[1], face("other", 9.6, [0.0, 0.0, 1.0])]), 0.01));
+    let mut turned = part.clone();
+    turned[0]["plane_normal"] = json!([0.0, 0.01, 0.99995]);
+    assert!(!faces_pair(&part, &turned, 0.01));
+    assert!(!faces_pair(&json!([]), &json!([]), 0.01));
+
+    let line = |a: [f64; 3], b: [f64; 3]| json!({"start": a, "end": b, "mid": [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0, (a[2] + b[2]) / 2.0], "length": ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()});
+    let ring = |from: f64| json!({"start": [from, 0.0, 0.0], "end": [from, 0.0, 0.0], "mid": [-from, 0.0, 0.0], "length": 12.566});
+    let (a, b, c, d) = ([0.0; 3], [10.0, 0.0, 0.0], [10.0, 5.0, 0.0], [0.0, 5.0, 0.0]);
+    let edges = json!([line(a, b), line(b, c), line(c, d), line(d, a), ring(2.0)]);
+    // run the other way, begun elsewhere on the ring, one in two pieces
+    assert!(edges_pair(&edges, &json!([line(b, a), line(b, c), line(c, [4.0, 5.0, 0.0]), line([4.0, 5.0, 0.0], d), line(d, a), ring(-2.0)]), 0.01));
+    // one elsewhere, one missing, most of them different
+    assert!(!edges_pair(&edges, &json!([line(a, b), line(b, c), line(c, [0.0, 6.0, 0.0]), line(d, a), ring(2.0)]), 0.01));
+    assert!(!edges_pair(&edges, &json!([line(a, b), line(b, c), line(c, d), line(d, a)]), 0.01));
+    assert!(!edges_pair(&edges, &json!([line(a, c), line(b, d), line(c, a), line(d, b), ring(2.0)]), 0.01));
 }

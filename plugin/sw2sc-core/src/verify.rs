@@ -190,6 +190,96 @@ pub fn shape_differences_within(extra: Option<f64>, missing: Option<f64>, refere
     extra.abs() <= tolerance && missing.abs() <= tolerance
 }
 
+/// How far apart two surfaces or edges of one solid may be told to lie (mm): what the shape check of
+/// a delivered part (`plugin/tools/check_shape.py`) allows, less on a small part.
+pub const BOUNDARY_MM: f64 = 0.01;
+
+/// Whether the two solids have the same boundary: every face of one is a face of the other, and so
+/// is every edge. Asks for no boolean: SolidCraft can take minutes to cut two solids from each other
+/// that lie within thousandths of a millimetre, as a round it computes and the one saved in the
+/// part do. A false answer says nothing (the same surface may be split into other faces); the
+/// boolean decides then.
+///
+/// A flat, cylindrical, conical, spherical or toroidal face must be on the same surface; one that
+/// is free-form in either solid is told by its area and its centre, its edges being compared too.
+pub fn same_boundary<E: Evaluator + ?Sized>(ev: &mut E, reference: &Value, candidate: &Value) -> bool {
+    let (Some(a), Some(b)) = (ev.evaluate(candidate), ev.evaluate(reference)) else { return false };
+    if !same(Some(&a), Some(&b)) || !same_volume(Some(&a), Some(&b)) || !b.volume.is_some_and(|v| v > 0.0) || a.names.len() != b.names.len() {
+        return false;
+    }
+    let (Some(lo), Some(hi)) = (b.lo, b.hi) else { return false };
+    let size = (0..3).map(|k| hi[k] - lo[k]).fold(f64::NEG_INFINITY, f64::max);
+    let tol = BOUNDARY_MM.min(5e-4 * size);
+    let (Some(rf), Some(cf)) = (ev.faces(reference), ev.faces(candidate)) else { return false };
+    if !faces_pair(&rf, &cf, tol) { return false; }
+    let (Some(re), Some(ce)) = (ev.edges(reference), ev.edges(candidate)) else { return false };
+    edges_pair(&re, &ce, tol)
+}
+
+/// Whether each face of one list is a different face of the other (`same_boundary`).
+pub fn faces_pair(reference: &Value, candidate: &Value, tol: f64) -> bool {
+    const PLAIN: [&str; 5] = ["plane", "cylinder", "cone", "sphere", "torus"];
+    let list = |v: &Value| -> Option<Vec<(Value, bool, f64, [f64; 3])>> {
+        v.as_array()?.iter().map(|f| {
+            let c = canonical_face(f)?;
+            let plain = PLAIN.contains(&c["surface_type"].as_str()?);
+            let (area, at) = (c["area"].as_f64().filter(|a| a.is_finite() && *a > 0.0)?, v3_of(&c["centroid"])?);
+            Some((c, plain, area, at))
+        }).collect()
+    };
+    let (Some(wanted), Some(mut left)) = (list(reference), list(candidate)) else { return false };
+    if wanted.is_empty() || wanted.len() != left.len() { return false; }
+    // (the surface's own numbers: everything but the area, the centre and how the face is named)
+    let surface = |f: &Value| {
+        let mut f = f.clone();
+        if let Some(o) = f.as_object_mut() { ["area", "centroid", "exact"].iter().for_each(|k| { o.remove(*k); }); }
+        f
+    };
+    wanted.iter().all(|(f, plain, area, at)| {
+        let found = left.iter().enumerate().filter(|(_, (g, p, b, c))| {
+            (area - b).abs() <= 1e-4 * area.max(*b) && dist3(at, c) <= tol
+                && if *plain && *p { geometry_close(&surface(f), &surface(g), "", tol / REL) }
+                   else { ![f, g].iter().any(|x| x["surface_type"] == "plane" || x["surface_type"] == "cylinder") }
+        }).min_by(|x, y| dist3(at, &x.1.3).total_cmp(&dist3(at, &y.1.3))).map(|(k, _)| k);
+        found.map(|k| left.swap_remove(k)).is_some()
+    })
+}
+
+/// Whether the edges of the two lists are the same lines: each has its like in the other, and those
+/// left over are as long together. Left over may be what no shape shows: where a round face is slit,
+/// where a closed edge begins, a vertex more on an edge.
+pub fn edges_pair(reference: &Value, candidate: &Value, tol: f64) -> bool {
+    // (a closed edge lies where its centre is: it may start anywhere)
+    let list = |v: &Value| -> Option<Vec<([[f64; 3]; 3], f64)>> {
+        v.as_array()?.iter().map(|e| {
+            let (s, m, t) = (v3_of(&e["start"])?, v3_of(&e["mid"])?, v3_of(&e["end"])?);
+            let length = e["length"].as_f64().filter(|l| l.is_finite())?;
+            let c = std::array::from_fn(|k| (s[k] + m[k]) / 2.0);
+            Some((if dist3(&s, &t) < 1e-6 { [c; 3] } else { [s, m, t] }, length))
+        }).collect()
+    };
+    let (Some(wanted), Some(mut left)) = (list(reference), list(candidate)) else { return false };
+    if wanted.is_empty() || left.is_empty() { return false; }
+    let near = |a: &[f64; 3], b: &[f64; 3]| dist3(a, b) <= tol;
+    let mut over = Vec::new();
+    for (w, l) in &wanted {
+        let like = left.iter().position(|(c, m)| {
+            (l - m).abs() <= 2.0 * tol && near(&w[1], &c[1])
+                && (near(&w[0], &c[0]) && near(&w[2], &c[2]) || near(&w[0], &c[2]) && near(&w[2], &c[0]))
+        });
+        match like {
+            Some(k) => { left.swap_remove(k); }
+            None => over.push(*l),
+        }
+    }
+    let n = over.len().max(left.len());
+    n * 2 <= wanted.len() && (over.iter().sum::<f64>() - left.iter().map(|x| x.1).sum::<f64>()).abs() <= 2.0 * tol * (n + 1) as f64
+}
+
+fn dist3(a: &[f64; 3], b: &[f64; 3]) -> f64 {
+    (0..3).map(|k| (a[k] - b[k]).powi(2)).sum::<f64>().sqrt()
+}
+
 /// Metric agreement followed by actual geometric difference in both directions.
 pub fn same_shape<E: Evaluator + ?Sized>(ev: &mut E, reference: &Value, candidate: &Value) -> bool {
     let Some(reference_eval) = ev.evaluate(reference) else { return false };
@@ -201,6 +291,9 @@ pub fn same_shape<E: Evaluator + ?Sized>(ev: &mut E, reference: &Value, candidat
     let Some(volume) = reference_eval.volume.filter(|v| *v != 0.0) else {
         return same_shape_by_faces(ev, reference, candidate);
     };
+    if same_boundary(ev, reference, candidate) {
+        return true;
+    }
     let extra = ev.difference_volume(candidate, reference);
     let missing = ev.difference_volume(reference, candidate);
     if extra.is_some_and(|v| !v.is_finite()) || missing.is_some_and(|v| !v.is_finite()) {

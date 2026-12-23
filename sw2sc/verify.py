@@ -597,6 +597,99 @@ def same_shape_by_faces(cli: str, reference_path: str, candidate_path: str) -> b
     return True
 
 
+BOUNDARY_MM = 0.01   # how far apart two surfaces or edges of one solid may be told to lie
+
+
+def faces_pair(reference: list, candidate: list, tol: float) -> bool:
+    """Whether each face of one list is a different face of the other (`same_boundary`)."""
+    plain = ("plane", "cylinder", "cone", "sphere", "torus")
+
+    def listed(faces):
+        out = []
+        for face in faces:
+            c = _canonical_face(face)
+            area, at = (c or {}).get("area"), (c or {}).get("centroid")
+            if not c or not isinstance(c.get("surface_type"), str) or not isinstance(area, (int, float)) \
+                    or not math.isfinite(area) or area <= 0 or not isinstance(at, list) or len(at) != 3:
+                return None
+            # (the surface's own numbers: all but the area, the centre and how the face is named)
+            surface = {k: v for k, v in c.items() if k not in ("area", "centroid", "exact")}
+            out.append((surface, c["surface_type"] in plain, area, at))
+        return out
+    wanted, left = listed(reference), listed(candidate)
+    if not wanted or not left or len(wanted) != len(left):
+        return False
+    for surface, flat, area, at in wanted:
+        near = []
+        for k, (other, also, size, centre) in enumerate(left):
+            if abs(area - size) > 1e-4 * max(area, size) or math.dist(at, centre) > tol:
+                continue
+            if flat and also:
+                fits = _geometry_close(surface, other, "", tol / REL)
+            else:
+                fits = not {surface["surface_type"], other["surface_type"]} & {"plane", "cylinder"}
+            if fits:
+                near.append((math.dist(at, centre), k))
+        if not near:
+            return False
+        left.pop(min(near)[1])
+    return True
+
+
+def edges_pair(reference: list, candidate: list, tol: float) -> bool:
+    """Whether the edges (start, end, mid, length) of the two lists are the same lines: each has
+    its like in the other, and those left over are as long together. Left over may be what no shape
+    shows: where a round face is slit, where a closed edge begins, a vertex more on an edge."""
+    def listed(edges):
+        out = []
+        for start, end, mid, length in edges:
+            if not isinstance(length, (int, float)) or not math.isfinite(length):
+                return None
+            if math.dist(start, end) < 1e-6:   # closed: it may start anywhere, its centre stays
+                start = end = mid = [(a + b) / 2 for a, b in zip(start, mid)]
+            out.append((start, end, mid, length))
+        return out
+    wanted, left = listed(reference), listed(candidate)
+    if not wanted or not left:
+        return False
+    over = []
+    for start, end, mid, length in wanted:
+        like = next((k for k, (s, e, m, size) in enumerate(left)
+                     if abs(length - size) <= 2 * tol and math.dist(mid, m) <= tol
+                     and (max(math.dist(start, s), math.dist(end, e)) <= tol
+                          or max(math.dist(start, e), math.dist(end, s)) <= tol)), None)
+        if like is None:
+            over.append(length)
+        else:
+            left.pop(like)
+    n = max(len(over), len(left))
+    return n * 2 <= len(wanted) and abs(sum(over) - sum(x[3] for x in left)) <= 2 * tol * (n + 1)
+
+
+def same_boundary(cli: str, reference_path: str, candidate_path: str) -> bool:
+    """Whether the two solids have the same boundary: every face of one is a face of the other, and
+    so is every edge. Asks for no boolean: SolidCraft can take minutes to cut two solids from each
+    other that lie within thousandths of a millimetre, as a round it computes and the one saved in
+    the part do. False says nothing (the same surface may be split into other faces): the boolean
+    decides then. A face that is free-form in either solid is told by its area and its centre."""
+    candidate, reference = evaluate(cli, candidate_path), evaluate(cli, reference_path)
+    if not same(candidate, reference) or not same_volume(candidate, reference) or not (reference.get("volume") or 0) > 0 \
+            or not reference.get("lo"):
+        return False
+    tol = min(BOUNDARY_MM, 5e-4 * max(h - lo for lo, h in zip(reference["lo"], reference["hi"])))
+    from . import fillets
+    try:
+        with open(reference_path, encoding="utf-8") as fh:
+            theirs = json.load(fh)
+        with open(candidate_path, encoding="utf-8") as fh:
+            ours = json.load(fh)
+        with tempfile.TemporaryDirectory(prefix="sw2sc-boundary-") as tmp:
+            return faces_pair(fillets.body_faces(theirs, cli, tmp) or [], fillets.body_faces(ours, cli, tmp) or [], tol) \
+                and edges_pair(_design_edges(cli, theirs, tmp), _design_edges(cli, ours, tmp), tol)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return False
+
+
 def shape_evidence(cli: str, reference_path: str, candidate_path: str) -> str:
     """Describe the evidence available for a shape comparison."""
     reference = _raw_eval(cli, reference_path)
@@ -610,7 +703,6 @@ def shape_evidence(cli: str, reference_path: str, candidate_path: str) -> str:
         return "face_match" if same_shape_by_faces(cli, reference_path, candidate_path) else "unverified"
     extra = _difference_volume(cli, candidate_path, reference_path)
     missing = _difference_volume(cli, reference_path, candidate_path)
-    import math
     if any(v is not None and not math.isfinite(v) for v in (extra, missing)):
         return "unverified"
     tolerance = SHAPE_REL * max(abs(volume), 1.0)
@@ -622,8 +714,10 @@ def shape_evidence(cli: str, reference_path: str, candidate_path: str) -> str:
 
 
 def same_shape(cli: str, reference_path: str, candidate_path: str) -> bool:
-    """Search may use face evidence when a boolean comparison is unavailable."""
-    return shape_evidence(cli, reference_path, candidate_path) in ("boolean_match", "face_match")
+    """The search's own check: the same faces and edges, or a boolean comparison, or, where that is
+    unavailable, face evidence."""
+    return same_boundary(cli, reference_path, candidate_path) \
+        or shape_evidence(cli, reference_path, candidate_path) in ("boolean_match", "face_match")
 
 
 LAST: dict = {}   # the closest rebuild attempt yet: its numbers, against the reference

@@ -144,6 +144,8 @@ struct Timed<'a> {
     evals: HashMap<u64, Option<Eval>>,
     /// The designs built last without an error, the newest at the end (`built`).
     built: Vec<Value>,
+    /// The designs `shape_matches` told from the part.
+    unlike: HashSet<u64>,
     hits: usize,
     misses: usize,
 }
@@ -216,7 +218,17 @@ impl Evaluator for Timed<'_> {
         if self.inner.now() > self.deadline.get() { None } else { self.inner.difference_pieces(target, tool) }
     }
     fn shape_matches(&mut self, reference: &Value, candidate: &Value) -> bool {
-        self.inner.now() <= self.deadline.get() && self.inner.shape_matches(reference, candidate)
+        if self.inner.now() > self.deadline.get() {
+            return false;
+        }
+        // (a design found not to be the part isn't cut from it again in another pass)
+        let k = key_of(candidate);
+        if self.unlike.contains(&k) {
+            return false;
+        }
+        let same = self.inner.shape_matches(reference, candidate);
+        if !same { self.unlike.insert(k); }
+        same
     }
     fn has_evaluated(&self, design: &Value) -> bool {
         self.evals.contains_key(&key_of(design))
@@ -967,7 +979,7 @@ pub fn rebuild_placed(feats: &mut Vec<Feature>, reference: &Value, name: &str, e
         half_turned_planes(feats, lo, hi);
     }
     let until = std::rc::Rc::new(std::cell::Cell::new(deadline));
-    let mut timed = Timed { inner: ev, deadline: until.clone(), seen: HashMap::new(), evals: HashMap::new(), built: vec![], hits: 0, misses: 0 };
+    let mut timed = Timed { inner: ev, deadline: until.clone(), seen: HashMap::new(), evals: HashMap::new(), built: vec![], unlike: HashSet::new(), hits: 0, misses: 0 };
     let mut ctx = Ctx {
         name: name.into(), feats, planes: HashMap::new(), constraints: true, dimensions_only: false, ev: &mut timed, placing, rf: Some(rf), deadline: until, last_deadline: deadline + budget, out: outcome,
         relax_box: false, box_blocked: false, reach: None, unsupported: HashMap::new(), deepest: 0, fails: HashMap::new(),
@@ -6676,7 +6688,7 @@ mod rebuild_tests {
         let longer = design(&[(1, "sketch"), (2, "extrude"), (3, "sketch")], &[("D1", "5")]);
         let longest = design(&[(1, "sketch"), (2, "extrude"), (3, "sketch"), (4, "sketch")], &[("D1", "5")]);
         let mut host = Host(vec![]);
-        let mut timed = Timed { inner: &mut host, deadline: Rc::new(std::cell::Cell::new(10.0)), seen: HashMap::new(), evals: HashMap::new(), built: vec![], hits: 0, misses: 0 };
+        let mut timed = Timed { inner: &mut host, deadline: Rc::new(std::cell::Cell::new(10.0)), seen: HashMap::new(), evals: HashMap::new(), built: vec![], unlike: HashSet::new(), hits: 0, misses: 0 };
         timed.edges(&longer);
         timed.evaluate(&own);
         timed.edges(&longest);
@@ -7159,7 +7171,7 @@ mod rebuild_tests {
     #[test]
     fn timed_evaluator_forwards_the_hosts_shape_check() {
         let mut inner = AcceptInspectedShape;
-        let mut timed = Timed { inner: &mut inner, deadline: Rc::new(std::cell::Cell::new(10.0)), seen: HashMap::new(), evals: HashMap::new(), built: vec![], hits: 0, misses: 0 };
+        let mut timed = Timed { inner: &mut inner, deadline: Rc::new(std::cell::Cell::new(10.0)), seen: HashMap::new(), evals: HashMap::new(), built: vec![], unlike: HashSet::new(), hits: 0, misses: 0 };
         assert!(timed.shape_matches(&json!({}), &json!({})));
     }
 

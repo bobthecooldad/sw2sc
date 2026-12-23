@@ -13,7 +13,7 @@ use exports::craft::plugin::importer::Guest;
 use serde_json::{json, Value};
 use sw2sc_core::convert::convert_part;
 use sw2sc_core::swfile::SwFile;
-use sw2sc_core::verify::{check_shape_by_faces, eval_from, same, same_volume, shape_differences_within, Eval, Evaluator};
+use sw2sc_core::verify::{check_shape_by_faces, eval_from, same, same_boundary, same_volume, shape_differences_within, Eval, Evaluator};
 
 const CHUNK: usize = 1 << 20;
 
@@ -495,6 +495,10 @@ impl Evaluator for HostEvaluator {
             if result.is_ok() { self.shape_note = Some("Open shell compared by exact face measurements."); }
             return result.is_ok();
         };
+        if same_boundary(self, reference, candidate) {
+            self.shape_note = Some("Solid geometry checked face by face and edge by edge.");
+            return true;
+        }
         let both = self.both_differences(candidate, reference)
             .filter(|(extra, missing)| shape_differences_within(Some(*extra), Some(*missing), volume));
         // (where that doesn't show a match, each direction in a build of its own decides)
