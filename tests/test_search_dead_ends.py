@@ -83,7 +83,7 @@ class SearchTests(unittest.TestCase):
         verify._DEAD_ENDS.clear()
         self.addCleanup(verify._DEAD_ENDS.clear)
         with mock.patch.object(verify, "_deadline", [float("inf")]), \
-                mock.patch.object(verify, "_shut", {"unclosed": set(), "closed": set(), "hopeless": None}):
+                mock.patch.object(verify, "_shut", {"unclosed": set(), "by_curves": set(), "closed": set(), "hopeless": None}):
             body = [{"edges": [{"name": "F2:side:l1|F2:top", "mid": [1.0, 2.0, 3.0]}]}]
             self.assertEqual(search(body), 3)
             first = list(asked)
