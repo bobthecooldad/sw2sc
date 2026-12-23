@@ -520,9 +520,9 @@ fn solve_skipping(
     }
     /// An edge that can be taken, and the faces that binds.
     type Opt<'a> = (&'a PoolEdge<'a>, [Option<(FaceRef, usize)>; 2]);
-    let matches = |work: &mut usize, i: usize, bound: &mut Bound, used: &[usize]| -> Vec<Opt> {
+    let matches = |work: &mut usize, i: usize, bound: &mut Bound, used: &[(usize, usize)]| -> Vec<Opt> {
         let (a, b) = sw_edges[i];
-        let mut out: Vec<(usize, usize, Opt)> = Vec::new();
+        let mut out: Vec<((usize, usize), usize, Opt)> = Vec::new();
         for &e in &pool[i] {
             *work += 1;
             for (f1, f2) in [e.faces, (e.faces.1, e.faces.0)] {
@@ -539,20 +539,26 @@ fn solve_skipping(
                     let Some(b2) = b2 else { continue };
                     b2
                 };
-                if used.contains(&e.name) {
+                let mut twin = 0;
+                if used.iter().any(|u| u.1 == e.name) {
                     if distinct {
                         continue; // (each SolidWorks edge its own: a solid's bends)
                     }
                     // an edge already taken: only by an entity sharing its curve with a neighbour
                     let shared = [(&a, f1), (&b, f2)].iter().any(|(r, f)| r.side && bound.iter().any(|(r2, v)| r2 != *r && v == f));
                     if !shared {
-                        continue;
+                        // or by its twin, last: an edge SolidWorks has in pieces, each with the same
+                        // two faces, can be whole here
+                        if copied.contains(&a) || copied.contains(&b) || !used.iter().any(|&(j, n)| n == e.name && (sw_edges[j] == (a, b) || sw_edges[j] == (b, a))) {
+                            continue;
+                        }
+                        twin = 1;
                     }
                 }
                 let taken = [b1, b2].iter().flatten().filter(|(_, f)| bound.iter().any(|(_, v)| v == f)).count();
                 // (only the order: whether SolidWorks' face is of an outline with as many sides)
                 let unlike = [b1, b2].iter().flatten().filter(|(r, f)| outline.get(r).is_some_and(|&(n, whole)| if whole { faces[*f].outline != n } else { faces[*f].outline < n })).count();
-                out.push((taken, unlike, (e, [b1, b2])));
+                out.push(((twin, taken), unlike, (e, [b1, b2])));
             }
         }
         // faces no other entity has first: sharing a split curve is the exception. Then those of an
@@ -561,8 +567,8 @@ fn solve_skipping(
         out.sort_by_key(|(taken, unlike, o)| (*taken, *unlike, o.0.end_pieces)); // stable
         out.into_iter().map(|o| o.2).collect()
     };
-    type Matches<'a, 'b> = &'b dyn Fn(&mut usize, usize, &mut Bound, &[usize]) -> Vec<Opt<'a>>;
-    fn walk<'a>(ctx: &mut Ctx<'a>, left: &[usize], bound: &mut Bound, used: &mut Vec<usize>, picked: &mut Vec<(usize, &'a PoolEdge<'a>)>, matches: Matches<'a, '_>) {
+    type Matches<'a, 'b> = &'b dyn Fn(&mut usize, usize, &mut Bound, &[(usize, usize)]) -> Vec<Opt<'a>>;
+    fn walk<'a>(ctx: &mut Ctx<'a>, left: &[usize], bound: &mut Bound, used: &mut Vec<(usize, usize)>, picked: &mut Vec<(usize, &'a PoolEdge<'a>)>, matches: Matches<'a, '_>) {
         ctx.steps += 1;
         if ctx.steps % STEPS_PER_LOOK == 0 {
             ctx.stopped |= (ctx.late)();
@@ -594,7 +600,7 @@ fn solve_skipping(
         for (e, binds) in opts {
             let n = bound.len();
             bound.extend(binds.into_iter().flatten());
-            used.push(e.name);
+            used.push((i, e.name));
             picked.push((i, e));
             walk(ctx, &rest, bound, used, picked, matches);
             picked.pop();
@@ -644,7 +650,7 @@ fn solve_skipping(
             ctx.work = 0;
             let n = bound.len();
             bound.extend(binds.into_iter().flatten());
-            walk(&mut ctx, &rest, &mut bound, &mut vec![e.name], &mut vec![(i0, e)], &matches);
+            walk(&mut ctx, &rest, &mut bound, &mut vec![(i0, e.name)], &mut vec![(i0, e)], &matches);
             bound.truncate(n);
             if ctx.stopped || ctx.solutions.len() >= MAX_SOLUTIONS {
                 break;
@@ -1131,7 +1137,7 @@ fn candidates_with(prefix: &Value, fillet: &Feature, feats: &[Feature], ev: &mut
     }
     let smooth = smooth_pairs(prefix);
     let imports: HashSet<i64> = prefix["features"].as_array().into_iter().flatten().filter(|f| f["type"] == "import").filter_map(|f| f["id"].as_i64()).collect();
-    let sc: Vec<ScEdge> = every
+    let not_seams: Vec<ScEdge> = every
         .iter()
         .filter(|e| {
             let (a, b) = &e.0;
@@ -1139,10 +1145,14 @@ fn candidates_with(prefix: &Value, fillet: &Feature, feats: &[Feature], ev: &mut
             // of one curve's face, the same; an imported body's faces are all numbered: two of them
             // are two faces)
             let seam = a.0 == "side" && b.0 == "side" && a.1 == b.1 && ((!imports.contains(&a.1) && a.2.starts_with("face:") && b.2.starts_with("face:")) || a.2 == b.2);
-            !seam && !(a.0 == "side" && b.0 == "side" && smooth.contains(&(a.1, key2(&a.2, &b.2))))
+            !seam
         })
         .cloned()
         .collect();
+    let sc: Vec<ScEdge> = not_seams.iter().filter(|e| {
+        let (a, b) = &e.0;
+        !(a.0 == "side" && b.0 == "side" && smooth.contains(&(a.1, key2(&a.2, &b.2))))
+    }).cloned().collect();
     let feats_json = prefix["features"].as_array().cloned().unwrap_or_default();
     let by_name: HashMap<&str, &Value> = feats_json.iter().map(|f| (f["name"].as_str().unwrap_or(""), f)).collect();
     // (a feature the design builds as several, `Name (2)` on: a tab with an outline on each of two
@@ -1186,12 +1196,18 @@ fn candidates_with(prefix: &Value, fillet: &Feature, feats: &[Feature], ev: &mut
         .map(|f| (f["id"].as_i64().unwrap_or(0), f["edge_names"].as_array().map_or(vec![], |a| a.iter().map(|x| x.as_str().unwrap_or("").to_string()).collect())))
         .collect();
     if !less_one {
-        let mut out = solve_skipping(&fillet.edges, &sc, &design_id, &curves, known, &blends, &fillet.edge_ends, &every, 0, distinct, &|| ev.out_of_time());
         let wanted: HashSet<u32> = fillet.edges.iter().flat_map(|e| [e.0, e.1]).map(|r| r.fid).collect();
         let joined = feats.iter().any(|f| wanted.contains(&f.fid) && f.kind == "boss" &&
             by_name.get(f.name.as_str()).is_some_and(|g| g["operation"] == "join"));
-        if joined {
-            let aliases = merged_face_edges(prefix, feats, &sc, &body_faces(prefix, ev), &wanted, &records);
+        // as earlier rounds left the faces; then without them, as those may have been another set
+        // that only looks right; then with the edges the sketch draws smooth too, as a sketch with
+        // several outlines can have a pair of curves that is smooth in one place and not in another
+        let mut out: Vec<Solution> = Vec::new();
+        for (known, sc) in [(known, &sc), (None, &sc), (None, &not_seams)].into_iter().enumerate()
+            .filter(|(i, x)| *i == 0 || *i == 1 && known.is_some_and(|k| !k.is_empty()) || *i == 2 && x.1.len() > sc.len()).map(|(_, x)| x) {
+            if !out.is_empty() { break; }
+            out = solve_skipping(&fillet.edges, sc, &design_id, &curves, known, &blends, &fillet.edge_ends, &every, 0, distinct, &|| ev.out_of_time());
+            let aliases = if joined { merged_face_edges(prefix, feats, sc, &body_faces(prefix, ev), &wanted, &records) } else { vec![] };
             if !aliases.is_empty() {
                 let augmented: Vec<ScEdge> = aliases.iter().chain(sc.iter()).cloned().collect();
                 let all: Vec<ScEdge> = every.iter().chain(aliases.iter()).cloned().collect();
@@ -1480,6 +1496,46 @@ mod tests {
         let names: BTreeSet<BTreeSet<&str>> = found.iter().map(|s| s.0.iter().map(|e| e.1.as_str()).collect()).collect();
         let with = |rim| BTreeSet::from([rim, "F8:side:l1@F9.1|F8:side:l2@F9.1", "F8:side:l1@F9.1|F8:side:l3@F9.1"]);
         assert_eq!(names, BTreeSet::from([with("F4:top|F8:side:l1@F9.1"), with("F4:top|F8:side:l2@F9.1")]));
+    }
+
+    /// SolidWorks has a rim in two pieces between the same faces where SolidCraft has it whole.
+    #[test]
+    fn an_edge_in_two_pieces_can_be_one_whole_edge() {
+        use super::{FaceRef, ScEdge};
+        let (cap, side) = (FaceRef { side: false, fid: 50, v: 1 }, FaceRef { side: true, fid: 50, v: 3 });
+        let rim = |n: u8| -> ScEdge { ((("end", 2, "top".into()), ("side", 2, "l1".into())), json!([n, 0, 0]), format!("F2:side:l1|F2:top~{n}")) };
+        let curves = [(2, vec!["l1".to_string()])].into();
+        let solve = |body: &[ScEdge]| -> Vec<String> {
+            let found = super::solve(&[(cap, side), (side, cap)], body, &[(50, vec![2])].into(), &curves, None, &Default::default(), &[], &[]);
+            found[0].0.iter().map(|e| e.1.clone()).collect()
+        };
+        assert_eq!(solve(&[rim(1)]), ["F2:side:l1|F2:top~1", "F2:side:l1|F2:top~1"]);
+        assert_eq!(solve(&[rim(1), rim(2)]), ["F2:side:l1|F2:top~1", "F2:side:l1|F2:top~2"]); // both where there are two
+    }
+
+    /// What earlier rounds took the faces for, and what the sketch draws smooth, are given up where
+    /// they leave no edge for this one.
+    #[test]
+    fn a_round_is_searched_again_without_the_earlier_faces() {
+        use super::{Amap, FaceRef};
+        let feat = |kind: &str, name: &str, fid| { let mut f = crate::features::Feature::new(kind, name, 0, ""); f.fid = fid; f };
+        let side = |v| FaceRef { side: true, fid: 40, v };
+        let mut round = feat("fillet", "Fillet1", 70);
+        round.edges = vec![(side(0), side(1))];
+        let names = ["F4:side:l1|F4:side:l2", "F4:side:l2|F4:side:l3"];
+        // points along one line are smooth where the lines meet
+        let found = |points: [[f64; 2]; 4], known: Option<&[Amap]>| -> BTreeSet<String> {
+            let mut body = Edges(names.iter().map(|n| json!({"name": n, "mid": [0, 0, 0], "start": [0, 0, 0], "end": [0, 0, 1]})).collect());
+            let prefix = json!({"features": [{"id": 3, "type": "sketch", "name": "S", "sketch": {"points": points.map(|p| json!({"pos": p})),
+                "curves": [{"id": "l1", "type": "line", "a": 0, "b": 1}, {"id": "l2", "type": "line", "a": 1, "b": 2}, {"id": "l3", "type": "line", "a": 2, "b": 3}]}},
+                {"id": 4, "name": "Boss", "type": "extrude", "sketch": 3}]});
+            super::candidates(&prefix, &round, &[feat("boss", "Boss", 40)], &mut body, known).into_iter().flat_map(|s| s.0).map(|e| e.1).collect()
+        };
+        let (bent, straight) = ([[0.0, 0.0], [1.0, 0.0], [2.0, 0.0], [2.0, 1.0]], [[0.0, 0.0], [1.0, 0.0], [2.0, 0.0], [3.0, 0.0]]);
+        let wrong: Amap = [(side(0), ("side", 4, "l1".to_string())), (side(1), ("side", 4, "l3".to_string()))].into();
+        assert_eq!(found(bent, None), BTreeSet::from([names[1].to_string()]));
+        assert_eq!(found(bent, Some(&[wrong])), BTreeSet::from([names[1].to_string()]));
+        assert_eq!(found(straight, None), names.map(String::from).into());
     }
 
     /// A plate's outline, its slots and its holes, all rounded at once: the holes are found among the

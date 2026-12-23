@@ -441,3 +441,36 @@ def test_a_round_on_copied_faces_is_offered_their_edges(monkeypatch):
                            {"id": 9, "name": "Mirror", "type": "mirror", "features": [8]}]}
     found = fillets.candidates(prefix, round_, [feat("boss", "Boss", 40), feat("cut", "Cut", 45), feat("mirror", "Mirror", 50)], None, None)
     assert sorted(sorted(n for _m, n in s[0]) for s in found) == [[names[1], *names[3:]], [names[2], *names[3:]]]
+
+
+def test_an_edge_in_two_pieces_can_be_one_whole_edge():
+    """SolidWorks has a rim in two pieces between the same faces where SolidCraft has it whole."""
+    from sw2sc import fillets
+    cap, side = ("end", 50, 1), ("side", 50, 3)
+    rim = lambda n: ((("end", 2, "top"), ("side", 2, "l1")), [n, 0, 0], f"F2:side:l1|F2:top~{n}")  # noqa: E731
+    solve = lambda body: [[n for _m, n in s[0]] for s in fillets.solve([(cap, side), (side, cap)], body, {50: 2}, {2: ["l1"]})]  # noqa: E731
+    assert solve([rim(1)]) == [["F2:side:l1|F2:top~1"] * 2]
+    assert solve([rim(1), rim(2)])[0] == ["F2:side:l1|F2:top~1", "F2:side:l1|F2:top~2"]     # both where there are two
+
+
+def test_a_round_is_searched_again_without_the_earlier_faces(monkeypatch):
+    """What earlier rounds took the faces for, and what the sketch draws smooth, are given up where
+    they leave no edge for this one."""
+    from sw2sc import fillets
+    from sw2sc.features import Feature
+    names = ["F4:side:l1|F4:side:l2", "F4:side:l2|F4:side:l3"]
+    edges = [(fillets._faces(n), [0, 0, 0], n) for n in names]
+    monkeypatch.setattr(fillets, "body_edges", lambda _p, _c, _t, raw, _r: raw.extend((e[1], e[2]) for e in edges) or edges)
+    boss, round_ = Feature("boss", "Boss", 0, ""), Feature("fillet", "Fillet1", 1, "")
+    boss.fid, round_.fid = 40, 70
+    sides = [("side", 40, v) for v in range(3)]
+    round_.edges = [(sides[0], sides[1])]
+    prefix = {"features": [{"id": 3, "type": "sketch", "name": "S", "sketch": {"curves": [{"id": f"l{k}"} for k in (1, 2, 3)]}},
+                           {"id": 4, "name": "Boss", "type": "extrude", "sketch": 3}]}
+    wrong = [{sides[0]: ("side", 4, "l1"), sides[1]: ("side", 4, "l3")}]
+    found = lambda known=None: {n for s in fillets.candidates(prefix, round_, [boss], None, None, known) for _m, n in s[0]}  # noqa: E731
+    monkeypatch.setattr(fillets, "_smooth_pairs", lambda _p: {(4, frozenset(("l1", "l2")))})
+    assert found() == {names[1]}
+    assert found(wrong) == {names[1]}
+    monkeypatch.setattr(fillets, "_smooth_pairs", lambda _p: {(4, frozenset(p)) for p in (("l1", "l2"), ("l2", "l3"))})
+    assert found() == set(names)

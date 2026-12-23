@@ -386,7 +386,7 @@ def solve(sw_edges: list, sc_edges: list, design_id: dict, sketch_curves: dict, 
 
     def matches(i, amap, used):
         a, b = sw_edges[i]
-        out = []
+        out, twins = [], set()
         for fc, mid, name in pool[i]:
             work[0] += 1
             for f1, f2 in ((fc[0], fc[1]), (fc[1], fc[0])):
@@ -401,13 +401,17 @@ def solve(sw_edges: list, sc_edges: list, design_id: dict, sketch_curves: dict, 
                     b2 = fits(b, f2, {**amap, **b1}, a)
                     if b2 is None:
                         continue
-                if name in used:
+                if any(name == n for _pair, n in used):
                     # an edge already taken: only by an entity sharing its curve with a neighbour
                     # (two collinear SolidWorks faces, one SolidCraft face, one edge along both)
                     shared = any(r[0] == "side" and any(r2 != r and amap.get(r2) == fb_ for r2 in amap)
                                  for r, fb_ in ((a, f1), (b, f2)))
                     if not shared:
-                        continue
+                        # or by its twin, last: an edge SolidWorks has in pieces, each with the same
+                        # two faces, can be whole here
+                        if a in copied or b in copied or (frozenset((a, b)), name) not in used:
+                            continue
+                        twins.add(len(out))
                 out.append(((mid, name), {**b1, **b2}))
         # faces no other entity has first: sharing a split curve is the exception. Then those of an
         # outline with as many sides: a hole's rim or a slot's on a plate's outline is found wrong
@@ -419,7 +423,8 @@ def solve(sw_edges: list, sc_edges: list, design_id: dict, sketch_curves: dict, 
                     n, whole = outline[r]
                     count += outline_of[plain(fc)] != n if whole else outline_of[plain(fc)] < n
             return count
-        out.sort(key=lambda o: (sum(1 for r, fc in o[1].items() if fc in amap.values()), unlike(o[1])))
+        order = {id(o): (k in twins, sum(1 for r, fc in o[1].items() if fc in amap.values()), unlike(o[1])) for k, o in enumerate(out)}
+        out.sort(key=lambda o: order[id(o)])
         return out
 
     def walk(left, amap, used, picked):
@@ -444,7 +449,7 @@ def solve(sw_edges: list, sc_edges: list, design_id: dict, sketch_curves: dict, 
         opts = [o for o in opts if place[o[0][1]] > last]
         rest = [j for j in left if j != i]
         for e, binds in opts:
-            walk(rest, {**amap, **binds}, used | {e[1]}, {**picked, i: e})
+            walk(rest, {**amap, **binds}, used | {(frozenset(sw_edges[i]), e[1])}, {**picked, i: e})
 
     # restarts: each way of placing the most constrained edge is searched on its own budget,
     # so a wrong start that runs long can't starve the right one
@@ -472,7 +477,7 @@ def solve(sw_edges: list, sc_edges: list, design_id: dict, sketch_curves: dict, 
         i0, opts = min((x for x in firsts if x[1]), key=lambda x: len(x[1]))
         for e, binds in opts:
             work[0] = 0
-            walk([j for j in live if j != i0], {**k, **binds}, frozenset({e[1]}), {i0: e})
+            walk([j for j in live if j != i0], {**k, **binds}, frozenset({(frozenset(sw_edges[i0]), e[1])}), {i0: e})
             if stopped[0] or len(solutions) >= MAX_SOLUTIONS:
                 break
         if len(solutions) == had:
@@ -880,8 +885,13 @@ def _candidates(prefix: dict, fillet, feats: list, cli: str, tmp: str, known: li
             # of them are two faces.)
             if a[2] == b[2] or a[1] not in imports and a[2].startswith("face:") and b[2].startswith("face:"):
                 return False
-        return not (a[0] == b[0] == "side" and (a[1], frozenset((a[2], b[2]))) in smooth)
-    sc = [e for e in sc if sharp(e)]
+        return True
+
+    def drawn_smooth(edge):
+        a, b = edge[0]
+        return a[0] == b[0] == "side" and (a[1], frozenset((a[2], b[2]))) in smooth
+    not_seams = [e for e in sc if sharp(e)]
+    sc = [e for e in not_seams if not drawn_smooth(e)]
     by_name = {f["name"]: f for f in prefix["features"]}
     design_id = {f.fid: by_name[f.name]["id"] for f in feats if f.name in by_name}
     sketches = {f["id"]: f for f in prefix["features"] if f.get("type") == "sketch"}
@@ -898,16 +908,23 @@ def _candidates(prefix: dict, fillet, feats: list, cli: str, tmp: str, known: li
             if (fid in imports or fid in copies) and kind == "side" and which not in curves.setdefault(fid, []):
                 curves[fid].append(which)
     blends = {f["id"]: f.get("edge_names", []) for f in prefix["features"] if f.get("type") in ("fillet", "chamfer")}
-    out = solve(fillet.edges, sc, design_id, curves, known, blends, fillet.edge_ends, every)
     # A coplanar face can be absent from the ordinary solutions even when
     # other, ambiguous assignments exist. Keep both sets for verification.
     wanted = {r[1] for edge in fillet.edges for r in edge if r[0] in ("side", "end")}
-    if any(f.fid in wanted and f.kind == "boss" and
-           any(g.get("name") == f.name and g.get("operation") == "join" for g in prefix.get("features", []))
-           for f in feats):
-        aliases = _merged_face_edges(prefix, feats, sc, body_faces(prefix, cli, tmp) or [], wanted, records)
+    joined = any(f.fid in wanted and f.kind == "boss" and
+                 any(g.get("name") == f.name and g.get("operation") == "join" for g in prefix.get("features", []))
+                 for f in feats)
+    # as earlier rounds left the faces; then without them, as those may have been another set that
+    # only looks right; then with the edges the sketch draws smooth too, as a sketch with several
+    # outlines can have a pair of curves that is smooth in one place and not in another
+    out = []
+    for bound, offered in [(known, sc)] + [(None, sc)] * bool(known) + [(None, not_seams)] * (len(not_seams) > len(sc)):
+        if out:
+            break
+        out = solve(fillet.edges, offered, design_id, curves, bound, blends, fillet.edge_ends, every)
+        aliases = _merged_face_edges(prefix, feats, offered, body_faces(prefix, cli, tmp) or [], wanted, records) if joined else []
         if aliases:
-            extra = solve(fillet.edges, aliases + sc, design_id, curves, known, blends, fillet.edge_ends, every + aliases)
+            extra = solve(fillet.edges, aliases + offered, design_id, curves, bound, blends, fillet.edge_ends, every + aliases)
             seen = {frozenset(n for _m, n in edges) for edges, _maps in out}
             out.extend((edges, maps) for edges, maps in extra if frozenset(n for _m, n in edges) not in seen)
     extra = list(itertools.islice((candidate for edges, _maps in out
