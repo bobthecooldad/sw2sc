@@ -177,7 +177,28 @@ fn picked_contours(b: &[u8], start: usize, end: usize, sketches: &BTreeSet<u32>)
     Some(Ok((known?.0, out)))
 }
 
-/// The outlines picked in b[start..end], in order, each as the segment numbers it is named by.
+/// Where the class that ends at p starts, as its number or as the declaration of `name`.
+fn class_before(b: &[u8], p: usize, name: &[u8]) -> Option<usize> {
+    let declared = p.checked_sub(name.len() + 6)?;
+    if b[declared + 6..p] == *name && b[declared..declared + 2] == [0xff, 0xff] {
+        return Some(declared);
+    }
+    (b[p - 1] >= 0x80).then_some(p - 2)
+}
+
+/// Whether the list of outlines whose first has its count at p picks the sketch they belong to,
+/// whole, whichever are named: `<u16 kind> <suObArray class> <u16 count> <moSketchChain_c class>`
+/// goes before it, and the kind is 2 there, 1 where it picks the outlines.
+fn whole_sketch(b: &[u8], p: usize) -> bool {
+    let kind = || {
+        let count = class_before(b, p, b"moSketchChain_c")?.checked_sub(2)?;
+        class_before(b, count, b"suObArray")?.checked_sub(2)
+    };
+    kind().is_some_and(|k| u16_at(b, k) == 2)
+}
+
+/// The outlines picked in b[start..end], in order, each as the segment numbers it is named by; none
+/// where the whole sketch is.
 fn picked_outlines(b: &[u8], start: usize, end: usize) -> Vec<Vec<u32>> {
     let (mut out, mut p, end) = (Vec::new(), start, end.min(b.len()));
     while p + 22 <= end {
@@ -188,6 +209,9 @@ fn picked_outlines(b: &[u8], start: usize, end: usize) -> Vec<Vec<u32>> {
                 for n in 1..4096.min((p - start).saturating_sub(4) / 4 + 1) {
                     let at = p - 4 * n;
                     if u16_at(b, at - 2) as usize == n {
+                        if out.is_empty() && whole_sketch(b, at - 2) {
+                            return out;
+                        }
                         out.push((0..n).map(|k| u32_at(b, at + 4 * k)).collect());
                         break;
                     }
@@ -1058,6 +1082,21 @@ mod tests {
         assert!(boss.regions.is_none() && !boss.regions_unread.is_empty());
         let (_, boss) = with(&points, &crossed(1), &outlines(&[&[1], &[2]]), two);      // all there is: no choice
         assert!(boss.regions.is_none() && boss.regions_unread.is_empty());
+    }
+
+    #[test]
+    fn a_list_of_outlines_can_pick_the_whole_sketch() {
+        let points = [(0.0, 0.0), (0.01, 0.0), (0.05, 0.0), (0.06, 0.0)];
+        let declared = [&b"\xff\xff\x01\0\x09\0suObArray\x01\0\xff\xff\x01\0\x0f\0moSketchChain_c"[..], &b"\x10\x91\x01\0"[..]];
+        for class in declared {
+            let class = if class.len() > 4 { class.to_vec() } else { [class, &[0x12, 0x91]].concat() };
+            for (kind, want) in [(1u8, region(&[("c1", "")])), (2, None)] {
+                let mut list = outlines(&[&[1]]);
+                list.splice(..2, [&[kind, 0], &class[..]].concat()); // (its class goes where the outline's was)
+                let (_, boss) = with(&points, &crossed(1), &list, two);
+                assert_eq!(boss.regions.map(|r| r.len()), want.map(|r| r.len()), "{kind}");
+            }
+        }
     }
 
     #[test]

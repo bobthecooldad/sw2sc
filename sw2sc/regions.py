@@ -24,6 +24,9 @@ extrude's own record, as `<class> <u16 count> <count u32 segment numbers> 01 00 
 01 00 00 00 FF*12`: one curve of it or all of them. An outline whose curves are all since deleted from
 the sketch picks nothing. Outlines that are all the sketch has are no choice.
 
+The list of outlines is `<u16 kind> <suObArray class> <u16 count>` and the outlines, the class of each
+`moSketchChain_c`. Kind 1 picks them. Kind 2 picks the sketch they belong to, whole, whichever are named.
+
 Nothing is guessed: a record that does not read whole, or names a curve the sketch reader did not
 read, is reported and leaves the feature as it was."""
 from __future__ import annotations
@@ -43,6 +46,8 @@ _CHOOSER = re.compile(rb"(?:" + _INTRO + rb"\x12\x00moContourChooser_c|" + _TAG 
                       + _CONTOUR.pattern + rb")", re.S)
 _VERTEX_END = re.compile(rb"\x02\0{11}(?=" + _TAG + rb"\0\0|" + _INTRO + rb"[\x04-\x40]\0mo)", re.S)
 _OUTLINE_END = re.compile(rb"\x01\0(.{2})\0\0\x01\0\0\0\xff{12}", re.S)
+_WHOLE_SKETCH = re.compile(rb"\x02\0(?:" + _INTRO + rb"\x09\0suObArray|" + _TAG + rb").{2}(?:" + _INTRO +
+                           rb"\x0f\0moSketchChain_c|" + _TAG + rb")\Z", re.S)
 _WRITTEN_OUT = 600    # the longest a reference that spells out its document has been seen to be
 
 
@@ -141,7 +146,8 @@ def picked_contours(b: bytes, start: int, end: int, sketches: set):
 
 
 def picked_outlines(b: bytes, start: int, end: int) -> list:
-    """The outlines picked in b[start:end], in order, each as the segment numbers it is named by."""
+    """The outlines picked in b[start:end], in order, each as the segment numbers it is named by; none
+    where the whole sketch is."""
     out: list = []
     for m in _OUTLINE_END.finditer(b, start, end):
         if struct.unpack("<H", m[1])[0] != len(out):
@@ -150,6 +156,8 @@ def picked_outlines(b: bytes, start: int, end: int) -> list:
         for n in range(1, min(4096, (m.start() - start - 4) // 4 + 1)):
             at = m.start() - 4 * n
             if struct.unpack_from("<H", b, at - 2)[0] == n:
+                if not out and _WHOLE_SKETCH.search(b, max(start, at - 50), at - 2):
+                    return []
                 out.append(list(struct.unpack_from(f"<{n}I", b, at)))
                 break
             if b[at + 2:at + 4] != b"\0\0":

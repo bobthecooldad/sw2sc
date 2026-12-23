@@ -21,6 +21,8 @@ Each release has a survey log in `logs/survey-<version>.md`.
   circle wherever it starts: a plate with many like holes used up the search on the wrong end. Both converters.
 - A side face a round or chamfer names is now read, not searched for: its number is that of the record of the
   sketch curve it was made from. The search is kept for faces with no such record. Both converters.
+- A boss or cut that takes its whole sketch, but whose record names one outline of it, is no longer cut down to
+  that outline. Both converters.
 - A circle that only an arc's record explains is now read as that arc. Both converters.
 - A line whose own record says it is construction is now always read so. Some were taken for part of the outline.
   Both converters.

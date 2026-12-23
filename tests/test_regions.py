@@ -129,6 +129,17 @@ class RegionTests(unittest.TestCase):
         self.assertEqual(_arc_ends(sk, 2, 3, 1, 0), (3, 2))
         self.assertEqual(boss.regions, [[("l1", "left"), ("a1", "inside")]])
 
+    def test_a_list_of_outlines_can_pick_the_whole_sketch(self):
+        points = [(0.0, 0.0), (0.01, 0.0), (0.05, 0.0), (0.06, 0.0)]
+        for classes in ((declared("suObArray"), declared("moSketchChain_c")), (b"\x10\x91", b"\x12\x91")):
+            for kind, want in ((1, [[("c1", "inside")]]), (2, None)):
+                b, feats = part(points, crossed(), [], circles=[(1, 0.01), (3, 0.01)], outlines=(1,))
+                at = b.rindex(b"\x10\x90")
+                head = struct.pack("<H", kind) + classes[0] + b"\x01\0" + classes[1]
+                feats[1].offset += len(head) - 2
+                regions.read(b[:at] + head + b[at + 2:], feats)
+                self.assertEqual(feats[1].regions, want)
+
     def test_a_line_its_records_call_construction_is_construction(self):
         # a square with its diagonals: one is construction, the other is drawn over a real line
         points = [(0.0, 0.0), (0.01, 0.0), (0.01, 0.01), (0.0, 0.01)]
