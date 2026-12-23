@@ -35,3 +35,17 @@ def test_candidates_keep_originals_before_bounded_grouped_fallback(monkeypatch):
     assert fillets.choice_limit(original) == 20
     original.edge_alternatives = []
     assert fillets.choice_limit(original) == 10
+
+
+def test_a_reading_that_repeats_an_edge_comes_after_the_grouped_one(monkeypatch):
+    from sw2sc.features import Feature
+    a, c, top, bottom = ('side', 5, 1), ('side', 5, 2), ('end', 5, 1), ('end', 5, 0)
+    original = Feature('fillet', 'Round', 0, 'Fillet_c', edges=[(a, c), (a, top), (c, a)],
+                       edge_ends=[(top, bottom), (c, c), (bottom, top)], edge_alternatives=[([(a, c)], [(top, bottom)])])
+    monkeypatch.setattr(fillets, '_candidates', lambda _p, f, *_a: [([(0, f'{len(f.edges)} edges')], [])])
+
+    def order():
+        return [s[0][0][1] for s in fillets.candidates({}, original, [], '', '')]
+    assert order() == ['1 edges', '3 edges']
+    original.edge_ends[2] = (bottom, bottom)      # another edge between the same faces
+    assert order() == ['3 edges', '1 edges']

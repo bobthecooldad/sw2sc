@@ -1110,16 +1110,19 @@ def _smooth_pairs(design: dict) -> set:
 
 def candidates(prefix: dict, fillet, feats: list, cli: str, tmp: str, known: list | None = None,
                part_edges: list | None = None) -> list:
-    """Try the original selection and any explicitly grouped alternatives."""
+    """Try the original selection and any explicitly grouped alternatives, those first where the
+    original names one edge, with the same faces at its ends, twice: it holds more than a selection."""
     from dataclasses import replace
     from .verify import MAX_FILLET_CHOICES
-    result = _candidates(prefix, fillet, feats, cli, tmp, known, part_edges)
-    if getattr(fillet, "edge_alternatives", ()):
-        result = result[:MAX_FILLET_CHOICES]
-    for edges, ends in getattr(fillet, "edge_alternatives", ()):
-        alt = replace(fillet, edges=edges, edge_ends=ends, edge_lines=[], edge_alternatives=[])
+    if not getattr(fillet, "edge_alternatives", ()):
+        return _candidates(prefix, fillet, feats, cli, tmp, known, part_edges)
+    readings = [replace(fillet, edges=edges, edge_ends=ends, edge_lines=[], edge_alternatives=[])
+                for edges, ends in fillet.edge_alternatives]
+    readings.insert(len(readings) if _repeats_an_edge(fillet) else 0, fillet)
+    result: list = []
+    for reading in readings:
         limit = len(result) + MAX_FILLET_CHOICES
-        for choice in _candidates(prefix, alt, feats, cli, tmp, known, part_edges):
+        for choice in _candidates(prefix, reading, feats, cli, tmp, known, part_edges):
             if len(result) >= limit:
                 break
             if not any(choice[0] == old[0] for old in result):
@@ -1127,9 +1130,15 @@ def candidates(prefix: dict, fillet, feats: list, cli: str, tmp: str, known: lis
     return result
 
 
+def _repeats_an_edge(fillet) -> bool:
+    named = [(frozenset(e), frozenset(ends)) for e, ends in zip(fillet.edges, getattr(fillet, "edge_ends", None) or [])]
+    return len(set(named)) < len(named)
+
+
 def _still_there(part_edges: list):
     """Whether an edge with a middle (mm) is an edge of the finished part. A whole circle may start
-    anywhere on it, so its middle is any point as far from its centre. `part_edges`: (start, end,
+    anywhere on it, so its middle is any point as far from its centre; and a straight edge may have
+    been shortened since, so its middle is any point of a straight edge. `part_edges`: (start, end,
     middle, ...) of each edge of the part's own solid."""
     tol = 1e-3
     cells: dict = {}
@@ -1137,12 +1146,15 @@ def _still_there(part_edges: list):
         cells.setdefault(tuple(math.floor(x / tol) for x in e[2]), []).append(e[2])
     circles = {(tuple((a + b) / 2 for a, b in zip(e[0], e[2])), math.dist(e[0], e[2]) / 2) for e in part_edges
                if e[0] and e[1] and math.dist(e[0], e[1]) < 1e-6 < math.dist(e[0], e[2])}
+    lines = [(e[0], e[1], math.dist(e[0], e[1])) for e in part_edges if e[0] and e[1] and math.dist(e[0], e[1]) > 1e-6
+             and math.dist([(a + b) / 2 for a, b in zip(e[0], e[1])], e[2]) < 1e-6]
 
     def there(mid):
         key = [math.floor(x / tol) for x in mid]
         return (any(math.dist(mid, m) <= tol for off in itertools.product((-1, 0, 1), repeat=3)
                     for m in cells.get(tuple(k + o for k, o in zip(key, off)), ()))
-                or any(abs(math.dist(mid, c) - r) <= tol for c, r in circles))
+                or any(abs(math.dist(mid, c) - r) <= tol for c, r in circles)
+                or any(math.dist(mid, a) + math.dist(mid, c) - length <= 1e-7 for a, c, length in lines))
     return there
 
 
@@ -1153,8 +1165,10 @@ def rounded_first(solutions: list, part_edges: list) -> list:
     if len(solutions) < 2 or not part_edges:
         return solutions
     there = _still_there(part_edges)
-    most = max(len(edges) for edges, _maps in solutions)
-    return sorted(solutions, key=lambda s: most - len(s[0]) + sum(there(mid) for mid, _name in s[0]))
+    once = [{name: mid for mid, name in edges} for edges, _maps in solutions]   # (a reading can name an edge several times)
+    most = max(map(len, once))
+    order = sorted(range(len(once)), key=lambda n: most - len(once[n]) + sum(map(there, once[n].values())))
+    return [solutions[n] for n in order]
 
 
 def choice_limit(fillet) -> int:

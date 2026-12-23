@@ -701,9 +701,15 @@ pub fn candidates_less_one(prefix: &Value, fillet: &Feature, feats: &[Feature], 
 }
 
 fn grouped_candidates(prefix: &Value, fillet: &Feature, feats: &[Feature], ev: &mut dyn Evaluator, known: Option<&[Amap]>, less_one: bool, part: &[PartEdge]) -> Vec<Solution> {
-    let mut out = candidates_with(prefix, fillet, feats, ev, known, less_one, part);
-    if !fillet.edge_alternatives.is_empty() {
-        out.truncate(crate::verify::MAX_FILLET_CHOICES);
+    if fillet.edge_alternatives.is_empty() {
+        return candidates_with(prefix, fillet, feats, ev, known, less_one, part);
+    }
+    // the original selection first, unless it names one edge, with the same faces at its ends,
+    // twice: it holds more than a selection then
+    let last = repeats_an_edge(fillet);
+    let mut out = vec![];
+    if !last {
+        append_alternatives(&mut out, candidates_with(prefix, fillet, feats, ev, known, less_one, part));
     }
     for (edges, ends) in &fillet.edge_alternatives {
         let mut alt = fillet.clone();
@@ -715,7 +721,16 @@ fn grouped_candidates(prefix: &Value, fillet: &Feature, feats: &[Feature], ev: &
             append_alternatives(&mut out, candidates_with(prefix, &alt, feats, ev, known, less_one, part));
         }
     }
+    if last {
+        append_alternatives(&mut out, candidates_with(prefix, fillet, feats, ev, known, less_one, part));
+    }
     out
+}
+
+fn repeats_an_edge(fillet: &Feature) -> bool {
+    let sorted = |&(a, b): &(FaceRef, FaceRef)| if a <= b { (a, b) } else { (b, a) };
+    let mut seen = std::collections::BTreeSet::new();
+    fillet.edges.iter().zip(&fillet.edge_ends).any(|(e, ends)| !seen.insert((sorted(e), sorted(ends))))
 }
 
 fn append_alternatives(out: &mut Vec<Solution>, alternatives: Vec<Solution>) {
@@ -730,14 +745,20 @@ fn append_alternatives(out: &mut Vec<Solution>, alternatives: Vec<Solution>) {
 pub type PartEdge = ([f64; 3], [f64; 3], [f64; 3]);
 
 /// Whether an edge with this middle is an edge of the finished part. A whole circle may start
-/// anywhere on it, so its middle is any point as far from its centre.
+/// anywhere on it, so its middle is any point as far from its centre; and a straight edge may have
+/// been shortened since, so its middle is any point of a straight edge.
 fn still_there(edges: &[PartEdge]) -> impl Fn(&Value) -> bool {
     const TOL: f64 = 1e-3;
     let cell = |p: &[f64; 3]| p.map(|x| (x / TOL).floor() as i64);
     let dist = |a: &[f64; 3], b: &[f64; 3]| (0..3).map(|k| (a[k] - b[k]).powi(2)).sum::<f64>().sqrt();
     let mut cells: HashMap<[i64; 3], Vec<[f64; 3]>> = HashMap::new();
     let mut circles: Vec<([f64; 3], f64)> = Vec::new();
+    let mut lines: Vec<([f64; 3], [f64; 3], f64)> = Vec::new();
     for (start, end, m) in edges {
+        let length = dist(start, end);
+        if length > 1e-6 && dist(&[0, 1, 2].map(|k| (start[k] + end[k]) / 2.0), m) < 1e-6 {
+            lines.push((*start, *end, length));
+        }
         cells.entry(cell(m)).or_default().push(*m);
         if dist(start, end) < 1e-6 && dist(start, m) > 1e-6 {
             circles.push(([0, 1, 2].map(|k| (start[k] + m[k]) / 2.0), dist(start, m) / 2.0));
@@ -750,6 +771,7 @@ fn still_there(edges: &[PartEdge]) -> impl Fn(&Value) -> bool {
             let key = [c[0] + n % 3 - 1, c[1] + n / 3 % 3 - 1, c[2] + n / 9 - 1];
             cells.get(&key).is_some_and(|v| v.iter().any(|m| dist(m, &p) <= TOL))
         }) || circles.iter().any(|(centre, r)| (dist(centre, &p) - r).abs() <= TOL)
+            || lines.iter().any(|(a, b, length)| dist(a, &p) + dist(b, &p) - length <= 1e-7)
     }
 }
 
@@ -761,8 +783,14 @@ pub fn rounded_first(solutions: &mut [Solution], edges: &[PartEdge]) {
         return;
     }
     let there = still_there(edges);
-    let most = solutions.iter().map(|s| s.0.len()).max().unwrap_or(0);
-    solutions.sort_by_cached_key(|s| most - s.0.len() + s.0.iter().filter(|e| there(&e.0)).count()); // stable
+    // (a reading can name an edge several times)
+    let once = |s: &Solution| s.0.iter().map(|e| &e.1).collect::<HashSet<_>>().len();
+    let left = |s: &Solution| {
+        let mut seen = HashSet::new();
+        s.0.iter().filter(|e| seen.insert(e.1.clone()) && there(&e.0)).count()
+    };
+    let most = solutions.iter().map(once).max().unwrap_or(0);
+    solutions.sort_by_cached_key(|s| most - once(s) + left(s)); // stable
 }
 
 /// Keep the original search allowance and give a grouped reading a bounded fallback.
@@ -1960,6 +1988,18 @@ mod tests {
         assert_eq!(choice_limit(&f), 20);
     }
 
+    #[test]
+    fn a_reading_names_an_edge_twice_only_with_the_same_ends() {
+        let face = |side, v| FaceRef { side, fid: 5, v };
+        let (a, c, top, bottom) = (face(true, 1), face(true, 2), face(false, 1), face(false, 0));
+        let mut f = Feature::new("fillet", "Round", 0, "");
+        f.edges = vec![(a, c), (a, top), (c, a)];
+        f.edge_ends = vec![(top, bottom), (c, c), (bottom, top)];
+        assert!(repeats_an_edge(&f));
+        f.edge_ends[2] = (bottom, bottom); // another edge between the same faces
+        assert!(!repeats_an_edge(&f));
+    }
+
     /// An edge the finished part still has was not the one rounded.
     #[test]
     fn edge_sets_the_part_no_longer_has_come_first() {
@@ -1977,6 +2017,17 @@ mod tests {
         let mut pair = vec![set(&[(1.0, "there")]), set(&[(4.0, "gone")])];
         let start = [0.0, 1.0, 5.0];
         rounded_first(&mut pair, &[(start, start, [0.0, -1.0, 5.0])]);
+        assert_eq!(names(&pair), ["gone", "there"]);
+        // one of two sets names an edge three times
+        let mut pair = vec![set(&[(1.0, "there"), (3.0, "x"), (3.0, "x"), (3.0, "x")]), set(&[(3.0, "x")])];
+        rounded_first(&mut pair, &[edge([1.0, 0.0, 5.0]), edge([7.0, 0.0, 5.0])]);
+        assert_eq!(names(&pair), ["there", "x"]); // (one there, one short: as they came)
+        pair.reverse();
+        rounded_first(&mut pair, &[edge([1.0, 0.0, 5.0]), edge([7.0, 0.0, 5.0])]);
+        assert_eq!(names(&pair), ["x", "there"]);
+        // a straight edge, shortened by a round at one end
+        let mut pair = vec![set(&[(1.0, "there")]), set(&[(4.0, "gone")])];
+        rounded_first(&mut pair, &[([-2.0, 0.0, 5.0], [3.0, 0.0, 5.0], [0.5, 0.0, 5.0])]);
         assert_eq!(names(&pair), ["gone", "there"]);
     }
 

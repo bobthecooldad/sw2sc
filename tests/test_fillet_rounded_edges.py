@@ -26,6 +26,18 @@ def test_a_whole_circle_is_the_same_wherever_it_starts():
     assert [s[0][0][1] for s in got] == ["gone", "there"]
 
 
+def test_an_edge_named_several_times_counts_once():
+    edge = [((1, 9, 5), (1, -9, 5), (1, 0, 5), None)]
+    pair = [chosen((3, "x")), chosen((1, "there"), (3, "x"), (3, "x"), (3, "x"))]
+    assert fillets.rounded_first(pair, edge) == pair       # (one there, one short: as they came)
+    assert fillets.rounded_first(pair[::-1], edge) == pair[::-1]
+
+
+def test_a_straight_edge_shortened_by_a_round_is_still_there():
+    got = fillets.rounded_first([chosen((1, "there")), chosen((4, "gone"))], [([-2, 0, 5], [3, 0, 5], [0.5, 0, 5], None)])
+    assert [s[0][0][1] for s in got] == ["gone", "there"]
+
+
 def test_the_search_starts_from_edges_the_part_no_longer_has(monkeypatch):
     """Seven like holes: their rims on the wrong end alone are more answers than are kept."""
     at = {"start": 0.0, "top": 5.0}
