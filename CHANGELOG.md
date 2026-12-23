@@ -14,6 +14,10 @@ Each release has a survey log in `logs/survey-<version>.md`.
   anew for the delivered design, so no such part passed its last check. Both converters.
 - The search for a round's edges matches each outline with one of as many sides first. A plate with every rim
   of its outline, slots and holes rounded ran out of time before. Both converters.
+- Where a round's edges can't all be named, they are searched for again without what earlier rounds took the
+  faces for, and with the edges the sketch draws smooth. An edge SolidWorks has in two pieces can be one whole
+  edge, and a pad of several outlines keeps its faces' names where they lie flush with another's. Both converters.
+- A Hole Wizard slot may lie outside the body and cut nothing, where no other way gives the part. Both converters.
 - A round face that SolidCraft and the file cut open along different lines no longer counts as a different
   shape. Both converters.
 - Keep the editable tree where SolidCraft can't build a fillet or chamfer. A fillet that is exactly as wide as

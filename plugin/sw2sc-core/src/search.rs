@@ -48,6 +48,12 @@ fn profile_plane_alternatives(feats: &[Feature], f: &Feature, planes: &HashMap<S
     (0..sk.planes.len()).filter(|&i| i != current).collect()
 }
 
+/// A Hole Wizard slot can lie outside the body and cut nothing. Its other ways go first: one that cuts
+/// nothing may be on the wrong plane.
+fn may_cut_nothing(f: &Feature, operation: Option<&str>) -> bool {
+    f.kind == "cut" && f.cls == "moHoleWzd_c" && operation != Some("join")
+}
+
 fn extrude_unchanged(before: f64, after: f64, kind: &str, operation: Option<&str>) -> bool {
     // A small cut can matter in a large body. Check cuts at numerical precision.
     let tolerance = if can_keep_unchanged_extrude(kind, operation) { SAME } else { 1e-10 };
@@ -4602,6 +4608,7 @@ fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Pick
                 }
             }
             let mut unchanged: Option<(Choices, Picks, Option<f64>)> = None;
+            let mut cuts_nothing: Option<(Choices, Picks, Option<f64>)> = None;
             let mut solid_later: Vec<(Choices, Picks)> = Vec::new();
             // the box of the build before it (from the cache)
             let prev_box = if i > 0 {
@@ -4812,6 +4819,9 @@ fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Pick
                         if unchanged.is_none() && nth < unflipped && can_keep_unchanged_extrude(&f.kind, op) {
                             unchanged = Some((c2.clone(), p_to.clone(), r.volume));
                         }
+                        if cuts_nothing.is_none() && nth < unflipped && may_cut_nothing(&f, op) {
+                            cuts_nothing = Some((c2.clone(), p_to.clone(), r.volume));
+                        }
                         continue;
                     }
                 }
@@ -4931,6 +4941,9 @@ fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Pick
                         if found { return true; }
                     }
                 }
+            }
+            if let Some((c2, p_to, v)) = cuts_nothing.filter(|_| !ctx.late()) {
+                return step(ctx, sh, i + 1, &c2, &p_to, v, sink);
             }
             false
         }
@@ -6882,6 +6895,13 @@ mod rebuild_tests {
         let candidates = planar_draft_candidates(&draft, &[side, neutral], &prefix, &faces);
         assert_eq!(candidates.len(), 8);
         assert_eq!(candidates[0][1][2], 127.0);
+    }
+
+    #[test]
+    fn only_a_hole_wizard_slot_may_cut_nothing() {
+        let may = |kind: &str, cls: &str, op| super::may_cut_nothing(&crate::features::Feature::new(kind, "F", 0, cls), op);
+        assert!(may("cut", "moHoleWzd_c", None) && !may("cut", "moICE_c", None));
+        assert!(!may("cut", "moHoleWzd_c", Some("join")) && !may("boss", "moHoleWzd_c", None));
     }
 
     #[test]

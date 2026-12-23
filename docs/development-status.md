@@ -16,8 +16,9 @@ record structure and behavior. Avoid file-specific tests, identifiers and expect
   such a boss; none of them was a tree before. Only bosses are read, not revolves or sweeps.
 - A mirror's or pattern's copied faces all carry one number from 32768 up, or a few. What tells the few apart
   is not known, so they are not told apart.
-- Open: a part that ends in one refused chamfer or fillet, a boss or cut that builds but never as the part, and
-  a slot whose cut takes nothing from the solid.
+- Of 12 parts with a round whose edges could be named one by one but not together, five get past it with the
+  fallbacks in the changelog and stop at a later feature. None is a tree yet.
+- Open: a part that ends in one refused chamfer or fillet, and a boss or cut that builds but never as the part.
 
 ## 2026-12-23 — Fillets SolidCraft refuses, and fillets of old files
 

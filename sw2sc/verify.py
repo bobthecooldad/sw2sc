@@ -1958,6 +1958,12 @@ def _can_keep_unchanged_extrude(kind: str, operation: str | None) -> bool:
     return operation == "join" or (operation is None and kind == "boss")
 
 
+def _may_cut_nothing(f, operation: str | None) -> bool:
+    """A Hole Wizard slot can lie outside the body and cut nothing. Its other ways go first: one
+    that cuts nothing may be on the wrong plane."""
+    return f.kind == "cut" and f.cls == "moHoleWzd_c" and operation != "join"
+
+
 def _extrude_unchanged(before: float, after: float, kind: str, operation: str | None) -> bool:
     # A small cut can be significant even in a large body. Use a tighter numerical
     # threshold for cuts before deciding whether a candidate removed any material.
@@ -2880,6 +2886,7 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
             if own_start is not None:
                 starts = [own_start] + [v for v in starts if abs(v - own_start) > 1e-6]
             unchanged = None
+            cuts_nothing = None
             mirrored = []
             center_later = []
             defer_by_center = True
@@ -2941,6 +2948,8 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                 if vol is not None and _extrude_unchanged(vol, r["volume"], f.kind, op):
                     if unchanged is None and not fl and _can_keep_unchanged_extrude(f.kind, op):
                         unchanged = (c2, p_to, r["volume"])
+                    if cuts_nothing is None and not fl and _may_cut_nothing(f, op):
+                        cuts_nothing = (c2, p_to, r["volume"])
                     continue
                 if not reachable(r, i):
                     continue
@@ -2998,6 +3007,9 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                         p2 = dict(picked, **{retry: True})
                         pl2 = dict(planes or {}, **{f.profile: k})
                         yield from step(i, choices, p2, vol, pl2)
+            if cuts_nothing is not None and not past_deadline():
+                yield from advance(*cuts_nothing)
+            if not seen and unchanged is None:
                 stop(f.name, "every direction or operation of the extrude failed, or was pruned")
             return
         if f.kind in sheet_ops:
