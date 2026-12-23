@@ -13,7 +13,7 @@ without errors and move the solid. Outcomes per dimension:
     wrong_value      the parameter does not hold the source value
     breaks           every change tried makes a feature or sketch fail
     no_effect        the change rebuilds but the solid stays as it was
-    reference_only   no effect, and the source's own records tie it to no profile geometry either
+    reference_only   no effect, and the source's own records settle every profile curve without it
     unread           SolidWorks lists it for a sketch, but it was not decoded from the source
     outdated         decoded with another value than SolidWorks lists
 
@@ -36,6 +36,7 @@ import sys
 import tempfile
 
 import delivery_common as common
+import source_freedom
 from sw2sc.design import param_name
 from sw2sc.swfile import SwFile
 
@@ -306,51 +307,6 @@ def try_change(cli, path, name, value, unit, before, depth=False):
     return "breaks", "; ".join(errors)
 
 
-def reference_only(sketch, dim):
-    """Whether the source's own records tie this dimension to nothing that shapes a solid. Follows
-    points, curves and relations out from the dimension; any name that does not resolve means no."""
-    if not sketch or sketch.get("problems") or not isinstance(sketch.get("points"), list):
-        return False
-    points = {p[0] for p in sketch["points"]}
-    shift = 1 + (sketch.get("handle_shift") or 0)
-    curves = {}
-    for i, ends in enumerate(sketch.get("lines", [])):
-        curves[f"l{i + 1}"] = (ends, i in sketch.get("construction", []))
-    for i, ends in enumerate(sketch.get("arcs", [])):
-        curves[f"a{i + 1}"] = (ends, i in sketch.get("arc_construction", []))
-    for i, circle in enumerate(sketch.get("circles", [])):
-        curves[f"c{i + 1}"] = ([circle[0]], i in sketch.get("construction_circles", []))
-    if any(sketch.get(k) for k in ("ellipses", "conics", "splines", "spatial_lines")):
-        return False
-    if sketch.get("circles") and "construction_circles" not in sketch:
-        return False  # the dump does not say which circles are references
-    curve_of = {(kind, h): cid for kind, h, cid in sketch.get("curve_of", [])}
-
-    def node(kind, h):
-        if kind in ("sgPointHandle", "point"):
-            return h + shift if h + shift in points else None
-        kind = {"sgLineHandle": "line", "sgArcHandle": "arc"}.get(kind, kind)
-        cid = curve_of.get((kind, h))
-        return cid if cid in curves else None
-
-    links = [[cid, *ends] for cid, (ends, _c) in curves.items()]
-    for _type, groups in sketch.get("relations", []):
-        links.append([node(kind, h) for g in groups for kind, h in g])
-    reached = {node(kind, h) for kind, h in dim[3]} if len(dim) > 3 and dim[3] else {None}
-    if None in reached or any(None in link for link in links):
-        return False
-    grown = True
-    while grown:
-        grown = False
-        for link in links:
-            if reached & set(link) and not reached >= set(link):
-                reached |= set(link)
-                grown = True
-    # with no profile curves the sketch only places points, and any of them may be a hole
-    return any(not c for _e, c in curves.values()) and not any(
-        n in curves and not curves[n][1] for n in reached)
-
-
 def extra_imports(source, design):
     """Imported solids the source does not have. The delivery's own summary is not consulted."""
     if any(f.get("kind") == "import" for f in source):
@@ -396,7 +352,7 @@ def check(cli, folder, source, design, jobs=3, listed=None):
         outcome, note = try_change(cli, path, name, now, unit, before, depth=sketch is None)
         if outcome == "no_effect":
             outcome, note = look_closer(cli, folder, path, design, name, now, unit) or (outcome, note)
-        if outcome == "no_effect" and dim and reference_only(sketches.get(sketch), dim):
+        if outcome == "no_effect" and dim and source_freedom.shapes_nothing(sketches.get(sketch) or {}, dim[0]):
             outcome = "reference_only"
         return name, outcome, note
 

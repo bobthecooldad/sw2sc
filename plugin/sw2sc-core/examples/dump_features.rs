@@ -32,7 +32,9 @@ fn feature(f: &Feature) -> Value {
             "curve_of": s.curve_of.iter().map(|(k, v)| json!([k.0, k.1, v])).collect::<Vec<_>>(),
             "dims": s.dims.iter().map(|d| json!([d.name, d.cls, d.value, d.handles.iter().map(|h| json!([h.cls, h.id])).collect::<Vec<_>>()])).collect::<Vec<_>>(),
             "relations": s.relations.iter().map(|r| json!([r.kind, r.groups.iter().map(|g| g.iter().map(|h| json!([h.cls, h.id])).collect::<Vec<_>>()).collect::<Vec<_>>()])).collect::<Vec<_>>(),
-            "counts": s.counts, "used": s.used, "handle_shift": s.handle_shift, "ellipses": s.ellipses, "conics": s.conics,
+            "counts": s.counts, "used": s.used, "handle_shift": s.handle_shift,
+            "construction_circles": s.construction_circles.iter().collect::<std::collections::BTreeSet<_>>(), "raw_points": s.raw_point_ids,
+            "record_lines": s.record_lines, "record_rounds": s.record_circles, "splines": s.splines.len(), "ellipses": s.ellipses, "conics": s.conics,
         })
     });
     let mut j = json!({

@@ -19,8 +19,12 @@ record structure and behavior. Avoid file-specific tests, identifiers and expect
 - The check now looks closer before it says a dimension does nothing. It compares the solid's corners and round
   edges, which show a symmetrical move, and the body right after the dimension's own feature, which a later feature
   may hide (outcome `hidden`). Two right and three wrong control models were added; all wrong ones are rejected.
-- Open: dimensions of reference geometry the check can't tell from lost relations, and offsets, now most of what
-  stays unwritten.
+- A dimension now counts as reference only when the source's other relations and dimensions settle every profile
+  curve without it (`plugin/tools/source_freedom.py`). The old rule followed links, called two dimensions that do
+  change the solid references, and could not judge a sketch with circles. A right and a wrong control were added.
+  On the earlier run's trees the new rule accepts 2 of 36 silent sketch dimensions and none of 158 that respond.
+- Open: sketches whose profile hangs on relations marked as not in force, where the check rightly stays unsure, and
+  offsets, now most of what stays unwritten.
 
 ## 2026-12-23 — Fully read parts that stayed solids
 
