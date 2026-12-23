@@ -602,6 +602,10 @@ def _feature_tree(design: dict, path: str, name: str, rep: Report) -> dict:
                 not verify.same(verify.evaluate(cli, b_), verify.evaluate(cli, a)) or not verify.same_shape(cli, a, b_)):
             rep.stats["feature_tree"] = "read; kept the imported solid (the rebuilt design didn't match)"
             return design
+    if not suppressed:
+        from . import on_face
+        final = on_face.attach(design, final, feats, cli) or final
+        feats_out = final["features"]
     coverage = verify.sketch_dimension_coverage(feats, final)
     rep.stats["sketch_dimensions"] = coverage
     if coverage["missing"]:

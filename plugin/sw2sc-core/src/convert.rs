@@ -417,6 +417,10 @@ fn convert_shape(sw: &SwFile, name: &str, file_name: &str, ev: &mut dyn Evaluato
         rep.item("degraded", "Sketch dimensions not retained", name,
             &format!("{missing} decoded sketch dimensions do not drive constraints in the delivered tree."), "dimensions_incomplete");
     }
+    // (after what the comparison had to say is reported: this compares again)
+    if outcome.left_out.is_empty() {
+        if let Some(attached) = crate::on_face::attach(&design, &final_design, &feats, ev) { final_design = attached; }
+    }
     // the part's colours, which the imported solid carried in its STEP styles (F-014)
     let bodies: Vec<String> = final_design["features"].as_array().into_iter().flatten()
         .filter_map(|g| g.get("body_names").and_then(Value::as_array))

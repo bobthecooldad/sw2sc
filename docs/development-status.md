@@ -79,6 +79,16 @@ record structure and behavior. Avoid file-specific tests, identifiers and expect
   volume), else the whole sketch is used. One is 3, not understood.
 - Open: rounds SolidCraft calls larger than the faces beside them although their edges are now named.
 
+## 2026-12-23 — Sketches that follow their face
+
+- Every sketch was written on a fixed plane. Of 196 sketches in 51 delivered local parts, 117 lie away from the
+  origin. On copies of the 32 trees where a sketch lies in the plane of exactly one flat face, putting it on that
+  face kept volume, area and position in 30; in two a face reference was lost. The converter tries such sketches one
+  by one then, and leaves the fixed plane where the solid does not hold.
+- A plate with a round on both edges, each half its thickness, refused any thicker size, because its cut stayed
+  below the new top. With the cut's sketch on the face, the three thicker sizes tried build on 0.69.1.
+- Not done: sketches on a plane feature, planes where several faces lie, and faces that aren't flat.
+
 ## 2026-12-23 — Fillets SolidCraft refuses, and fillets of old files
 
 - A tester's part stopped at a fillet SolidCraft refuses because it is as wide as a round face beside its edge.
