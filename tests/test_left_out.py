@@ -2,7 +2,10 @@
 a round beside its edge is made a hair smaller, one it can't build is left suppressed where the rest
 agrees with the part."""
 import math
+import sys
+import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from sw2sc import features, left_out, verify
@@ -48,6 +51,10 @@ class Explained(unittest.TestCase):
         self.assertFalse(left_out.as_wide_as_a_face([large]))
         self.assertFalse(left_out.as_wide_as_a_face([wide, large]))
         self.assertFalse(left_out.as_wide_as_a_face([]))
+        # that it can't build one is no word on another edge set that is no edge to round
+        self.assertTrue(left_out.refusal("invalid input: not supported yet: the fillet meets a corner of this kind at (1, 2, 3)"))
+        self.assertTrue(left_out.refusal("SMLib fillet: operation: the blend failed (status 1001)"))
+        self.assertFalse(left_out.refusal("invalid input: the edge at (1, 2, 3) is smooth: its faces meet tangentially"))
 
 
 def drawn(name, points, **curves):
@@ -125,6 +132,13 @@ class Rebuilt(unittest.TestCase):
         g = next(f for f in built["features"] if f["type"] == "fillet")
         self.assertEqual((g["radius"], g["suppressed"]), ("Fillet1_D1 - 0.0001", False))
         self.assertEqual(verify.left_out(), [])
+        # its dimension shows the original radius and still drives the fillet
+        tools = Path(__file__).parents[1] / "plugin" / "tools"
+        with mock.patch.object(sys, "path", [str(tools), *sys.path]):
+            import check_dimensions
+        with tempfile.TemporaryDirectory() as folder:
+            result = check_dimensions.check(CLI, Path(folder), [{"kind": "fillet", "name": "Fillet1", "radius_mm": 5.0}], built)
+        self.assertEqual(result["dimensions"].get("Fillet1_D1"), "responds", result)
 
     def test_a_fillet_solidcraft_refuses_is_left_suppressed_and_named(self):
         feats, ref = plate((25, 15))

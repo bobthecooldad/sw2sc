@@ -1029,9 +1029,18 @@ pub fn rebuild_placed(feats: &mut Vec<Feature>, reference: &Value, name: &str, e
             ctx.unclosed.clear();
             ctx.closed.clear();
             ctx.hopeless = None;
-            ctx.relax_box = relax_first;
-            if let Some(d) = search(&mut ctx, false) {
-                return (Some(d), ctx.out);
+            // (with the box check first, then without it where that check stopped something, as above)
+            ctx.box_blocked = false;
+            for relaxed in if relax_first { &[true][..] } else { &[false, true] } {
+                if *relaxed && !relax_first && (!ctx.box_blocked || ctx.hopeless.is_some()) {
+                    break;
+                }
+                ctx.relax_box = *relaxed;
+                let found = search(&mut ctx, false);
+                ctx.relax_box = false;
+                if let Some(d) = found {
+                    return (Some(d), ctx.out);
+                }
             }
         }
     }
@@ -1443,14 +1452,14 @@ fn refused_most(ctx: &Ctx) -> Option<String> {
 const MAX_LEFT_OUT: usize = 3;
 
 /// The round or chamfer the search got no further than because SolidCraft refused it every way it
-/// was tried, as not supported yet, and its message.
+/// was tried, and its message (`left_out::refusal`; another edge set may be no edge to round).
 fn refused_round(ctx: &Ctx) -> Option<(String, String)> {
     let f = ctx.feats.get(ctx.deepest).filter(|f| ["fillet", "chamfer"].contains(&f.kind.as_str()) && !f.full_round)?;
     let (errs, built) = ctx.fails.get(&f.name)?;
-    if *built > 0 || errs.is_empty() || !errs.keys().all(|m| m.contains("not supported yet")) || ctx.left_out.iter().any(|x| x.0 == f.name) {
+    if *built > 0 || ctx.left_out.iter().any(|x| x.0 == f.name) {
         return None;
     }
-    let (m, _) = errs.iter().max_by_key(|(m, n)| (**n, std::cmp::Reverse((*m).clone())))?;
+    let (m, _) = errs.iter().filter(|(m, _)| crate::left_out::refusal(m)).max_by_key(|(m, n)| (**n, std::cmp::Reverse((*m).clone())))?;
     Some((f.name.clone(), m.clone()))
 }
 

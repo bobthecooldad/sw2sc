@@ -12,7 +12,11 @@ record structure and behavior. Avoid file-specific tests, identifiers and expect
   0.0001 mm smaller builds, so such a fillet is now written that much smaller. Others that never build are
   kept suppressed, within the limits in the changelog. A part delivered so is reported as not the original shape.
 - Not verified: the tester's own part, which is not here. No local part has this refusal, so this rests on
-  generated parts, among them wrong ones that must be refused.
+  generated parts, among them wrong ones that must be refused, and on test copies of a real part in the plugin
+  on 0.68.0 and 0.69.1: with the radius of its fillet made too large it keeps its tree with that fillet
+  suppressed, and with a cut 0.05 mm deeper as well it stays the imported solid.
+- Of 22 local parts that stop at another refused fillet or chamfer, none has gained a tree. In the one traced
+  to its end a later sketch stops the tree too.
 - Old files name faces by number (layout in clean-room.md). Of 48 unread fillets and chamfers in 13 parts, 33
   are now read, and 2 more give their radius only. No part becomes fully read by it: each has other unread features.
 - Not read: fillets between two faces, chamfers whose distance has no name, and numbers of faces first written

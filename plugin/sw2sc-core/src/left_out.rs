@@ -23,6 +23,11 @@ pub fn as_wide_as_a_face(errors: &[String]) -> bool {
     !errors.is_empty() && errors.iter().all(|m| m.contains("not supported yet") && m.contains("as wide as a face"))
 }
 
+/// Whether SolidCraft's error says it can't build a round, rather than that its edges are wrong.
+pub fn refusal(message: &str) -> bool {
+    message.contains("not supported yet") || message.starts_with("SMLib ")
+}
+
 fn at(v: &Value) -> Option<[f64; 3]> {
     let a = v.as_array().filter(|a| a.len() == 3)?;
     Some([a[0].as_f64()?, a[1].as_f64()?, a[2].as_f64()?])
@@ -194,5 +199,9 @@ mod tests {
         assert!(!as_wide_as_a_face(std::slice::from_ref(&large)));
         assert!(!as_wide_as_a_face(&[wide, large]));
         assert!(!as_wide_as_a_face(&[]));
+        // that it can't build one is no word on another edge set that is no edge to round
+        assert!(refusal("invalid input: not supported yet: the fillet meets a corner of this kind at (1, 2, 3)"));
+        assert!(refusal("SMLib fillet: operation: the blend failed (status 1001)"));
+        assert!(!refusal("invalid input: the edge at (1, 2, 3) is smooth: its faces meet tangentially"));
     }
 }

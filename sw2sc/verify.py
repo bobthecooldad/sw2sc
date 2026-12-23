@@ -69,15 +69,16 @@ def left_out() -> list:
 
 def _refused_round():
     """The round or chamfer the search got no further than because SolidCraft refused it every way
-    it was tried, as not supported yet, and its message."""
+    it was tried, and its message (`left_out.refusal`; another edge set may be no edge to round)."""
     feats, at = _REFUSED["feats"], _REFUSED["deepest"]
     f = feats[at] if 0 <= at < len(feats) else None
     if f is None or f.kind not in ("fillet", "chamfer") or f.full_round or any(n == f.name for n, _m in _REFUSED["left"]):
         return None
     errors, built = _REFUSED["fails"].get(f.name, ({}, 0))
-    if built or not errors or not all("not supported yet" in m for m in errors):
+    refused = [m for m in errors if _left_out.refusal(m)]
+    if built or not refused:
         return None
-    return f.name, min(errors, key=lambda m: (-errors[m], m))
+    return f.name, min(refused, key=lambda m: (-errors[m], m))
 
 
 def _refused_over() -> bool:
@@ -789,7 +790,7 @@ def _only_rounds_differ(cli, d, placed, tmp, ref, ref_path):
     from . import fillets
     hair = " - " + _left_out.EASE_MM
     gone = {n for n, _why in _REFUSED["left"]}
-    if not gone and not any(str(g.get("radius", "")).endswith(hair) for g in d["features"]):
+    if not gone and not any(str(g.get("radius", "")).endswith(hair) for g in d.get("features", [])):
         return None
 
     def write(name, design):
@@ -931,11 +932,16 @@ def rebuild(feats: list, reference: dict, name: str, cli: str | None = None, pla
             _DEAD_ENDS.clear()
             for constraints in (True, "dimensions", False):
                 _shut.update(unclosed=set(), closed=set(), hopeless=None)
-                _box.update(relax=relax_first, blocked=False)
-                found = _search(name, feats, extr, revs, sk_list, options, rev_opts, path, cli, ref, constraints, ref_path)
-                _box.update(relax=False, blocked=False)
-                if found:
-                    return found
+                # (with the box check first, then without it where that check stopped something, as above)
+                _box["blocked"] = False
+                for relaxed in ((True,) if relax_first else (False, True)):
+                    if relaxed and not relax_first and (not _box["blocked"] or _shut["hopeless"]):
+                        break
+                    _box["relax"] = relaxed
+                    found = _search(name, feats, extr, revs, sk_list, options, rev_opts, path, cli, ref, constraints, ref_path)
+                    _box["relax"] = False
+                    if found:
+                        return found
         return None
     finally:
         _REFUSED.update(fails={}, left=[], feats=[], until=float("inf"))
@@ -1955,10 +1961,10 @@ def _prefix(name, feats, choices, planes, constraints, picked, upto, cli, tmp):
     r = _evaluate_design(cli, d, tmp) if not _shut["hopeless"] else None
     if r:
         errors, built = _REFUSED["fails"].get(upto, ({}, 0))
-        if r["errors"]:
+        if r.get("errors"):
             m = str(r["errors"][0]).split(". ")[0][:160]
             errors[m] = errors.get(m, 0) + 1
-        _REFUSED["fails"][upto] = (errors, built + (not r["errors"]))
+        _REFUSED["fails"][upto] = (errors, built + (not r.get("errors")))
     return d, r
 
 

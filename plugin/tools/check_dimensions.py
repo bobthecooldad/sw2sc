@@ -141,6 +141,9 @@ def users(design):
                 used.add(value)
             elif value.lstrip("-") in names:
                 used.add(value.lstrip("-"))
+            elif re.fullmatch(r"[\w.\s+*/()-]+", value):
+                # worked out from it in the field itself ("Fillet1_D1 - 0.0001")
+                used.update(n for n in names if _mentions(value, n))
     walk([f for f in design.get("features", []) if not f.get("suppressed") and f.get("type") != "import"])
     # a parameter also counts when a used one is worked out from it (a radius from a diameter)
     while True:

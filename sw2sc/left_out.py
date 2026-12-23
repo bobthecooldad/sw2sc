@@ -17,6 +17,11 @@ EASE_MM = "0.0001"
 MAX_LEFT_OUT = 3
 
 
+def refusal(message: str) -> bool:
+    """Whether SolidCraft's error says it can't build a round, rather than that its edges are wrong."""
+    return "not supported yet" in message or message.startswith("SMLib ")
+
+
 def as_wide_as_a_face(errors) -> bool:
     """Whether SolidCraft refused a fillet only because it is as wide as a face beside its edge."""
     return bool(errors) and all("not supported yet" in m and "as wide as a face" in m for m in errors)
