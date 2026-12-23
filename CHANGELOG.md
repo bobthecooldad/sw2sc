@@ -6,6 +6,11 @@ Each release has a survey log in `logs/survey-<version>.md`.
 ## [Unreleased]
 
 ### Added
+- Read the spacing and direction of linear patterns in older files, which store both without the
+  empty text and with a shorter lead than newer ones. Both converters.
+- A search is given up where the features left cannot make up what the build has too little of. This check
+  was written before but never ran unless the part had a scale feature. At first it also turns back where
+  the features left are only unlikely to make up the difference. Both converters.
 - The search for a fillet's or chamfer's edges now stops when the time for the rebuild is up. It could run on for minutes past the 300 s, because it asks SolidCraft nothing and never looked at the clock.
 - Checks that a delivered model follows every source dimension and matches the
   saved solid by surface distance and by picture, and generated right and wrong

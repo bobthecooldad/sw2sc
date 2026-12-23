@@ -5,6 +5,22 @@ lists open work and [clean-room notes](clean-room.md) describe the format eviden
 Keep detailed local diagnostics in the ignored working log. Describe inputs by their
 record structure and behavior. Avoid file-specific tests, identifiers and expectations.
 
+## 2026-12-23 — Pattern dimensions in older files, and a volume check that never ran
+
+- An older file of the public part with 49 features built a solid of the right volume with patterned holes in
+  wrong places: a direction was not read and a spacing of 2 inches was read as 1.9. Older files store a
+  pattern's dimension without the empty text before its value, and a named line 8 bytes nearer its name.
+- Result: 9 of 457 parts are read differently, and that part now gets its whole tree, shape verified, in
+  `convert_one` (277 s with five other parts running). Its pictures and dimensions are not checked yet.
+- The check that the features left can still add what a build is short of was switched off for every part
+  without a scale feature. It now runs, and allows for rounds that fill inside corners. In the first of the
+  two passes of the search, an estimate of what rounds and holes of known size are likely to add or take also
+  turns it back. The second pass leaves the estimate out.
+- Result: all 347 fully read parts were rebuilt with and without this check at a 60 s limit: 177 trees both
+  times, none lost and none gained. One part that ran past the limit now ends in time, as a plain solid.
+- Not solved: five other parts still use the whole time and come back as plain solids. Each has a step
+  before its last ones whose volume is wrong.
+
 ## 2026-12-22 — Boss or cut from the record, and outlines completed again
 
 - An extrude's record says boss or cut (layout in clean-room.md). A thin cut has the mark of a boss: a first
@@ -232,9 +248,9 @@ record structure and behavior. Avoid file-specific tests, identifiers and expect
   no effect or stop the rebuild when changed.
 - Open: this conversion takes 726 s. The matching design is built after 106 s, comparing it with the
   saved solid takes until 396 s, and what the rest goes to has not been measured.
-- Open: an older file of the same part builds a solid with the right volume, but its centre of mass
-  is 0.07 mm off and it is refused. Three of its linear patterns are read with another direction or
-  spacing than in the newer file.
+- An older file of the same part built a solid with the right volume, but its centre of mass was
+  0.07 mm off and it was refused. Three of its linear patterns were read with another direction or
+  spacing than in the newer file. Solved on 2026-12-23, see above.
 - Open: one of 119 files was not compared. Finding ellipse handles took over 70 s in one of its
   sketches, also without this change, because every pair of points is tried as an axis.
 
