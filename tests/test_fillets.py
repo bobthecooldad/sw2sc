@@ -1,3 +1,4 @@
+import pytest
 import struct
 import unittest
 from unittest import mock
@@ -474,3 +475,23 @@ def test_a_round_is_searched_again_without_the_earlier_faces(monkeypatch):
     assert found(wrong) == {names[1]}
     monkeypatch.setattr(fillets, "_smooth_pairs", lambda _p: {(4, frozenset(p)) for p in (("l1", "l2"), ("l2", "l3"))})
     assert found() == set(names)
+
+
+@pytest.mark.parametrize("at, size, caps", [(20, 10, 1), (2, 5, 0)])
+def test_a_pad_of_two_outlines_has_a_cap_on_each(at, size, caps):
+    """A pad of two outlines side by side has two bounded caps; one within the other is a hole."""
+    from types import SimpleNamespace
+    from sw2sc import fillets
+    points = [{"pos": p} for x, s in ((0, 10), (at, size)) for p in ([x, x / 10], [x + s, x / 10], [x + s, x / 10 + s], [x, x / 10 + s])]
+    curves = [{"id": f"l{i + 1}", "type": "line", "a": i, "b": i // 4 * 4 + (i + 1) % 4} for i in range(8)]
+    design = {"features": [
+        {"id": 2, "name": "First", "type": "extrude"},
+        {"id": 3, "name": "Profile", "type": "sketch", "sketch": {"points": points, "curves": curves},
+         "plane": {"type": "custom", "plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}},
+        {"id": 4, "name": "Pad", "type": "extrude", "operation": "join", "sketch": 3,
+         "profiles": {"type": "curves", "loops": [["l1", "l2", "l3", "l4"], ["l5", "l6", "l7", "l8"]]},
+         "extent": {"convention": "total_distance", "direction": "positive", "distance": "10"}}]}
+    sc = [((("end", 2, "top"), ("side", 4, "l2")), [10, 5, 10], "edge")]
+    records = [{"name": "edge", "start": [10, 0, 10], "end": [10, 10, 10], "mid": [10, 5, 10], "length": 10}]
+    face = {"name": "F2:top", "plane_normal": [0, 0, 1], "point": [5, 5, 10]}
+    assert len(fillets._merged_face_edges(design, [SimpleNamespace(fid=40, name="Pad", kind="boss")], sc, [face], {40}, records)) == caps

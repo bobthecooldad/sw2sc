@@ -783,18 +783,19 @@ def _merged_face_edges(prefix, feats, sc, faces, wanted, records=None):
                 continue
 
         # A joined pad can inherit the earlier body's coplanar cap name as well
-        # as a side name. Restrict this to a single, strictly convex line loop.
+        # as a side name. Restrict this to strictly convex line loops, each beside the others.
         loops = g["profiles"].get("loops", [])
         curves = {c.get("id"): c for c in sk.get("sketch", {}).get("curves", [])}
-        if (not records or direction not in ("positive", "negative") or start != 0 or len(loops) != 1
-                or not 3 <= len(loops[0]) <= 1024 or len(set(loops[0])) != len(loops[0])):
+        if not records or direction not in ("positive", "negative") or start != 0 or not 1 <= len(loops) <= 64:
             continue
-        try:
-            lines = [curves[c] for c in loops[0]]
+
+        def convex(loop):
+            if not 3 <= len(loop) <= 1024 or len(set(loop)) != len(loop):
+                return None
+            lines = [curves[c] for c in loop]
             if any(c.get("type") != "line" or c.get("construction") for c in lines):
-                continue
+                return None
             pairs = [(c["a"], c["b"]) for c in lines]
-            polygon = None
             for first in (pairs[0], pairs[0][::-1]):
                 ids = list(first)
                 for a, b in pairs[1:]:
@@ -805,18 +806,31 @@ def _merged_face_edges(prefix, feats, sc, faces, wanted, records=None):
                     else:
                         break
                 if len(ids) == len(pairs) + 1 and ids[-1] == ids[0] and len(set(ids[:-1])) == len(pairs):
-                    polygon = [at(i) for i in ids[:-1]]
                     break
-            if polygon is None:
-                continue
+            else:
+                return None
+            polygon = [at(i) for i in ids[:-1]]
             turns = [dot(cross(sub(polygon[(i+1) % len(polygon)], a), sub(b, a)), normal)
                      for i, a in enumerate(polygon) for j, b in enumerate(polygon)
                      if j not in (i, (i+1) % len(polygon))]
-            if not turns or not (all(t > 1e-8 for t in turns) or all(t < -1e-8 for t in turns)):
+            return polygon if turns and (all(t > 1e-8 for t in turns) or all(t < -1e-8 for t in turns)) else None
+
+        def within(p, polygon):
+            turns = [dot(cross(sub(polygon[(i+1) % len(polygon)], a), sub(p, a)), normal) for i, a in enumerate(polygon)]
+            return all(t > 0 for t in turns) or all(t < 0 for t in turns)
+
+        try:
+            polygons = [convex(loop) for loop in loops]
+            if None in polygons:
+                continue
+            # (one within another is a hole's outline)
+            if any(within(p, a) for i, a in enumerate(polygons) for j, b in enumerate(polygons) if i != j
+                   for p in b + [[sum(v[k] for v in b) / len(b) for k in range(3)]]):
                 continue
             height = depth if direction == "positive" else -depth
-            for which, h in (("start", 0.), ("top", height)):
-                caps.append((g["id"], which, polygon, normal, [origin[k] + h * normal[k] for k in range(3)]))
+            for polygon in polygons:
+                for which, h in (("start", 0.), ("top", height)):
+                    caps.append((g["id"], which, polygon, normal, [origin[k] + h * normal[k] for k in range(3)]))
         except (KeyError, IndexError, TypeError, ValueError):
             continue
 

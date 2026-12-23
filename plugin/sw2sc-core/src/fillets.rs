@@ -1036,12 +1036,10 @@ fn merged_face_edges(prefix: &Value, feats: &[Feature], sc: &[ScEdge], faces: &[
             if let Some(sn) = unit(cross(line, n)) { sweeps.push((id, curve.into(), a, line, n, sn, lo, hi)); }
         }
         // A cap can retain an earlier body's name after two joined pads. Only
-        // a single convex straight loop with no offset has a bounded cap here.
+        // convex straight loops, each beside the others, with no offset have bounded caps here.
         if records.is_empty() || start != 0.0 || !matches!(e["direction"].as_str(), Some("positive" | "negative")) { continue; }
-        let polygon = (|| -> Option<Vec<V>> {
-            let loops = g["profiles"]["loops"].as_array()?;
-            if loops.len() != 1 { return None; }
-            let ids = loops[0].as_array()?;
+        let polygon = |ids: &Value| -> Option<Vec<V>> {
+            let ids = ids.as_array()?;
             if ids.len() < 3 || ids.len() > 1024 { return None; }
             let curves = sk["sketch"]["curves"].as_array()?;
             let mut pairs = Vec::new();
@@ -1072,8 +1070,17 @@ fn merged_face_edges(prefix: &Value, feats: &[Feature], sc: &[ScEdge], faces: &[
                 if turns.iter().all(|t| *t > 1e-8) || turns.iter().all(|t| *t < -1e-8) { return Some(poly); }
             }
             None
-        })();
-        if let (Some(poly), Some(id)) = (polygon, g["id"].as_i64()) {
+        };
+        let polygons: Vec<Vec<V>> = g["profiles"]["loops"].as_array().filter(|l| l.len() <= 64)
+            .and_then(|l| l.iter().map(polygon).collect()).unwrap_or_default();
+        let middle = |p: &[V]| [0, 1, 2].map(|k| p.iter().map(|v| v[k]).sum::<f64>() / p.len() as f64);
+        // (one within another is a hole's outline)
+        let within = |p: V, poly: &[V]| {
+            let turns: Vec<f64> = (0..poly.len()).map(|i| dot(cross(sub(poly[(i+1)%poly.len()], poly[i]), sub(p, poly[i])), n)).collect();
+            turns.iter().all(|t| *t > 0.0) || turns.iter().all(|t| *t < 0.0)
+        };
+        if polygons.iter().enumerate().any(|(i, a)| polygons.iter().enumerate().any(|(j, b)| i != j && b.iter().copied().chain([middle(b)]).any(|p| within(p, a)))) { continue; }
+        for (poly, id) in polygons.iter().filter_map(|p| Some((p, g["id"].as_i64()?))) {
             for (which, h) in [("start", 0.0), ("top", if e["direction"] == "positive" { depth } else { -depth })] {
                 caps.push((id, which.into(), poly.clone(), n, [0, 1, 2].map(|k| o[k] + h*n[k])));
             }
@@ -1904,6 +1911,25 @@ mod tests {
         assert!(merged_face_edges(&design, &[f.clone()], &sc, &[face.clone()], &wanted, &bad).is_empty());
         design["features"][2]["profiles"]["loops"] = json!([["l1","l2","l3","l4"],["l1","l2","l3","l4"]]);
         assert!(merged_face_edges(&design, &[f], &sc, &[face], &wanted, &records).is_empty());
+    }
+
+    /// A pad of two outlines side by side has two bounded caps; one within the other is a hole.
+    #[test]
+    fn a_pad_of_two_outlines_has_a_cap_on_each() {
+        let made = |at: f64, size: f64| {
+            let points: Vec<_> = [0.0, at].iter().zip([10.0, size]).flat_map(|(x, s)| [[*x, *x / 10.0], [x + s, *x / 10.0], [x + s, x / 10.0 + s], [*x, x / 10.0 + s]]).map(|p| json!({"pos": p})).collect();
+            let curves: Vec<_> = (0..8).map(|i| json!({"id": format!("l{}", i + 1), "type": "line", "a": i, "b": i / 4 * 4 + (i + 1) % 4})).collect();
+            let design = json!({"features": [{"id": 2, "name": "First", "type": "extrude"},
+                {"id": 3, "name": "Profile", "type": "sketch", "plane": {"type": "custom", "plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}, "sketch": {"points": points, "curves": curves}},
+                {"id": 4, "name": "Pad", "type": "extrude", "operation": "join", "sketch": 3, "profiles": {"type": "curves", "loops": [["l1", "l2", "l3", "l4"], ["l5", "l6", "l7", "l8"]]},
+                 "extent": {"convention": "total_distance", "direction": "positive", "distance": "10"}}]});
+            let mut f = Feature::new("boss", "Pad", 0, ""); f.fid = 40;
+            let sc = vec![((("end", 2, "top".into()), ("side", 4, "l2".into())), json!([10, 5, 10]), "edge".into())];
+            let records = [json!({"name": "edge", "start": [10, 0, 10], "end": [10, 10, 10], "mid": [10, 5, 10], "length": 10})];
+            merged_face_edges(&design, &[f], &sc, &[json!({"name": "F2:top", "plane_normal": [0, 0, 1], "point": [5, 5, 10]})], &HashSet::from([40]), &records).len()
+        };
+        assert_eq!(made(20.0, 10.0), 1);
+        assert_eq!(made(2.0, 5.0), 0);
     }
 
     #[test]
