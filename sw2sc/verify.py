@@ -1873,6 +1873,55 @@ def _moved_after(feats, f) -> bool:
     return any(x.kind == "move" for x in feats[feats.index(f) + 1:])
 
 
+def _rounds_fill(f, across: float) -> float | None:
+    """The most a fillet or chamfer can add, filling inside corners: none of its edges is longer
+    than a circle round the part, `across` wide, and across an edge it fills no more than half the
+    square on its size (a fillet in a square corner fills 0.21 of it, a chamfer 0.5)."""
+    if not f.edges or f.full_round:
+        return None
+    size = _round_size(f)
+    return None if size is None else len(f.edges) * math.pi * across * size * size / 2
+
+
+def _round_size(f) -> float | None:
+    """The size a round's or chamfer's record gives it: the largest where it has more than one."""
+    sizes = [x for x in (f.radius_mm, f.chamfer_mm2, *(r for _name, r in f.variable_radii_mm)) if x is not None]
+    if f.radius_mm is not None and f.chamfer_deg is not None:
+        sizes.append(f.radius_mm * abs(math.tan(math.radians(f.chamfer_deg))))
+    size = max(sizes, default=0.0)
+    return size if 0 < size < math.inf else None
+
+
+def _round_changes(f, lengths) -> float | None:
+    """What a fillet or chamfer is likely to add or take at most: its edges as long as the part's
+    longest, each corner a little sharper than square. `lengths`: the part's edges, longest first."""
+    size = _round_size(f)
+    if not f.edges or f.full_round or not lengths or size is None:
+        return None
+    return sum(lengths[min(k, len(lengths) - 1)] for k in range(len(f.edges))) * size * size * (0.25 if f.kind == "fillet" else 0.5)
+
+
+def _hole_takes(f, feats) -> float | None:
+    """What a hole of a recorded depth is likely to take at most: its widest circle, as deep as it
+    is with its tip, at every point it may be drilled at."""
+    holes = _holes_only([f], feats)
+    size = lambda k: v if isinstance(v := f.hole.get(k), (int, float)) and 0 < v < math.inf else None  # noqa: E731
+    if not holes or size("depth") is None or size("diameter") is None:
+        return None
+    return holes[0][0] * (size("depth") + size("diameter"))
+
+
+def _copies_nothing_added(order, k) -> bool:
+    """Whether a pattern or mirror repeats only what takes material away: no boss, and no fillet
+    or chamfer, which may fill a corner."""
+    names = _record_sources(order[k], order[:k])
+    if not names:
+        return False
+    return all(any(g.name == n and (g.kind in ("cut", "hole", "revcut", "sweepcut") and g.alt_kind != "boss"
+                                    or g.kind in ("pattern", "mirror") and _copies_nothing_added(order, j))
+                   for j, g in enumerate(order[:k])) for n in names)
+
+
 def _only_takes_away(rest) -> bool:
     """Whether these features can only take material away. A fillet or chamfer fills an inside
     corner, and a pattern or mirror may copy a boss: they may add."""
@@ -2206,45 +2255,78 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
         P = sk.points
         area += sum(_m.pi * (_m.dist(P[a], P[c]) * 1000) ** 2 / 2 for a, _b, c in sk.arcs)
         area += sum(_m.pi * (r * 1000) ** 2 for _c, r in sk.circles)
-        if f.through_all or not f.depth_mm:
+        # (a wall may lie outside its profile, and a drafted side leans out of it)
+        if f.thin_mm is not None or f.alt_thin_mm is not None or f.draft_deg is not None:
+            return None
+        # (a depth is the whole length only where the extrude ends by it)
+        if f.through_all or f.both_ways or f.end_type not in (None, 0, 6) or not f.depth_mm:
             return area * ext if ext else None
         return area * f.depth_mm * 1.05
 
-    solids = ("boss", "revolve", "sweep", "rib", "dome", "thread", "import", *sheet_ops)
+    def may_add(k):
+        """The most feature k can add, or None where that isn't known."""
+        f = order[k]
+        if f.kind == "boss" or f.kind == "cut" and f.alt_kind == "boss":
+            return most(f)
+        if f.kind in ("cut", "hole", "revcut", "sweepcut", "shell") and f.alt_kind in (None, "cut"):
+            return 0.0
+        if f.kind in ("fillet", "chamfer"):
+            return _rounds_fill(f, ext / 2) if ext else None
+        if f.kind in ("mirror", "pattern"):
+            return 0.0 if _copies_nothing_added(order, k) else None
+        return None
 
-    def copies_material(f):
-        """Whether a mirror or pattern can add material: unless its record names only features
-        that take it away, or nothing before it but the first solid adds any."""
-        if f.kind not in ("mirror", "pattern"):
+    # what the features after each step can still add at most, or None where that isn't known
+    each = [may_add(k) for k in range(len(order))]
+    adds = [None if None in each[i:] else sum(each[i:]) for i in range(len(order) + 1)]
+
+    # the same as is likely, with what they can take (`unlikely`)
+    lengths = sorted((e[3] for e in ref_edges or [] if e[3] and 0 < e[3] < math.inf), reverse=True)
+
+    def likely_change(k):
+        """What feature k is likely to add and to take at most, each None where not known."""
+        f = order[k]
+        if f.kind == "boss":
+            return most(f), 0.0 if f.alt_kind is None else None
+        if f.kind == "hole":
+            return 0.0, _hole_takes(f, feats)
+        if f.kind in ("fillet", "chamfer"):
+            return (_round_changes(f, lengths),) * 2
+        if f.kind in ("cut", "revcut", "sweepcut", "shell"):
+            return (most(f) if f.kind == "cut" and f.alt_kind == "boss" else 0.0), None
+        if f.kind in ("mirror", "pattern"):
+            return (0.0 if _copies_nothing_added(order, k) else None), None
+        return None, None
+    each = [likely_change(k) for k in range(len(order))]
+    likely = [tuple(None if None in x else sum(x) for x in ([e[0] for e in each[i:]], [e[1] for e in each[i:]]))
+              for i in range(len(order) + 1)]
+
+    def unlikely(r, i):
+        """Whether the features after step i would have to add or take more than is likely: left
+        for the second pass, so the search goes back to what is wrong before them, not through
+        every way of the last ones."""
+        if (first_scale != len(order) and i < first_scale) or volume_apart[i]:
             return False
-        before = order[:order.index(f)]
-        if _record_sources(f, before):
-            by_name = {g.name: g for g in before}
-            return any(by_name[s].kind in solids or copies_material(by_name[s]) for s in f.sources)
-        return f.kind == "mirror" or sum(g.kind in solids for g in before) > 1
+        add, take = likely[i + 1]
+        return (add is not None and r["volume"] + add < ref["volume"] * (1 - REL)
+                or take is not None and r["volume"] - take > ref["volume"] * (1 + REL))
 
-    # what the features after each step can still add (bosses) and take away (cuts) at most
-    adds, takes = [], []
-    for i in range(len(order) + 1):
-        rest = order[i:]
-        a = [most(f) for f in rest if f.kind in ("boss", "revolve", *sheet_ops) or getattr(f, "alt_kind", None) == "boss"]
-        t = [most(f) for f in rest if f.kind in ("cut", "revcut", "hole", *sheet_ops) or getattr(f, "alt_kind", None) == "cut"]
-        adds.append(None if any(x is None for x in a) or any(f.kind == "rib" or copies_material(f) for f in rest) else sum(a))
-        takes.append(None if any(x is None for x in t) or any(f.kind in ("hole", "split", "surfcut", "deletebody") for f in rest) else sum(t))
+    # while a sheet lies unfolded, or a body waits to be moved, the volume may still change by that
+    volume_apart = []
+    for f in order:
+        at = next((k for k, x in enumerate(feats) if x is f), 0)
+        unfolded = sum((x.kind == "sheetunfold") - (x.kind == "sheetrefold") for x in feats[:at])
+        volume_apart.append(unfolded > 0 or _moved_after(feats, f))
 
     def reachable(r, i):
-        """Can the solid after step i still become the part? The bosses still to come add at
-        most adds[i+1]; cuts, holes, chamfers and fillets only take material away."""
-        if not ref or not ref.get("volume") or i < first_scale:
+        """Can the solid after step i still become the part? The features still to come add at
+        most adds[i+1]. (Before a scale the volume says nothing of the part's.)"""
+        if not ref or not ref.get("volume") or i >= len(order) or (first_scale != len(order) and i < first_scale) \
+                or volume_apart[i]:
             return True
-        v, target = r["volume"], ref["volume"]
-        if i < len(order):
-            if adds[i + 1] is not None and v + adds[i + 1] < target * (1 - REL):
-                prune(order[i].name, "the body built so far is below what the features still to come could add")
-                return False
-            if takes[i + 1] is not None and not any(f.kind in ("fillet", "chamfer") for f in order[i + 1:]) \
-                    and v - takes[i + 1] > target * (1 + REL):
-                prune(order[i].name, "the body built so far is above what the features still to come could take away")
+        if adds[i + 1] is not None and (r["volume"] or 0.0) + adds[i + 1] < ref["volume"] * (1 - REL):
+            prune(order[i].name, "the body built so far is below what the features still to come could add")
+            return False
         return True
 
     # whether a cut is still to come after step i: material outside the part's box can still go
@@ -2291,6 +2373,10 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
         # the ways of the holes needn't be tried on it
         if ref and ref.get("volume") and i < len(order) and _too_much_for_holes(holes_after[i], ref["volume"], r):
             prune(nm, "the body built so far has more material than the part and the holes left can't take it away")
+            return False
+        if ref and ref.get("volume") and i < len(order) and not _box["relax"] and unlikely(r, i):
+            _box["blocked"] = True
+            prune(nm, "the features left are not likely to make up the difference in volume")
             return False
         # with nothing left that adds material, a build that falls short of the part's box can't
         # become the part (a boss read as a cut: the part goes on past it)

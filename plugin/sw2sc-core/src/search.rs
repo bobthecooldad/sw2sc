@@ -3024,23 +3024,47 @@ fn sequential(ctx: &mut Ctx, choices: &Choices, sink: &mut Sink) -> bool {
         area += sk.arcs.iter().map(|(a, _b, c)| PI * ((p[a].0 - p[c].0).hypot(p[a].1 - p[c].1) * 1000.0).powi(2) / 2.0).sum::<f64>();
         area += sk.circles.iter().map(|(_c, r)| PI * (r * 1000.0).powi(2)).sum::<f64>();
         area += sk.ellipses.iter().map(|(c, m, r)| PI * (p[c].0 - p[m].0).hypot(p[c].1 - p[m].1) * r * 1e6).sum::<f64>();
-        if f.through_all || f.depth_mm.is_none_or(|d| d == 0.0) {
+        // (a wall may lie outside its profile, and a drafted side leans out of it)
+        if f.thin_mm.is_some() || f.alt_thin_mm.is_some() || f.draft_deg.is_some() {
+            return None;
+        }
+        // (a depth is the whole length only where the extrude ends by it)
+        if f.through_all || f.both_ways || !matches!(f.end_type, None | Some(0) | Some(6)) || f.depth_mm.is_none_or(|d| d == 0.0) {
             return ext.map(|e| area * e);
         }
         Some(area * f.depth_mm.unwrap() * 1.05)
     };
-    let mut adds: Vec<Option<f64>> = Vec::new();
-    let mut takes: Vec<Option<f64>> = Vec::new();
-    for i in 0..=order.len() {
-        let rest = &order[i..];
-        let a: Vec<Option<f64>> = rest.iter().filter(|f| f.kind == "boss" || f.kind == "revolve" || f.alt_kind.as_deref() == Some("boss")).map(|f| most(f, ctx.feats)).collect();
-        let t: Vec<Option<f64>> = rest.iter().filter(|f| f.kind == "cut" || f.kind == "revcut" || f.kind == "hole" || f.alt_kind.as_deref() == Some("cut")).map(|f| most(f, ctx.feats)).collect();
-        // (a solid still to be made sheet metal, bodies still to be removed or a closed surface
-        // still to be added or taken: its volume says nothing of the part's)
-        let convert = rest.iter().any(|f| f.kind == "sheetconvert" || f.kind == "deletebody" || f.kind == "thicken");
-        adds.push(if convert || a.iter().any(Option::is_none) || (i..order.len()).any(|k| order[k].kind == "rib" || copies_material(&order, k)) { None } else { Some(a.iter().map(|x| x.unwrap()).sum()) });
-        takes.push(if convert || t.iter().any(Option::is_none) || rest.iter().any(|f| ["hole", "split", "surfcut"].contains(&f.kind.as_str())) { None } else { Some(t.iter().map(|x| x.unwrap()).sum()) });
+    // what the features after each step can still add at most, or none where that isn't known
+    let adds: Vec<Option<f64>> = (0..=order.len()).map(|i| (i..order.len()).map(|k| {
+        let f = &order[k];
+        match f.kind.as_str() {
+            "boss" => most(f, ctx.feats),
+            "cut" if f.alt_kind.as_deref() == Some("boss") => most(f, ctx.feats),
+            "cut" | "hole" | "revcut" | "sweepcut" | "shell" if f.alt_kind.is_none() || f.alt_kind.as_deref() == Some("cut") => Some(0.0),
+            "fillet" | "chamfer" => ext.and_then(|e| rounds_fill(f, e / 2.0)),
+            "pattern" | "mirror" => copies_nothing_added(&order, k).then_some(0.0),
+            _ => None,
+        }
+    }).sum()).collect();
+    // the same as is likely, with what they can take (`Shared::unlikely`)
+    if order.iter().any(|f| f.kind == "fillet" || f.kind == "chamfer") {
+        load_ref_edges(ctx);
     }
+    let mut lengths: Vec<f64> = ctx.ref_edge_lengths.iter().flatten().copied().filter(|l| l.is_finite() && *l > 0.0).collect();
+    lengths.sort_by(|a, b| b.total_cmp(a));
+    let each: Vec<(Option<f64>, Option<f64>)> = (0..order.len()).map(|k| {
+        let f = &order[k];
+        match f.kind.as_str() {
+            "boss" => (most(f, ctx.feats), f.alt_kind.is_none().then_some(0.0)),
+            "hole" => (Some(0.0), hole_takes(f, ctx.feats)),
+            "fillet" | "chamfer" => { let v = round_changes(f, &lengths); (v, v) }
+            "cut" if f.alt_kind.as_deref() == Some("boss") => (most(f, ctx.feats), None),
+            "cut" | "revcut" | "sweepcut" | "shell" => (Some(0.0), None),
+            "pattern" | "mirror" => (copies_nothing_added(&order, k).then_some(0.0), None),
+            _ => (None, None),
+        }
+    }).collect();
+    let likely: Vec<(Option<f64>, Option<f64>)> = (0..=order.len()).map(|i| (each[i..].iter().map(|x| x.0).sum(), each[i..].iter().map(|x| x.1).sum())).collect();
     // a scale changes the solid's size and place: before it, neither the volume bounds nor the
     // part's box say anything about the solid built so far
     let first_scale = order.iter().position(|f| f.kind == "scale").unwrap_or(order.len());
@@ -3095,7 +3119,7 @@ fn sequential(ctx: &mut Ctx, choices: &Choices, sink: &mut Sink) -> bool {
         let at = ctx.feats.iter().position(|x| x.name == f.name).unwrap_or(0);
         holes_only(&ctx.feats[at + 1..], ctx.feats)
     }).collect();
-    let shared = Shared { holes_after, flat, order, adds, takes, first_scale, cut_after, add_after, fold_after, takes_only, move_after };
+    let shared = Shared { holes_after, flat, order, adds, likely, first_scale, cut_after, add_after, fold_after, takes_only, move_after };
     step(ctx, &shared, 0, choices, &Picks::new(), None, sink)
 }
 
@@ -3113,7 +3137,8 @@ struct Shared {
     fold_after: Vec<bool>,
     order: Vec<Feature>,
     adds: Vec<Option<f64>>,
-    takes: Vec<Option<f64>>,
+    /// What the features from each step on are likely to add and to take at most.
+    likely: Vec<(Option<f64>, Option<f64>)>,
 }
 
 impl Shared {
@@ -3134,24 +3159,29 @@ impl Shared {
         }
     }
 
+    /// Whether the volume after step i says nothing of the part's yet: a scale, a fold or a move is
+    /// still to come.
+    fn volume_apart(&self, i: usize) -> bool {
+        let at = |v: &[bool]| v.get(i).copied().unwrap_or(false);
+        self.first_scale != self.order.len() && i < self.first_scale || at(&self.flat) || at(&self.move_after) || at(&self.fold_after)
+    }
+
+    /// Whether the features after step i would have to add or take more than is likely: left for
+    /// the second pass, so the search goes back to what is wrong before them, not through every
+    /// way of the last ones.
+    fn unlikely(&self, want: f64, have: f64, i: usize) -> bool {
+        let Some((add, take)) = self.likely.get(i + 1) else { return false };
+        !self.volume_apart(i) && (add.is_some_and(|a| have + a < want * (1.0 - REL)) || take.is_some_and(|t| have - t > want * (1.0 + REL)))
+    }
+
     /// Can the solid after step i still become the part?
     fn reachable(&self, rf: Option<&Eval>, r: &Eval, i: usize) -> bool {
-        if i < self.first_scale || self.fold_after.get(i).copied().unwrap_or(false) {
+        if self.volume_apart(i) {
             return true;
         }
         let Some(target) = rf.and_then(|x| x.volume).filter(|v| *v != 0.0) else { return true };
         let v = r.volume.unwrap_or(0.0);
-        if let Some(a) = self.adds[i + 1] {
-            if v + a < target * (1.0 - REL) {
-                return false;
-            }
-        }
-        if let Some(t) = self.takes[i + 1] {
-            if !self.order[i + 1..].iter().any(|f| f.kind == "fillet" || f.kind == "chamfer") && v - t > target * (1.0 + REL) {
-                return false;
-            }
-        }
-        true
+        self.adds.get(i + 1).copied().flatten().is_none_or(|a| v + a >= target * (1.0 - REL))
     }
 }
 
@@ -3228,6 +3258,53 @@ fn too_much_for_holes(holes: Option<&[Drilled]>, want: f64, r: &Eval) -> bool {
     have - most * r.names.len().max(1) as f64 > want * (1.0 + REL)
 }
 
+/// The most a fillet or chamfer can add, filling inside corners: none of its edges is longer than
+/// a circle round the part, `across` wide, and across an edge it fills no more than half the
+/// square on its size (a fillet in a square corner fills 0.21 of it, a chamfer 0.5).
+fn rounds_fill(f: &Feature, across: f64) -> Option<f64> {
+    if f.edges.is_empty() || f.full_round {
+        return None;
+    }
+    let size = round_size(f)?;
+    Some(f.edges.len() as f64 * std::f64::consts::PI * across * size * size / 2.0)
+}
+
+/// The size a round's or chamfer's record gives it: the largest where it has more than one.
+fn round_size(f: &Feature) -> Option<f64> {
+    let mut sizes: Vec<f64> = f.radius_mm.iter().chain(&f.chamfer_mm2).copied().chain(f.variable_radii_mm.iter().map(|r| r.1)).collect();
+    if let (Some(d), Some(a)) = (f.radius_mm, f.chamfer_deg) {
+        sizes.push(d * a.to_radians().tan().abs());
+    }
+    sizes.into_iter().reduce(f64::max).filter(|s| s.is_finite() && *s > 0.0)
+}
+
+/// What a fillet or chamfer is likely to add or take at most: its edges as long as the part's
+/// longest, each corner a little sharper than square. `lengths`: the part's edges, longest first.
+fn round_changes(f: &Feature, lengths: &[f64]) -> Option<f64> {
+    if f.edges.is_empty() || f.full_round || lengths.is_empty() {
+        return None;
+    }
+    let long: f64 = (0..f.edges.len()).map(|k| lengths[k.min(lengths.len() - 1)]).sum();
+    Some(long * round_size(f)?.powi(2) * if f.kind == "fillet" { 0.25 } else { 0.5 })
+}
+
+/// What a hole of a recorded depth is likely to take at most: its widest circle, as deep as it is
+/// with its tip, at every point it may be drilled at.
+fn hole_takes(f: &Feature, feats: &[Feature]) -> Option<f64> {
+    let area = holes_only(std::slice::from_ref(f), feats)?.first()?.area;
+    let size = |k: &str| f.hole.get(k).and_then(Value::as_f64).filter(|v| v.is_finite() && *v > 0.0);
+    Some(area * (size("depth")? + size("diameter")?))
+}
+
+/// Whether a pattern or mirror repeats only what takes material away: no boss, and no fillet or
+/// chamfer, which may fill a corner.
+fn copies_nothing_added(order: &[Feature], k: usize) -> bool {
+    let takes = |x: &Feature| ["cut", "hole", "revcut", "sweepcut"].contains(&x.kind.as_str()) && x.alt_kind.as_deref() != Some("boss");
+    sources(&order[k], &order[..k]).is_some_and(|names| {
+        names.iter().all(|n| (0..k).any(|j| order[j].name == *n && (takes(&order[j]) || ["pattern", "mirror"].contains(&order[j].kind.as_str()) && copies_nothing_added(order, j))))
+    })
+}
+
 /// Whether a build holds less material than the part with nothing left that could add any.
 fn cannot_grow_back(takes_only: bool, want: f64, have: f64) -> bool {
     takes_only && have < want * (1.0 - REL)
@@ -3253,6 +3330,10 @@ fn ok_at(ctx: &mut Ctx, sh: &Shared, r: &Option<Eval>, i: usize) -> bool {
             // with only holes left, nor can one with far more (a cut before them that took too
             // little): the ways of the holes needn't be tried on it
             if !sh.flat[i] && r.as_ref().is_some_and(|r| too_much_for_holes(sh.holes_after[i].as_deref(), want, r)) {
+                return false;
+            }
+            if !ctx.relax_box && sh.unlikely(want, have, i) {
+                ctx.box_blocked = true;
                 return false;
             }
         }
@@ -3621,23 +3702,6 @@ fn with_originals(sources: &[String], built: &[Feature]) -> Vec<String> {
         }
     }
     built.iter().filter(|g| names.contains(&g.name)).map(|g| g.name.clone()).collect()
-}
-
-/// Whether the mirror or pattern at `k` can add material: unless its record names only features
-/// that take it away, or nothing before it but the first solid adds any.
-fn copies_material(order: &[Feature], k: usize) -> bool {
-    let f = &order[k];
-    if f.kind != "mirror" && f.kind != "pattern" {
-        return false;
-    }
-    let solid = |x: &Feature| {
-        ["boss", "revolve", "sweep", "rib", "dome", "thread", "import", "sheetbase", "sheettab", "sheetedge", "sheetcorner", "sheetclose", "sheetfold", "sheetconvert", "thicken"]
-            .contains(&x.kind.as_str())
-    };
-    match sources(f, &order[..k]) {
-        Some(names) => (0..k).any(|j| names.contains(&order[j].name) && (solid(&order[j]) || copies_material(order, j))),
-        None => f.kind == "mirror" || order[..k].iter().filter(|x| solid(x)).count() > 1,
-    }
 }
 
 /// The pattern as its record places it: the direction of each row, or the axis (the way round it
@@ -6156,7 +6220,7 @@ mod rebuild_tests {
             let order = vec![feature("boss", "Boss", "Sketch1"), feature("cut", "Cut", "Sketch2"), feature(last, "Last", "Sketch3")];
             let mut feats = order.clone();
             let no = || vec![false; 3];
-            let sh = Shared { holes_after: vec![None, None, None], flat: no(), order, adds: vec![], takes: vec![], first_scale: 3, cut_after: no(), add_after: no(),
+            let sh = Shared { holes_after: vec![None, None, None], flat: no(), order, adds: vec![], likely: vec![], first_scale: 3, cut_after: no(), add_after: no(),
                 fold_after: no(), takes_only: no(), move_after: no() };
             let mut ev = Nothing;
             let mut ctx = Ctx {
@@ -7109,11 +7173,59 @@ mod both_ways_spans_tests {
         assert!(!moved_after(&feats, "C"));
         let order = vec![feats[0].clone(), feats[2].clone()];
         let no = || vec![false; 2];
-        let sh = Shared { holes_after: vec![None, None], flat: no(), order, adds: vec![], takes: vec![], first_scale: 2, cut_after: no(), add_after: no(),
+        let sh = Shared { holes_after: vec![None, None], flat: no(), order, adds: vec![], likely: vec![], first_scale: 2, cut_after: no(), add_after: no(),
             fold_after: no(), takes_only: no(), move_after: vec![true, false] };
         let rf = Eval::default();
         assert!(sh.box_rf(Some(&rf), 0, false).is_none());
         assert!(sh.box_rf(Some(&rf), 1, false).is_some());
+    }
+
+    #[test]
+    fn a_build_too_small_for_what_is_still_to_come_is_given_up_without_a_scale() {
+        let shared = |kinds: &[&str], adds: Vec<Option<f64>>| {
+            let n = kinds.len();
+            Shared { holes_after: vec![None; n].into_iter().map(|_: Option<()>| None).collect(), flat: vec![false; n], adds, likely: vec![],
+                order: kinds.iter().map(|k| Feature::new(k, k, 0, "")).collect(), first_scale: kinds.iter().position(|k| *k == "scale").unwrap_or(n),
+                cut_after: vec![false; n], add_after: vec![false; n], fold_after: vec![false; n], takes_only: vec![false; n], move_after: vec![false; n] }
+        };
+        let of = |v: f64| Eval { volume: Some(v), ..Eval::default() };
+        let part = of(100.0);
+        let sh = shared(&["boss", "fillet"], vec![None, Some(5.0), Some(0.0)]);
+        assert!(!sh.reachable(Some(&part), &of(90.0), 0));
+        assert!(sh.reachable(Some(&part), &of(96.0), 0));
+        assert!(sh.reachable(Some(&part), &of(900.0), 0));
+        assert!(!sh.reachable(Some(&part), &of(96.0), 1));
+        // likely too little or too much for what follows
+        let near = Shared { likely: vec![(None, None), (Some(5.0), Some(8.0)), (Some(0.0), Some(0.0))], ..shared(&["cut", "hole"], vec![]) };
+        assert_eq!([90.0, 96.0, 107.0, 109.0].map(|v| near.unlikely(100.0, v, 0)), [true, false, false, true]);
+        assert!(!Shared { likely: vec![(None, None); 3], ..shared(&["cut", "hole"], vec![]) }.unlikely(100.0, 1.0, 0));
+        assert!(!Shared { likely: vec![(Some(0.0), Some(0.0)); 3], ..shared(&["cut", "scale"], vec![]) }.unlikely(100.0, 1.0, 0));
+        // nothing known of what follows, or a scale still to come: it goes on
+        assert!(shared(&["boss", "dome"], vec![None, None, Some(0.0)]).reachable(Some(&part), &of(1.0), 0));
+        assert!(shared(&["boss", "scale"], vec![Some(0.0); 3]).reachable(Some(&part), &of(1.0), 0));
+    }
+
+    #[test]
+    fn a_round_can_fill_corners_but_no_more_than_its_size_allows() {
+        let face = |v| crate::features::FaceRef { side: true, fid: 1, v };
+        let mut f = Feature { radius_mm: Some(2.0), edges: vec![(face(1), face(2)), (face(2), face(3))], ..Feature::new("fillet", "F", 0, "") };
+        assert!((rounds_fill(&f, 10.0).unwrap() - 2.0 * std::f64::consts::PI * 10.0 * 2.0).abs() < 1e-9);
+        f.chamfer_deg = Some(60.0);
+        assert!((rounds_fill(&f, 10.0).unwrap() - 2.0 * std::f64::consts::PI * 10.0 * 6.0).abs() < 1e-9);
+        // as is likely: on the part's longest edges
+        assert!((round_changes(&f, &[5.0, 3.0, 1.0]).unwrap() - 8.0 * 12.0 * 0.25).abs() < 1e-9);
+        assert!((round_changes(&f, &[5.0]).unwrap() - 10.0 * 12.0 * 0.25).abs() < 1e-9);
+        assert_eq!(round_changes(&f, &[]), None);
+        f.edges.clear();
+        assert_eq!(rounds_fill(&f, 10.0), None);
+        let mut p = Feature::new("pattern", "P", 0, "");
+        p.sources = vec!["C".into()];
+        let order = |kind: &str, p: &Feature| vec![Feature::new(kind, "C", 0, ""), p.clone()];
+        assert!(copies_nothing_added(&order("cut", &p), 1));
+        assert!(!copies_nothing_added(&order("boss", &p), 1));
+        assert!(!copies_nothing_added(&order("fillet", &p), 1));
+        p.sources.clear();
+        assert!(!copies_nothing_added(&order("cut", &p), 1));
     }
 
     #[test]

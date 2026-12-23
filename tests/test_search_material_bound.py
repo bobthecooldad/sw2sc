@@ -21,7 +21,30 @@ class MaterialBoundTests(unittest.TestCase):
             self.assertFalse(verify._only_takes_away([feature("cut"), feature(kind)]), kind)
         self.assertFalse(verify._only_takes_away([feature("cut", alt_kind="boss")]))
 
-    def reached(self, base_volume, last="revcut"):
+    def test_a_round_can_fill_corners_but_no_more_than_its_size_allows(self):
+        f = feature("fillet", radius_mm=2.0, edges=[(1, 2), (2, 3)])
+        self.assertAlmostEqual(verify._rounds_fill(f, 10.0), 2 * math.pi * 10 * 2)
+        f.chamfer_deg = 60.0
+        self.assertAlmostEqual(verify._rounds_fill(f, 10.0), 2 * math.pi * 10 * 6)
+        # as is likely: on the part's longest edges
+        self.assertAlmostEqual(verify._round_changes(f, [5.0, 3.0, 1.0]), 8 * 12 * .25)
+        self.assertAlmostEqual(verify._round_changes(f, [5.0]), 10 * 12 * .25)
+        self.assertIsNone(verify._round_changes(f, []))
+        f.edges = []
+        self.assertIsNone(verify._rounds_fill(f, 10.0))
+        for kind, sources, wanted in (("cut", ["C"], True), ("boss", ["C"], False), ("fillet", ["C"], False), ("cut", [], False)):
+            order = [feature(kind, "C"), feature("pattern", "P", sources=sources)]
+            self.assertEqual(verify._copies_nothing_added(order, 1), wanted, (kind, sources))
+
+    def test_a_base_too_small_for_its_rounds_is_given_up(self):
+        """The box is 1 mm each way: a fillet of 0.1 mm fills at most 0.03 mm³ an edge."""
+        round_ = {"radius_mm": 0.1, "edges": [(1, 2)]}
+        for volume, how, given_up in ((70.0, round_, True), (79.99, round_, False), (70.0, {}, False)):   # ({}: edges not known)
+            with mock.patch("sw2sc.verify.prune") as pruned:
+                self.reached(volume, "fillet", **how)
+            self.assertEqual([c.args[0] for c in pruned.call_args_list], ["Base"] * given_up, (volume, how))
+
+    def reached(self, base_volume, last="revcut", **how):
         """The features built when the base has this volume and the part has 80."""
         sk = features.Sketch("Sketch1", 0)
         sk.points = {1: (.01, 0.), 2: (.02, 0.), 3: (.02, .01), 4: (.01, .01)}
@@ -29,6 +52,8 @@ class MaterialBoundTests(unittest.TestCase):
         feats = [features.Feature("sketch", "Sketch1", 0, features.SKETCH, sketch=sk),
                  features.Feature("revolve", "Base", 1, features.REVOLVE, profile="Sketch1", angle_deg=90.0),
                  features.Feature(last, "Last", 2, features.REVCUT, profile="Sketch1", angle_deg=270.0)]
+        for k, v in how.items():
+            setattr(feats[-1], k, v)
         seen = set()
 
         def evaluated(*args):
