@@ -6,15 +6,18 @@ use super::{f64_at, f64s, find_in, u32_at};
 use serde_json::{json, Value};
 
 /// (value's place, end of its record) of this feature's own dimension `D<digit>`: a node tag, the
-/// name, 8 flag bytes, `FF FF FF FF`, 4 zero bytes, an empty text and 2 zero bytes.
+/// name, 8 flag bytes, `FF FF FF FF`, 4 zero bytes, an empty text (older files have none)
+/// and 2 zero bytes.
 fn dimension(b: &[u8], digit: u8, start: usize, end: usize) -> Option<(usize, usize)> {
     let key = |d: u8| [0xff, 0xfe, 0xff, 2, b'D', 0, d, 0];
     let mut at = find_in(b, &key(digit), start + 2, end);
     while let Some(k) = at {
         let p = k + 16;
-        if b[k - 1] & 0x80 != 0 && b.get(p..p + 14) == Some(&[0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0, 0xff, 0xfe, 0xff, 0, 0, 0][..]) && p + 22 <= end {
+        let heads: [&[u8]; 2] = [&[0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0, 0xff, 0xfe, 0xff, 0, 0, 0], &[0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0, 0, 0]];
+        let size = heads.iter().find(|h| b.get(p..p + h.len()) == Some(**h)).map(|h| h.len());
+        if let Some(size) = size.filter(|size| b[k - 1] & 0x80 != 0 && p + size + 8 <= end) {
             let next = (b'1'..=b'9').filter_map(|d| find_in(b, &key(d), p, end)).min();
-            return Some((p + 14, next.unwrap_or(end)));
+            return Some((p + size, next.unwrap_or(end)));
         }
         at = find_in(b, &key(digit), k + 1, end);
     }
@@ -74,14 +77,16 @@ fn dimension_frame(b: &[u8], start: usize, end: usize) -> Option<([V3; 3], V3)> 
 }
 
 /// The directions of the edges or axes the pattern's record names, in order: after `C7 CF FF FF`
-/// twice, 4 zero bytes, the code 7000 and 16 bytes, the length, a point and the direction.
-fn reference_lines(b: &[u8], start: usize, end: usize) -> Vec<V3> {
+/// twice, 4 zero bytes, the code 7000 and 16 bytes (8 in older files, whose dimensions have no
+/// text), the length, a point and the direction.
+fn reference_lines(b: &[u8], start: usize, end: usize, older: bool) -> Vec<V3> {
+    let to = if older { 56 } else { 64 };
     let mark = [0xc7, 0xcf, 0xff, 0xff, 0xc7, 0xcf, 0xff, 0xff, 0, 0, 0, 0, 0x58, 0x1b, 0, 0];
     let mut out = Vec::new();
     let mut found = find_in(b, &mark, start, end);
     while let Some(at) = found {
-        if at + 88 <= end {
-            let d: V3 = f64s(b, at + 64);
+        if at + to + 24 <= end {
+            let d: V3 = f64s(b, at + to);
             if d.iter().all(|v| v.is_finite() && v.abs() < 2.0) && (dot(&d, &d).sqrt() - 1.0).abs() < 1e-9 {
                 out.push(d);
             }
@@ -97,7 +102,8 @@ fn reference_lines(b: &[u8], start: usize, end: usize) -> Vec<V3> {
 /// line the record names (or it names none that can be read).
 pub(super) fn placement(b: &[u8], start: usize, end: usize, kind: &str, second: bool) -> Vec<(&'static str, Value)> {
     let frame = |digit| dimension(b, digit, start, end).and_then(|(p, stop)| dimension_frame(b, p, stop));
-    let lines = reference_lines(b, start, end);
+    let older = dimension(b, b'1', start, end).is_some_and(|(p, _)| b[p - 6..p - 3] != [0xff, 0xfe, 0xff]);
+    let lines = reference_lines(b, start, end, older);
     let along = |v: &V3| lines.is_empty() || lines.iter().any(|d| (dot(v, d).abs() - 1.0).abs() < 1e-6);
     if kind == "circular" {
         return match frame(b'2') {
@@ -164,6 +170,24 @@ mod tests {
         assert_eq!(p, vec![("dir1", json!([0.0, 0.0, 1.0])), ("dir2", json!([1.0, 0.0, 0.0]))]);
         // the next feature's dimensions are not this one's
         assert_eq!(recorded_values(&b, 0, 40, "linear"), Held::default());
+    }
+
+    #[test]
+    fn an_older_files_dimensions_have_no_text_before_their_value() {
+        let mut b = rows();
+        let text = [0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0, 0xff, 0xfe, 0xff, 0];
+        while let Some(at) = b.windows(12).position(|w| w == text) {
+            b.drain(at + 8..at + 12);
+        }
+        // (nor are there more than 8 bytes before the length of a line it names)
+        let mark = [0xc7, 0xcf, 0xff, 0xff, 0xc7, 0xcf, 0xff, 0xff];
+        let marks: Vec<usize> = (0..b.len() - 8).filter(|&k| b[k..k + 8] == mark).collect();
+        for at in marks.into_iter().rev() {
+            b.drain(at + 16..at + 24);
+        }
+        let h = recorded_values(&b, 0, b.len(), "linear");
+        assert_eq!((h.count1, h.spacing1, h.count2, h.spacing2), (Some(3.0), Some(50.8), Some(2.0), Some(19.05)));
+        assert_eq!(placement(&b, 0, b.len(), "linear", true), vec![("dir1", json!([0.0, 0.0, 1.0])), ("dir2", json!([1.0, 0.0, 0.0]))]);
     }
 
     #[test]

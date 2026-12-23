@@ -41,6 +41,14 @@ def test_grid_reads_values_and_signed_directions():
     assert set(recorded_values(b, 0, 40, "linear").values()) == {None}
 
 
+def test_an_older_files_dimensions_have_no_text_before_their_value():
+    b = grid().replace(b"\xff\xff\xff\xff\0\0\0\0\xff\xfe\xff\0", b"\xff\xff\xff\xff\0\0\0\0")
+    # nor are there more than 8 bytes before the length of a line it names
+    b = b.replace(b"\x58\x1b\0\0" + bytes(16), b"\x58\x1b\0\0" + bytes(8))
+    assert recorded_values(b, 0, len(b), "linear") == {"count1": 3.0, "spacing1": 50.8, "count2": 2.0, "spacing2": 19.05}
+    assert placement(b, 0, len(b), "linear", True) == {"dir1": [0, 0, 1], "dir2": [1, 0, 0]}
+
+
 def test_a_frame_across_the_named_line_is_not_used():
     b = grid(first_line=(0, 1, 0))
     assert placement(b, 0, len(b), "linear", True) == {}
