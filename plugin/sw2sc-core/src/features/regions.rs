@@ -531,9 +531,45 @@ fn numbered_curves(b: &[u8], sk: &mut Sketch, start: usize) -> BTreeMap<u32, Str
     out
 }
 
+/// Take an arc whose centre can be either of two points (`Sketch::alt_centres`) as its own record
+/// draws it: the record has its centre, and is taken where that is as far from both ends.
+fn settle_centres(b: &[u8], sk: &mut Sketch, start: usize) {
+    if sk.alt_centres.is_empty() {
+        return;
+    }
+    let (points, by_number) = numbered(b, start, sk.end);
+    let at = |n: u16| points.get(n as usize).filter(|x| x.3).map(|x| (x.1, x.2));
+    for n in sk.alt_centres.keys().copied().collect::<Vec<_>>() {
+        let arc = sk.arcs[n];
+        let (Some(&u), Some(&v)) = (sk.points.get(&arc.0), sk.points.get(&arc.1)) else { continue };
+        let mut said: BTreeMap<u16, (f64, f64)> = BTreeMap::new();
+        for &(a, c, tail, _) in by_number.values().flatten().filter(|x| x.2[1] == 0xFFFE) {
+            let (Some(pa), Some(pc), Some(m)) = (at(a), at(c), at(tail[0])) else { continue };
+            let same = |p, q| dist(p, u) < 1e-7 && dist(q, v) < 1e-7;
+            if (same(pa, pc) || same(pc, pa)) && dist(pa, m) > 1e-7 && (dist(pa, m) - dist(pc, m)).abs() < 1e-7 {
+                said.insert(tail[0], m);
+            }
+        }
+        let [(place, m)] = said.into_iter().collect::<Vec<_>>()[..] else { continue };
+        let pid = sk.points.iter().find(|(_, q)| dist(**q, m) < 1e-7).map_or(points[place as usize].0, |(p, _)| *p);
+        if sk.points.get(&pid).is_some_and(|q| dist(*q, m) >= 1e-7) {
+            continue;
+        }
+        sk.points.insert(pid, m);
+        sk.arcs[n].2 = pid;
+        sk.alt_centres.shift_remove(&n);
+    }
+}
+
 /// Give each extrude the regions its record picks (`Feature::regions`), the sketches of each sweep
 /// the curves of their chain, and each profile its curves by number (`Sketch::numbered`).
 pub(super) fn read(b: &[u8], feats: &mut [Feature]) {
+    for f in feats.iter_mut().filter(|f| f.kind == "sketch") {
+        let start = f.offset;
+        if let Some(sk) = f.sketch.as_mut() {
+            settle_centres(b, sk, start);
+        }
+    }
     read_regions(b, feats);
     let profiles: BTreeSet<String> = feats.iter().filter(|f| matches!(f.kind.as_str(), "boss" | "cut" | "revolve" | "revcut")).filter_map(|f| f.profile.clone()).collect();
     for name in profiles {
@@ -813,6 +849,21 @@ mod tests {
         assert_eq!(design::arc_ends(&sk, 2, 3, 1), (3, 2));
         assert!(design::short_arcs(&sk).is_empty());
         assert_eq!(boss.regions, region(&[("l1", "left"), ("a1", "inside")]));
+    }
+
+    #[test]
+    fn an_arc_between_two_centres_takes_the_one_its_record_has() {
+        // a chord with an arc; the handles left its centre open between (0, 3) and (0, -8)
+        let points = [(-0.004, 0.0), (0.004, 0.0), (0.0, 0.003)];
+        let curves = [drawn(1, 0, 1, None, 1, false, 1), drawn(2, 0, 1, Some(2), 1, false, 1)];
+        let (sk, _) = part(&points, &curves, &[], |sk| {
+            sk.lines = vec![(1, 2)];
+            sk.points.insert(9, (0.0, -0.008));
+            sk.arcs = vec![(1, 2, 9)];
+            sk.alt_centres.insert(0, (0.0, 0.008));
+        }, 0);
+        assert_eq!((sk.arcs.clone(), sk.alt_centres.len()), (vec![(1, 2, 3)], 0));
+        assert_eq!(sk.numbered, BTreeMap::from([(1, "l1".into()), (2, "a1".into())]));
     }
 
     #[test]

@@ -321,10 +321,42 @@ def numbered_curves(b: bytes, sk, start: int) -> dict:
     return out
 
 
+def settle_centres(b: bytes, sk, start: int) -> None:
+    """Take an arc whose centre can be either of two points (`Sketch.alt_centres`) as its own record
+    draws it: the record has its centre, and is taken where that is as far from both ends."""
+    if not sk.alt_centres:
+        return
+    points, by_number = _numbered(b, start, sk.end)
+    at = lambda n: points[n][2:4] if n < len(points) and points[n][4] else None  # noqa: E731
+    for n in list(sk.alt_centres):
+        ends = [sk.points[pid] for pid in sk.arcs[n][:2]]
+        said = {}
+        for record, _anticlockwise in (x for got in by_number.values() for x in got):
+            _s, _cid, a, c, _flag, tail = record
+            pa, pc, centre = at(a), at(c), at(tail[0])
+            if tail[1] != 0xFFFE or pa is None or pc is None or centre is None:
+                continue
+            if any(math.dist(p, ends[0]) < 1e-7 and math.dist(q, ends[1]) < 1e-7 for p, q in ((pa, pc), (pc, pa))) \
+                    and math.dist(pa, centre) > 1e-7 and abs(math.dist(pa, centre) - math.dist(pc, centre)) < 1e-7:
+                said[tail[0]] = centre
+        if len(said) != 1:
+            continue
+        (place, centre), = said.items()
+        pid = next((p for p, q in sk.points.items() if math.dist(q, centre) < 1e-7), points[place][1])
+        if pid in sk.points and math.dist(sk.points[pid], centre) >= 1e-7:
+            continue
+        sk.points[pid] = tuple(centre)
+        sk.arcs[n] = (*sk.arcs[n][:2], pid)
+        del sk.alt_centres[n]
+
+
 def read(b: bytes, feats: list) -> None:
     """Give each extrude the regions its record picks (`Feature.regions`), the sketches of each
     sweep the curves of their chain (`Sketch.chain_curves`), and each profile its curves by number
     (`Sketch.numbered`)."""
+    for f in feats:
+        if f.kind == "sketch" and f.sketch:
+            settle_centres(b, f.sketch, f.offset)
     _read_regions(b, feats)
     starts = {f.name: f.offset for f in feats if f.kind == "sketch" and f.sketch}
     sketches = {f.name: f.sketch for f in feats if f.kind == "sketch" and f.sketch}

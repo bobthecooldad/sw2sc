@@ -129,6 +129,16 @@ class RegionTests(unittest.TestCase):
         self.assertEqual(_arc_ends(sk, 2, 3, 1, 0), (3, 2))
         self.assertEqual(boss.regions, [[("l1", "left"), ("a1", "inside")]])
 
+    def test_an_arc_between_two_centres_takes_the_one_its_record_has(self):
+        # a chord with an arc; the handles left its centre open between (0, 3) and (0, -8)
+        points = [(-0.004, 0.0), (0.004, 0.0), (0.0, 0.003)]
+        b, feats = part(points, [curve(1, 0, 1), curve(2, 0, 1, 2)], [], lines=[(1, 2)], arcs=[(1, 2, 9)])
+        sk = feats[0].sketch
+        sk.points[9], sk.alt_centres = (0.0, -0.008), {0: (0.0, 0.008)}
+        regions.read(b, feats)
+        self.assertEqual((sk.arcs, sk.alt_centres), ([(1, 2, 3)], {}))
+        self.assertEqual(sk.numbered, {1: "l1", 2: "a1"})
+
     def test_a_profile_has_its_curves_by_their_records_numbers(self):
         # a square and a circle; number 3 is on two records, and 5 is a line the handles did not give
         points = [(0.0, 0.0), (0.01, 0.0), (0.01, 0.01), (0.0, 0.01), (0.05, 0.0), (0.055, 0.0)]
