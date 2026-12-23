@@ -580,6 +580,58 @@ fn settle_centres(b: &[u8], sk: &mut Sketch, start: usize) {
     }
 }
 
+/// Take a circle for the arc it is: no record draws it, and one arc's record round the same
+/// centre made a face and is not in the sketch.
+fn circles_to_arcs(b: &[u8], sk: &mut Sketch, start: usize) {
+    if sk.circles.is_empty() {
+        return;
+    }
+    let (records, numbers) = entities_numbered(b, start, sk.end);
+    let points: Vec<Point> = records.iter().filter_map(|x| if let Ent::P(id, x, y, located) = x { Some((*id, *x, *y, *located)) } else { None }).collect();
+    let at = |n: u16| points.get(n as usize).filter(|x| x.3).map(|x| (x.1, x.2));
+    let same = |p, q| dist(p, q) < 1e-7;
+    // (whether it made a face, the record, its ends, its centre)
+    let rounds: Vec<_> = records.iter().filter(|x| !matches!(x, Ent::P(..))).zip(numbers).filter_map(|(x, (number, anticlockwise))| {
+        let (a, c, flag, tail) = match x {
+            Ent::S(_, a, c, flag, tail) => (*a, *c, *flag, *tail),
+            Ent::E(a, c, tail) => (*a, *c, 1, *tail),
+            Ent::P(..) => return None,
+        };
+        (tail[1] == 0xFFFE).then_some(())?;
+        Some((number != 0 && flag != 0, (a, c, tail, anticlockwise), at(a)?, at(c)?, at(tail[0])?))
+    }).collect();
+    for n in (0..sk.circles.len()).rev() {
+        let (pid, radius) = sk.circles[n];
+        let Some(&middle) = sk.points.get(&pid).filter(|_| !sk.construction_circles.contains(&n)) else { continue };
+        let here = || rounds.iter().filter(move |x| same(x.4, middle));
+        if here().any(|x| same(x.2, x.3) && (dist(x.2, x.4) - radius).abs() < 1e-7) {
+            continue;
+        }
+        let known = |p: (f64, f64), q: (f64, f64)| sk.arcs.iter().any(|(u, v, w)| match (sk.points.get(u), sk.points.get(v), sk.points.get(w)) {
+            (Some(&u), Some(&v), Some(&w)) => same(w, middle) && (same(u, p) && same(v, q) || same(u, q) && same(v, p)),
+            _ => false,
+        });
+        let left: Vec<_> = here().filter(|x| x.0 && !same(x.2, x.3) && !known(x.2, x.3)).collect();
+        let [one] = left[..] else { continue };
+        let before = sk.arcs.len();
+        if curve(sk, &one.1, &points).is_none() || sk.arcs.len() == before {
+            continue;
+        }
+        let from = arc_start(sk, before, &one.1, &points);
+        sk.arc_starts.insert(before, from);
+        sk.circles.remove(n);
+        sk.construction_circles = sk.construction_circles.iter().map(|&i| if i > n { i - 1 } else { i }).collect();
+        for id in sk.curve_of.values_mut() {
+            let Some(k) = id.strip_prefix('c').and_then(|k| k.parse::<usize>().ok()) else { continue };
+            if k == n + 1 {
+                *id = format!("a{}", before + 1);
+            } else if k > n + 1 {
+                *id = format!("c{}", k - 1);
+            }
+        }
+    }
+}
+
 /// Give each extrude the regions its record picks (`Feature::regions`), the sketches of each sweep
 /// the curves of their chain, and each profile its curves by number (`Sketch::numbered`).
 pub(super) fn read(b: &[u8], feats: &mut [Feature]) {
@@ -588,6 +640,7 @@ pub(super) fn read(b: &[u8], feats: &mut [Feature]) {
         if let Some(sk) = f.sketch.as_mut() {
             mark_construction(b, sk, start);
             settle_centres(b, sk, start);
+            circles_to_arcs(b, sk, start);
         }
     }
     read_regions(b, feats);
@@ -879,6 +932,22 @@ mod tests {
         let curves = [line(1, 0, 1, 1), line(2, 1, 2, 1), line(3, 2, 3, 1), line(4, 3, 0, 1), line(0, 2, 0, 0), line(0, 1, 3, 0), line(5, 3, 1, 1)];
         let (sk, _) = part(&points, &curves, &[], |sk| sk.lines = vec![(1, 2), (2, 3), (3, 4), (4, 1), (1, 3), (2, 4)], 0);
         assert_eq!(sk.construction, BTreeSet::from([4]));
+    }
+
+    #[test]
+    fn a_circle_only_an_arcs_record_has_is_that_arc() {
+        // two circles: one is a hole, the other was taken for a circle through a wrong point
+        let points = [(-0.004, 0.0), (0.004, 0.0), (0.0, 0.003), (0.05, 0.0), (0.052, 0.0)];
+        let curves = [drawn(1, 0, 1, None, 1, false, 1), drawn(2, 0, 1, Some(2), 1, false, 1), drawn(3, 4, 4, Some(3), 1, false, 1)];
+        let read = |radius: f64| part(&points, &curves, &[], |sk| {
+            sk.lines = vec![(1, 2)];
+            sk.circles = vec![(3, radius), (4, radius)];
+            sk.curve_of = [(("arc".to_string(), 7), "c1".to_string()), (("arc".to_string(), 8), "c2".to_string())].into_iter().collect();
+        }, 0).0;
+        let sk = read(0.002);
+        assert_eq!((sk.arcs.clone(), sk.circles.clone()), (vec![(1, 2, 3)], vec![(4, 0.002)]));
+        assert_eq!(sk.curve_of.values().collect::<Vec<_>>(), ["a1", "c1"]);
+        assert_eq!(sk.numbered, BTreeMap::from([(1, "l1".into()), (2, "a1".into()), (3, "c1".into())]));
     }
 
     #[test]

@@ -136,6 +136,17 @@ class RegionTests(unittest.TestCase):
         sk, _boss = self.read(points, curves, [], lines=[(1, 2), (2, 3), (3, 4), (4, 1), (1, 3), (2, 4)])
         self.assertEqual(sk.construction, {4})
 
+    def test_a_circle_only_an_arcs_record_has_is_that_arc(self):
+        # two circles: one is a hole, the other was taken for a circle through a wrong point
+        points = [(-0.004, 0.0), (0.004, 0.0), (0.0, 0.003), (0.05, 0.0), (0.052, 0.0)]
+        b, feats = part(points, [curve(1, 0, 1), curve(2, 0, 1, 2), curve(3, 4, 4, 3)], [], lines=[(1, 2)], circles=[(3, 0.002), (4, 0.002)])
+        sk = feats[0].sketch
+        sk.curve_of = {("arc", 7): "c1", ("arc", 8): "c2"}
+        regions.read(b, feats)
+        self.assertEqual((sk.arcs, sk.circles), ([(1, 2, 3)], [(4, 0.002)]))
+        self.assertEqual(sk.curve_of, {("arc", 7): "a1", ("arc", 8): "c1"})
+        self.assertEqual(sk.numbered, {1: "l1", 2: "a1", 3: "c1"})
+
     def test_an_arc_between_two_centres_takes_the_one_its_record_has(self):
         # a chord with an arc; the handles left its centre open between (0, 3) and (0, -8)
         points = [(-0.004, 0.0), (0.004, 0.0), (0.0, 0.003)]

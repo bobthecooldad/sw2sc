@@ -367,6 +367,47 @@ def settle_centres(b: bytes, sk, start: int) -> None:
         del sk.alt_centres[n]
 
 
+def circles_to_arcs(b: bytes, sk, start: int) -> None:
+    """Take a circle for the arc it is: no record draws it, and one arc's record round the same
+    centre made a face and is not in the sketch."""
+    if not sk.circles:
+        return
+    points, by_number = _numbered(b, start, sk.end)
+    at = lambda n: points[n][2:4] if n < len(points) and points[n][4] else None  # noqa: E731
+    same = lambda p, q: math.dist(p, q) < 1e-7  # noqa: E731
+    rounds = []
+    for number, got in by_number.items():
+        for record, anticlockwise in got:
+            ends = at(record[2]), at(record[3])
+            centre = at(record[5][0]) if record[5][1] == 0xFFFE else None
+            if centre is not None and None not in ends:
+                rounds.append((number, record, anticlockwise, *ends, centre))
+    for n in reversed(range(len(sk.circles))):
+        pid, radius = sk.circles[n]
+        if n in sk.construction_circles or pid not in sk.points:
+            continue
+        here = [x for x in rounds if same(x[5], sk.points[pid])]
+        if any(same(x[3], x[4]) and abs(math.dist(x[3], x[5]) - radius) < 1e-7 for x in here):
+            continue
+        left = [x for x in here if x[0] and x[1][4] and not same(x[3], x[4]) and not any(
+            u in sk.points and v in sk.points and w in sk.points and same(sk.points[w], x[5])
+            and (same(sk.points[u], x[3]) and same(sk.points[v], x[4]) or same(sk.points[u], x[4]) and same(sk.points[v], x[3]))
+            for u, v, w in sk.arcs)]
+        if len(left) != 1:
+            continue
+        before = len(sk.arcs)
+        if _curve(sk, left[0][1], points, left[0][2]) is None or len(sk.arcs) == before:
+            continue
+        sk.arc_starts = {**sk.arc_starts, before: _arc_start(sk, before, left[0][1:3], points)}
+        del sk.circles[n]
+        sk.construction_circles = {i - (i > n) for i in sk.construction_circles}
+        for key, cid in list(sk.curve_of.items()):
+            if cid == f"c{n + 1}":
+                sk.curve_of[key] = f"a{before + 1}"
+            elif cid[0] == "c" and int(cid[1:]) > n + 1:
+                sk.curve_of[key] = f"c{int(cid[1:]) - 1}"
+
+
 def read(b: bytes, feats: list) -> None:
     """Give each extrude the regions its record picks (`Feature.regions`), the sketches of each
     sweep the curves of their chain (`Sketch.chain_curves`), and each profile its curves by number
@@ -375,6 +416,7 @@ def read(b: bytes, feats: list) -> None:
         if f.kind == "sketch" and f.sketch:
             mark_construction(b, f.sketch, f.offset)
             settle_centres(b, f.sketch, f.offset)
+            circles_to_arcs(b, f.sketch, f.offset)
     _read_regions(b, feats)
     starts = {f.name: f.offset for f in feats if f.kind == "sketch" and f.sketch}
     sketches = {f.name: f.sketch for f in feats if f.kind == "sketch" and f.sketch}

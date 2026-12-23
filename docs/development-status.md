@@ -31,6 +31,10 @@ record structure and behavior. Avoid file-specific tests, identifiers and expect
   yet checked in the plugin.
 - A two-distance chamfer has its second distance as D3, not D2: 15 of 278 local chamfers. Three more parts then
   give a tree, also outside the plugin.
+- 1739 local profile sketches were compared with their curves' own records. A line's flag 0 there means
+  construction: 520 such lines were read as part of the outline, and are not now. Five arcs read as full circles
+  are now arcs. The records also keep curves deleted since, in parts that already work too, so a curve only they
+  have is not added.
 - Open: rounds SolidCraft calls larger than the faces beside them although their edges are now named.
 
 ## 2026-12-23 — Fillets SolidCraft refuses, and fillets of old files
