@@ -1,4 +1,5 @@
 import json
+import math
 from pathlib import Path
 import sys
 
@@ -113,6 +114,29 @@ def test_dimension_check_judges_the_case(name, tmp_path):
     design = json.loads((tmp_path / "delivered.solidcraft").read_text(encoding="utf-8"))
     result = check_dimensions.check(CLI, tmp_path, CASES[name]["source"], design)
     assert result["status"] == ("verified" if CASES[name]["fault"] is None else "failed"), result
+
+
+@pytest.mark.skipif(not CLI, reason="needs solidcraft-cli")
+@pytest.mark.parametrize("name,dim,outcome", [("good_spaced_holes", "Sketch2_D2", "responds"), ("spare_spacing", "Sketch2_D2", "no_effect"),
+                                              ("good_cut_away", "Sketch2_D1", "hidden"), ("cut_away_unlinked", "Cut_Extrude1_D1", "unlinked"),
+                                              ("cut_away_wrong_value", "Sketch2_D1", "wrong_value"), ("spare_circle", "Sketch2_D2", "no_effect")])
+def test_a_change_the_volume_does_not_show(name, dim, outcome, tmp_path):
+    tester_cases.prepare(CASES[name], tmp_path, CLI)
+    design = json.loads((tmp_path / "delivered.solidcraft").read_text(encoding="utf-8"))
+    assert check_dimensions.check(CLI, tmp_path, CASES[name]["source"], design)["dimensions"][dim] == outcome
+
+
+def test_where_a_circle_starts_is_no_corner():
+    def step(start, x=5.0):
+        points = [(x + 2 * math.cos(start), 2 * math.sin(start), 0.0), (0.0, 0.0, 0.0), (9.0, 0.0, 0.0), (x, 0.0, 0.0)]
+        rows = [f"#{n}=CARTESIAN_POINT('',({p[0]!r},{p[1]!r},{p[2]!r}));" for n, p in enumerate(points, 1)]
+        rows += [f"#1{n}=VERTEX_POINT('',#{n});" for n in (1, 2, 3)]
+        rows += ["#20=AXIS2_PLACEMENT_3D('',#4,#8,#9);", "#21=CIRCLE('',#20,2.);", "#22=EDGE_CURVE('',#11,#11,#21,.T.);",
+                 "#23=LINE('',#2,#7);", "#24=SURFACE_CURVE('',#23,(#30),.CURVE_3D.);", "#25=EDGE_CURVE('',#12,#13,#24,.T.);"]
+        return check_dimensions.corners("\n".join(rows))
+    assert sorted(step(0.0)) == [(0.0, 0.0, 0.0, 0.0), (5.0, 0.0, 0.0, 2.0), (9.0, 0.0, 0.0, 0.0)]
+    assert not check_dimensions.outline_moved(step(0.0), step(1.0))
+    assert check_dimensions.outline_moved(step(0.0), step(0.0, x=5.01))
 
 
 def test_bodies_are_matched_by_place_not_by_order():

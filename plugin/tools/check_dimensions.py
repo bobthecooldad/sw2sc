@@ -7,6 +7,7 @@ Each must exist as a parameter with the source value, and a small change to it m
 without errors and move the solid. Outcomes per dimension:
 
     responds         the solid changed and rebuilt cleanly
+    hidden           the body changed at the feature the dimension belongs to, and a later one hides it
     missing          decoded from the source, but not a parameter of the delivery
     unlinked         a parameter that no sketch or feature uses
     wrong_value      the parameter does not hold the source value
@@ -20,21 +21,25 @@ The last two do not trust the reader: the part file lists each sketch's dimensio
 SolidWorks shows (its KeyWords stream), and every one must be read and agree as far as it is
 rounded there. Depths, radii and holes in that list are not compared.
 
-A part is verified when every dimension responds or is reference_only and the delivery holds no
+A part is verified when every dimension responds, or is hidden or reference_only, and the delivery holds no
 import the source lacks. Agreement here says nothing about the shape: use check_shape.py for that.
 """
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+import copy
 import html
 import math
+from pathlib import Path
 import re
+import subprocess
 import sys
+import tempfile
 
 import delivery_common as common
 from sw2sc.design import param_name
 from sw2sc.swfile import SwFile
 
-ACCEPTED = {"responds", "reference_only"}
+ACCEPTED = {"responds", "hidden", "reference_only"}
 UNITS_MM = (1, 25.4, 10, 1000, 304.8)
 HOLE_SIZES = ("diameter", "depth", "cs_diameter", "cb_diameter", "cb_depth")
 
@@ -180,6 +185,101 @@ def moved(before, after):
     return False
 
 
+def corners(step):
+    """What of a solid's outline a symmetrical change moves though its volume, area and middle stay:
+    its corners, and the middle and radius of its round edges, from the text of a STEP file. A
+    corner where a round edge only meets itself is left out: where a circle starts is no shape."""
+    rows = dict(re.findall(r"#(\d+)\s*=\s*([A-Z_0-9]+\s*\(.*?\))\s*;", step, re.S))
+    refs = lambda n: re.findall(r"#(\d+)", rows.get(n, ""))  # noqa: E731
+    kind = lambda n: rows.get(n, "").split("(")[0].strip()  # noqa: E731
+
+    def point(n):
+        return tuple(float(x) for x in re.search(r"\(\s*([-+.\dEe]+(?:\s*,\s*[-+.\dEe]+)*)\s*\)", rows[n]).group(1).split(","))
+    at, rings = {}, set()
+    for n in rows:
+        if kind(n) != "EDGE_CURVE":
+            continue
+        first, last, curve = refs(n)[:3]
+        while kind(curve) in ("SURFACE_CURVE", "SEAM_CURVE"):
+            curve = refs(curve)[0]
+        key = curve
+        if kind(curve) == "CIRCLE":
+            key = (*point(refs(refs(curve)[0])[0]), float(re.search(r"([-+.\dEe]+)\s*\)$", rows[curve]).group(1)))
+            rings.add(key)
+        for v in (first, last):
+            at.setdefault(v, []).append(key)
+    return [(*point(refs(v)[0]), 0.0) for v, on in at.items() if len(set(on)) == len(on)] + sorted(rings)
+
+
+def outline_moved(before, after):
+    """Whether two lists of corners differ by more than arithmetic noise."""
+    def apart(one, two):
+        near = {}
+        for q in two:
+            near.setdefault(tuple(round(x, 3) for x in q[:3]), []).append(q)
+        steps = [(i, j, k) for i in (-0.001, 0, 0.001) for j in (-0.001, 0, 0.001) for k in (-0.001, 0, 0.001)]
+        return any(not any(all(abs(x - y) < 1e-5 for x, y in zip(p, q)) for d in steps
+                           for q in near.get(tuple(round(round(x, 3) + s, 3) for x, s in zip(p, d)), ())) for p in one)
+    return apart(before, after) or apart(after, before)
+
+
+def outline(cli, path, changes=None):
+    """`corners` of the design with parameters changed, or None where it can't be written."""
+    with tempfile.TemporaryDirectory() as folder:
+        out = Path(folder) / "outline.step"
+        args = [cli, "run", "--in", str(path), "--out", str(out), "--quiet"]
+        for name, expr in (changes or {}).items():
+            args += ["--param", f"{name}={expr}"]
+        done = subprocess.run(args, capture_output=True, timeout=180)
+        return corners(out.read_text("utf-8", "replace")) if done.returncode == 0 and out.exists() else None
+
+
+def own_body(design, name):
+    """(the design up to the first feature that uses the parameter's sketch, or the feature that has
+    the parameter itself; that feature's name), None where that is the last one anyway."""
+    features = design.get("features", [])
+    holder = next((n for n, f in enumerate(features) if f.get("type") != "import" and not f.get("suppressed")
+                   and name in users({"params": design.get("params", []), "features": [f]})), None)
+    if holder is None:
+        return None
+    if features[holder].get("type") == "sketch":
+        fid = features[holder].get("id")
+
+        def names(value):
+            return any(v == fid and k == "sketch" or names(v) for k, v in value.items()) if isinstance(value, dict) \
+                else any(names(v) for v in value) if isinstance(value, list) else False
+        holder = next((n for n in range(holder + 1, len(features)) if names(features[n]) and not features[n].get("suppressed")), None)
+    if holder is None or holder == len(features) - 1:
+        return None
+    cut = copy.deepcopy(design)
+    cut["features"] = cut["features"][:holder + 1]
+    return cut, features[holder].get("name")
+
+
+def look_closer(cli, folder, path, design, name, value, unit):
+    """(outcome, note) for a change the finished solid's measures don't show: a symmetrical one, or
+    one a later feature hides. The body has to move, and every feature up to there to hold."""
+    step = 1 if unit == "count" else 1.0 if unit == "deg" else max(abs(value) * 0.01, 0.05)
+    change = {name: f"{value + step!r}" + (" deg" if unit == "deg" else "")}
+    before, after = outline(cli, path), outline(cli, path, change)
+    if before and after and outline_moved(before, after):
+        return "responds", "its corners moved, its volume and middle did not"
+    found = own_body(design, name)
+    if found is None:
+        return None
+    cut = common.write_design(folder / f"until_{name}.solidcraft", found[0])
+    try:
+        base, changed = common.evaluate(cli, cut), common.evaluate(cli, cut, change)
+    except common.CheckError:
+        return None
+    if common.problems(base) or common.problems(changed) or not base.get("bodies"):
+        return None
+    before, after = outline(cli, cut), outline(cli, cut, change)
+    if moved(fingerprint(base), fingerprint(changed)) or before and after and outline_moved(before, after):
+        return "hidden", f"it moves the body {found[1]} makes; a later feature hides it"
+    return None
+
+
 def try_change(cli, path, name, value, unit, before, depth=False):
     """(outcome, note) of moving one parameter a little up, then down. A depth may run past the
     material without showing, so it is also tried much smaller before it counts as no effect."""
@@ -294,6 +394,8 @@ def check(cli, folder, source, design, jobs=3, listed=None):
         if value is not None and abs(abs(now) - abs(value)) > 1e-6 * max(abs(value), 1.0):
             return name, "wrong_value", f"source {value:g}, delivered {now:g} {unit}"
         outcome, note = try_change(cli, path, name, now, unit, before, depth=sketch is None)
+        if outcome == "no_effect":
+            outcome, note = look_closer(cli, folder, path, design, name, now, unit) or (outcome, note)
         if outcome == "no_effect" and dim and reference_only(sketches.get(sketch), dim):
             outcome = "reference_only"
         return name, outcome, note

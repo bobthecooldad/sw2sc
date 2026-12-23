@@ -16,7 +16,11 @@ record structure and behavior. Avoid file-specific tests, identifiers and expect
   the numbering of the points relations name. Also construction circles only a record holds, sizes by the circle's
   place, and angles to model edges: in every fifth local part 1115 of 1175 dimensions read are written, 1082 before.
   The delivered trees have not been checked again yet.
-- Open: a check that sees the 34, and offsets, now most of what stays unwritten.
+- The check now looks closer before it says a dimension does nothing. It compares the solid's corners and round
+  edges, which show a symmetrical move, and the body right after the dimension's own feature, which a later feature
+  may hide (outcome `hidden`). Two right and three wrong control models were added; all wrong ones are rejected.
+- Open: dimensions of reference geometry the check can't tell from lost relations, and offsets, now most of what
+  stays unwritten.
 
 ## 2026-12-23 — Fully read parts that stayed solids
 

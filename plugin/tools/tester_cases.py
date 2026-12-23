@@ -215,6 +215,32 @@ def pitch_circle(tied=True, delivered_d=40.0):
     return m
 
 
+def spaced_holes(tied=True):
+    """Two holes a dimensioned distance apart about one middle. A change moves neither the volume nor
+    the area nor the centre. Untied, the distance only places two spare points."""
+    m, a, b = plate(pocket=None), 50.0, 30.0
+    points = [(a, b), (a - 20.0, b), (a + 20.0, b)] + ([] if tied else [(a - 20.0, b), (a + 20.0, b)])
+    first = 2 if tied else 4
+    cons = [{"type": "midpoint", "p": 1, "l": 0}, {"type": "horizontal", "l": 0}]
+    if not tied:
+        cons += [{"type": "fix", "p": 2}, {"type": "fix", "p": 3}]
+    s = m.sketch("Sketch2", 10.0, points, lines=[(first, first + 1)], circles=[(2, 4.0, False), (3, 4.0, False)], constraints=[
+        *cons, {"type": "equal", "a": 1, "b": 2}], dims=[
+            ("D1", "sgCircleDim", 8.0, {"type": "radius", "c": 1}),
+            ("D2", "sgPntPntDist", 40.0, {"type": "distance", "p": first, "q": first + 1}),
+            ("D3", "sgPntPntHorDist", a, {"type": "distance_x", "p": 0, "q": 1}),
+            ("D4", "sgPntPntVertDist", b, {"type": "distance_y", "p": 0, "q": 1})])
+    m.extrude("Cut-Extrude1", s, 10, [["c1"], ["c2"]], cut=True, down=True)
+    return m
+
+
+def cut_away():
+    """A plate with a shallow pocket, whose top a later cut takes off with all of the pocket."""
+    m = plate(depth=2.0)
+    m.extrude("Cut-Extrude2", m.rectangle("Sketch3", 0, 0, 100.0, 60.0, z=8.0), 5, BOX, cut=True)
+    return m
+
+
 def rounded(depth=10.0):
     m = plate(pocket=None, t=depth)
     m.fillet("Fillet1", 3.0, [[0.0, 0.0, depth / 2], [100.0, 0.0, depth / 2]],
@@ -267,6 +293,8 @@ def cases():
     add("good_fillet", None, "a plate with two rounded corners", rounded(), rounded())
     add("good_pitch_circle", None, "a reference circle whose diameter places a hole", pitch_circle(), pitch_circle())
     add("good_small_hole", None, "a plate with a 0.24 mm hole", with_hole(plate(), 80, 45, 0.24, 10), with_hole(plate(), 80, 45, 0.24, 10))
+    add("good_spaced_holes", None, "two holes a distance apart about one middle", spaced_holes(), spaced_holes())
+    add("good_cut_away", None, "a plate whose top a later cut takes off", cut_away(), cut_away())
     add("good_angle", None, "a plate with one side at a dimensioned angle", slanted(), slanted())
     add("good_angle_kept_as_distance", None, "the same, the angle stored under a distance's class",
         slanted(cls="sgLLDist"), slanted(cls="sgLLDist"))
@@ -288,6 +316,10 @@ def cases():
     add("spare_circle", "dimension", "a diameter only controls a spare reference circle", pitch_circle(), pitch_circle(tied=False))
     add("spare_circle_wrong_value", "dimension", "the spare circle's diameter is 47 instead of 40",
         pitch_circle(), pitch_circle(tied=False, delivered_d=47.0))
+    add("spare_spacing", "dimension", "the distance between two holes only moves spare points", spaced_holes(), spaced_holes(tied=False))
+    add("cut_away_unlinked", "dimension", "the depth of a pocket a later cut takes off is typed in", cut_away(), unlinked(cut_away(), "Cut-Extrude1", 2.0))
+    add("cut_away_wrong_value", "dimension", "the width of a pocket a later cut takes off is 26 instead of 25", cut_away(),
+        wrong_value(cut_away(), "Sketch2_D1", 26.0))
     add("unlinked_depth", "dimension", "the extrude's depth is typed in, its dimension drives nothing",
         plate(), unlinked(plate(), "Boss-Extrude1", 10.0))
     add("wrong_depth_value", "dimension", "the depth's dimension says 12 but the extrude is 10",
