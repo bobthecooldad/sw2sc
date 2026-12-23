@@ -132,9 +132,9 @@ class RegionTests(unittest.TestCase):
     def test_a_profile_has_its_curves_by_their_records_numbers(self):
         # a square and a circle; number 3 is on two records, and 5 is a line the handles did not give
         points = [(0.0, 0.0), (0.01, 0.0), (0.01, 0.01), (0.0, 0.01), (0.05, 0.0), (0.055, 0.0)]
-        curves = [curve(17, 1, 2), curve(4, 0, 1), curve(3, 2, 3), curve(3, 3, 0), curve(5, 0, 2), curve(9, 5, 5, 4)]
+        curves = [curve(17, 1, 2), curve(4, 0, 1), curve(3, 2, 3), curve(3, 3, 0), curve(5, 0, 2), curve(9, 5, 5, 4), curve(11, 1, 0)]
         sk, _boss = self.read(points, curves, [], lines=[(1, 2), (2, 3), (3, 4), (4, 1)], circles=[(5, 0.005)])
-        self.assertEqual(sk.numbered, {17: "l2", 4: "l1", 9: "c1"})
+        self.assertEqual(sk.numbered, {17: "l2", 4: "l1", 9: "c1", 11: "l1"})
         self.assertEqual(len(sk.lines), 4)
 
     def test_what_does_not_read_leaves_the_feature_as_it_was(self):

@@ -512,7 +512,7 @@ fn chain_curves(b: &[u8], sk: &mut Sketch, start: usize) -> Vec<String> {
 
 /// The sketch's curves by the number their records carry, which is also the number of the side face
 /// an extrude or a revolve makes from the curve. Only where one record has the number and it is one
-/// curve as read, no other number's.
+/// curve as read; a curve drawn twice has two numbers.
 fn numbered_curves(b: &[u8], sk: &mut Sketch, start: usize) -> BTreeMap<u32, String> {
     let (points, by_number) = numbered(b, start, sk.end);
     let drawn = |s: &Sketch| (s.lines.len(), s.arcs.len(), s.circles.len());
@@ -528,8 +528,6 @@ fn numbered_curves(b: &[u8], sk: &mut Sketch, start: usize) -> BTreeMap<u32, Str
             out.insert(number, format!("{kind}{}", n + 1));
         }
     }
-    let all: Vec<String> = out.values().cloned().collect();
-    out.retain(|_, c| all.iter().filter(|x| *x == c).count() == 1);
     out
 }
 
@@ -822,12 +820,12 @@ mod tests {
         // a square and a circle; number 3 is on two records, and 5 is a line the handles did not give
         let points = [(0.0, 0.0), (0.01, 0.0), (0.01, 0.01), (0.0, 0.01), (0.05, 0.0), (0.055, 0.0)];
         let line = |number, a, c| drawn(number, a, c, None, 1, false, 1);
-        let curves = [line(17, 1, 2), line(4, 0, 1), line(3, 2, 3), line(3, 3, 0), line(5, 0, 2), drawn(9, 5, 5, Some(4), 1, false, 1)];
+        let curves = [line(17, 1, 2), line(4, 0, 1), line(3, 2, 3), line(3, 3, 0), line(5, 0, 2), drawn(9, 5, 5, Some(4), 1, false, 1), line(11, 1, 0)];
         let (sk, _) = part(&points, &curves, &[], |sk| {
             sk.lines = vec![(1, 2), (2, 3), (3, 4), (4, 1)];
             sk.circles = vec![(5, 0.005)];
         }, 0);
-        assert_eq!(sk.numbered, BTreeMap::from([(17, "l2".into()), (4, "l1".into()), (9, "c1".into())]));
+        assert_eq!(sk.numbered, BTreeMap::from([(17, "l2".into()), (4, "l1".into()), (9, "c1".into()), (11, "l1".into())]));
         assert_eq!(sk.lines.len(), 4);
     }
 

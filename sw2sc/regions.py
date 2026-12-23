@@ -305,7 +305,7 @@ def chain_curves(b: bytes, sk, start: int) -> list:
 def numbered_curves(b: bytes, sk, start: int) -> dict:
     """The sketch's curves by the number their records carry, which is also the number of the side
     face an extrude or a revolve makes from the curve. Only where one record has the number and it
-    is one curve as read, no other number's."""
+    is one curve as read; a curve drawn twice has two numbers."""
     points, by_number = _numbered(b, start, sk.end)
     drawn = lambda s: (len(s.lines), len(s.arcs), len(s.circles))  # noqa: E731
     out, before = {}, drawn(sk)
@@ -318,8 +318,7 @@ def numbered_curves(b: bytes, sk, start: int) -> dict:
                 del curves[n:]
         elif curve is not None:
             out[number] = curve[0]
-    several = {c for c in out.values() if sum(c == x for x in out.values()) > 1}
-    return {number: c for number, c in out.items() if c not in several}
+    return out
 
 
 def read(b: bytes, feats: list) -> None:
