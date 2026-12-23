@@ -20,6 +20,19 @@ record structure and behavior. Avoid file-specific tests, identifiers and expect
   fallbacks in the changelog and stop at a later feature. None is a tree yet.
 - Open: a part that ends in one refused chamfer or fillet, and a boss or cut that builds but never as the part.
 
+## 2026-12-23 — Which sketch curve made a side face
+
+- A side face's number in a round's or chamfer's record is the number before the id in the record of the sketch
+  curve it was made from. On 26 parts whose trees were already right, all 11 rounds between side faces that have
+  such records were named exactly. It names every side face for 516 of 791 local rounds and chamfers.
+- Not named: files whose sketches have no such records (mostly older ones), curves no longer in the sketch, and
+  faces of imported bodies, mirrors and patterns. Those are still searched for.
+- 72 parts stuck at a round or chamfer were rebuilt outside the plugin: nine give a tree of the right shape. Not
+  yet checked in the plugin.
+- A two-distance chamfer has its second distance as D3, not D2: 15 of 278 local chamfers. Three more parts then
+  give a tree, also outside the plugin.
+- Open: rounds SolidCraft calls larger than the faces beside them although their edges are now named.
+
 ## 2026-12-23 — Fillets SolidCraft refuses, and fillets of old files
 
 - A tester's part stopped at a fillet SolidCraft refuses because it is as wide as a round face beside its edge.
