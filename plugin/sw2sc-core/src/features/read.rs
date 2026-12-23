@@ -1462,6 +1462,24 @@ fn raw_end_specs(b: &[u8], start: usize, end: usize) -> Vec<(u16, u32)> {
     out
 }
 
+/// A chamfer's size beside its distance D1: (its angle D2, None, "D3") or (None, its second
+/// distance, that one's dimension: D3, or D2). 45 degrees where it has neither.
+fn chamfer_second(b: &[u8], recs: &[Record], start: usize, end: usize) -> (Option<f64>, Option<f64>, &'static str) {
+    let find = |dim: u8| find_in(b, &[0xff, 0xfe, 0xff, 0x02, b'D', 0, dim, 0], start, end);
+    let at = find(b'2');
+    let second = at.and_then(|j| param_value(b, j));
+    let owner = at.and_then(|j| recs.iter().filter(|x| x.offset <= j).next_back());
+    if let Some(a) = second.filter(|a| owner.is_some_and(|o| o.cls == "moAngleParameter_c") || (0.1 < *a && *a < std::f64::consts::PI)) {
+        return (Some(py_round(a.to_degrees(), 6)), None, "D3");
+    }
+    for (distance, dim) in [(second, "D2"), (find(b'3').and_then(|j| param_value(b, j)), "D3")] {
+        if let Some(d) = distance.filter(|d| 1e-7 < *d && *d < 10.0) {
+            return (None, Some(d * 1000.0), dim);
+        }
+    }
+    (Some(45.0), None, "D3")
+}
+
 #[cfg(test)]
 mod raw_end_spec_tests {
     use super::*;
@@ -2376,7 +2394,6 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
                 }
             }
             let d1 = [0xff, 0xfe, 0xff, 0x02, b'D', 0, b'1', 0];
-            let d2n = [0xff, 0xfe, 0xff, 0x02, b'D', 0, b'2', 0];
             if rad.is_none() {
                 rad = find_in(b, &d1, r.offset, end).and_then(|j| param_value(b, j));
             }
@@ -2428,16 +2445,7 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
                         rad = super::written_faces::shown_distance(b, r.offset, end, |mm| shown_as(Some(&t), mm));
                     }
                 }
-                let j2 = find_in(b, &d2n, r.offset, end);
-                let d2 = j2.and_then(|j| param_value(b, j));
-                let owner = j2.and_then(|j| recs.iter().filter(|x| x.offset <= j).next_back());
-                match d2 {
-                    Some(d2) if owner.is_some_and(|o| o.cls == "moAngleParameter_c") || (0.1 < d2 && d2 < std::f64::consts::PI) => {
-                        f.chamfer_deg = Some(py_round(d2.to_degrees(), 6));
-                    }
-                    Some(d2) if 1e-7 < d2 && d2 < 10.0 => f.chamfer_mm2 = Some(d2 * 1000.0),
-                    _ => f.chamfer_deg = Some(45.0),
-                }
+                (f.chamfer_deg, f.chamfer_mm2, f.chamfer_dim2) = chamfer_second(b, &recs, r.offset, end);
             }
             let sheet = out.iter().any(|x| x.kind == "sheetbase");
             // a record named as a dimension is (`D2`) that KeyWords doesn't list as a feature: a
@@ -4909,6 +4917,26 @@ fn body_move(b: &[u8], s: usize, e: usize) -> Option<([f64; 9], [f64; 3])> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_chamfer_has_an_angle_or_a_second_distance() {
+        use super::*;
+        let record = |dim: u8, value: f64| -> Vec<u8> {
+            [&[0xff, 0xfe, 0xff, 2, b'D', 0, dim, 0][..], &[0; 8], &[0xff; 4], &[0; 2], &value.to_le_bytes(), &[0; 3], &47u32.to_le_bytes(), &[0; 14]].concat()
+        };
+        let second = |more: &[(u8, f64)], cls: &str| {
+            let mut b = record(b'1', 0.0006);
+            let offset = b.len();
+            more.iter().for_each(|(d, v)| b.extend(record(*d, *v)));
+            chamfer_second(&b, &[Record { offset, number: 9, cls: cls.into(), new_class: false }], 0, b.len())
+        };
+        let length = "moLengthParameter_c";
+        assert_eq!(second(&[], length), (Some(45.0), None, "D3"));
+        assert_eq!(second(&[(b'2', 0.5)], length), (Some(28.64789), None, "D3"));
+        assert_eq!(second(&[(b'2', 0.05)], "moAngleParameter_c"), (Some(2.864789), None, "D3"));
+        assert_eq!(second(&[(b'2', 0.01)], length), (None, Some(10.0), "D2"));
+        assert_eq!(second(&[(b'3', 0.01)], length), (None, Some(10.0), "D3"));
+    }
+
     #[test]
     fn helical_dimensions_require_named_consistent_parameters() {
         fn text(s: &str) -> Vec<u8> {

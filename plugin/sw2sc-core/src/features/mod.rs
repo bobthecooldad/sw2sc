@@ -482,6 +482,8 @@ pub struct Feature {
     /// A chamfer's angle (None: its second distance is chamfer_mm2).
     pub chamfer_deg: Option<f64>,
     pub chamfer_mm2: Option<f64>,
+    /// The second distance's dimension: D3, or D2.
+    pub chamfer_dim2: &'static str,
     /// A hole's sizes (mm, degrees) by SolidCraft's names.
     pub hole: IndexMap<String, serde_json::Value>,
     /// A hole's placement points (metres) where they aren't on one plane.
@@ -597,7 +599,7 @@ pub struct SheetRuleData {
 
 impl Feature {
     pub fn new(kind: &str, name: &str, offset: usize, cls: &str) -> Self {
-        Feature { kind: kind.into(), name: name.into(), offset, cls: cls.into(), angle_deg: 360.0, ..Default::default() }
+        Feature { kind: kind.into(), name: name.into(), offset, cls: cls.into(), angle_deg: 360.0, chamfer_dim2: "D3", ..Default::default() }
     }
 }
 

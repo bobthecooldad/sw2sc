@@ -500,6 +500,7 @@ class Feature:
     variable_edge_controls: list = field(default_factory=list)  # face id and ordered radius/center pairs
     chamfer_deg: float | None = None  # a chamfer's angle (None: its second distance is chamfer_mm2)
     chamfer_mm2: float | None = None
+    chamfer_dim2: str = "D3"        # the second distance's dimension
     hole: dict = field(default_factory=dict)  # a hole's sizes (mm, degrees) by SolidCraft's names
     points3d: list = field(default_factory=list)  # a hole's placement points (metres) where they aren't on one plane
     rib_walls: list = field(default_factory=list)  # a rib drawn as separate lines, one wall each: their ids
@@ -823,6 +824,22 @@ def _draft_faces(b: bytes, recs: list, k: int | None, end: int, tags: dict, fids
         if fid in fids and fid != own:
             faces.append(("end" if tags.get(tag) == "moEndFaceSurfIdRep_c" else "side", fid, value))
     return faces
+
+
+def _chamfer_second(b: bytes, recs: list, start: int, end: int) -> tuple:
+    """A chamfer's size beside its distance D1: (its angle D2, None, "D3") or (None, its second
+    distance, that one's dimension: D3, or D2). 45 degrees where it has neither."""
+    def value(dim):
+        j = b.find(b"\xff\xfe\xff\x02D\x00" + dim + b"\x00", start, end)
+        return (j, _param_value(b, j)) if j >= 0 else (j, None)
+    at, second = value(b"2")
+    owner = [x for x in recs if x.offset <= at][-1:] if at >= 0 else []
+    if second is not None and ((owner and owner[0].cls == "moAngleParameter_c") or 0.1 < second < math.pi):
+        return round(math.degrees(second), 6), None, "D3"
+    for distance, dim in ((second, "D2"), (value(b"3")[1], "D3")):
+        if distance is not None and 1e-7 < distance < 10:
+            return None, distance * 1000, dim
+    return 45.0, None, "D3"
 
 
 def _finish_round(f, rad, sheet, dim_named):
@@ -1204,23 +1221,15 @@ def read(sw) -> list[Feature] | None:
                 f.edge_alternatives, tagged, alt_tagged = [], [], []
             edge_tags.append((f, tagged, alt_tagged))
             if f.kind == "chamfer":
-                # a chamfer: D1 its distance; D2 its angle (an angle parameter, radians) or a
-                # second distance
+                # a chamfer: D1 its distance; D2 its angle (an angle parameter, radians), or D3 (once
+                # D2) a second distance
                 j = b.find(b"\xff\xfe\xff\x02D\x001\x00", r.offset, end)
                 rad = _param_value(b, j) if j >= 0 else None
                 if rad is None:
                     d1 = next((v for n, v in sheetread.own_dims(kw, nm) if n == "D1"), None)
                     if d1 and re.search(r"\d", d1) and "/" not in d1:
                         rad = written_faces.shown_distance(b, r.offset, end, lambda mm: _shown_as(d1, mm))
-                j2 = b.find(b"\xff\xfe\xff\x02D\x002\x00", r.offset, end)
-                d2 = _param_value(b, j2) if j2 >= 0 else None
-                owner = [x for x in recs if x.offset <= j2][-1:] if j2 >= 0 and recs else []
-                if d2 is not None and ((owner and owner[0].cls == "moAngleParameter_c") or 0.1 < d2 < math.pi):
-                    f.chamfer_deg = round(math.degrees(d2), 6)
-                elif d2 is not None and 1e-7 < d2 < 10:
-                    f.chamfer_mm2 = d2 * 1000
-                else:
-                    f.chamfer_deg = 45.0
+                f.chamfer_deg, f.chamfer_mm2, f.chamfer_dim2 = _chamfer_second(b, recs or [], r.offset, end)
             listed = any(m[1] != "Dimension" for m in re.finditer(
                 r'<(\w+) [^>]*Name="%s"' % re.escape(html.escape(nm)), kw))
             dim_named = bool(re.fullmatch(r"D\d+", nm)) and not listed

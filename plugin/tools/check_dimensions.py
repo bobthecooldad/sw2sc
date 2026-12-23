@@ -83,7 +83,7 @@ def source_dimensions(source):
         elif kind in ("fillet", "chamfer") and f.get("radius_mm") is not None:
             out.append((param_name(name, "D1"), f["radius_mm"], "mm", None, None))
             if kind == "chamfer" and f.get("chamfer_mm2") is not None:
-                out.append((param_name(name, "D2"), f["chamfer_mm2"], "mm", None, None))
+                out.append((param_name(name, f.get("chamfer_dim2") or "D3"), f["chamfer_mm2"], "mm", None, None))
         elif kind == "moveface" and f.get("move_mm") is not None:
             out.append((param_name(name, "D1"), f["move_mm"], "mm", None, None))
         elif kind == "hole":

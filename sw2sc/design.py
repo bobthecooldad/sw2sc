@@ -2652,7 +2652,7 @@ def design(name: str, feats: list[Feature], choices: dict, planes: dict | None =
                 # which face the distance runs along: SolidCraft's `flip`, tried both ways
                 g["distance"] = param_name(f.name, "D1")
                 if f.chamfer_mm2 is not None:
-                    g["distance2"] = param_name(f.name, "D2")
+                    g["distance2"] = param_name(f.name, f.chamfer_dim2)
                 elif abs(f.chamfer_deg - 45) > 1e-9:
                     g["angle"] = f"{round(f.chamfer_deg, 9)} deg"
                 if (fillets or {}).get("flip:" + f.name):
@@ -3278,7 +3278,7 @@ def design_tail(name: str, feats: list[Feature], out: list, nid: int, fillets: d
     halves = {c.get("param") for g in out if g.get("type") == "sketch" for c in g["sketch"]["constraints"]}
     params += [{"name": half, "expr": param_name(f.name, "D1") + " / 2", "model": True, "unit": "mm"}
                for f in feats if f.kind == "rib" and (half := param_name(f.name, "D1") + "_half") in halves]
-    params += [{"name": param_name(f.name, "D2"), "expr": repr(round(f.chamfer_mm2, 9)), "model": True, "unit": "mm"}
+    params += [{"name": param_name(f.name, f.chamfer_dim2), "expr": repr(round(f.chamfer_mm2, 9)), "model": True, "unit": "mm"}
                for f in feats if f.kind == "chamfer" and f.chamfer_mm2 is not None and f.name in written]
     params += [{"name": param_name(f.name, k), "expr": repr(v), "model": True, "unit": "mm"}
                for f in feats if f.kind == "hole" and f.name in written for k, v in f.hole.items()

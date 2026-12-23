@@ -2,7 +2,7 @@
 import math
 import struct
 
-from sw2sc import features, sketchread
+from sw2sc import archive, features, sketchread
 
 P, L = 0x8010, 0x8020       # the tags a point and a line have here; only the line's is known
 
@@ -110,3 +110,17 @@ def test_a_round_value_is_read_in_the_older_parameter_layout_too():
     assert abs(sketchread._param_value(record(6, struct.pack("<I", 5)), 0)) < 1e-80
     # cut off after the value, as before
     assert sketchread._param_value(record(6, struct.pack("<d", .5))[:36], 0) == .5
+
+
+def test_a_chamfer_has_an_angle_or_a_second_distance():
+    def record(dim, value):
+        return b"\xff\xfe\xff\2D\0" + dim + b"\0" + bytes(8) + b"\xff" * 4 + bytes(2) + struct.pack("<d", value) + bytes(3) + struct.pack("<I", 47) + bytes(14)
+
+    def second(*records, cls="moLengthParameter_c"):
+        b = record(b"1", .0006) + b"".join(records)
+        return features._chamfer_second(b, [archive.Record(len(b) - len(records[-1]) if records else 0, 9, cls, False)], 0, len(b))
+    assert second() == (45.0, None, "D3")
+    assert second(record(b"2", .5)) == (28.64789, None, "D3")
+    assert second(record(b"2", .05), cls="moAngleParameter_c") == (2.864789, None, "D3")
+    assert second(record(b"2", .01)) == (None, 10.0, "D2")
+    assert second(record(b"3", .01)) == (None, 10.0, "D3")

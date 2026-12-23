@@ -21,6 +21,8 @@ Each release has a survey log in `logs/survey-<version>.md`.
   circle wherever it starts: a plate with many like holes used up the search on the wrong end. Both converters.
 - A side face a round or chamfer names is now read, not searched for: its number is that of the record of the
   sketch curve it was made from. The search is kept for faces with no such record. Both converters.
+- A chamfer given by two distances is now read as such; it was read as its first distance at 45 degrees.
+  Both converters.
 - An arc whose centre could be either of two points takes the one its own record has. Both converters.
 - A Hole Wizard slot may lie outside the body and cut nothing, where no other way gives the part. Both converters.
 - A round face that SolidCraft and the file cut open along different lines no longer counts as a different

@@ -4271,7 +4271,7 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                 } else {
                     g["distance"] = json!(param_name(&f.name, "D1"));
                     if f.chamfer_mm2.is_some() {
-                        g["distance2"] = json!(param_name(&f.name, "D2"));
+                        g["distance2"] = json!(param_name(&f.name, f.chamfer_dim2));
                     } else if let Some(a) = f.chamfer_deg.filter(|a| (a - 45.0).abs() > 1e-9) {
                         g["angle"] = json!(format!("{} deg", repr(round(a, 9))));
                     }
@@ -5559,7 +5559,7 @@ pub fn design_tail(name: &str, feats: &[Feature], mut out: Vec<Value>, nid: i64)
     }
     for f in feats.iter().filter(|f| f.kind == "chamfer" && written.contains(&f.name)) {
         if let Some(d2) = f.chamfer_mm2 {
-            params.push(json!({"name": param_name(&f.name, "D2"), "expr": repr(round(d2, 9)), "model": true, "unit": "mm"}));
+            params.push(json!({"name": param_name(&f.name, f.chamfer_dim2), "expr": repr(round(d2, 9)), "model": true, "unit": "mm"}));
         }
     }
     for f in feats.iter().filter(|f| f.kind == "hole" && written.contains(&f.name)) {
