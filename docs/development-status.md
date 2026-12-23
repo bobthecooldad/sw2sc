@@ -23,7 +23,12 @@ record structure and behavior. Avoid file-specific tests, identifiers and expect
   one more tree passes the dimension check. The relations gained are right, but don't settle the other dimensions.
 - Of those that still fail, in 6 near-copies the source's own relations leave half the outline loose: those that tied
   it are marked as not in force. When the size changes, SolidCraft's solver refuses, or folds the outline and the
-  fillet on it fails. In 3 more the profile hangs on such relations too. No constraints are made up for either.
+  fillet on it fails. In 3 more no relation read ties the cut's inner outline to the dimensions; the four not in
+  force there only put a line's own end on it. No constraints are made up for either.
+- That relations marked so are dead was tested on every sixth local part: 1499 of 1677 marked in force hold exactly
+  in the saved sketch, 346 of 1521 marked not in force, and 479 of 3198 made up by swapping operands. 705 of the
+  1521 name a curve that can't be found and 105 repeat one in force. In the 6 near-copies the 16 that mirrored
+  the left half to the right name a centre line that no record holds any more; its number is now another line's.
 - The check now looks closer before it says a dimension does nothing. It compares the solid's corners and round
   edges, which show a symmetrical move, and the body right after the dimension's own feature, which a later feature
   may hide (outcome `hidden`). Two right and three wrong control models were added; all wrong ones are rejected.
