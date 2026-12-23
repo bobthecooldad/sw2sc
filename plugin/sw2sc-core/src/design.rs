@@ -4254,13 +4254,17 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                 }
                 // (no edges: one whose edges a round before it took, kept suppressed, as it does
                 // nothing in SolidWorks either)
-                let mut g = json!({"id": nid, "name": f.name, "type": f.kind, "suppressed": picked.is_empty(),
+                // (or one SolidCraft can't build: `left_out`)
+                let left_out = pick(&format!("leave:{}", f.name)).and_then(Value::as_bool).unwrap_or(false);
+                let mut g = json!({"id": nid, "name": f.name, "type": f.kind, "suppressed": picked.is_empty() || left_out,
                                    "edges": once.values().cloned().collect::<Vec<_>>(), "edge_names": once.keys().cloned().collect::<Vec<_>>()});
                 if f.kind == "fillet" {
                     g["tangent_chain"] = json!(false);
                     // (a full round has no dimension: half the distance between its edges, as built)
                     g["radius"] = if f.full_round {
                         json!(repr(pick(&format!("round:{}", f.name)).and_then(Value::as_f64).unwrap_or(0.0)))
+                    } else if pick(&format!("ease:{}", f.name)).and_then(Value::as_bool).unwrap_or(false) {
+                        json!(format!("{} - {}", param_name(&f.name, "D1"), crate::left_out::EASE_MM))
                     } else {
                         json!(param_name(&f.name, "D1"))
                     };

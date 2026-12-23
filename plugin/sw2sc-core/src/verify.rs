@@ -62,6 +62,8 @@ pub trait Evaluator {
     fn faces(&mut self, design: &Value) -> Option<Value>;
     /// Volume of target minus tool, or None when that difference cannot be checked.
     fn difference_volume(&mut self, target: &Value, tool: &Value) -> Option<f64>;
+    /// Each piece target minus tool leaves, by volume and box, or None when that can't be told.
+    fn difference_pieces(&mut self, _target: &Value, _tool: &Value) -> Option<Vec<crate::left_out::Piece>> { None }
     /// Final geometric acceptance. A host may implement its own staged boolean comparison;
     /// it must not accept volume and area alone.
     fn shape_matches(&mut self, reference: &Value, candidate: &Value) -> bool {
@@ -102,6 +104,14 @@ pub fn eval_from(d: &Value) -> Eval {
         b.iter().filter(|x| x["name"].is_string()).map(|x| Some(v3_of(&x["bbox"]["min"])?).zip(v3_of(&x["bbox"]["max"])).map(|(l, h)| [l[0], l[1], l[2], h[0], h[1], h[2]])).collect()
     });
     Eval { volume: t["volume_mm3"].as_f64(), area: t["area_mm2"].as_f64(), lo: side("min", f64::min), hi: side("max", f64::max), errors, failed, com, bodies: names.clone(), names, coms, boxes }
+}
+
+/// Every body of an evaluation by volume and box; None where one lacks either.
+pub fn pieces_from(bodies: &Value) -> Option<Vec<crate::left_out::Piece>> {
+    bodies.as_array()?.iter().map(|b| {
+        let (lo, hi) = (v3_of(&b["bbox"]["min"])?, v3_of(&b["bbox"]["max"])?);
+        Some((b["volume_mm3"].as_f64().filter(|v| v.is_finite())?, [lo[0], lo[1], lo[2], hi[0], hi[1], hi[2]]))
+    }).collect()
 }
 
 fn v3_of(c: &Value) -> Option<[f64; 3]> {

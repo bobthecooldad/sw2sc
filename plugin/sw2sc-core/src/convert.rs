@@ -52,7 +52,8 @@ fn sketch_dimension_coverage(feats: &[Feature], design: &Value) -> Value {
 /// What happened to the part, for the import report.
 #[derive(Debug, Default)]
 pub struct Report {
-    /// The tree was rebuilt and matches the solid.
+    /// The tree was rebuilt and matches the solid (but for the rounds `summary` names, where
+    /// SolidCraft couldn't build them).
     pub tree: bool,
     pub summary: String,
     /// (severity, title, subject, message, code)
@@ -385,11 +386,33 @@ fn convert_shape(sw: &SwFile, name: &str, file_name: &str, ev: &mut dyn Evaluato
     let coverage = sketch_dimension_coverage(&feats, &final_design);
     let missing = coverage["missing"].as_array().map_or(0, Vec::len);
     rep.details["sketch_dimensions"] = coverage;
-    if let Some(note) = ev.shape_check_note() {
+    if !outcome.left_out.is_empty() {
+        let names = outcome.left_out.iter().map(|x| x.0.as_str()).collect::<Vec<_>>().join(", ");
+        for (feature, why) in &outcome.left_out {
+            rep.item("degraded", "Suppressed: SolidCraft can't build it", feature,
+                &format!("The shape differs from the original here: this feature is in the tree but suppressed. SolidCraft refuses it ({why}). The rest of the shape was compared with the original and agrees."), "feature_suppressed");
+            for s in final_design["metadata"][METADATA_KEY]["feature_tree"].as_array_mut().into_iter().flatten().filter(|s| s["name"] == feature.as_str()) {
+                s["status"] = json!("suppressed");
+                s["why"] = json!(why);
+            }
+        }
+        rep.details["feature_tree"] = final_design["metadata"][METADATA_KEY]["feature_tree"].clone();
+        rep.details["shape_check"] = json!(format!("Differs from the original: {names} suppressed. The rest agrees."));
+        rep.details["suppressed"] = json!(outcome.left_out.iter().map(|x| &x.0).collect::<Vec<_>>());
+        rep.summary = format!("{name}: rebuilt from its {n} features, but NOT the original shape: SolidCraft can't build {names}, left suppressed. The rest agrees");
+    } else if let Some(note) = ev.shape_check_note() {
         rep.details["shape_check"] = json!(note);
         rep.item("info", "Shape comparison", name, note, "shape_comparison");
     }
-    rep.summary = format!("{name}: rebuilt from its {n} features (shape checked)");
+    let eased: Vec<String> = final_design["features"].as_array().into_iter().flatten()
+        .filter(|g| g["radius"].as_str().is_some_and(|r| r.ends_with(&format!(" - {}", crate::left_out::EASE_MM))))
+        .filter_map(|g| g["name"].as_str().map(String::from)).collect();
+    for f in &eased {
+        rep.item("info", "Radius made 0.0001 mm smaller", f, "It is exactly as wide as a face beside its edge, which SolidCraft can't round at the full radius. Its dimension keeps the original value.", "radius_eased");
+    }
+    if outcome.left_out.is_empty() {
+        rep.summary = format!("{name}: rebuilt from its {n} features (shape checked)");
+    }
     if missing > 0 {
         rep.item("degraded", "Sketch dimensions not retained", name,
             &format!("{missing} decoded sketch dimensions do not drive constraints in the delivered tree."), "dimensions_incomplete");

@@ -387,6 +387,39 @@ impl HostEvaluator {
         read_both_ways(&both, replies[0]["timeline"].as_array()?, bodies, p.volume?)
     }
 
+    /// Target minus tool: the bodies left, measured, and their volume.
+    fn difference(&mut self, target: &Value, tool: &Value) -> Option<(Value, f64)> {
+        let single_body = |ev: &mut Self, d: &Value| -> Option<String> {
+            let e = ev.evaluate(d)?;
+            ev.only_body(d, &e)
+        };
+        let target_name = single_body(self, target)?;
+        let tool_name = single_body(self, tool)?;
+        let (design, cut_id) = difference_design(target, tool, &target_name, &tool_name)?;
+        let replies = self.run(&design, &[("document.inspect", json!({"timeline": "summary", "bodies": false})),
+            ("inspect.measure", json!({"names_only": true}))])?;
+        let timeline = replies[0]["timeline"].as_array()?;
+        let cut = timeline.iter().find(|f| f["id"].as_u64() == Some(cut_id))?;
+        // An empty result is meaningful only after the cut actually completed. An error,
+        // suppressed cut, missing timeline, or ambiguous body count cannot prove equality.
+        if cut["type"] != "CombineFeature" || cut["suppressed"] == true || cut["rolled_back"] == true
+            || timeline.iter().any(|f| f.get("error").is_some_and(|e| !e.is_null() && e.as_str() != Some("")))
+        {
+            return None;
+        }
+        let (bodies, total) = self.measure_all()?;
+        let count = bodies.as_array()?.len();
+        let body_count = replies[1]["body_count"].as_u64()?;
+        let volume = total["volume_mm3"].as_f64()?;
+        if !volume.is_finite() || volume < 0.0 || body_count != count as u64
+            || (count == 0 && volume != 0.0) || (count > 0 && volume == 0.0)
+            || !cut_note_allows(cut.get("warning"), count == 0)
+        {
+            return None;
+        }
+        Some((bodies, volume))
+    }
+
     fn fail(&self, why: &str) {
         log::log(log::Level::Warn, why);
         *self.last_error.borrow_mut() = why.to_string();
@@ -436,35 +469,12 @@ impl Evaluator for HostEvaluator {
     }
 
     fn difference_volume(&mut self, target: &Value, tool: &Value) -> Option<f64> {
-        let single_body = |ev: &mut Self, d: &Value| -> Option<String> {
-            let e = ev.evaluate(d)?;
-            ev.only_body(d, &e)
-        };
-        let target_name = single_body(self, target)?;
-        let tool_name = single_body(self, tool)?;
-        let (design, cut_id) = difference_design(target, tool, &target_name, &tool_name)?;
-        let replies = self.run(&design, &[("document.inspect", json!({"timeline": "summary", "bodies": false})),
-            ("inspect.measure", json!({"names_only": true}))])?;
-        let timeline = replies[0]["timeline"].as_array()?;
-        let cut = timeline.iter().find(|f| f["id"].as_u64() == Some(cut_id))?;
-        // An empty result is meaningful only after the cut actually completed. An error,
-        // suppressed cut, missing timeline, or ambiguous body count cannot prove equality.
-        if cut["type"] != "CombineFeature" || cut["suppressed"] == true || cut["rolled_back"] == true
-            || timeline.iter().any(|f| f.get("error").is_some_and(|e| !e.is_null() && e.as_str() != Some("")))
-        {
-            return None;
-        }
-        let (bodies, total) = self.measure_all()?;
-        let bodies = bodies.as_array()?;
-        let body_count = replies[1]["body_count"].as_u64()?;
-        let volume = total["volume_mm3"].as_f64()?;
-        if !volume.is_finite() || volume < 0.0 || body_count > 1 || body_count != bodies.len() as u64
-            || (bodies.is_empty() && volume != 0.0) || (!bodies.is_empty() && volume == 0.0)
-            || !cut_note_allows(cut.get("warning"), bodies.is_empty())
-        {
-            return None;
-        }
-        Some(volume)
+        let (bodies, volume) = self.difference(target, tool)?;
+        (bodies.as_array()?.len() <= 1).then_some(volume)
+    }
+
+    fn difference_pieces(&mut self, target: &Value, tool: &Value) -> Option<Vec<sw2sc_core::left_out::Piece>> {
+        sw2sc_core::verify::pieces_from(&self.difference(target, tool)?.0)
     }
 
     fn shape_matches(&mut self, reference: &Value, candidate: &Value) -> bool {

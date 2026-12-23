@@ -21,6 +21,7 @@ import subprocess
 import tempfile
 
 from . import features
+from . import left_out as _left_out
 from .design import _both_ways_spans
 
 REL = 1e-3
@@ -51,6 +52,39 @@ _box = {"relax": False, "blocked": False}
 # profile did not fail so, and one no way of whose profile closes: that constraint mode can't make
 # the part, whatever is built before it
 _shut = {"unclosed": set(), "closed": set(), "hopeless": None}
+
+
+# how far the search got and what SolidCraft said of each feature (`_refused_round`): the errors by
+# message and how often it built; when a search at a round it always refuses stops, and the rounds
+# this search leaves out (name, SolidCraft's message; see `left_out`)
+_REFUSED: dict = {"fails": {}, "deepest": -1, "deep_at": 0.0, "until": float("inf"), "patience": 0.0, "left": [],
+                  "sets": {}, "feats": []}
+
+
+def left_out() -> list:
+    """The rounds and chamfers the design `rebuild` gave last keeps suppressed because SolidCraft
+    can't build them (name, SolidCraft's message): it is the part but for those, never a match."""
+    return list(_PLACED.get("left_out", []))
+
+
+def _refused_round():
+    """The round or chamfer the search got no further than because SolidCraft refused it every way
+    it was tried, as not supported yet, and its message."""
+    feats, at = _REFUSED["feats"], _REFUSED["deepest"]
+    f = feats[at] if 0 <= at < len(feats) else None
+    if f is None or f.kind not in ("fillet", "chamfer") or f.full_round or any(n == f.name for n, _m in _REFUSED["left"]):
+        return None
+    errors, built = _REFUSED["fails"].get(f.name, ({}, 0))
+    if built or not errors or not all("not supported yet" in m for m in errors):
+        return None
+    return f.name, min(errors, key=lambda m: (-errors[m], m))
+
+
+def _refused_over() -> bool:
+    """Whether the search is at a round SolidCraft refuses every time and has had its share."""
+    now = __import__("time").time()
+    return now > _REFUSED["until"] and now > _REFUSED["deep_at"] + _REFUSED["patience"] \
+        and len(_REFUSED["left"]) < _left_out.MAX_LEFT_OUT and _refused_round() is not None
 
 
 def find_cli() -> str | None:
@@ -406,6 +440,21 @@ def _raw_eval(cli: str, path: str, script: str | None = None) -> dict | None:
 
 def _difference_volume(cli: str, target_path: str, tool_path: str) -> float | None:
     """Volume of target minus tool through SolidCraft, or None if that difference cannot be checked."""
+    volume = ((_difference(cli, target_path, tool_path) or {}).get("total") or {}).get("volume_mm3")
+    return float(volume) if volume is not None else None
+
+
+def _difference_pieces(cli: str, target_path: str, tool_path: str) -> list | None:
+    """Each piece target minus tool leaves, by volume and box, or None when that can't be told."""
+    evaluated = _difference(cli, target_path, tool_path)
+    try:
+        return None if evaluated is None else [(b["volume_mm3"] + 0.0, [*b["bbox"]["min"], *b["bbox"]["max"]]) for b in evaluated["bodies"]]
+    except (KeyError, TypeError):
+        return None
+
+
+def _difference(cli: str, target_path: str, tool_path: str) -> dict | None:
+    """Target minus tool, as SolidCraft measures it."""
     target = _raw_eval(cli, target_path)
     tool = _raw_eval(cli, tool_path)
     import math
@@ -443,8 +492,7 @@ def _difference_volume(cli: str, target_path: str, tool_path: str) -> float | No
         evaluated = _raw_eval(cli, combined, cut)
         if not evaluated or any(s.get("error") for s in evaluated.get("timeline", [])):
             return None
-        volume = evaluated.get("total", {}).get("volume_mm3")
-        return float(volume) if volume is not None else None
+        return evaluated
     except (OSError, ValueError, IndexError, subprocess.TimeoutExpired):
         return None
     finally:
@@ -711,16 +759,87 @@ def _whole_match(cli: str, d: dict, path: str, ref: dict, ref_path: str) -> bool
     """Whether the design `d`, written to `path`, matches the part's own solid: compared as it is
     delivered, so that the same check isn't made again for that very design."""
     placing = _PLACED.get("placing")
+    if _REFUSED["left"]:
+        other = _only_rounds_differ(cli, d, placing(d) if placing else d, os.path.dirname(path), ref, ref_path)
+        if other is None:
+            return False
+        d["features"] = other["features"]
+        _PLACED["checked"] = json.dumps(placing(d) if placing else d)
+        _PLACED["left_out"] = list(_REFUSED["left"])
+        return True
     if not placing:
-        return _judge(cli, path, ref) and same_shape(cli, ref_path, path)
+        return _judge(cli, path, ref) and (
+            same_shape(cli, ref_path, path) or _only_rounds_differ(cli, d, d, os.path.dirname(path), ref, ref_path) is not None)
     text = json.dumps(placing(d))
     placed = os.path.join(os.path.dirname(path), "placed.solidcraft")
     with open(placed, "w", encoding="utf-8") as fh:
         fh.write(text)
-    if not _judge(cli, placed, ref) or not same_shape(cli, ref_path, placed):
+    if not _judge(cli, placed, ref) or not same_shape(cli, ref_path, placed) \
+            and _only_rounds_differ(cli, d, json.loads(text), os.path.dirname(path), ref, ref_path) is None:
         return False
     _PLACED["checked"] = text
     return True
+
+
+def _only_rounds_differ(cli, d, placed, tmp, ref, ref_path):
+    """The design `d` (`placed` as it is delivered) where it is the part's own solid but for the
+    rounds it leaves out (`left_out.explains`), or None. A round made a hair smaller is made smaller
+    still for that, as SolidCraft can't cut solids from each other that lie so close. Where one of
+    the other edge sets a round left out may be on fits instead, the design with it is given."""
+    from . import fillets
+    hair = " - " + _left_out.EASE_MM
+    gone = {n for n, _why in _REFUSED["left"]}
+    if not gone and not any(str(g.get("radius", "")).endswith(hair) for g in d["features"]):
+        return None
+
+    def write(name, design):
+        path = os.path.join(tmp, name)
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(design, fh)
+        return path
+    r = evaluate(cli, write("rounds.solidcraft", placed))
+    if not r or r["errors"] or not r["volume"] or not ref.get("volume"):
+        return None
+    probe = json.loads(json.dumps(placed))
+    fixed, choices = [], []   # (of one left out: where it is, and each edge set it may be on)
+    for at, g in enumerate(d["features"]):
+        eased = not g.get("suppressed") and str(g.get("radius", "")).endswith(hair)
+        if not eased and not (g.get("suppressed") and g["name"] in gone):
+            continue
+        size = next((_round_size(f) for f in _REFUSED["feats"] if f.name == g["name"]), None)
+        records: list = []
+        fillets.body_edges(dict(d, features=d["features"][:at]), cli, tmp, records=records)
+
+        def picked(names):
+            found = [e for e in records if e.get("name") in names]
+            return found if found and len(found) >= len(names) else None
+        if size is None:
+            return None
+        if eased:
+            same_one = next((p for p in probe["features"] if p["name"] == g["name"] and p.get("radius") == g["radius"]), None)
+            edges = picked(g["edge_names"])
+            if same_one is None or edges is None:
+                return None
+            less = _left_out.compare_less(size)
+            same_one["radius"] = g["radius"][:-len(hair)] + f" - {less!r}"
+            fixed.append(_left_out.smaller(edges, size, less))
+        else:
+            sets = [(g["edges"], g["edge_names"])] + [s for s in _REFUSED["sets"].get(g["name"], []) if s[1] != g["edge_names"]]
+            choices.append([(at, s, _left_out.whole(e, size)) for s in sets for e in [picked(s[1])] if e])
+    if len(choices) != len(gone):
+        return None
+    path = write("rounds.solidcraft", probe)
+    extra = _difference_pieces(cli, path, ref_path)
+    lacking = None if extra is None else _difference_pieces(cli, ref_path, path)
+    if lacking is None:
+        return None
+    for way in itertools.islice(itertools.product(*choices), 64):
+        if _left_out.explains(extra + lacking, fixed + [w for _at, _s, w in way], ref["volume"]):
+            out = dict(d, features=list(d["features"]))
+            for at, (edges, names), _w in way:
+                out["features"][at] = dict(out["features"][at], edges=edges, edge_names=names)
+            return out
+    return None
 
 
 def rebuild(feats: list, reference: dict, name: str, cli: str | None = None, placing=None) -> dict | None:
@@ -739,6 +858,8 @@ def rebuild(feats: list, reference: dict, name: str, cli: str | None = None, pla
     _DEAD_ENDS.clear()
     import time
     _deadline[0] = time.time() + TIME_BUDGET
+    _REFUSED.update(fails={}, deepest=-1, deep_at=time.time(), until=time.time() + 0.5 * TIME_BUDGET, patience=0.1 * TIME_BUDGET,
+                    left=[], sets={}, feats=feats)
     # LOOP PREVENTION: cap the number of _search attempts to prevent infinite loops on
     # pathological feature trees
     _max_rebuild_iterations = 500
@@ -799,8 +920,25 @@ def rebuild(feats: list, reference: dict, name: str, cli: str | None = None, pla
                 _box.update(relax=False, blocked=False)
                 if found:
                     return found
+        # a round SolidCraft can't build stopped it: the rest of the tree without that round, where
+        # nothing else tells it from the part
+        while len(_REFUSED["left"]) < _left_out.MAX_LEFT_OUT and not past_deadline():
+            refused = _refused_round()
+            if refused is None:
+                break
+            _REFUSED["left"].append(refused)
+            _REFUSED.update(deepest=-1, deep_at=time.time())
+            _DEAD_ENDS.clear()
+            for constraints in (True, "dimensions", False):
+                _shut.update(unclosed=set(), closed=set(), hopeless=None)
+                _box.update(relax=relax_first, blocked=False)
+                found = _search(name, feats, extr, revs, sk_list, options, rev_opts, path, cli, ref, constraints, ref_path)
+                _box.update(relax=False, blocked=False)
+                if found:
+                    return found
         return None
     finally:
+        _REFUSED.update(fails={}, left=[], feats=[], until=float("inf"))
         shutil.rmtree(tmp, ignore_errors=True)
         _deadline[0] = float("inf")
 
@@ -1812,7 +1950,16 @@ def _design_before(i, order, name, feats, choices, planes, constraints, picked):
 
 def _prefix(name, feats, choices, planes, constraints, picked, upto, cli, tmp):
     d = _prefix_design(name, feats, choices, planes, constraints, picked, upto)
-    return d, _evaluate_design(cli, d, tmp) if not _shut["hopeless"] else None
+    if not _shut["hopeless"] and _refused_over():
+        _shut["hopeless"] = upto
+    r = _evaluate_design(cli, d, tmp) if not _shut["hopeless"] else None
+    if r:
+        errors, built = _REFUSED["fails"].get(upto, ({}, 0))
+        if r["errors"]:
+            m = str(r["errors"][0]).split(". ")[0][:160]
+            errors[m] = errors.get(m, 0) + 1
+        _REFUSED["fails"][upto] = (errors, built + (not r["errors"]))
+    return d, r
 
 
 _EVALS: dict = {}
@@ -2342,6 +2489,15 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
 
     takes_only = [_only_takes_away(feats[feats.index(f) + 1:]) for f in order]
     holes_after = [_holes_only(feats[feats.index(f) + 1:], feats) for f in order]
+    gone = {n for n, _m in _REFUSED["left"]}
+    for k, f in enumerate(order):
+        if f.name in gone:   # what a round left out would add or take stays missing to the end
+            fill = _rounds_fill(f, ext / 2) if ext else None
+            for i in range(k + 1, len(order) + 1):
+                adds[i] = None if adds[i] is None or fill is None else adds[i] + fill
+                likely[i] = tuple(None if a is None or b is None else a + b for a, b in zip(likely[i], each[k]))
+            for i in range(k, len(order)):
+                takes_only[i], holes_after[i] = False, None
     # a body still to be moved lies elsewhere than in the part: its box says nothing yet
     move_after = [_moved_after(feats, f) for f in order]
 
@@ -2427,6 +2583,8 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
             return
         if progress is not None:
             progress[0] = max(progress[0], feats.index(order[i]) if i < len(order) else len(feats))
+            if progress[0] > _REFUSED["deepest"]:
+                _REFUSED.update(deepest=progress[0], deep_at=__import__("time").time())
         if i == len(order):
             d = features.design(name, feats, choices, planes, constraints, picked)
             d.pop("pending", None)
@@ -3163,6 +3321,14 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
             return
         flips = [False, True] if f.kind == "chamfer" and (f.chamfer_mm2 is not None or abs(f.chamfer_deg - 45) > 1e-6) else [False]
         found = fillets.rounded_first(fillets.candidates(d, f, feats, cli, tmp, picked.get("")), ref_edges)
+        if f.name in gone:
+            # SolidCraft can't build it: kept suppressed, on the edges that fit best
+            found = [x for x in found if x[0]]
+            once = [{n: m for m, n in edges} for edges, _amaps in found[:fillets.choice_limit(f)]]
+            _REFUSED["sets"][f.name] = [([list(m) for m in o.values()], list(o)) for o in once]
+            for edges, amaps in found[:1]:
+                yield from advance(choices, dict(picked, **{f.name: edges, "": amaps, "leave:" + f.name: True}), vol)
+            return
         for edges, amaps in found[:fillets.choice_limit(f)]:
             half = fillets.full_round_radius(d, edges, cli, tmp) if f.full_round else None
             if f.full_round and half is None:
@@ -3172,6 +3338,12 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                 if f.full_round:
                     p2["round:" + f.name] = half
                 _d, r = _prefix(name, feats, choices, planes, constraints, p2, f.name, cli, tmp)
+                if f.kind == "fillet" and not f.full_round and r and _left_out.as_wide_as_a_face(r["errors"]):
+                    # exactly as wide as a round or bore beside its edge: a hair smaller
+                    p3 = dict(p2, **{"ease:" + f.name: True})
+                    _d, r3 = _prefix(name, feats, choices, planes, constraints, p3, f.name, cli, tmp)
+                    if r3 and not r3["errors"]:
+                        p2, r = p3, r3
                 if not ok(r, i, planes) or not reachable(r, i):
                     continue
                 yield from advance(choices, p2, r["volume"])

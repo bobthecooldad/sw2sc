@@ -10,6 +10,7 @@ import re
 
 from . import ribs
 from .features import Feature, Sketch, TOL
+from .left_out import EASE_MM
 from .planes import _face_plane, _plane_from_ref, _plane_refs, _sketch_plane
 from .sketchread import (_arc_ends, _inside, _loops, _read_sketch, profile_loops,
                         revolve_axes, revolve_axis_options, select_sketch_loops, with_centres, with_sweeps)
@@ -2638,12 +2639,15 @@ def design(name: str, feats: list[Feature], choices: dict, planes: dict | None =
                 d["pending"] = f.name
                 return d
             picked = list({n: (m, n) for m, n in picked}.values())   # an edge two SolidWorks faces share: once
-            g = {"id": nid, "name": f.name, "type": f.kind, "suppressed": not picked,
+            # (or one SolidCraft can't build: `left_out`)
+            g = {"id": nid, "name": f.name, "type": f.kind, "suppressed": not picked or bool(fillets.get("leave:" + f.name)),
                  "edges": [list(m) for m, _n in picked], "edge_names": [n for _m, n in picked]}
             if f.kind == "fillet":
                 g["tangent_chain"] = False
                 # (a full round has no dimension: half the distance between its edges, as built)
                 g["radius"] = repr(fillets["round:" + f.name]) if f.full_round else param_name(f.name, "D1")
+                if fillets.get("ease:" + f.name) and not f.full_round:
+                    g["radius"] += " - " + EASE_MM
             else:
                 # which face the distance runs along: SolidCraft's `flip`, tried both ways
                 g["distance"] = param_name(f.name, "D1")

@@ -570,13 +570,14 @@ def _feature_tree(design: dict, path: str, name: str, rep: Report) -> dict:
         hide_sketches(final, feats)
         return final
     built = verify.rebuild(feats, design, name, cli, placed)
+    suppressed = verify.left_out() if built else []   # (rounds SolidCraft can't build: `left_out`)
     if not built:
         rep.stats["feature_tree"] = "read; kept the imported solid (not every feature converts yet)" \
             if not verify.fully_decoded(feats) else "read; kept the imported solid (rebuild didn't match)"
         return design
     # SolidWorks offsets as SolidCraft's own offsets, where that rebuilds the same solid
     from . import native
-    nat = native.offsets(built, feats, cli)
+    nat = native.offsets(built, feats, cli) if not suppressed else None
     if nat:
         import json, tempfile
         with tempfile.TemporaryDirectory(prefix="sw2sc-offset-") as tmp:
@@ -604,6 +605,15 @@ def _feature_tree(design: dict, path: str, name: str, rep: Report) -> dict:
     if coverage["missing"]:
         rep.warn(f"{name}: {len(coverage['missing'])} decoded sketch dimensions do not drive constraints in the delivered tree")
     rep.stats["feature_tree"] = f"rebuilt from its {len(feats_out)} features (shape checked)"
+    if suppressed:
+        names = ", ".join(n for n, _why in suppressed)
+        rep.stats["feature_tree"] = (f"rebuilt from its {len(feats_out)} features, but NOT the original shape: SolidCraft can't build "
+                                     f"{names}, left suppressed. The rest agrees")
+        for feature, why in suppressed:
+            rep.warn(f"{feature}: suppressed, so the shape differs from the original here. SolidCraft refuses it ({why})")
+            for s in final["metadata"][METADATA_KEY]["feature_tree"]:
+                if s["name"] == feature:
+                    s.update(status="suppressed", why=why)
     # the part's colours, which the imported solid carried in its STEP styles (F-014)
     from . import colours
     try:
