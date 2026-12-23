@@ -908,6 +908,14 @@ check each proposed pair against the saved distances that involve either member.
 Independent pairs are evaluated separately. Missing or contradictory references
 remain unresolved.
 
+### Relations no longer in force
+
+A relation's head is a u32 kind, u16 2, a u16 that is 0 or 1, 2 or 4 zero bytes and `FE FF 00 00`. With 1 the
+relation is no longer in force. Of 5447 heads in a sixth of the local parts 1603 have it. No line there is both
+horizontal and vertical by two relations with 0, but nine are with one of each. Of the horizontal and vertical ones
+whose line was read, 57 of 149 with 1 hold wrongly, against 21 of 1046 with 0. Such a head still ends the relation
+before it, whose list of handles ran on into it.
+
 ### Point handles in raw record order
 
 Some point handles index the raw point records, including gaps. A fallback can
@@ -951,6 +959,13 @@ the points tell the two apart. So where both axes measure the value, the number 
 
 A dimension that was deleted can leave its records. `swXmlContents/KeyWords` lists the current ones
 of each sketch with the values SolidWorks shows, rounded, in the document's unit.
+
+The last record under a name is not always the state in force: some sketches keep a later one of a dimension
+that had the name for a while. The value shown tells: of 30 dimensions read with another value than shown, 29 had
+a record under their name that fits it. A shown text has a degree sign for an angle and for nothing else (43 of 43
+angles read otherwise surely). The unit is the one in which most shown lengths of the file fit a record.
+On every fifth local part, dimensions read as a length where an angle is shown, or the reverse, went from 16 to 0,
+those with neither value from 30 to 5, and unread ones from 152 to 120.
 
 ### Curves on model edges
 

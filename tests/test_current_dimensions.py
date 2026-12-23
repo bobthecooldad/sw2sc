@@ -46,6 +46,36 @@ def test_records_that_mostly_measure_something_else_are_not_used():
     assert read(state("D1", .07, (L, 0), (L, 1)) + state("D2", .1, (L, 2), (P, 0)), [OLD]) == [OLD]
 
 
+def test_the_state_in_force_is_the_one_whose_value_is_shown():
+    raw = (state("D1", .1, (P, 0), (P, 1)) + state("D1", .04, (L, 0), (L, 1)) + state("D1", .07, (L, 0), (L, 1))
+           + state("D2", math.pi / 2, (L, 0), (L, 2)) + state("D3", .1, (P, 0), (P, 1)))
+    lines = [("sgLineHandle", 0), ("sgLineHandle", 2)]
+
+    def shown(texts, unit=1.0):
+        sk = features.Sketch("S", 0)
+        sk.points = {10: (0., 0.), 20: (.1, 0.), 30: (.1, .04), 40: (0., .04)}
+        sk.raw_point_ids = [10, 20, 30, 40]
+        sk.record_lines = [(10, 20, False, False), (30, 40, False, False), (20, 30, False, False)]
+        sk.dims = [("D1", "sgLLDist", .07, lines), ("D2", "sgLLDist", math.pi / 2, lines)]
+        sk.shown, sk.shown_unit = texts, unit
+        sketchread._shown_dimensions(raw, {L: "sgLineHandle"}, sk, 0, len(raw))
+        return [(nm, cls, v, [h for _c, h in handles]) for nm, cls, v, handles in sk.dims]
+    wrong = [("D1", "sgLLDist", .07, [0, 2]), ("D2", "sgLLDist", math.pi / 2, [0, 2])]
+    assert shown({"D1": "40", "D2": "90°", "D3": "2x 100,0"}) == [
+        ("D1", "sgLLDist", .04, [0, 1]), ("D2", "sgAnglDim", math.pi / 2, [0, 2]), ("D3", "sgPntPntDist", .1, [0, 1])]
+    # no record has the value shown, or the unit isn't known: as before
+    assert shown({"D1": "41", "D3": "<MOD-DIAM>7"}) == wrong
+    assert shown({"D1": "40"}, None) == wrong
+
+
+def test_the_unit_lengths_are_shown_in():
+    raw = state("D1", .0508, (P, 0), (P, 1)) + state("D2", .00635, (P, 0), (P, 1))
+    unit = lambda *shown: sketchread._shown_unit(raw, [(0, len(raw), list(shown))])
+    assert unit(("D1", "2"), ("D2", ".25")) == 25.4
+    assert unit(("D1", "50.8"), ("D2", "6.35")) == 1.0
+    assert unit(("D1", "3"), ("D2", "90°")) is None
+
+
 def test_a_distance_that_fits_both_axes_runs_along_the_one_its_class_names():
     number = b"\x55\x80"
 

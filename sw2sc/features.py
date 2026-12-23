@@ -432,6 +432,8 @@ class Sketch:
     srec_of: dict = field(default_factory=dict)        # (kind, curve-record id) -> emitted curve id
     origin_external: bool = False                   # an external Point1@Origin declaration is present
     diameter_names: set = field(default_factory=set)  # dimension names shown with MOD-DIAM
+    shown: dict = field(default_factory=dict)          # what SolidWorks shows for each dimension (KeyWords)
+    shown_unit: float | None = None                    # the unit it shows lengths in, as mm
     params: list = field(default_factory=list)        # model parameters its dimensions drive
     offsets: list = field(default_factory=list)       # offset loops: {loop, sources, param, value} (SolidCraft ids)
     used: bool = False                                # a later feature has taken its plane reference
@@ -1001,6 +1003,7 @@ def read(sw) -> list[Feature] | None:
     old_edges = written_faces.edges(b, [(r.offset, starts[n + 1]) for n, (_k, r, nm) in enumerate(named)
                                         if r.cls == CHAMFER or r.cls != "VarFillet_c"
                                         and _is_fillet_class(r.cls, kw_feature_types.get(nm))], fids, tags)
+    shown_unit = _shown_unit(b, [(r.offset, starts[n + 1], kw_shown.get(nm, [])) for n, (_k, r, nm) in enumerate(named) if r.cls == SKETCH])
     for n, (k, r, nm) in enumerate(named):
         # LOOP PREVENTION: stop after MAX_FEATURE_ITERATIONS if no features are being added
         _feature_iteration += 1
@@ -1025,6 +1028,7 @@ def read(sw) -> list[Feature] | None:
         elif r.cls == SKETCH and not found_3d:
             sk = Sketch(nm, r.offset, end)
             sk.diameter_names = {name for name, text in kw_shown.get(nm, []) if "MOD-DIAM" in text.upper()}
+            sk.shown, sk.shown_unit = dict(kw_shown.get(nm, [])), shown_unit
             _read_sketch(b, tags, sk, r.offset, end, learned, old=old_file)
             if nm in kw_sketches:
                 keep = kw_dims.get(nm, set())
@@ -2202,7 +2206,7 @@ from .solidevidence import (_absorb_surface_inputs, _cut_sheet, _face_points, _h
 
 # the sketch readers live in sketchread.py; imported here, after this module is defined, so
 # sketchread.py can import the classes and helpers above without a cycle
-from .sketchread import (_BOSS_TYPES, _CUT_TYPES, _DIM_CLASSES, _FACE_REF, _GROUP_HEAD, _HANDLE, _KW_TYPES, _ORIGIN_NAMES, _REL_HEAD, _RESULT, _SEGMENT, _UNITS, _alternative_centres, _attachment_lines, _centres_from_relations, _chain_points, _class_tags, _curves_from_records, _depth, _dimension_handles, _dimensioned_circles, _edge_groups, _edge_refs, _end_type, _entities, _fid, _handle_tags_file, _kw_angle, _kw_features, _kw_length, _kw_sketch_dimensions, _param_value, _parameter_records, _read_dimensions, _read_relations, _read_segments, _read_sketch, _read_sketch_once, _recover, _recover_attachment_lines, _recover_axis_operands, _recover_dimension_circles, _recover_dimension_lines, _recover_radius_dimensions, _recover_relation_lines, _region_curves, _settle_axes, _sketch_unit, _tangent_centres, select_sketch_loops, with_centres, profile_loops, revolve_axes, revolve_axis_options, _loops, _arc_ends, _inside, extrude_kind, walled_extrudes)  # noqa: E402,F401
+from .sketchread import (_BOSS_TYPES, _CUT_TYPES, _DIM_CLASSES, _FACE_REF, _GROUP_HEAD, _HANDLE, _KW_TYPES, _ORIGIN_NAMES, _REL_HEAD, _RESULT, _SEGMENT, _UNITS, _alternative_centres, _attachment_lines, _centres_from_relations, _chain_points, _class_tags, _curves_from_records, _depth, _dimension_handles, _dimensioned_circles, _edge_groups, _edge_refs, _end_type, _entities, _fid, _handle_tags_file, _kw_angle, _kw_features, _kw_length, _kw_sketch_dimensions, _param_value, _parameter_records, _read_dimensions, _read_relations, _read_segments, _read_sketch, _read_sketch_once, _recover, _recover_attachment_lines, _recover_axis_operands, _recover_dimension_circles, _recover_dimension_lines, _recover_radius_dimensions, _recover_relation_lines, _region_curves, _settle_axes, _shown_unit, _sketch_unit, _tangent_centres, select_sketch_loops, with_centres, profile_loops, revolve_axes, revolve_axis_options, _loops, _arc_ends, _inside, extrude_kind, walled_extrudes)  # noqa: E402,F401
 
 
 # the design writer lives in design.py; imported last, after the reader modules it

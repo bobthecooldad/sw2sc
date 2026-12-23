@@ -308,6 +308,29 @@ class SavedSketchGeometryTests(unittest.TestCase):
         features._read_dimensions(raw, {0x80B4: "sgPointHandle"}, sk, 0, len(raw))
         self.assertEqual(sk.dims, [("D9", "sgPntPntDist", 0.0365125, [("sgPointHandle", 0), ("sgPointHandle", 1)])])
 
+    def test_relations_say_how_their_points_are_numbered(self):
+        from sw2sc import design
+        sk = features.Sketch("S", 0)
+        sk.points = {1: (0., 0.), 2: (.01, .007), 3: (.05, 0.), 4: (.03, .02), 5: (.06, .007)}
+        sk.raw_point_ids = [1, 3, 2, 5, 4]
+        index = {pid: n for n, pid in enumerate(sk.points)}
+        level = [(25, [[("point", 0), ("point", 1)]]), (25, [[("point", 2), ("point", 3)]])]
+        sk.relations = level
+        assert design._relation_point_modes(sk, index, []) == ("rawpos", "offset", "direct", "position", "position1")
+        # one that holds can be chance
+        sk.relations = level[:1]
+        assert design._relation_point_modes(sk, index, []) == design._POINT_MODES
+
+    def test_a_relation_no_longer_in_force_only_ends_the_one_before(self):
+        import struct
+
+        def relation(kind, dead, *ids):
+            return struct.pack("<IHH", kind, 2, dead) + bytes(4) + b"\xfe\xff\x00\x00" + b"".join(handle(0x80B4, n) for n in ids)
+        raw = relation(13, 0, 3, 2, 0) + relation(13, 1, 4, 5, 6) + relation(26, 1, 7, 8) + relation(9, 0, 1, 2)
+        sk = features.Sketch("S", 0)
+        features._read_relations(raw, {0x80B4: "sgPointHandle"}, sk, 0, len(raw))
+        self.assertEqual(sk.relations, [(13, [[("point", 3), ("point", 2), ("point", 0)]]), (9, [[("point", 1), ("point", 2)]])])
+
     def test_drifted_point_tag_is_estimated_from_saved_relation_handles(self):
         import struct
         raw = struct.pack("<II", 9, 2) + bytes(4) + b"\xfe\xff\x00\x00" + handle(0x9000, 0)

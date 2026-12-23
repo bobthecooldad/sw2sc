@@ -10,7 +10,7 @@ use regex::Regex;
 use serde_json::{json, Value};
 
 use super::planes::{self, data_start, plane_frames, plane_from_ref, plane_inside, plane_refs, sketch_plane, Got};
-use super::sketch::{class_tags, dimension_handles, param_value, parameter_records, read_sketch, Tags};
+use super::sketch::{class_tags, dimension_handles, param_value, parameter_records, read_sketch, shown_unit, Tags};
 use super::*;
 use crate::archive::{self, Record};
 use crate::swfile::SwFile;
@@ -1677,6 +1677,8 @@ fn config_sketch(c: &[u8], tags: &Tags, at: &[usize], sk: &Sketch, kw_dims: Opti
         let e = at.get(i + 1).copied().unwrap_or(c.len());
         let mut alt = Sketch::new(&sk.name, sk.offset);
         alt.diameter_names = sk.diameter_names.clone();
+        alt.shown = sk.shown.clone();
+        alt.shown_unit = sk.shown_unit;
         read_sketch(c, tags, &mut alt, s, e, None, old);
         if std::env::var("SW2SC_TRACE").is_ok() {
             let names = |x: &Sketch| x.dims.iter().map(|d| d.name.clone()).collect::<Vec<_>>();
@@ -1831,6 +1833,10 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
         .map(|(n, (_, r, _))| (r.offset, named.get(n + 1).map_or(b.len(), |x| x.1.offset)))
         .collect();
     let old_edges = super::written_faces::edges(b, &spans, &fids, &tags);
+    let shown: Vec<(usize, usize, &[(String, String)])> = named.iter().enumerate().filter(|(_, x)| x.1.cls == SKETCH)
+        .map(|(n, (_, r, nm))| (r.offset, named.get(n + 1).map_or(b.len(), |x| x.1.offset), kw_sk_shown.get(nm).map_or(&[][..], |v| v)))
+        .collect();
+    let shown_unit = shown_unit(b, &shown, &UNITS);
     for n in 0..named.len() {
         let (k0, ref r, ref nm) = named[n];
         // A bitmap is embedded in its sketch's records. It can precede the
@@ -1864,6 +1870,8 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
             let mut sk = Sketch::new(nm, r.offset);
             sk.end = end;
             sk.diameter_names = kw_sk_shown.get(nm).cloned().unwrap_or_default().iter().filter(|(_, text)| text.to_uppercase().contains("MOD-DIAM")).map(|(name, _)| name.clone()).collect();
+            sk.shown = kw_sk_shown.get(nm).cloned().unwrap_or_default().into_iter().collect();
+            sk.shown_unit = shown_unit;
             read_sketch(b, &tags, &mut sk, r.offset, end, Some(&mut learned), old_file);
             if let Some((c, ctags, at)) = c0.as_ref().filter(|_| no_curves(&sk)) {
                 if let Some(alt) = config_sketch(c, ctags, at, &sk, kw_sk_dims.get(nm), &mut c0_used, old_file) {

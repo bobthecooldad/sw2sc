@@ -6,6 +6,11 @@ Each release has a survey log in `logs/survey-<version>.md`.
 ## [Unreleased]
 
 ### Added
+- A sketch dimension is now read from the record whose value SolidWorks shows for it, and as an angle where that
+  has a degree sign. An earlier state, or another dimension that once had its name, was read before in some
+  sketches, and some were not read at all. Both converters.
+- A sketch relation that is no longer in force is no longer written, nor joined to the one before it. Both converters.
+- A sketch's relations now say by which numbering they name its points, where its dimensions don't. Both converters.
 - Read whether a boss merges with the bodies it touches. One that doesn't is written as a body of its own.
   Before, every boss after the first was joined. Both converters.
 - Rounds and chamfers on faces a mirror or pattern copied are matched with those copies. SolidWorks gives all

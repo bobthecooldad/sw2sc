@@ -2906,6 +2906,37 @@ fn retry_relation_shifts(sk: &Sketch, index: &IndexMap<u32, usize>, curves: &[Va
     }).collect()
 }
 
+const POINT_MODES: [&str; 5] = ["offset", "direct", "position", "position1", "rawpos"];
+
+/// The numberings a relation's points are tried in, the sketch's own first. Its dimensions say
+/// which that is, or else the relations: the one in which at least two more of them hold exactly
+/// than in the usual one. A point on the line it ends holds whatever was meant, so it is no vote.
+fn relation_point_modes(sk: &Sketch, index: &IndexMap<u32, usize>, curves: &[Value]) -> [&'static str; 5] {
+    let first = |lead: usize| {
+        let mut modes = POINT_MODES;
+        modes[..=lead].rotate_right(1);
+        modes
+    };
+    if points_by_position(sk, &sk.points) { return first(4); }
+    let mut votes = [0; 5];
+    let mut trial = sk.clone();
+    for rel in &sk.relations {
+        for g in rel.groups.iter().filter(|g| g.iter().any(|h| h.cls == "point")) {
+            trial.relations = vec![crate::features::Relation { kind: rel.kind, groups: vec![g.clone()] }];
+            for (n, mode) in POINT_MODES.into_iter().enumerate() {
+                let got = relation_constraints_mode(&mut trial, index, curves, mode, 1e-9, 0, false, None);
+                votes[n] += got.iter().any(|c| c["type"] != "point_on_curve" || {
+                    let curve = &curves[c["c"].as_u64().unwrap() as usize];
+                    curve.get("a") != Some(&c["p"]) && curve.get("b") != Some(&c["p"])
+                }) as usize;
+            }
+        }
+    }
+    let best = *votes.iter().max().unwrap();
+    if best < votes[0] + 2 { return POINT_MODES; }
+    first(votes.iter().position(|v| *v == best).unwrap())
+}
+
 fn relation_constraints(sk: &mut Sketch, index: &IndexMap<u32, usize>, curves: &mut Vec<Value>) -> Vec<Map<String, Value>> {
     // (constraints, the shift their curve handles were read at, whether they name a curve)
     let mut found: Vec<(Vec<Map<String, Value>>, i64, bool)> = Vec::new();
@@ -2948,9 +2979,7 @@ fn relation_constraints(sk: &mut Sketch, index: &IndexMap<u32, usize>, curves: &
         }
     }
     let shifts = curve_shifts(sk);
-    // a relation numbers its points as the sketch's dimensions do, where those say
-    let modes: &[&str] = if points_by_position(sk, &sk.points) { &["rawpos", "offset", "direct", "position", "position1"] }
-        else { &["offset", "direct", "position", "position1", "rawpos"] };
+    let modes = relation_point_modes(sk, index, curves);
     let mut retry = Vec::new();
     for rel in sk.relations.clone() {
         // Horizontal and vertical groups can name several independent lines.
@@ -2982,7 +3011,7 @@ fn relation_constraints(sk: &mut Sketch, index: &IndexMap<u32, usize>, curves: &
                     for tol in [1e-9, 5e-5] {
                         // exact first; the 0.05 mm pass only when no reading holds exactly (see the Python)
                         let mut matches: IndexMap<String, Vec<Map<String, Value>>> = IndexMap::new();
-                        for &mode in modes {
+                        for mode in modes {
                             let mut trial = sk.clone();
                             trial.relations = vec![crate::features::Relation { kind: rel.kind, groups: vec![grp.clone()] }];
                             let cons = relation_constraints_mode(&mut trial, index, curves, mode, tol, cdelta, stable, None);
@@ -3033,7 +3062,7 @@ fn relation_constraints(sk: &mut Sketch, index: &IndexMap<u32, usize>, curves: &
                             let smap: HashMap<(String, u16), bool> = cvs.iter().cloned().zip(combo.iter().copied()).collect();
                             for tol in [1e-9, 5e-5] {
                                 let mut mm: IndexMap<String, Vec<Map<String, Value>>> = IndexMap::new();
-                                for &mode in modes {
+                                for mode in modes.iter().copied() {
                                     let mut trial = sk.clone();
                                     trial.relations = vec![crate::features::Relation { kind: rel.kind, groups: vec![grp.clone()] }];
                                     let got = relation_constraints_mode(&mut trial, index, curves, mode, tol, 0, false, Some(&smap));
@@ -3067,7 +3096,7 @@ fn relation_constraints(sk: &mut Sketch, index: &IndexMap<u32, usize>, curves: &
             }
         }
     }
-    for (got, (_, grp)) in retry_relation_shifts(sk, index, curves, &retry, modes).into_iter().zip(&retry) {
+    for (got, (_, grp)) in retry_relation_shifts(sk, index, curves, &retry, &modes).into_iter().zip(&retry) {
         if let Some((cons, shift)) = got {
             found.push((cons, shift, grp.iter().any(|h| h.cls != "point")));
             sk.relations_written += 1;
@@ -5643,6 +5672,21 @@ fn both_ways_depth2(f: &Feature) -> Option<f64> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn relations_say_how_their_points_are_numbered() {
+        let mut sk = Sketch::new("S", 0);
+        sk.points.extend([(1, (0.0, 0.0)), (2, (0.01, 0.007)), (3, (0.05, 0.0)), (4, (0.03, 0.02)), (5, (0.06, 0.007))]);
+        sk.raw_point_ids = vec![Some(1), Some(3), Some(2), Some(5), Some(4)];
+        let index: IndexMap<u32, usize> = sk.points.keys().enumerate().map(|(n, id)| (*id, n)).collect();
+        let point = |id| crate::features::Handle { cls: "point".into(), id };
+        let level = |a, b| crate::features::Relation { kind: 25, groups: vec![vec![point(a), point(b)]] };
+        sk.relations = vec![level(0, 1), level(2, 3)];
+        assert_eq!(relation_point_modes(&sk, &index, &[]), ["rawpos", "offset", "direct", "position", "position1"]);
+        // one that holds can be chance
+        sk.relations.pop();
+        assert_eq!(relation_point_modes(&sk, &index, &[]), POINT_MODES);
+    }
+
     #[test]
     fn helical_sweep_uses_the_path_center_and_section() {
         use super::{design, Choices, Picks};

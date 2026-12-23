@@ -5,6 +5,17 @@ lists open work and [clean-room notes](clean-room.md) describe the format eviden
 Keep detailed local diagnostics in the ignored working log. Describe inputs by their
 record structure and behavior. Avoid file-specific tests, identifiers and expectations.
 
+## 2026-12-23 — Dimensions that don't drive the rebuilt part
+
+- The local parts that arrive as trees were checked by changing each dimension: 27 fail, with 84 dimensions.
+  About 43 are the converter's (34 a wrong value or kind, or not read; 5 tied to a curve not read; 4 conflicts),
+  3 come from lost relations, 4 are refusals of SolidCraft's, and about 34 the check can't see change: a
+  symmetrical move, one a later feature hides, or one that seems to drive reference geometry only. Those still
+  count as failures.
+- Fixed generically in both converters: relations no longer in force, the record in force of a dimension, and
+  the numbering of the points relations name. The delivered trees have not been checked again yet.
+- Open: dimensions to model edges a sketch only refers to, arcs not read, and a check that sees the 34.
+
 ## 2026-12-23 — Fully read parts that stayed solids
 
 - Each fully read local part that stays a solid was rebuilt for 60 s and sorted by where the search ends. Four

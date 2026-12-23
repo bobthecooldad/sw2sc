@@ -304,6 +304,10 @@ pub struct Sketch {
     pub origin_external: bool,
     /// Dimension names shown with MOD-DIAM.
     pub diameter_names: BTreeSet<String>,
+    /// What SolidWorks shows for each dimension (KeyWords).
+    pub shown: IndexMap<String, String>,
+    /// The unit it shows lengths in, as mm.
+    pub shown_unit: Option<f64>,
     /// Model parameters its dimensions drive (filled by the design writer).
     pub params: Vec<serde_json::Value>,
     /// Offset loops: {loop, sources, param, value} (SolidCraft ids).

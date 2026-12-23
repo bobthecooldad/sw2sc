@@ -326,6 +326,7 @@ def _read_sketch(b: bytes, tags: dict, sk: Sketch, s: int, e: int, learned: dict
             if tags2.get(t) != "sgArcHandle" or not fails & set(cids) or                     any(len(set(ps)) != 2 for ps in cids.values()):
                 continue
             sk2 = Sketch(sk.name, sk.offset, sk.end)
+            sk2.diameter_names, sk2.shown, sk2.shown_unit = sk.diameter_names, sk.shown, sk.shown_unit
             trial2 = dict(learned or {})
             _read_sketch_once(b, tags, sk2, s, e, trial2, {t: "sgLineHandle"}, old=old)
             n2 = sum("no centre found" in pr for pr in sk2.problems)
@@ -640,6 +641,7 @@ def _read_sketch_once(b: bytes, tags: dict, sk: Sketch, s: int, e: int, learned:
     # a size under the name of a number of copies is what the name stood for earlier
     sk.dims = [d for d in sk.dims if d[0] not in sk.counts]
     _current_dimensions(b, tags, sk, s, e)
+    _shown_dimensions(b, tags, sk, s, e)
     sk.origin_external = b.find("Point1@Origin".encode("utf-16le"), s, e) >= 0
     _recover_dimension_lines(sk)
     _recover_dimension_circles(sk)
@@ -3185,6 +3187,86 @@ def _current_dimensions(b: bytes, tags: dict, sk: Sketch, s: int, e: int) -> Non
             sk.dims[known[nm]] = dim
 
 
+def _shown_as(text: str, value: float, unit: float) -> bool:
+    """Whether a value (metres or radians) is the one SolidWorks shows, as far as that is rounded: a
+    text with a degree sign is an angle, any other a length in the unit (as mm)."""
+    value = abs(math.degrees(value) if "°" in text else value * 1000 / unit)
+    for number in re.findall(r"[0-9]*[.,]?[0-9]+", re.sub(r"<[^>]*>|[0-9]+ ?[xX] ", " ", text)):
+        whole, _dot, part = number.replace(",", ".").partition(".")
+        shown = float(f"{whole or 0}.{part or 0}")
+        if shown and abs(value - shown) <= 0.5001 * 10 ** -len(part) + 1e-9:
+            return True
+    return False
+
+
+def _shown_unit(b: bytes, sketches: list) -> float | None:
+    """The unit SolidWorks shows the file's lengths in, as mm: the one in which most of the shown
+    lengths fit a parameter record of their name. sketches: (start, end, [(name, text), ...])."""
+    fit = dict.fromkeys(_UNITS, 0)
+    for s, e, shown in sketches:
+        values: dict = {}
+        for j, nm in _parameter_records(b, s, e) if shown else []:
+            v = _param_value(b, max(0, j - 2))
+            if v is not None and math.isfinite(v):
+                values.setdefault(nm, []).append(v)
+        for nm, text in shown:
+            for unit in _UNITS if "°" not in text else ():
+                fit[unit] += any(_shown_as(text, v, unit) for v in values.get(nm, []))
+    best = max(fit.values())
+    units = [unit for unit in _UNITS if fit[unit] == best]
+    return units[0] if best and len(units) == 1 else None
+
+
+def _shown_dimensions(b: bytes, tags: dict, sk: Sketch, s: int, e: int) -> None:
+    """A sketch keeps a dimension's earlier states and those of others that had its name. The one
+    in force has the value SolidWorks shows for it, and is an angle where that has a degree sign.
+    So a dimension read otherwise, or not at all, is taken from the last record that fits."""
+    if not sk.shown_unit:
+        return
+    parameters = _parameter_records(b, s, e)
+    known = {d[0]: n for n, d in enumerate(sk.dims)}
+    for nm, text in sk.shown.items():
+        if nm in sk.counts:
+            continue
+        angle, now = "°" in text, sk.dims[known[nm]] if nm in known else None
+        if now and _shown_as(text, now[2], sk.shown_unit):
+            if (now[1] == "sgAnglDim") == angle:
+                continue
+            v, handles = now[2], now[3]
+        else:
+            fits = [(j, v) for j, name in parameters if name == nm
+                    and (v := _param_value(b, max(0, j - 2))) is not None and math.isfinite(v) and _shown_as(text, v, sk.shown_unit)]
+            if not fits:
+                continue
+            j, v = fits[-1]
+            handles = _dimension_handles(b, tags, j, min(e, j + 400), parameters, sk.short_handles)
+        round_one = len(handles) == 1 and bool(re.match(r"\s*(?:R|Ø|DIA|<MOD-DIAM>)", text, re.I))
+        known_kinds = ("sgPointHandle", "sgLineHandle", "sgArcHandle")
+        handles = [(k if k in known_kinds else "sgArcHandle" if round_one else "sgPointHandle", h) for k, h in handles]
+        kinds = [k for k, _h in handles]
+        if angle:
+            cls = "sgAnglDim" if kinds == ["sgLineHandle"] * 2 else None
+        elif round_one:
+            cls = "sgCircleDim" if kinds == ["sgArcHandle"] else None
+        elif len(handles) == 2:
+            handles.sort(key=lambda x: x[0] == "sgLineHandle")
+            apart = _circles_apart(sk, handles, v)
+            cls = apart and ("sgPntPntDist" if apart[0][0] == "sgArcHandle" else
+                             _measured_as(sk, [k for k, _h in apart], [h for _k, h in apart], v))
+            if cls in (None, "sgAnglDim"):
+                cls = ("sgPntPntDist", "sgPntLineDist", "sgLLDist")[kinds.count("sgLineHandle")]
+            else:
+                handles = apart
+        else:
+            cls = None
+        if not cls:
+            continue
+        if nm in known:
+            sk.dims[known[nm]] = (nm, cls, v, handles)
+        else:
+            sk.dims.append((nm, cls, v, handles))
+
+
 def _settle_axes(b: bytes, sketches: list) -> None:
     """A distance along an axis between two points as far apart both ways fits either axis. Its
     record's class tells which: the class name where it is declared, else the class number, which
@@ -3214,7 +3296,7 @@ def _settle_axes(b: bytes, sketches: list) -> None:
         sk.dims = [(nm, cls, *d[2:]) if d[0] == nm and d[1] == was else d for d in sk.dims]
 
 
-_REL_HEAD = re.compile(rb"([\x00-\xff])\x00\x00\x00\x02\x00\x00\x00(?:\x00\x00){1,2}\xfe\xff\x00\x00", re.S)
+_REL_HEAD = re.compile(rb"([\x00-\xff])\x00\x00\x00\x02\x00[\x00\x01]\x00(?:\x00\x00){1,2}\xfe\xff\x00\x00", re.S)
 _HANDLE = re.compile(rb"([\x00-\xff][\x80-\xff])([\x00-\xff]{2})\xff\xff\xff\xff\x00\x00\x00\x00", re.S)
 _SHORT_HANDLE = re.compile(rb"([\x00-\xff][\x80-\xfe]|\xff\xff)([\x00-\xff]{2})\xff\xff\xff\xff", re.S)
 _TWO_HANDLES = re.compile(rb"(?:[\x00-\xff][\x80-\xfe][\x00-\xff]{2}\xff{4}\x00{4}){2}", re.S)
@@ -3236,12 +3318,15 @@ def _handle_re(sk: Sketch) -> re.Pattern:
 
 
 def _read_relations(b: bytes, tags: dict, sk: Sketch, s: int, e: int) -> None:
-    """The sketch's relations: u32 type, u32 2, 4 zero bytes, `FE FF 00 00`, then handles to
+    """The sketch's relations: u32 type, u16 2, u16 0 or 1, 2 or 4 zero bytes, `FE FF 00 00`, then handles to
     the entities related (`<class tag> <u16 id> FF FF FF FF 00 00 00 00`), in groups that end
     with an `FFFF FFFF` pair. Stored raw: (type, [[(kind, id), ...], ...]) with kind point /
-    line / arc and the handle's own id."""
+    line / arc and the handle's own id. A 1 marks a relation no longer in force: it only ends the
+    one before it."""
     heads = list(_REL_HEAD.finditer(b, s, e))
     for n, m in enumerate(heads):
+        if b[m.start() + 6]:
+            continue
         end = heads[n + 1].start() if n + 1 < len(heads) else min(e, m.end() + 200)
         groups, cur = [], []
         for h in _handle_re(sk).finditer(b, m.end(), min(end, m.end() + 200)):

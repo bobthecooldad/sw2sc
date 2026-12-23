@@ -2175,6 +2175,31 @@ def _retry_shifted(sk: "Sketch", index: dict, curves: list, kind: int, group: li
     return got, "written", 0, cd
 
 
+def _relation_point_modes(sk: Sketch, index: dict, curves: list) -> tuple:
+    """The numberings a relation's points are tried in, the sketch's own first. Its dimensions say
+    which that is, or else the relations: the one in which at least two more of them hold exactly
+    than in the usual one. A point on the line it ends holds whatever was meant, so it is no
+    vote."""
+    import copy
+    if _points_by_position(sk, sk.points):
+        return ("rawpos",) + _POINT_MODES[:-1]
+    votes = dict.fromkeys(_POINT_MODES, 0)
+    trial = copy.copy(sk)
+    for kind, groups in sk.relations:
+        for g in groups:
+            if all(k != "point" for k, _h in g):
+                continue
+            trial.relations = [(kind, [g])]
+            for mode in _POINT_MODES:
+                got = _relation_constraints_mode(trial, index, curves, mode)
+                votes[mode] += any(c["type"] != "point_on_curve" or
+                                   c["p"] not in (curves[c["c"]].get("a"), curves[c["c"]].get("b")) for c in got)
+    lead = max(_POINT_MODES, key=votes.get)
+    if votes[lead] < votes[_POINT_MODES[0]] + 2:
+        return _POINT_MODES
+    return (lead,) + tuple(m for m in _POINT_MODES if m != lead)
+
+
 def relation_constraints(sk: Sketch, index: dict, curves: list) -> list:
     import copy
     out = []        # (constraints, kind, group, the shift their curve handles were read at)
@@ -2213,8 +2238,7 @@ def relation_constraints(sk: Sketch, index: dict, curves: list) -> list:
     # Dimension and relation recovery above may have resolved previously missing
     # handles. Rank shifts again using the current record table.
     sk._curve_shift_cache = None
-    # a relation numbers its points as the sketch's dimensions do, where those say
-    modes = ("rawpos",) + _POINT_MODES[:-1] if _points_by_position(sk, sk.points) else _POINT_MODES
+    modes = _relation_point_modes(sk, index, curves)
     import itertools
     for kind, groups in sk.relations:
         for group in itertools.chain.from_iterable(_relation_subgroups(kind, g) for g in groups):

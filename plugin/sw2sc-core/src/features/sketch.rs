@@ -98,6 +98,9 @@ pub fn read_sketch(b: &[u8], base: &Tags, sk: &mut Sketch, s: usize, e: usize, l
             }
             let mut sk2 = Sketch::new(&sk.name, sk.offset);
             sk2.end = sk.end;
+            sk2.diameter_names = sk.diameter_names.clone();
+            sk2.shown = sk.shown.clone();
+            sk2.shown_unit = sk.shown_unit;
             let mut trial2: Tags = learned.as_deref().cloned().unwrap_or_default();
             let force: Tags = [(*t, LINE.to_string())].into_iter().collect();
             read_sketch_once(b, base, &mut sk2, s, e, Some(&mut trial2), &force, old);
@@ -521,6 +524,7 @@ fn read_sketch_once(
     let counts = &sk.counts;
     sk.dims.retain(|d| !counts.contains_key(&d.name));
     current_dimensions(b, &tags, sk, s, e);
+    shown_dimensions(b, &tags, sk, s, e);
     sk.origin_external = find_in(b, ORIGIN_NAME, s, e).is_some();
     recover_dimension_lines(sk);
     recover_dimension_circles(sk);
@@ -3078,7 +3082,7 @@ fn whole_numbers(b: &[u8], s: usize, e: usize) -> IndexMap<String, u32> {
 
 fn rel_head() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
-    R.get_or_init(|| Regex::new(r"(?s-u)([\x00-\xff])\x00\x00\x00\x02\x00\x00\x00(?:\x00\x00){1,2}\xfe\xff\x00\x00").unwrap())
+    R.get_or_init(|| Regex::new(r"(?s-u)([\x00-\xff])\x00\x00\x00\x02\x00[\x00\x01]\x00(?:\x00\x00){1,2}\xfe\xff\x00\x00").unwrap())
 }
 
 fn handle_re(short: bool) -> &'static Regex {
@@ -3366,6 +3370,98 @@ fn current_dimensions(b: &[u8], tags: &Tags, sk: &mut Sketch, s: usize, e: usize
             None => sk.dims.push(dim),
             Some(old) if (old.value.abs() - dim.value.abs()).abs() > 1e-9 => *old = dim,
             _ => {}
+        }
+    }
+}
+
+/// Whether a value (metres or radians) is the one SolidWorks shows, as far as that is rounded: a
+/// text with a degree sign is an angle, any other a length in the unit (as mm).
+fn shown_as(text: &str, value: f64, unit: f64) -> bool {
+    static R: OnceLock<[regex::Regex; 2]> = OnceLock::new();
+    let [other, number] = R.get_or_init(|| [regex::Regex::new(r"<[^>]*>|[0-9]+ ?[xX] ").unwrap(), regex::Regex::new(r"[0-9]*[.,]?[0-9]+").unwrap()]);
+    let value = if text.contains('°') { value.to_degrees() } else { value * 1000.0 / unit }.abs();
+    number.find_iter(&other.replace_all(text, " ")).any(|m| {
+        let digits = m.as_str().replace(',', ".");
+        let places = digits.split_once('.').map_or(0, |(_, part)| part.len() as i32);
+        let shown: f64 = digits.parse().unwrap_or(0.0);
+        shown != 0.0 && (value - shown).abs() <= 0.5001 * 10f64.powi(-places) + 1e-9
+    })
+}
+
+/// The unit SolidWorks shows the file's lengths in, as mm: the one in which most of the shown
+/// lengths fit a parameter record of their name. sketches: (start, end, [(name, text), ...]).
+pub(super) fn shown_unit(b: &[u8], sketches: &[(usize, usize, &[(String, String)])], units: &[f64]) -> Option<f64> {
+    let mut fit = vec![0; units.len()];
+    for &(s, e, shown) in sketches.iter().filter(|x| !x.2.is_empty()) {
+        let mut values: HashMap<String, Vec<f64>> = HashMap::new();
+        for (j, nm) in parameter_records(b, s, e.min(b.len())) {
+            if let Some(v) = param_value(b, j.saturating_sub(2)).filter(|v| v.is_finite()) {
+                values.entry(nm).or_default().push(v);
+            }
+        }
+        for (nm, text) in shown.iter().filter(|x| !x.1.contains('°')) {
+            for (n, unit) in units.iter().enumerate() {
+                fit[n] += values.get(nm).is_some_and(|vs| vs.iter().any(|v| shown_as(text, *v, *unit))) as usize;
+            }
+        }
+    }
+    let best = *fit.iter().max()?;
+    let mut first = (0..units.len()).filter(|n| fit[*n] == best);
+    let n = first.next()?;
+    (best > 0 && first.next().is_none()).then(|| units[n])
+}
+
+/// A sketch keeps a dimension's earlier states and those of others that had its name. The one in
+/// force has the value SolidWorks shows for it, and is an angle where that has a degree sign. So a
+/// dimension read otherwise, or not at all, is taken from the last record that fits.
+fn shown_dimensions(b: &[u8], tags: &Tags, sk: &mut Sketch, s: usize, e: usize) {
+    static R: OnceLock<regex::Regex> = OnceLock::new();
+    let round = R.get_or_init(|| regex::Regex::new(r"(?i)^\s*(?:R|Ø|DIA|<MOD-DIAM>)").unwrap());
+    let Some(unit) = sk.shown_unit else { return };
+    let e = e.min(b.len());
+    let parameters = parameter_records(b, s, e);
+    let known: HashMap<String, usize> = sk.dims.iter().enumerate().map(|(n, d)| (d.name.clone(), n)).collect();
+    for (nm, text) in &sk.shown.clone() {
+        if sk.counts.contains_key(nm) { continue; }
+        let angle = text.contains('°');
+        let now = known.get(nm).map(|n| &sk.dims[*n]).filter(|d| shown_as(text, d.value, unit));
+        let (v, mut handles) = if let Some(now) = now {
+            if (now.cls == "sgAnglDim") == angle { continue; }
+            (now.value, now.handles.clone())
+        } else {
+            let fits = parameters.iter().filter(|p| p.1 == *nm)
+                .filter_map(|p| param_value(b, p.0.saturating_sub(2)).filter(|v| v.is_finite() && shown_as(text, *v, unit)).map(|v| (p.0, v))).last();
+            let Some((j, v)) = fits else { continue };
+            (v, dimension_handles(b, tags, j, e.min(j + 400), &parameters, sk.short_handles))
+        };
+        let round_one = handles.len() == 1 && round.is_match(text);
+        for h in &mut handles {
+            if !matches!(h.cls.as_str(), "sgPointHandle" | "sgLineHandle" | "sgArcHandle") {
+                h.cls = if round_one { "sgArcHandle" } else { "sgPointHandle" }.into();
+            }
+        }
+        let lines = handles.iter().filter(|h| h.cls == "sgLineHandle").count();
+        let cls = if angle {
+            if handles.len() != 2 || lines != 2 { continue; }
+            "sgAnglDim"
+        } else if round_one {
+            if handles[0].cls != "sgArcHandle" { continue; }
+            "sgCircleDim"
+        } else if handles.len() == 2 {
+            handles.sort_by_key(|h| h.cls == "sgLineHandle");
+            let apart = circles_apart(sk, &handles, v);
+            let cls = apart.as_ref().and_then(|on| if on[0].cls == "sgArcHandle" { Some("sgPntPntDist") } else { measured_as(sk, on, v) });
+            match (cls.filter(|c| *c != "sgAnglDim"), apart) {
+                (Some(cls), Some(on)) => { handles = on; cls }
+                _ => ["sgPntPntDist", "sgPntLineDist", "sgLLDist"][lines],
+            }
+        } else {
+            continue;
+        };
+        let dim = Dim { name: nm.clone(), cls: cls.into(), value: v, handles };
+        match known.get(nm) {
+            Some(n) => sk.dims[*n] = dim,
+            None => sk.dims.push(dim),
         }
     }
 }
@@ -3744,7 +3840,10 @@ fn read_relations(b: &[u8], tags: &Tags, sk: &mut Sketch, s: usize, e: usize) {
             (s + m.start(), s + m.end(), c.get(1).unwrap().as_bytes()[0])
         })
         .collect();
-    for (n, &(_st, mend, kind)) in heads.iter().enumerate() {
+    for (n, &(st, mend, kind)) in heads.iter().enumerate() {
+        if b[st + 6] != 0 {
+            continue; // no longer in force: it only ends the one before it
+        }
         let end = if n + 1 < heads.len() { heads[n + 1].0 } else { e.min(mend + 200) };
         let (mut groups, mut cur): (Vec<Vec<Handle>>, Vec<Handle>) = (vec![], vec![]);
         let hi = end.min(mend + 200);
@@ -4545,6 +4644,26 @@ mod tests {
     }
 
     #[test]
+    fn a_relation_no_longer_in_force_only_ends_the_one_before() {
+        let relation = |kind: u32, dead: u8, ids: &[u16]| {
+            let mut r = kind.to_le_bytes().to_vec();
+            r.extend([2, 0, dead, 0, 0, 0, 0, 0, 0xfe, 0xff, 0, 0]);
+            for id in ids {
+                r.extend(0x80b4u16.to_le_bytes());
+                r.extend(id.to_le_bytes());
+                r.extend([0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0]);
+            }
+            r
+        };
+        let raw = [relation(13, 0, &[3, 2, 0]), relation(13, 1, &[4, 5, 6]), relation(26, 1, &[7, 8]), relation(9, 0, &[1, 2])].concat();
+        let mut sk = Sketch::new("S", 0);
+        read_relations(&raw, &[(0x80b4, "sgPointHandle".to_string())].into(), &mut sk, 0, raw.len());
+        let got: Vec<(u32, Vec<Vec<u32>>)> = sk.relations.iter()
+            .map(|r| (r.kind, r.groups.iter().map(|g| g.iter().map(|h| h.id).collect()).collect())).collect();
+        assert_eq!(got, [(13, vec![vec![3, 2, 0]]), (9, vec![vec![1, 2]])]);
+    }
+
+    #[test]
     fn drifted_point_tag_is_estimated_from_saved_relation_handles() {
         let mut raw = 9u32.to_le_bytes().to_vec();
         raw.extend(2u32.to_le_bytes());
@@ -5228,6 +5347,52 @@ mod segment_tests {
         assert_eq!(read(&[state("D1", 0.01, [(c, 0), (c, 2)]), state("D2", 0.1, [(c, 1), (c, 2)]), state("D3", 0.1, [(c, 1), (0x8010, 0)])].concat()),
                    [want("D1", "sgArcHandle", 0, 2), want("D2", "sgPointHandle", 5, 3), want("D3", "sgPointHandle", 5, 0)]);
         assert_eq!(read(&state("D1", 0.02, [(c, 0), (c, 2)])), []);
+    }
+
+    #[test]
+    fn the_state_in_force_is_the_one_whose_value_is_shown() {
+        const P: u16 = 0x8010;
+        const L: u16 = 0x8020;
+        let state = |name: &str, v: f64, handles: [(u16, u16); 2]| {
+            let mut out = vec![0; 10];
+            out.extend(parameter(name, v));
+            for (tag, id) in handles {
+                out.extend(tag.to_le_bytes());
+                out.extend(id.to_le_bytes());
+                out.extend([0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0]);
+            }
+            out
+        };
+        let right = std::f64::consts::FRAC_PI_2;
+        let raw = [state("D1", 0.1, [(P, 0), (P, 1)]), state("D1", 0.04, [(L, 0), (L, 1)]), state("D1", 0.07, [(L, 0), (L, 1)]),
+                   state("D2", right, [(L, 0), (L, 2)]), state("D3", 0.1, [(P, 0), (P, 1)])].concat();
+        let shown = |texts: &[(&str, &str)], unit: Option<f64>| {
+            let mut sk = Sketch::new("S", 0);
+            sk.points.extend([(10, (0.0, 0.0)), (20, (0.1, 0.0)), (30, (0.1, 0.04)), (40, (0.0, 0.04))]);
+            sk.raw_point_ids = vec![Some(10), Some(20), Some(30), Some(40)];
+            sk.record_lines = vec![Some((10, 20, false, false)), Some((30, 40, false, false)), Some((20, 30, false, false))];
+            let lines = vec![Handle { cls: "sgLineHandle".into(), id: 0 }, Handle { cls: "sgLineHandle".into(), id: 2 }];
+            for (name, value) in [("D1", 0.07), ("D2", right)] {
+                sk.dims.push(Dim { name: name.into(), cls: "sgLLDist".into(), value, handles: lines.clone() });
+            }
+            sk.shown = texts.iter().map(|(n, t)| (n.to_string(), t.to_string())).collect();
+            sk.shown_unit = unit;
+            let tags: Tags = [(L as u32, "sgLineHandle".to_string())].into();
+            shown_dimensions(&raw, &tags, &mut sk, 0, raw.len());
+            sk.dims.iter().map(|d| (d.name.clone(), d.cls.clone(), d.value, d.handles.iter().map(|h| h.id).collect::<Vec<_>>())).collect::<Vec<_>>()
+        };
+        let row = |name: &str, cls: &str, v: f64, a: u32, b: u32| (name.to_string(), cls.to_string(), v, vec![a, b]);
+        let wrong = [row("D1", "sgLLDist", 0.07, 0, 2), row("D2", "sgLLDist", right, 0, 2)];
+        assert_eq!(shown(&[("D1", "40"), ("D2", "90°"), ("D3", "2x 100,0")], Some(1.0)),
+                   [row("D1", "sgLLDist", 0.04, 0, 1), row("D2", "sgAnglDim", right, 0, 2), row("D3", "sgPntPntDist", 0.1, 0, 1)]);
+        // no record has the value shown, or the unit isn't known: as before
+        assert_eq!(shown(&[("D1", "41"), ("D3", "<MOD-DIAM>7")], Some(1.0)), wrong);
+        assert_eq!(shown(&[("D1", "40")], None), wrong);
+
+        let raw = [state("D1", 0.0508, [(P, 0), (P, 1)]), state("D2", 0.00635, [(P, 0), (P, 1)])].concat();
+        let unit = |a: &str, b: &str| shown_unit(&raw, &[(0, raw.len(), &[("D1".to_string(), a.to_string()), ("D2".to_string(), b.to_string())][..])],
+                                                 &[1.0, 25.4, 10.0, 1000.0, 304.8]);
+        assert_eq!((unit("2", ".25"), unit("50.8", "6.35"), unit("3", "90°")), (Some(25.4), Some(1.0), None));
     }
 
     #[test]
