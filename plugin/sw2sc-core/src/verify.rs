@@ -254,7 +254,7 @@ pub fn faces_pair(reference: &Value, candidate: &Value, tol: f64) -> bool {
 pub fn edges_pair(reference: &Value, candidate: &Value, tol: f64) -> bool {
     // (a closed edge lies where its centre is: it may start anywhere)
     let list = |v: &Value| -> Option<Vec<([[f64; 3]; 3], f64)>> {
-        v.as_array()?.iter().filter(|e| e["name"].as_str().is_none_or(|n| n.is_empty() || n.contains('|'))).map(|e| {
+        v.as_array()?.iter().filter(|e| e["name"].as_str().is_none_or(|n| n.is_empty() || between_faces(n))).map(|e| {
             let (s, m, t) = (v3_of(&e["start"])?, v3_of(&e["mid"])?, v3_of(&e["end"])?);
             let length = e["length"].as_f64().filter(|l| l.is_finite())?;
             let c = std::array::from_fn(|k| (s[k] + m[k]) / 2.0);
@@ -277,6 +277,15 @@ pub fn edges_pair(reference: &Value, candidate: &Value, tol: f64) -> bool {
     }
     let n = over.len().max(left.len());
     n * 2 <= wanted.len() && (over.iter().sum::<f64>() - left.iter().map(|x| x.1).sum::<f64>()).abs() <= 2.0 * tol * (n + 1) as f64
+}
+
+/// Whether an edge's name joins two faces. A blend's own name, `blend(a|b)`, is of one face.
+fn between_faces(name: &str) -> bool {
+    let mut depth = 0i32;
+    name.chars().any(|c| {
+        depth += i32::from(c == '(') - i32::from(c == ')');
+        c == '|' && depth == 0
+    })
 }
 
 fn dist3(a: &[f64; 3], b: &[f64; 3]) -> f64 {

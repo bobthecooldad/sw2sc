@@ -49,6 +49,10 @@ def test_the_slit_of_a_round_face_is_no_edge(monkeypatch):
     monkeypatch.setattr(fillets, "body_edges", records)
     assert len(verify._design_edges("cli", {}, "tmp")) == 3
     assert len(verify._design_edges("cli", {}, "tmp", False)) == 2
+    # a blend is one face, though its name holds the two it lies between
+    assert not verify._between_faces("F5:blend(F3:top|F4:side:c1)")
+    assert verify._between_faces("F3:top|F5:blend(F3:top|F4:side:c1)")
+    assert verify._between_faces("F5:blend(F3:top|F4:side:c1)|F4:side:c1")
 
 
 def test_the_boundary_check_needs_the_measurements_to_agree(monkeypatch, tmp_path):

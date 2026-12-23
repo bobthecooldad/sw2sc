@@ -21,6 +21,17 @@ impl Evaluator for NoDifference {
     fn now(&self) -> f64 { self.0.now() }
 }
 
+#[test]
+fn the_slit_of_a_rounded_face_is_no_edge() {
+    let edge = |name: &str, x: f64| json!({"name": name, "start": [x, 0.0, 0.0], "mid": [x, 1.0, 0.0], "end": [x, 2.0, 0.0], "length": 2.0});
+    let part = json!([edge("F1:a|F1:b", 0.0), edge("F1:b|F1:c", 5.0)]);
+    let with = |name: &str| json!([edge("F3:top|F4:side", 0.0), edge("F4:side|F4:end", 5.0), edge(name, 9.0)]);
+    assert!(edges_pair(&part, &with("F5:blend(F3:top|F4:side:c1)"), 0.01));
+    // an edge between the blend and another face counts
+    assert!(!edges_pair(&part, &with("F3:top|F5:blend(F3:top|F4:side:c1)"), 0.01));
+    assert!(!edges_pair(&part, &with("F5:blend(F3:top|F4:side:c1)|F4:side:c1"), 0.01));
+}
+
 /// Two 1 mm cubes, the second at `x`, listed as `bodies` bodies; with `turned`, one edge elsewhere.
 struct Cubes;
 

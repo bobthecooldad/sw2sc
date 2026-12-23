@@ -21,7 +21,8 @@ Each release has a survey log in `logs/survey-<version>.md`.
 - The place where two curves meet (a virtual sharp) is no longer pinned, so a size measured from it can change.
   Both converters.
 - A part of several bodies whose own solid comes in as one body can now arrive as a tree. The plugin compared such
-  a rebuild by volume cuts only, which need one body on each side, and searched on until its time was up.
+  a rebuild by volume cuts only, which need one body on each side, and searched on until its time was up. The line
+  where a rounded face closes on itself no longer counts as an edge the part lacks.
 - Read whether a boss merges with the bodies it touches. One that doesn't is written as a body of its own.
   Before, every boss after the first was joined. Both converters.
 - Rounds and chamfers on faces a mirror or pattern copied are matched with those copies. SolidWorks gives all

@@ -1173,7 +1173,17 @@ def _design_edges(cli, design, tmp, seams=True):
     fillets.body_edges(design, cli, tmp, records=records)
     return [(r["start"], r["end"], r["mid"], r.get("length")) for r in records
             if all(isinstance(r.get(k), list) and len(r[k]) == 3 for k in ("start", "end", "mid"))
-            and (seams or not r.get("name") or "|" in r["name"])]
+            and (seams or not r.get("name") or _between_faces(r["name"]))]
+
+
+def _between_faces(name):
+    """Whether an edge's name joins two faces. A blend's own name, `blend(a|b)`, is of one face."""
+    depth = 0
+    for c in name:
+        depth += (c == "(") - (c == ")")
+        if c == "|" and depth == 0:
+            return True
+    return False
 
 
 def _reference_edges(cli, ref_path):
