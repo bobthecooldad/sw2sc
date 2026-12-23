@@ -1102,3 +1102,12 @@ record structure and behavior. Avoid file-specific tests, identifiers and expect
 - All 11 open as closed solids from both writers. SolidCraft's check still lists failed tests on
   two: edges up to 0.0009 mm off a fillet whose supports change curvature abruptly, and four
   surfaces whose control points double back, which were there before.
+
+## 2026-12-23: the 300 s limit and quicker comparison
+
+- Four parts ran 345 to 386 s in the plugin on SolidCraft 0.69.1. In one, comparing a right rebuild with the
+  part took SolidCraft over 200 s, and it gave no answer. That part now arrives as a tree after 136 s. In the
+  other three the search went on writing designs after its time was up; they now end at 304 to 307 s, measured
+  before the last seconds were trimmed as well.
+- The comparison by faces and edges was checked on generated right and wrong solids and on that one part. A
+  boolean comparison that starts late can still run past the limit, where faces or edges don't pair up.

@@ -250,16 +250,20 @@ struct HostEvaluator {
     shape_note: Option<&'static str>,
     /// Why the last evaluation that failed failed (for the import report).
     last_error: std::cell::RefCell<String>,
+    /// How many seconds the latest design took the host (`elapsed_seconds`).
+    last_seconds: std::cell::Cell<u64>,
 }
 
 /// Bound search work in seconds when the host clock is available. A missing or backwards
 /// clock after a valid start cannot establish elapsed time, so stop the search safely.
-fn elapsed_seconds(start: u64, current: u64, evaluations: u64) -> f64 {
+/// `last`: how long the host took for the latest design; one that takes as long again must end
+/// within the budget too, for nothing stops a call once it runs.
+fn elapsed_seconds(start: u64, current: u64, evaluations: u64, last: u64) -> f64 {
     let elapsed = if start == 0 { evaluations as f64 } else {
         if current == 0 || current < start { return f64::INFINITY; }
         (current - start) as f64
     };
-    if elapsed >= sw2sc_core::verify::TIME_BUDGET { f64::INFINITY } else { elapsed }
+    if elapsed + last as f64 >= sw2sc_core::verify::TIME_BUDGET { f64::INFINITY } else { elapsed }
 }
 
 impl HostEvaluator {
@@ -276,9 +280,23 @@ impl HostEvaluator {
         Ok(v)
     }
 
+    /// The host's clock in whole Unix seconds, or 0 where it isn't to be asked.
+    fn clock(&self) -> u64 {
+        if self.start_seconds == 0 { 0 } else { clock::now() }
+    }
+
     /// Stage a design and run commands on it, one reply per command (None for a failed one).
     fn run(&mut self, d: &Value, commands: &[(&str, Value)]) -> Option<Vec<Value>> {
         if !self.now().is_finite() { return None; }
+        let started = self.clock();
+        // (while it runs, only the limit itself counts)
+        self.last_seconds.set(0);
+        let out = self.run_design(d, commands);
+        self.last_seconds.set(self.clock().saturating_sub(started));
+        out
+    }
+
+    fn run_design(&mut self, d: &Value, commands: &[(&str, Value)]) -> Option<Vec<Value>> {
         let bytes = serde_json::to_vec(d).ok()?;
         // (the host refuses a staged design over 256 MiB, and stops the import with it)
         if bytes.len() > sw2sc_core::assembly::EVAL_LIMIT {
@@ -526,8 +544,8 @@ impl Evaluator for HostEvaluator {
         }
         // The host clock is in whole Unix seconds. Only use the evaluation count when the
         // permission was not granted, so fast evaluations do not consume a second each.
-        let current = if self.start_seconds == 0 { 0 } else { clock::now() };
-        elapsed_seconds(self.start_seconds, current, self.evals.get())
+        let current = self.clock();
+        elapsed_seconds(self.start_seconds, current, self.evals.get(), self.last_seconds.get())
     }
 }
 
@@ -617,7 +635,7 @@ impl Guest for Importer {
         }
         .map_err(|e| invalid("file", e.0))?;
         drop(bytes);
-        let mut ev = HostEvaluator { memory: Memory::default(), start_seconds: clock::now(), evals: std::cell::Cell::new(0), shape_failure: None, shape_note: None, last_error: Default::default() };
+        let mut ev = HostEvaluator { memory: Memory::default(), start_seconds: clock::now(), evals: std::cell::Cell::new(0), shape_failure: None, shape_note: None, last_error: Default::default(), last_seconds: Default::default() };
         let (d, mut report) = if sw.streams.contains_key("swXmlContents/COMPINSTANCETREE") {
             open_assembly(&sw, &name, &mut ev)?
         } else {
@@ -646,13 +664,16 @@ mod comparison_tests {
 
     #[test]
     fn clock_uses_seconds_and_ignores_fast_evaluation_counts() {
-        assert_eq!(elapsed_seconds(1_000, 1_001, 900), 1.0);
-        assert_eq!(elapsed_seconds(1_000, 1_299, 1), 299.0);
-        assert!(elapsed_seconds(1_000, 1_300, 1).is_infinite());
-        assert_eq!(elapsed_seconds(0, 0, 12), 12.0);
-        assert!(elapsed_seconds(0, 0, 300).is_infinite());
-        assert!(elapsed_seconds(1_000, 0, 0).is_infinite());
-        assert!(elapsed_seconds(1_000, 999, 0).is_infinite());
+        assert_eq!(elapsed_seconds(1_000, 1_001, 900, 0), 1.0);
+        assert_eq!(elapsed_seconds(1_000, 1_299, 1, 0), 299.0);
+        assert!(elapsed_seconds(1_000, 1_300, 1, 0).is_infinite());
+        assert_eq!(elapsed_seconds(0, 0, 12, 0), 12.0);
+        assert!(elapsed_seconds(0, 0, 300, 0).is_infinite());
+        assert!(elapsed_seconds(1_000, 0, 0, 0).is_infinite());
+        assert!(elapsed_seconds(1_000, 999, 0, 0).is_infinite());
+        // a design that takes as long as the latest one would end past the limit
+        assert_eq!(elapsed_seconds(1_000, 1_270, 1, 29), 270.0);
+        assert!(elapsed_seconds(1_000, 1_270, 1, 30).is_infinite());
     }
 
     #[test]

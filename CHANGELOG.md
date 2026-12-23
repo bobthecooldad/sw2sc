@@ -10,6 +10,12 @@ Each release has a survey log in `logs/survey-<version>.md`.
   a round face beside its edge is made 0.0001 mm smaller, and its dimension keeps its value. Up to three others
   stay in the tree suppressed, only where every difference from the part's own solid lies at their edges and is
   no larger than they can make. The report names them and says the shape is not the original. Both converters.
+- A rebuild is told to be the part by its faces and edges first: each must be one of the part's own, within
+  0.01 mm. SolidCraft can take minutes to cut two solids from each other that lie within thousandths of a
+  millimetre, and may give no answer then. Where faces or edges don't pair up, cutting decides as before. A
+  design found not to be the part is not compared again. Both converters.
+- The plugin keeps to its 300 s. Past the limit the search still wrote out a design for each way it had left,
+  for up to 80 s, and a last build could start just before the limit.
 - Read the edges of fillets and chamfers in old files, which write a face in full once and name it by a number
   after that, the radius of a fillet whose dimension has a name of its own or is another one's, and the distance
   of a chamfer that has no name in the record. Both converters.

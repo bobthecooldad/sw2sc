@@ -169,7 +169,7 @@ impl Timed<'_> {
     }
 
     fn cached(&mut self, what: u8, design: &Value, f: impl FnOnce(&mut dyn Evaluator, &Value) -> Option<Value>) -> Option<Value> {
-        if self.inner.now() > self.deadline.get() {
+        if design.is_null() || self.inner.now() > self.deadline.get() {
             return None;
         }
         let k = (what, key_of(design));
@@ -186,7 +186,7 @@ impl Timed<'_> {
 
 impl Evaluator for Timed<'_> {
     fn evaluate(&mut self, design: &Value) -> Option<Eval> {
-        if self.inner.now() > self.deadline.get() {
+        if design.is_null() || self.inner.now() > self.deadline.get() {
             return None;
         }
         let k = key_of(design);
@@ -441,10 +441,12 @@ impl Ctx<'_> {
     }
 
     fn prefix(&mut self, choices: &Choices, picks: &Picks, upto: &str) -> (Value, Option<Eval>) {
-        let d = self.design(choices, picks, Some(upto));
-        if self.out.gave_up.is_some() || self.hopeless.is_some() || self.first_over() || self.refused_over() {
-            return (d, None);
+        // (past its time the search writes no design either: a large part's takes as long as a
+        // build, and the loops still running come here once for each way they have left)
+        if self.out.gave_up.is_some() || self.hopeless.is_some() || self.first_over() || self.refused_over() || self.ev.out_of_time() {
+            return (Value::Null, None);
         }
+        let d = self.design(choices, picks, Some(upto));
         let r = self.ev.evaluate(&d);
         if let Some(e) = &r {
             let f = self.fails.entry(upto.to_string()).or_default();
