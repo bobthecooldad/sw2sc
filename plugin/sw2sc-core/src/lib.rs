@@ -7,6 +7,7 @@ pub mod swfile;
 pub mod archive;
 pub mod design;
 pub mod left_out;
+pub mod edge_regions;
 pub mod line_regions;
 pub mod features;
 pub mod pyfmt;

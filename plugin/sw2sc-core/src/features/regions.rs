@@ -337,13 +337,16 @@ fn curve(sk: &mut Sketch, record: &Record, points: &[Point]) -> Option<(char, us
     Some(('a', sk.arcs.len() - 1, anticlockwise))
 }
 
+/// Why regions are left out where the sketch lacks one of their curves.
+const NO_CURVE: &str = "a region has a curve the sketch does not";
+
 /// The box round a region's curves, each taken whole.
 fn extent(sk: &Sketch, region: &Region) -> [f64; 4] {
     let mut out = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
     let mut add = |x: f64, y: f64, r: f64| {
         out = [out[0].min(x - r), out[1].min(y - r), out[2].max(x + r), out[3].max(y + r)];
     };
-    for (id, _) in region {
+    for (id, _) in region.iter().filter(|(id, _)| !id.starts_with('?')) {
         let n = id[1..].parse::<usize>().unwrap_or(1) - 1;
         match id.as_bytes()[0] {
             b'c' => { let (m, r) = sk.circles[n]; let p = sk.points[&m]; add(p.0, p.1, r); }
@@ -369,7 +372,11 @@ fn picked_regions(b: &[u8], source: &Sketch, start: usize, contours: &[Vec<Edge>
         if curves.contains_key(&edge.2) {
             continue;
         }
-        let missing = || "a region has a curve the sketch does not".to_string();
+        let missing = || NO_CURVE.to_string();
+        if edge.2 != 0 && !by_number.contains_key(&edge.2) {     // (an edge of the body the sketch lies on)
+            curves.insert(edge.2, ('?', edge.2 as usize - 1, true));
+            continue;
+        }
         let record = *by_number.get(&edge.2).filter(|x| x.len() == 1).ok_or_else(missing)?.first().unwrap();
         let got = curve(&mut sk, &record, &points).ok_or_else(missing)?;
         curves.insert(edge.2, got);
@@ -394,7 +401,7 @@ fn picked_regions(b: &[u8], source: &Sketch, start: usize, contours: &[Vec<Edge>
             for edge in run {
                 let (kind, n, along) = curves[&edge.2];
                 let left = sides.iter().find(|(c, _)| *c == edge.3).map(|(_, side)| (*side == "left") == along);
-                let side = left.map(|left| match (kind, left) {
+                let side = left.filter(|_| kind != '?').map(|left| match (kind, left) {
                     ('l', true) => "left",
                     ('l', false) => "right",
                     (_, true) => "inside",
@@ -410,7 +417,10 @@ fn picked_regions(b: &[u8], source: &Sketch, start: usize, contours: &[Vec<Edge>
             }
             outlines.push(outline);
         }
-        if outlines.len() > 1 {
+        let edges = |r: &Region| r.iter().filter(|(id, _)| id.starts_with('?')).count();
+        if let Some(n) = outlines.iter().position(|r| edges(r) == r.len()) {      // (all round it: an edge of the body)
+            outlines.swap(0, n);
+        } else if outlines.len() > 1 {
             let boxes: Vec<[f64; 4]> = outlines.iter().map(|r| extent(&sk, r)).collect();
             let outer: Vec<usize> = (0..boxes.len()).filter(|&n| boxes.iter().enumerate().all(|(m, y)| {
                 let x = &boxes[n];
@@ -709,11 +719,15 @@ fn read_regions(b: &[u8], feats: &mut [Feature]) {
             let got = picked_regions(b, from, feats[source].offset, &contours, to, &outlines)?;
             // (another feature uses the sketch as it is)
             if feats.iter().filter(|g| g.profile == f.profile).count() > 1 && !same_curves(to, &got.0) {
-                return Err("a region has a curve the sketch does not".into());
+                return Err(NO_CURVE.into());
             }
             Ok(got)
         });
         match got {
+            Ok((sk, regions)) if regions.iter().flatten().any(|(id, _)| id.starts_with('?')) => {
+                feats[k].regions_unread = NO_CURVE.into();
+                feats[k].edge_regions = Some(Box::new((sk, regions)));
+            }
             Ok((sk, regions)) => {
                 feats[own].sketch = Some(sk);
                 feats[k].regions = Some(regions);
@@ -923,6 +937,13 @@ mod tests {
         assert_eq!(profiles(&sk, boss.regions.as_ref().unwrap(), false), json!({"type": "sided_curves", "loops": [
             [{"curve": "c1", "side": "inside"}, {"curve": "c2", "side": "outside"}]]}));
         assert_eq!(profiles(&sk, boss.regions.as_ref().unwrap(), true), json!({"type": "curves", "loops": [["c1", "c2"]]}));
+    }
+
+    #[test]
+    fn a_curve_no_record_draws_is_an_edge_of_the_body() {
+        let (_, boss) = part(&CROSSED, &crossed(1), &[vec![(9, 9, 1, LEFT), (1, 1, 9, RIGHT)]], two, 0);
+        assert!(boss.regions.is_none() && !boss.regions_unread.is_empty());
+        assert_eq!(boss.edge_regions.unwrap().1, vec![vec![("c1".to_string(), Some("inside")), ("?9".to_string(), None)]]);
     }
 
     #[test]

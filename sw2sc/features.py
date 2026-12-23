@@ -476,6 +476,7 @@ class Feature:
     profile: str | None = None   # name of the sketch an extrude uses
     selected_loops: list | None = None  # contours this feature uses, confirmed by its saved faces
     regions: list | None = None  # the parts of its sketch the record says it takes (see regions.read)
+    edge_regions: tuple | None = None   # (sketch, regions) where some curves (`?n`) are edges of the body (`edge_regions`)
     regions_unread: str = ""     # why a choice of regions in its record could not be used
     split_chain: bool = False  # an explicitly referenced open sketch chain is the split tool
     reason: str = ""

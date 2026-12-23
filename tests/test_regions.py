@@ -113,6 +113,11 @@ class RegionTests(unittest.TestCase):
         _sk, boss = self.read(CROSSED, crossed(-1), [edges], circles=[(1, 0.01), (3, 0.01)])
         self.assertEqual(boss.regions, [[("c1", "inside"), ("c2", "outside")]])
 
+    def test_a_curve_no_record_draws_is_an_edge_of_the_body(self):
+        _sk, boss = self.read(CROSSED, crossed(), [[(9, 9, 1, LEFT), (1, 1, 9, RIGHT)]], circles=[(1, 0.01), (3, 0.01)])
+        self.assertEqual((boss.regions, bool(boss.regions_unread)), (None, True))
+        self.assertEqual(boss.edge_regions[1], [[("c1", "inside"), ("?9", None)]])
+
     def test_a_whole_loop_goes_by_its_curves(self):
         points = [(0.0, 0.0), (0.01, 0.0), (0.05, 0.0), (0.06, 0.0)]
         sk, boss = self.read(points, crossed(), [alone(2, LEFT)], circles=[(1, 0.01), (3, 0.01)])

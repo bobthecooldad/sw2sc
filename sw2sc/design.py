@@ -2520,6 +2520,15 @@ def design(name: str, feats: list[Feature], choices: dict, planes: dict | None =
                              choices.get("sweeps:" + f.name))
             if f.name in selected:
                 sk = select_sketch_loops(sk, selected[f.name])
+            way = (fillets or {}).get("edges:" + f.name)
+            if way:
+                import copy
+                from .edge_regions import apply
+                e, _regions = apply(*next(g.edge_regions for g in feats if g.profile == f.name and g.edge_regions), way)
+                sk = copy.copy(sk)
+                for k in ("points", "lines", "arcs", "circles", "arc_starts", "construction", "construction_arcs",
+                          "arc_construction", "construction_circles"):
+                    setattr(sk, k, getattr(e, k))
             recovered = (fillets or {}).get("profile_lines:" + f.name)
             if recovered:
                 import copy
@@ -2573,6 +2582,10 @@ def design(name: str, feats: list[Feature], choices: dict, planes: dict | None =
             if f.regions:       # the record says which parts of the sketch
                 from .regions import profiles as region_profiles
                 profiles = region_profiles(sk_of[f.profile], f.regions, bool((fillets or {}).get("curves:" + f.name)))
+            elif f.edge_regions and (fillets or {}).get("edges:" + f.profile):
+                from .edge_regions import apply
+                from .regions import profiles as region_profiles
+                profiles = region_profiles(*apply(*f.edge_regions, fillets["edges:" + f.profile]), True)
             elif region is not None:
                 from .line_regions import line_regions
                 plan = line_regions(sk_of[f.profile])

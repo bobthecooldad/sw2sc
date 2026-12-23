@@ -35,6 +35,10 @@ record structure and behavior. Avoid file-specific tests, identifiers and expect
   construction: 520 such lines were read as part of the outline, and are not now. Five arcs read as full circles
   are now arcs. The records also keep curves deleted since, in parts that already work too, so a curve only they
   have is not added.
+- A picked region can end at an edge of the body the sketch lies on (80 bosses and cuts in 47 local parts name a curve
+  the sketch has no record of). The rebuild looks for it among the body's edges in the sketch's plane that meet the
+  curves beside it, and draws it in the sketch, without a constraint to the edge: it does not follow the body when that
+  is changed. A few such numbers are curves since deleted from the sketch, and those regions are still not read.
 - The list of outlines a boss or cut picks has a kind before it. In 105 local features it is 1, the outlines
   named; in 17 it is 2, and the outline named is no choice: regions picked with it stand (checked on one part by
   volume), else the whole sketch is used. One is 3, not understood.

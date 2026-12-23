@@ -4058,10 +4058,19 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                 let long: BTreeSet<usize> = pick(&format!("long:{}", f.name)).and_then(Value::as_array).map_or(BTreeSet::new(), |a| a.iter().filter_map(|x| x.as_u64().map(|v| v as usize)).collect());
                 // moved in its plane (see below)
                 let shift = pick(&format!("shift:{}", f.name)).and_then(Value::as_array).cloned();
+                let with_edges = pick(&format!("edges:{}", f.name)).and_then(|way| {
+                    let (sk, regions) = &**feats.iter().find_map(|g| g.edge_regions.as_ref().filter(|_| g.profile.as_ref() == Some(&f.name)))?;
+                    crate::edge_regions::apply(sk, regions, way)
+                });
                 let fm = &mut feats[fi];
                 let skm = fm.sketch.as_mut().unwrap();
                 skm.choice = choice;
                 let mut sk = with_centres(skm, &flips);
+                if let Some((e, _)) = with_edges {
+                    (sk.points, sk.lines, sk.arcs, sk.circles, sk.arc_starts) = (e.points, e.lines, e.arcs, e.circles, e.arc_starts);
+                    (sk.construction, sk.construction_arcs, sk.arc_construction, sk.construction_circles) =
+                        (e.construction, e.construction_arcs, e.arc_construction, e.construction_circles);
+                }
                 sk.long_arcs = long;
                 if let Some(loops) = selected.get(&fm.name) {
                     sk = select_sketch_loops(&sk, loops);
@@ -4155,6 +4164,11 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                 let mut g = extrude_feature(f, nid, ids[&prof], &d, &op, &profiles, to.filter(|_| !all));
                 if let Some(regions) = &f.regions {     // the record says which parts of the sketch
                     g["profiles"] = crate::features::regions::profiles(sk, regions, pick(&format!("curves:{}", f.name)).is_some());
+                }
+                if let (Some(way), Some(e)) = (pick(&format!("edges:{prof}")), &f.edge_regions) {
+                    if let Some((drawn, regions)) = crate::edge_regions::apply(&e.0, &e.1, way) {
+                        g["profiles"] = crate::features::regions::profiles(&drawn, &regions, true);
+                    }
                 }
                 if all {
                     g["extent"] = json!({"convention": "total_distance", "direction": d, "distance": "0", "through_all": true});

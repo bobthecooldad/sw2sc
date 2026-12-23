@@ -4302,6 +4302,23 @@ fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Pick
             }
         }
     }
+    // (regions that end at edges of the body so far, with those drawn in the sketch)
+    if let (true, Some(e), Some(profile)) = (i > 0, &f.edge_regions, f.profile.as_deref()) {
+        let key = format!("edges:{profile}");
+        if picks.get(&key).is_none() {
+            let (d, _) = ctx.prefix(choices, picks, &sh.order[i - 1].name);
+            let edges = ctx.ev.edges(&d).unwrap_or_default();
+            let on = ctx.planes.get(profile).copied().unwrap_or(0);
+            let ways = e.0.planes.get(on.min(e.0.planes.len().saturating_sub(1))).map_or(vec![], |p| crate::edge_regions::ways(&e.0, &e.1, &edges, &p.0));
+            if std::env::var_os("SW2SC_TRACE").is_some() {
+                eprintln!("trace: {}: {} edges, ways to close its regions: {}", f.name, edges.as_array().map_or(0, Vec::len), json!(ways));
+            }
+            for way in ways {
+                if ctx.late() { break; }
+                if step(ctx, sh, i, choices, &picks.with(&key, way), vol, sink) { return true; }
+            }
+        }
+    }
     if matches!(f.kind.as_str(), "revolve" | "revcut") && picks.get(&format!("revolve_profile:{}", f.name)).is_none() {
         if let Some(sk) = f.profile.as_deref().and_then(|p| ctx.by_fname(p)).and_then(|g| g.sketch.as_ref()) {
             for (line, axis, curves) in design::revolve_closures(sk) {

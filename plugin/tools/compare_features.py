@@ -66,7 +66,7 @@ def py_feature(f):
     }
     out = {
         "kind": f.kind, "name": f.name, "offset": f.offset, "cls": f.cls, "sketch": sk,
-        "depth_mm": f.depth_mm, "profile": f.profile, "selected_loops": f.selected_loops, "regions": [[list(c) for c in r] for r in f.regions] if f.regions else None, "regions_unread": f.regions_unread, "split_chain": f.split_chain,
+        "depth_mm": f.depth_mm, "profile": f.profile, "selected_loops": f.selected_loops, "regions": [[list(c) for c in r] for r in f.regions] if f.regions else None, "regions_unread": f.regions_unread, "edge_regions": [[list(c) for c in r] for r in f.edge_regions[1]] if f.edge_regions else None, "split_chain": f.split_chain,
         "reason": f.reason, "frame": frame(f.frame) if f.frame else None,
         "end_type": f.end_type, "end_plane": frame(f.end_plane) if f.end_plane else None, "end_point": f.end_point,
         "through_all": f.through_all, "mid_plane": f.mid_plane, "both_ways": f.both_ways, "depth_sides_mm": f.depth_sides_mm, "angle_deg": f.angle_deg, "fid": f.fid, "radius_mm": f.radius_mm, "full_round": f.full_round,

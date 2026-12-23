@@ -49,6 +49,7 @@ _VERTEX_END = re.compile(rb"\x02\0{11}(?=" + _TAG + rb"\0\0|" + _INTRO + rb"[\x0
 _OUTLINE_END = re.compile(rb"\x01\0(.{2})\0\0\x01\0\0\0\xff{12}", re.S)
 _WHOLE_SKETCH = re.compile(rb"\x02\0(?:" + _INTRO + rb"\x09\0suObArray|" + _TAG + rb").{2}(?:" + _INTRO +
                            rb"\x0f\0moSketchChain_c|" + _TAG + rb")\Z", re.S)
+_NO_CURVE = "a region has a curve the sketch does not"
 _WRITTEN_OUT = 600    # the longest a reference that spells out its document has been seen to be
 
 
@@ -250,7 +251,7 @@ def _curve(sk, record, points: list, anticlockwise: bool):
 
 def _extent(sk, ring: list) -> tuple:
     xs, ys = [], []
-    for cid, _side in ring:
+    for cid, _side in (x for x in ring if x[0][0] != "?"):
         n = int(cid[1:]) - 1
         if cid[0] == "c":
             (x, y), r = sk.points[sk.circles[n][0]], sk.circles[n][1]
@@ -459,11 +460,13 @@ def _read_regions(b: bytes, feats: list) -> None:
             got = "its regions are of another sketch" if source is not own and not _same_curves(source.sketch, own.sketch) \
                 else picked_regions(b, source.sketch, source.offset, got[1], own.sketch, outlines)
             if not isinstance(got, str) and not alone and not _same_curves(own.sketch, got[0]):
-                got = "a region has a curve the sketch does not"    # (another feature uses the sketch as it is)
+                got = _NO_CURVE    # (another feature uses the sketch as it is)
         if got == "":
             continue
         if isinstance(got, str):
             f.regions_unread = got
+        elif any(cid[0] == "?" for r in got[1] for cid, _side in r):
+            f.regions_unread, f.edge_regions = _NO_CURVE, got
         else:
             own.sketch, f.regions = got
 
@@ -530,10 +533,13 @@ def picked_regions(b: bytes, source, start: int, contours: list, sk=None, outlin
         for _before, _after, number, _cls in edges:
             if number in curves:
                 continue
+            if number and number not in by_number:      # an edge of the body the sketch lies on
+                curves[number] = f"?{number}", True
+                continue
             got = by_number.get(number, ())
             curves[number] = _curve(sk, got[0][0], points, got[0][1]) if len(got) == 1 else None
             if curves[number] is None:
-                return "a region has a curve the sketch does not"
+                return _NO_CURVE
             cid = curves[number][0]
             n = int(cid[1:]) - 1
             if cid[0] == "l":
@@ -555,7 +561,7 @@ def picked_regions(b: bytes, source, start: int, contours: list, sk=None, outlin
             outline = []
             for _before, _after, number, cls in run:
                 cid, along = curves[number]
-                side = sides.get(cls)
+                side = sides.get(cls) if cid[0] != "?" else None
                 if side and cid[0] == "l" and not along:
                     side = "left" if side == "right" else "right"
                 elif side and cid[0] != "l":
@@ -565,7 +571,10 @@ def picked_regions(b: bytes, source, start: int, contours: list, sk=None, outlin
             if len(outline) > 1 and outline[0] == outline[-1]:
                 outline.pop()
             outlines.append(outline)
-        if len(outlines) > 1:
+        around = next((r for r in outlines if all(cid[0] == "?" for cid, _side in r)), None)
+        if around is not None:      # (all round it: an edge of the body)
+            outlines = [around]
+        elif len(outlines) > 1:
             boxes = [_extent(sk, r) for r in outlines]
             outer = [n for n, x in enumerate(boxes) if all(
                 m == n or (x[0] < y[0] and x[1] < y[1] and x[2] > y[2] and x[3] > y[3]) for m, y in enumerate(boxes))]

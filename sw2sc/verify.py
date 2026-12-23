@@ -2724,6 +2724,15 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                 for n in range(len(plan[1])):
                     yield from step(i, choices, dict(base, **{"line_region:" + f.profile: n}), vol, planes)
                 return
+        # (regions that end at edges of the body so far, with those drawn in the sketch)
+        if i > 0 and f.edge_regions and f.profile and "edges:" + f.profile not in picked:
+            from .edge_regions import ways
+            from .fillets import _edge_answers
+            sk, own = f.edge_regions
+            d, _r = _prefix(name, feats, choices, planes, constraints, picked, order[i - 1].name, cli, tmp)
+            edges = [e for r in _edge_answers(d, cli, tmp) or [] for e in r.get("edges", [])]
+            for way in ways(sk, own, edges, sk.planes[min(planes.get(f.profile, 0), len(sk.planes) - 1)][:2]) if sk.planes else []:
+                yield from step(i, choices, dict(picked, **{"edges:" + f.profile: way}), vol, planes)
         if f.kind in ("revolve", "revcut") and f.profile and "revolve_profile:" + f.name not in picked:
             from .profile_candidates import revolve_closures
             sk = next((g.sketch for g in feats if g.name == f.profile), None)

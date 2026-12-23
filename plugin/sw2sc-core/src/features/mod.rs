@@ -431,6 +431,9 @@ pub struct Feature {
     pub selected_loops: Option<Vec<Vec<String>>>,
     /// The parts of its sketch the record says it takes (see `regions`).
     pub regions: Option<Vec<regions::Region>>,
+    /// The same where some of their curves (`?n`) are edges of the body the sketch lies on, with
+    /// the sketch they are of (see `edge_regions`).
+    pub edge_regions: Option<Box<(Sketch, Vec<regions::Region>)>>,
     /// Why a choice of regions in its record could not be used.
     pub regions_unread: String,
     /// The split uses a complete, explicitly referenced open chain of sketch lines.
