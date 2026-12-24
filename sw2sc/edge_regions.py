@@ -1,9 +1,11 @@
 """Picked sketch regions that end at edges of the body the sketch lies on.
 
 SolidWorks closes a region of a sketch with the model edges in the sketch's plane too. The region's
-record names such an edge by a number no curve record of the sketch has. The rebuild looks for it
-among the edges the body has at that point: the ones in the sketch's plane that meet each curve the
-record puts next to it. The edge is then drawn in the sketch, and the region picked."""
+record names such an edge by a number no curve record of the sketch has. A curve deleted and drawn
+again after the region was picked leaves such a number too: the new one has another. The rebuild
+looks for it among the curves of the sketch no region names, and among the edges the body has at
+that point in the sketch's plane: one that meets each curve the record puts next to it. An edge is
+then drawn in the sketch, and the region picked."""
 from __future__ import annotations
 
 import copy
@@ -11,6 +13,8 @@ import math
 
 NEAR = 1e-6     # how far (m) a curve can be from the edge it ends at
 WAYS = 8        # the most ways to take the edges that are tried
+KEPT = 64       # the most ways kept from one region to the next
+STEPS = 200000  # the most curves looked at
 
 
 def _off_segment(p, a, b) -> float:
@@ -104,24 +108,78 @@ def in_plane(edges: list, frame) -> list:
     return out
 
 
+def _own_curves(sk, regions: list) -> list:
+    """The curves of the sketch, construction aside, that the regions name nowhere."""
+    named = {cid for region in regions for cid, _side in region}
+    left_out = {"l": set(sk.construction), "a": set(sk.construction_arcs) | set(sk.arc_construction),
+                "c": set(sk.construction_circles)}
+    out = []
+    for kind, curves in (("l", sk.lines), ("a", sk.arcs), ("c", sk.circles)):
+        for n in range(len(curves)):
+            cid = f"{kind}{n + 1}"
+            curve = None if n in left_out[kind] or cid in named else _drawn(sk, cid)
+            if curve:
+                out.append((cid, curve))
+    return out
+
+
 def ways(sk, regions: list, edges: list, frame) -> list:
-    """The ways to take each edge the regions name (`?n`) for one of the body's."""
-    beside: dict = {}
-    for region in regions:
-        for n, (cid, _side) in enumerate(region):
+    """The ways to take each curve the regions name that the sketch has no record of (`?n`): for a
+    curve of the sketch they name nowhere (one drawn again has a new number), or for one of the
+    body's edges. Each meets the curves next to it in its region."""
+    pool = [({"own": cid}, curve) for cid, curve in _own_curves(sk, regions)]
+    drawn = [c for c in (_drawn(sk, cid) for r in regions for cid, _side in r if cid[0] != "?") if c]
+    # (an edge under a curve of the sketch is that curve)
+    pool += [({c[0]: list(c[1])}, c) for c in in_plane(edges, frame)
+             if not any(_same(o, c) for o in [q for _v, q in pool] + drawn)]
+    used_in: dict = {}
+    for k, region in enumerate(regions):
+        for cid, _side in region:
             if cid[0] == "?":
-                beside.setdefault(cid, set()).update(
-                    o for o in (region[(n + 1) % len(region)][0], region[n - 1][0]) if o != cid)
-    own = [_drawn(sk, f"c{n + 1}") for n in range(len(sk.circles)) if n not in sk.construction_circles]
-    # (not one the sketch has a circle on already: the record would name that)
-    found = [c for c in in_plane(edges, frame) if not any(o and _same(o, c) for o in own)]
-    out: list = [{}]
-    for cid in sorted(beside):
-        near = [c for c in (_drawn(sk, o) for o in beside[cid] if o[0] != "?") if c]
-        fit = [c for c in found if all(meet(c, o) for o in near)]
-        out = [{**way, cid: {c[0]: list(c[1])}} for way in out for c in fit
-               if {c[0]: list(c[1])} not in way.values()][:WAYS]
-    return [way for way in out if way]
+                used_in.setdefault(cid, set()).add(k)
+    steps = [STEPS]
+    found = [({}, frozenset())]     # (what each `?n` is so far, in the pool; the regions so far)
+    for k, region in enumerate(regions):
+        ring = [cid for cid, _side in region]
+        beside = {cid: [o for n, x in enumerate(ring) if x == cid for o in (ring[(n + 1) % len(ring)], ring[n - 1]) if o != cid]
+                  for cid in ring if cid[0] == "?"}
+        if not beside:
+            continue
+        shared = {cid for cid in beside if len(used_in[cid]) > 1}
+        nxt: dict = {}
+        for way, made in found:
+            for full in _fill(way, beside, pool, sk, steps):
+                key = (made | {frozenset(str(full.get(cid, cid)) for cid in ring)},
+                       tuple(sorted((cid, full[cid]) for x in (way, shared) for cid in x if len(used_in[cid]) > 1)))
+                if key not in nxt and len(nxt) < KEPT:
+                    nxt[key] = full
+        found = [(full, made) for (made, _s), full in nxt.items()]
+    out, seen = [], []
+    for full, made in found:
+        if full and made not in seen:
+            seen.append(made)
+            out.append({cid: pool[n][0] for cid, n in sorted(full.items())})
+    return out[:WAYS]
+
+
+def _fill(way: dict, beside: dict, pool: list, sk, steps: list):
+    """Every way to go on from `way` with the unknown curves of one region, each the place of its
+    curve in the pool; the one next to the most curves already known goes first."""
+    todo = [cid for cid in sorted(beside) if cid not in way]
+    if not todo:
+        yield way
+        return
+    known = lambda o: o[0] != "?" or o in way  # noqa: E731
+    cid = max(todo, key=lambda c: len({o for o in beside[c] if known(o)}))      # (the first of the most)
+    near = [c for c in (pool[way[o]][1] if o in way else _drawn(sk, o) for o in beside[cid] if known(o)) if c]
+    for n, (_value, curve) in enumerate(pool):
+        if steps[0] <= 0:
+            return
+        steps[0] -= 1
+        # (a curve that is a whole region's outline closes by itself)
+        if n in way.values() or not beside[cid] and curve[0] != "circle" or not all(meet(curve, o) for o in near):
+            continue
+        yield from _fill({**way, cid: n}, beside, pool, sk, steps)
 
 
 def apply(sk, regions: list, way: dict):
@@ -138,7 +196,9 @@ def apply(sk, regions: list, way: dict):
         return pid
     for cid, curve in way.items():
         (kind, v), = curve.items()
-        if kind == "circle":
+        if kind == "own":
+            names[cid] = v
+        elif kind == "circle":
             sk.circles.append((point(*v[:2]), v[2]))
             names[cid] = f"c{len(sk.circles)}"
         elif kind == "arc":

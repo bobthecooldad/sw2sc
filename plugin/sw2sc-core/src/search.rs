@@ -4302,12 +4302,15 @@ fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Pick
             }
         }
     }
-    // (regions that end at edges of the body so far, with those drawn in the sketch)
-    if let (true, Some(e), Some(profile)) = (i > 0, &f.edge_regions, f.profile.as_deref()) {
+    // (regions with curves drawn again since, or that end at edges of the body so far, with those
+    // drawn in the sketch)
+    if let (Some(e), Some(profile)) = (&f.edge_regions, f.profile.as_deref()) {
         let key = format!("edges:{profile}");
         if picks.get(&key).is_none() {
-            let (d, _) = ctx.prefix(choices, picks, &sh.order[i - 1].name);
-            let edges = ctx.ev.edges(&d).unwrap_or_default();
+            let edges = if i > 0 {
+                let (d, _) = ctx.prefix(choices, picks, &sh.order[i - 1].name);
+                ctx.ev.edges(&d).unwrap_or_default()
+            } else { Value::Null };
             let on = ctx.planes.get(profile).copied().unwrap_or(0);
             let ways = e.0.planes.get(on.min(e.0.planes.len().saturating_sub(1))).map_or(vec![], |p| crate::edge_regions::ways(&e.0, &e.1, &edges, &p.0));
             if std::env::var_os("SW2SC_TRACE").is_some() {

@@ -175,7 +175,8 @@ def rings(edges: list):
     out, run = [], []
     if any((e[0] is None) != (e[1] is None) for e in edges):
         joined = {e[2]: e for e in reversed(edges) if None in e[:2]}      # (the first edge of each curve)
-        rest = [e for e in edges if None not in e[:2]]
+        # (a loop other curves touch is written in pieces, some between two of its own)
+        rest = [e for e in edges if None not in e[:2] and e[2] not in joined]
         others = rings(rest) if rest else []
         return None if others is None else [[e] for e in reversed(joined.values())] + others
     for n, edge in enumerate(edges):
@@ -230,6 +231,9 @@ def _curve(sk, record, points: list, anticlockwise: bool):
         else:
             found = [(f"a{n + 1}", anticlockwise) for n, (u, v, w) in enumerate(sk.arcs)
                      if near(w, centre) and (ends(u, v) or ends(v, u))]
+            if len(found) == 2:     # the two parts of one circle: each runs from the end the other ends at
+                found = [(_part_of_circle(sk, *(int(cid[1:]) - 1 for cid, _along in found), pa if anticlockwise else pc),
+                          anticlockwise)]
     if found:
         return found[0] if len(found) == 1 else None
     ids = [points[n][1] if n < len(points) else None for n in (a, c, tail[0])]
@@ -249,7 +253,21 @@ def _curve(sk, record, points: list, anticlockwise: bool):
     return f"a{len(sk.arcs)}", anticlockwise
 
 
+def _part_of_circle(sk, m: int, n: int, start) -> str:
+    """Which of the arcs m and n, between the same ends round the same centre, is drawn anticlockwise
+    from `start`. Where neither is settled yet, m starts at its first end and n at the other."""
+    P = sk.points
+    first = sk.arc_starts.get(m)
+    if first is None:
+        other = sk.arc_starts.get(n)
+        first = next((p for p in sk.arcs[m][:2] if other is not None and math.dist(P[p], P[other]) > 1e-7), sk.arcs[m][0])
+    last = next(p for p in sk.arcs[n][:2] if math.dist(P[p], P[first]) > 1e-7)
+    sk.arc_starts.update({m: first, n: last})
+    return f"a{(m if math.dist(P[first], start) < 1e-7 else n) + 1}"
+
+
 def _extent(sk, ring: list) -> tuple:
+    from .sketchread import _arc_ends
     xs, ys = [], []
     for cid, _side in (x for x in ring if x[0][0] != "?"):
         n = int(cid[1:]) - 1
@@ -261,6 +279,15 @@ def _extent(sk, ring: list) -> tuple:
             for pid in (sk.lines[n] if cid[0] == "l" else sk.arcs[n][:2]):
                 xs.append(sk.points[pid][0])
                 ys.append(sk.points[pid][1])
+            if cid[0] == "a":       # where it goes furthest out between its ends
+                a, c = _arc_ends(sk, *sk.arcs[n], n)
+                (x, y), (ax, ay), (cx, cy) = (sk.points[pid] for pid in (sk.arcs[n][2], a, c))
+                r, first = math.hypot(ax - x, ay - y), math.atan2(ay - y, ax - x)
+                sweep = (math.atan2(cy - y, cx - x) - first) % math.tau
+                for k, (dx, dy) in enumerate(((1, 0), (0, 1), (-1, 0), (0, -1))):
+                    if (k * math.pi / 2 - first) % math.tau < sweep:
+                        xs.append(x + r * dx)
+                        ys.append(y + r * dy)
     return min(xs), min(ys), max(xs), max(ys)
 
 
@@ -457,9 +484,10 @@ def _read_regions(b: bytes, feats: list) -> None:
         if not isinstance(got, str):
             source = by_id[got[0]]
             alone = sum(g.profile == f.profile for g in feats) == 1
-            got = "its regions are of another sketch" if source is not own and not _same_curves(source.sketch, own.sketch) \
-                else picked_regions(b, source.sketch, source.offset, got[1], own.sketch, outlines)
-            if not isinstance(got, str) and not alone and not _same_curves(own.sketch, got[0]):
+            mine = own.sketch if source is own else _with_construction_of(own.sketch, source.sketch)
+            got = "its regions are of another sketch" if mine is None \
+                else picked_regions(b, source.sketch, source.offset, got[1], mine, outlines)
+            if not isinstance(got, str) and not alone and not _same_curves(mine, got[0]):
                 got = _NO_CURVE    # (another feature uses the sketch as it is)
         if got == "":
             continue
@@ -469,6 +497,18 @@ def _read_regions(b: bytes, feats: list) -> None:
             f.regions_unread, f.edge_regions = _NO_CURVE, got
         else:
             own.sketch, f.regions = got
+
+
+def _with_construction_of(sk, source):
+    """The sketch `sk`, a second reading of `source`, with what either has as construction: a sketch
+    used again has few of its curve records the second time. None where their curves differ."""
+    import copy
+    a, b = copy.copy(sk), copy.copy(source)
+    lines, circles = set(sk.construction) | set(source.construction), set(sk.construction_circles) | set(source.construction_circles)
+    arcs = set().union(sk.construction_arcs, sk.arc_construction, source.construction_arcs, source.arc_construction)
+    for s in (a, b):
+        s.construction, s.construction_arcs, s.construction_circles = set(lines), set(arcs), set(circles)
+    return a if _same_curves(a, b) else None
 
 
 def _same_curves(a, b) -> bool:
@@ -533,14 +573,13 @@ def picked_regions(b: bytes, source, start: int, contours: list, sk=None, outlin
         for _before, _after, number, _cls in edges:
             if number in curves:
                 continue
-            if number and number not in by_number:      # an edge of the body the sketch lies on
+            got = by_number.get(number, ())
+            curve = _curve(sk, got[0][0], points, got[0][1]) if len(got) == 1 else None
+            if curve is None:       # an edge of the body the sketch lies on, or a curve drawn again since
                 curves[number] = f"?{number}", True
                 continue
-            got = by_number.get(number, ())
-            curves[number] = _curve(sk, got[0][0], points, got[0][1]) if len(got) == 1 else None
-            if curves[number] is None:
-                return _NO_CURVE
-            cid = curves[number][0]
+            curves[number] = curve
+            cid = curve[0]
             n = int(cid[1:]) - 1
             if cid[0] == "l":
                 sk.construction = set(sk.construction) - {n}

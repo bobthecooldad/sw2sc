@@ -1,9 +1,11 @@
 //! Picked sketch regions that end at edges of the body the sketch lies on. Python's `sw2sc.edge_regions`.
 //!
 //! SolidWorks closes a region of a sketch with the model edges in the sketch's plane too. The
-//! region's record names such an edge by a number no curve record of the sketch has. The rebuild
-//! looks for it among the edges the body has at that point: the ones in the sketch's plane that meet
-//! each curve the record puts next to it. The edge is then drawn in the sketch, and the region picked.
+//! region's record names such an edge by a number no curve record of the sketch has. A curve deleted
+//! and drawn again after the region was picked leaves such a number too: the new one has another. The
+//! rebuild looks for it among the curves of the sketch no region names, and among the edges the body
+//! has at that point in the sketch's plane: one that meets each curve the record puts next to it. An
+//! edge is then drawn in the sketch, and the region picked.
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{json, Map, Value};
@@ -15,6 +17,10 @@ use crate::features::{Frame, Sketch};
 const NEAR: f64 = 1e-6;
 /// The most ways to take the edges that are tried.
 const WAYS: usize = 8;
+/// The most ways kept from one region to the next.
+const KEPT: usize = 64;
+/// The most curves looked at.
+const STEPS: usize = 200_000;
 
 type P = (f64, f64);
 
@@ -67,6 +73,15 @@ fn drawn(sk: &Sketch, id: &str) -> Option<Curve> {
     })
 }
 
+fn same(a: Curve, b: Curve) -> bool {
+    match (a, b) {
+        (Curve::Line(p, q), Curve::Line(u, v)) => dist(p, u).max(dist(q, v)) < NEAR || dist(p, v).max(dist(q, u)) < NEAR,
+        (Curve::Arc(p, q, m), Curve::Arc(u, v, n)) => dist(p, u).max(dist(q, v)).max(dist(m, n)) < NEAR,
+        (Curve::Circle(m, r), Curve::Circle(n, s)) => dist(m, n).max((r - s).abs()) < NEAR,
+        _ => false,
+    }
+}
+
 /// The edges (`model.edges`) that lie in the sketch's plane, as curves there, each once.
 fn in_plane(edges: &Value, frame: &Frame) -> Vec<Curve> {
     let ([x, y, n], t) = frame;
@@ -101,13 +116,7 @@ fn in_plane(edges: &Value, frame: &Frame) -> Vec<Curve> {
             if (length - turn(from, to) * r).abs() > 1e-3 * r { continue; }     // (no arc)
             Curve::Arc(from, to, c)
         };
-        let same = |o: &Curve| match (*o, curve) {
-            (Curve::Line(p, q), Curve::Line(u, v)) => dist(p, u).max(dist(q, v)) < NEAR || dist(p, v).max(dist(q, u)) < NEAR,
-            (Curve::Arc(p, q, m), Curve::Arc(u, v, n)) => dist(p, u).max(dist(q, v)).max(dist(m, n)) < NEAR,
-            (Curve::Circle(m, r), Curve::Circle(n, s)) => dist(m, n).max((r - s).abs()) < NEAR,
-            _ => false,
-        };
-        if !out.iter().any(same) {
+        if !out.iter().any(|o| same(*o, curve)) {
             out.push(curve);
         }
     }
@@ -122,39 +131,88 @@ fn written(c: Curve) -> Value {
     }
 }
 
-/// The ways to take each edge the regions name (`?n`) for one of the body's.
+/// The curves of the sketch, construction aside, that the regions name nowhere.
+fn own_curves(sk: &Sketch, regions: &[Region]) -> Vec<(String, Curve)> {
+    let named: BTreeSet<&str> = regions.iter().flatten().map(|(id, _)| id.as_str()).collect();
+    let lines = (0..sk.lines.len()).filter(|n| !sk.construction.contains(n)).map(|n| format!("l{}", n + 1));
+    let arcs = (0..sk.arcs.len()).filter(|n| !sk.construction_arcs.contains(n) && !sk.arc_construction.contains(n)).map(|n| format!("a{}", n + 1));
+    let circles = (0..sk.circles.len()).filter(|n| !sk.construction_circles.contains(n)).map(|n| format!("c{}", n + 1));
+    lines.chain(arcs).chain(circles).filter(|id| !named.contains(id.as_str())).filter_map(|id| drawn(sk, &id).map(|c| (id, c))).collect()
+}
+
+/// What each `?n` is so far: a place in the pool.
+type Way<'a> = BTreeMap<&'a str, usize>;
+
+/// The ways to take each curve the regions name that the sketch has no record of (`?n`): for a curve
+/// of the sketch they name nowhere (one drawn again has a new number), or for one of the body's
+/// edges. Each meets the curves next to it in its region.
 pub fn ways(sk: &Sketch, regions: &[Region], edges: &Value, frame: &Frame) -> Vec<Value> {
-    let mut beside: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    let mut pool: Vec<(Value, Curve)> = own_curves(sk, regions).into_iter().map(|(id, c)| (json!({"own": id}), c)).collect();
+    // (an edge under a curve of the sketch is that curve)
+    let known: Vec<Curve> = pool.iter().map(|x| x.1).chain(regions.iter().flatten().filter_map(|(id, _)| drawn(sk, id))).collect();
+    pool.extend(in_plane(edges, frame).into_iter().filter(|c| !known.iter().any(|o| same(*o, *c))).map(|c| (written(c), c)));
+    let mut used_in: BTreeMap<&str, BTreeSet<usize>> = BTreeMap::new();
+    for (k, region) in regions.iter().enumerate() {
+        for (id, _) in region.iter().filter(|x| x.0.starts_with('?')) {
+            used_in.entry(id).or_default().insert(k);
+        }
+    }
+    let mut steps = STEPS;
+    let mut found: Vec<(Way, BTreeSet<BTreeSet<String>>)> = vec![(Way::new(), BTreeSet::new())];     // (and the regions so far)
     for region in regions {
-        for (n, (id, _)) in region.iter().enumerate() {
-            if id.starts_with('?') {
-                let to = beside.entry(id).or_default();
-                to.extend([region[(n + 1) % region.len()].0.as_str(), region[(n + region.len() - 1) % region.len()].0.as_str()].into_iter().filter(|o| *o != id));
-            }
+        let mut beside: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+        for (n, (id, _)) in region.iter().enumerate().filter(|(_, x)| x.0.starts_with('?')) {
+            let next = [&region[(n + 1) % region.len()].0, &region[(n + region.len() - 1) % region.len()].0];
+            beside.entry(id).or_default().extend(next.into_iter().filter(|o| *o != id).map(String::as_str));
         }
-    }
-    let all = in_plane(edges, frame);
-    // (not one the sketch has a curve on already: the record would name that)
-    let own: Vec<Curve> = (0..sk.circles.len()).filter(|n| !sk.construction_circles.contains(n)).filter_map(|n| drawn(sk, &format!("c{}", n + 1))).collect();
-    let mut out: Vec<Map<String, Value>> = vec![Map::new()];
-    for (id, others) in &beside {
-        let near: Vec<Curve> = others.iter().filter_map(|o| drawn(sk, o)).collect();
-        let fit: Vec<Curve> = all.iter().copied().filter(|c| near.iter().all(|o| meet(*c, *o)))
-            .filter(|c| !own.iter().any(|o| matches!((c, o), (Curve::Circle(m, r), Curve::Circle(n, s)) if dist(*m, *n).max((r - s).abs()) < NEAR))).collect();
-        let mut next = Vec::new();
-        for way in &out {
-            for c in &fit {
-                let v = written(*c);
-                if !way.values().any(|o| *o == v) && next.len() < WAYS {
-                    let mut w = way.clone();
-                    w.insert(id.to_string(), v);
-                    next.push(w);
+        if beside.is_empty() {
+            continue;
+        }
+        let mut next: Vec<(Way, BTreeSet<BTreeSet<String>>)> = Vec::new();
+        let mut keys = BTreeSet::new();
+        for (way, made) in &found {
+            fill(way, &beside, &pool, sk, &mut steps, &mut |full| {
+                let mut made = made.clone();
+                made.insert(region.iter().map(|(id, _)| full.get(id.as_str()).map_or(id.clone(), usize::to_string)).collect());
+                let shared: Vec<(&str, usize)> = full.iter().filter(|(id, _)| used_in[*id].len() > 1).map(|(id, n)| (*id, *n)).collect();
+                if next.len() < KEPT && keys.insert((made.clone(), shared)) {
+                    next.push((full.clone(), made));
                 }
-            }
+            });
         }
-        out = next;
+        found = next;
     }
-    out.into_iter().filter(|w| !w.is_empty()).map(Value::Object).collect()
+    let mut seen = BTreeSet::new();
+    found.into_iter().filter(|(full, made)| !full.is_empty() && seen.insert(made.clone())).take(WAYS)
+        .map(|(full, _)| Value::Object(full.into_iter().map(|(id, n)| (id.to_string(), pool[n].0.clone())).collect::<Map<_, _>>())).collect()
+}
+
+/// Every way to go on from `way` with the unknown curves of one region; the one next to the most
+/// curves already known goes first.
+fn fill<'a>(way: &Way<'a>, beside: &BTreeMap<&'a str, BTreeSet<&'a str>>, pool: &[(Value, Curve)], sk: &Sketch, steps: &mut usize, out: &mut dyn FnMut(&Way<'a>)) {
+    let known = |id: &&str| beside[id].iter().filter(|o| !o.starts_with('?') || way.contains_key(*o)).count();
+    let mut next: Option<(&'a str, usize)> = None;       // (the first of the most)
+    for id in beside.keys().filter(|id| !way.contains_key(*id)) {
+        let n = known(id);
+        if next.is_none_or(|x| n > x.1) {
+            next = Some((id, n));
+        }
+    }
+    let Some((id, _)) = next else { return out(way) };
+    let near: Vec<Curve> = beside[id].iter().filter_map(|o| way.get(o).map(|n| pool[*n].1).or_else(|| drawn(sk, o))).collect();
+    for (n, (_, curve)) in pool.iter().enumerate() {
+        if *steps == 0 {
+            return;
+        }
+        *steps -= 1;
+        // (a curve that is a whole region's outline closes by itself)
+        if way.values().any(|x| *x == n) || beside[id].is_empty() && !matches!(curve, Curve::Circle(..)) || !near.iter().all(|o| meet(*curve, *o)) {
+            continue;
+        }
+        let mut full = way.clone();
+        full.insert(id, n);
+        fill(&full, beside, pool, sk, steps, out);
+    }
 }
 
 /// The sketch with those edges drawn, and the regions by its curves.
@@ -163,6 +221,10 @@ pub fn apply(sk: &Sketch, regions: &[Region], way: &Value) -> Option<(Sketch, Ve
     let mut names: BTreeMap<String, String> = BTreeMap::new();
     for (id, c) in way.as_object()? {
         let (kind, v) = c.as_object()?.iter().next()?;
+        if kind == "own" {
+            names.insert(id.clone(), v.as_str()?.to_string());
+            continue;
+        }
         let v: Vec<f64> = v.as_array()?.iter().filter_map(Value::as_f64).collect();
         let mut point = |x: f64, y: f64| {
             if let Some((id, _)) = sk.points.iter().find(|(_, p)| dist(**p, (x, y)) < 1e-9) { return *id; }
@@ -238,6 +300,36 @@ mod tests {
         let got = ways(&sk, &regions, &json!([line]), &FRAME);
         let (with, by) = apply(&sk, &regions, &got[0]).unwrap();
         assert_eq!((by[0][1].0.as_str(), with.lines.len()), ("l3", 3));
+    }
+
+    #[test]
+    fn a_curve_drawn_again_has_another_number() {
+        // the strip closed by a line at the top and one at the bottom, named by the numbers of old ones
+        let (mut sk, mut regions) = strip();
+        regions[0][1].0 = "?7".into();
+        regions[0][3].0 = "?8".into();
+        sk.lines.extend([(2, 4), (1, 3), (1, 4)]);
+        sk.construction.insert(4);
+        let got = ways(&sk, &regions, &Value::Null, &FRAME);
+        assert_eq!(got, [json!({"?7": {"own": "l3"}, "?8": {"own": "l4"}})]);      // (the other way round is the same region)
+        let (with, by) = apply(&sk, &regions, &got[0]).unwrap();
+        assert_eq!(by[0].iter().map(|x| x.0.as_str()).collect::<Vec<_>>(), ["l1", "l3", "l2", "l4"]);
+        assert_eq!(with.lines, sk.lines);
+        // an edge of the body under one of them is no other way
+        assert_eq!(ways(&sk, &regions, &json!([edge((-1.0, 5.0), (1.0, 5.0), (0.0, 5.0), 2.0, 10.0)]), &FRAME), got);
+        // with one line gone, the body's edge there closes it
+        sk.lines.truncate(3);
+        sk.construction.clear();
+        let got = ways(&sk, &regions, &json!([edge((-1.0, -5.0), (1.0, -5.0), (0.0, -5.0), 2.0, 10.0)]), &FRAME);
+        assert_eq!((got.len(), &got[0]["?7"], got[0]["?8"].get("line").is_some()), (1, &json!({"own": "l3"}), true));
+    }
+
+    #[test]
+    fn a_curve_alone_is_a_circle() {
+        let (mut sk, _) = strip();
+        sk.points.insert(5, (0.02, 0.0));
+        sk.circles.push((5, 0.003));
+        assert_eq!(ways(&sk, &[vec![("?9".into(), None)]], &Value::Null, &FRAME), [json!({"?9": {"own": "c1"}})]);
     }
 
     #[test]

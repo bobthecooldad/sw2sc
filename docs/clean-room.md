@@ -1310,7 +1310,13 @@ of edges, then an edge reference (`moEdgeRef_c`) for each edge round the region.
   An arc or circle with the i32 sense -1 is drawn clockwise, which turns the side round. The sense also
   says which of its two ways an arc runs.
 - **Neighbours:** a missing one is 0. An outline can be written with its holes as one run; its edges
-  then lack a neighbour on one side at least.
+  then lack a neighbour on one side at least. A loop that others touch is written in pieces there, and a
+  piece can have the loop itself on both sides.
+- **A number no record has:** an edge of the body in the sketch's plane, or a curve deleted and drawn
+  again since, which has a new number. Of the second kind, one cut names 30 such numbers and the curves
+  of its sketch close its regions in one way only.
+- **A sketch used twice:** its second reading has the same curves with few of their records, so fewer of
+  them are marked construction.
 - **The sketch's own list:** the sketch keeps a list of its regions in the same layout, each with a
   u32 from 100000 where the choice has its class and count. It is not a choice.
 - **Outlines picked whole:** these follow the regions: class, a u16 count, that many u32 segment

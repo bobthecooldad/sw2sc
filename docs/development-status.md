@@ -73,7 +73,10 @@ record structure and behavior. Avoid file-specific tests, identifiers and expect
 - A picked region can end at an edge of the body the sketch lies on (80 bosses and cuts in 47 local parts name a curve
   the sketch has no record of). The rebuild looks for it among the body's edges in the sketch's plane that meet the
   curves beside it, and draws it in the sketch, without a constraint to the edge: it does not follow the body when that
-  is changed. A few such numbers are curves since deleted from the sketch, and those regions are still not read.
+  is changed.
+- Some such numbers are curves deleted and drawn again since. The rebuild tries the sketch's own curves that no region
+  names first. In a count over the 457 local parts, by the sketch alone and without a rebuild, 29 bosses and cuts have
+  a way to close their regions so, and 40 do not: those need an edge of the body, or are still not read.
 - The list of outlines a boss or cut picks has a kind before it. In 105 local features it is 1, the outlines
   named; in 17 it is 2, and the outline named is no choice: regions picked with it stand (checked on one part by
   volume), else the whole sketch is used. One is 3, not understood.

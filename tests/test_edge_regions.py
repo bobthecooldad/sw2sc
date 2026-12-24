@@ -49,6 +49,29 @@ class EdgeRegionTests(unittest.TestCase):
         sk, regions = edge_regions.apply(strip(), REGION, got[0])
         self.assertEqual((regions[0][1], len(sk.lines)), (("l3", None), 3))
 
+    def test_a_curve_drawn_again_has_another_number(self):
+        # the strip closed by a line at the top and one at the bottom, named by the numbers of old ones
+        region = [[("l1", "right"), ("?7", None), ("l2", "left"), ("?8", None)]]
+        sk = strip()
+        sk.lines += [(2, 4), (1, 3), (1, 4)]
+        sk.construction = {4}
+        got = edge_regions.ways(sk, region, [], FRAME)
+        self.assertEqual(got, [{"?7": {"own": "l3"}, "?8": {"own": "l4"}}])     # (the other way round is the same region)
+        drawn, regions = edge_regions.apply(sk, region, got[0])
+        self.assertEqual(regions, [[("l1", "right"), ("l3", None), ("l2", "left"), ("l4", None)]])
+        self.assertEqual(drawn.lines, sk.lines)
+        # an edge of the body under one of them is no other way
+        self.assertEqual(edge_regions.ways(sk, region, [edge((-1, 5), (1, 5), (0, 5), 2)], FRAME), got)
+        # with one line gone, the body's edge there closes it
+        sk.lines, sk.construction = sk.lines[:3], set()
+        way, = edge_regions.ways(sk, region, [edge((-1, -5), (1, -5), (0, -5), 2)], FRAME)
+        self.assertEqual((way["?7"], list(way["?8"])), ({"own": "l3"}, ["line"]))
+
+    def test_a_curve_alone_is_a_circle(self):
+        sk = strip()
+        sk.points[5], sk.circles = (0.02, 0.0), [(5, 0.003)]
+        self.assertEqual(edge_regions.ways(sk, [[("?9", None)]], [], FRAME), [{"?9": {"own": "c1"}}])
+
     def test_no_edge_no_way(self):
         self.assertEqual(edge_regions.ways(strip(), REGION, [], FRAME), [])
         self.assertIsNone(edge_regions.apply(strip(), REGION, {}))

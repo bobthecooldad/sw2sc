@@ -221,6 +221,44 @@ class RegionTests(unittest.TestCase):
         _sk, boss = self.read(points, crossed(), [edges], circles=[(1, 0.01), (3, 0.002)])
         self.assertEqual(boss.regions, [[("c1", "inside")]])
 
+    def test_an_outline_in_pieces_and_its_hole_in_one_run(self):
+        points = [(0.0, 0.0), (0.01, 0.0), (0.001, 0.0), (0.003, 0.0)]
+        edges = [(None, None, 1, LEFT), (1, 1, 1, LEFT), (None, 1, 2, RIGHT), (None, None, 2, RIGHT), (None, 2, 1, LEFT)]
+        _sk, boss = self.read(points, crossed(), [edges], circles=[(1, 0.01), (3, 0.002)])
+        self.assertEqual(boss.regions, [[("c1", "inside")]])
+
+    def test_a_hole_under_an_arc(self):
+        # half a disc, with a hole above both ends of its arc
+        points = [(0.0, 0.0), (0.01, 0.0), (-0.01, 0.0), (0.0, 0.005), (0.002, 0.005)]
+        curves = [curve(1, 2, 1), curve(2, 1, 2, 0), curve(3, 4, 4, 3)]
+        edges = [(2, 2, 1, LEFT), (1, 1, 2, LEFT), (3, 3, 3, RIGHT)]
+        _sk, boss = self.read(points, curves, [edges], lines=[(3, 2)], arcs=[(2, 3, 1)], circles=[(4, 0.002)])
+        self.assertEqual(boss.regions, [[("l1", "left"), ("a1", "inside")]])
+
+    def test_the_two_halves_of_one_circle(self):
+        # two arcs with the same ends and centre: their records say which is which
+        points = [(0.0, 0.0), (0.01, 0.0), (-0.01, 0.0)]
+        curves = [curve(1, 2, 1), curve(2, 1, 2, 0), curve(3, 2, 1, 0)]
+        for number, side, want in ((2, LEFT, [("l1", "left"), ("a1", "inside")]), (3, RIGHT, [("l1", "right"), ("a2", "inside")])):
+            edges = [(number, number, 1, side), (1, 1, number, LEFT)]
+            sk, boss = self.read(points, curves, [edges], lines=[(3, 2)], arcs=[(2, 3, 1), (2, 3, 1)])
+            self.assertEqual(boss.regions, [want])
+            self.assertEqual(sk.arc_starts, {0: 2, 1: 3})
+
+    def test_a_number_on_two_records_is_an_edge_to_look_for(self):
+        _sk, boss = self.read(CROSSED, crossed() + [curve(2, 0, 2)], [[(2, 2, 1, LEFT), (1, 1, 2, RIGHT)]], circles=[(1, 0.01), (3, 0.01)])
+        self.assertEqual(boss.edge_regions[1], [[("c1", "inside"), ("?2", None)]])
+
+    def test_a_sketch_read_again_has_the_construction_of_the_first(self):
+        first, again = Sketch("Sketch1", 0), Sketch("Sketch1", 0)
+        for sk in (first, again):
+            sk.points, sk.lines = {1: (0.0, 0.0), 2: (0.01, 0.0), 3: (0.0, 0.01)}, [(1, 2), (2, 3), (3, 1)]
+        first.construction, again.construction = {1, 2}, {1}
+        self.assertEqual(regions._with_construction_of(again, first).construction, {1, 2})
+        self.assertEqual(again.construction, {1})
+        again.points[3] = (0.0, 0.02)
+        self.assertIsNone(regions._with_construction_of(again, first))
+
     def test_outlines_picked_by_a_curve_go_with_the_regions(self):
         points = [(0.0, 0.0), (0.01, 0.0), (0.05, 0.0), (0.06, 0.0)]
         circles = [(1, 0.01), (3, 0.01)]

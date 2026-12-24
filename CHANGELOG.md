@@ -44,6 +44,10 @@ Each release has a survey log in `logs/survey-<version>.md`.
   sketch curve it was made from. The search is kept for faces with no such record. Both converters.
 - A picked region of a sketch can end at an edge of the body the sketch lies on: the edge is found on the rebuilt
   body and drawn in the sketch. Before, all the regions picked with it were lost. Both converters.
+- A picked region can name a curve that was deleted and drawn again since, which has another number now. It is
+  looked for among the sketch's curves that no region names. Also read now: regions inside an arc, regions bounded
+  by one half of a circle drawn as two arcs, an outline written in pieces, and the regions of a sketch used twice.
+  Both converters.
 - A picked region that SolidCraft doesn't find with the side of each curve given is asked for by its curves alone.
   Both converters.
 - A boss or cut that takes its whole sketch, but whose record names one outline of it, is no longer cut down to
