@@ -324,8 +324,10 @@ def check(cli, folder, source, design, jobs=3, listed=None):
     details = common.problems(base) + extra_imports(source, design)
     if not base.get("bodies"):
         details.append("the delivery has no body")
-    # the report gives an angle in radians whatever unit its parameter has
-    values = {p["name"]: math.degrees(p["value"]) if p.get("unit") == "deg" and p.get("value") is not None
+    # SolidCraft 0.71 reports each value in its parameter's unit too, as `display_value`; before it,
+    # `value` alone, an angle's in radians
+    values = {p["name"]: p["display_value"] if p.get("display_value") is not None
+              else math.degrees(p["value"]) if p.get("unit") == "deg" and p.get("value") is not None
               else p.get("value") for p in base.get("params", [])}
     units = {p["name"]: p.get("unit") for p in base.get("params", [])}
     if values and any(v is None for v in values.values()):
