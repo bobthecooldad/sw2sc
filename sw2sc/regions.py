@@ -454,6 +454,30 @@ def circles_to_arcs(b: bytes, sk, start: int) -> None:
                 sk.curve_of[key] = f"c{int(cid[1:]) - 1}"
 
 
+def twice_circles(b: bytes, sk, start: int) -> set:
+    """The circles with two or more whole records, none of which made a face. The profile may be
+    meant without them, so the rebuild tries that too."""
+    if not sk.circles:
+        return set()
+    points, by_number = _numbered(b, start, sk.end)
+    at = lambda n: points[n][2:4] if n < len(points) and points[n][4] else None  # noqa: E731
+    whole = []          # (number, centre, radius)
+    for number, got in by_number.items():
+        for record, _ in got:
+            a, c = at(record[2]), at(record[3])
+            centre = at(record[5][0]) if record[5][1] == 0xFFFE else None
+            if centre is not None and a is not None and c is not None and math.dist(a, c) < 1e-7:
+                whole.append((number, centre, math.dist(a, centre)))
+    out = set()
+    for n, (pid, radius) in enumerate(sk.circles):
+        if n in sk.construction_circles or pid not in sk.points:
+            continue
+        here = [x[0] for x in whole if math.dist(x[1], sk.points[pid]) < 1e-7 and abs(x[2] - radius) < 1e-7]
+        if len(here) > 1 and not any(here):
+            out.add(n)
+    return out
+
+
 def read(b: bytes, feats: list) -> None:
     """Give each extrude the regions its record picks (`Feature.regions`), the sketches of each
     sweep the curves of their chain (`Sketch.chain_curves`), and each profile its curves by number
@@ -463,6 +487,7 @@ def read(b: bytes, feats: list) -> None:
             mark_construction(b, f.sketch, f.offset)
             settle_centres(b, f.sketch, f.offset)
             circles_to_arcs(b, f.sketch, f.offset)
+            f.sketch.twice_circles = twice_circles(b, f.sketch, f.offset)
     _read_regions(b, feats)
     starts = {f.name: f.offset for f in feats if f.kind == "sketch" and f.sketch}
     sketches = {f.name: f.sketch for f in feats if f.kind == "sketch" and f.sketch}

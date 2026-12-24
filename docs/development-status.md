@@ -5,6 +5,13 @@ lists open work and [clean-room notes](clean-room.md) describe the format eviden
 Keep detailed local diagnostics in the ignored working log. Describe inputs by their
 record structure and behavior. Avoid file-specific tests, identifiers and expectations.
 
+## 2026-12-24: a circle stored twice
+
+- A cut over a whole sketch made one hole more than its solid has. That circle alone had two whole-circle
+  records at one place, both with segment number 0 (no face). The rebuild now tries the profile without such a
+  circle first. The part arrives as a tree with the right volume; a sliver of one face still differs, so its
+  shape check fails.
+
 ## 2026-12-23 — Dimensions that don't drive the rebuilt part
 
 - The local parts that arrive as trees were checked by changing each dimension: 27 fail, with 84 dimensions.

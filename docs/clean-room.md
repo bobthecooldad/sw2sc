@@ -1375,3 +1375,10 @@ of them a sketch used by no feature names the 1 for the first state, and the sav
 it: a rectangle with its corner points, and an arc with two arrowheads. A cross in the second
 file, and two sketches in a third, name the 0 throughout and are not in the previews.
 Which display state is active is not decoded.
+
+### A circle stored twice
+
+A curve record's segment number is also the number of the face the curve made, 0 for none. In one local part a
+circle of a cut's sketch has two whole-circle records, both numbered 0, and the saved solid has no hole there;
+the other circles of the sketch each have one numbered record and a hole. One case only, so the reading is not
+changed: the rebuild tries the profile without the circle and checks it against the solid.

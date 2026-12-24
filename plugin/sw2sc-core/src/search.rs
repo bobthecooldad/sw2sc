@@ -4590,6 +4590,12 @@ fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Pick
                             drops.insert(0, Some(ids));
                         }
                     }
+                    // (a circle stored twice that made no face: without it first)
+                    let twice: Vec<String> = sk.twice_circles.iter().map(|n| format!("c{}", n + 1)).collect();
+                    if !twice.is_empty() {
+                        drops.retain(|d| d.as_ref() != Some(&twice));
+                        drops.insert(0, Some(twice));
+                    }
                 }
             }
             let sides: Vec<Option<&str>> = if f.thin_mm.is_some_and(|t| t != 0.0) { vec![Some("center"), Some("inside"), Some("outside")] } else { vec![None] };

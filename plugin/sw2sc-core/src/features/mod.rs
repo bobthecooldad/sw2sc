@@ -236,6 +236,8 @@ pub struct Sketch {
     pub construction_arcs: BTreeSet<usize>,
     /// Indices into circles retained as dimension references.
     pub construction_circles: BTreeSet<usize>,
+    /// Indices into circles stored twice with no face (see `regions::twice_circles`).
+    pub twice_circles: BTreeSet<usize>,
     /// Indices into arcs of construction arcs.
     pub arc_construction: BTreeSet<usize>,
     /// Arc index -> the other centre it may have (x, y).

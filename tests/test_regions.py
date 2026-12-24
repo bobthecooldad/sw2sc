@@ -296,6 +296,13 @@ class RegionTests(unittest.TestCase):
             self.assertEqual(boss.regions and [{c for c, _side in r} for r in boss.regions], want)
             self.assertEqual(bool(boss.regions_unread), want is None)
 
+    def test_a_circle_stored_twice_with_no_face_is_marked(self):
+        circles = [(1, 0.01), (3, 0.01)]
+        for numbers, want in (((0, 0), {1}), ((0, 2), set()), ((0,), set())):
+            curves = [curve(1, 1, 1, 0)] + [curve(n, 3, 3, 2) for n in numbers]
+            sk, _boss = self.read(CROSSED, curves, [], circles=circles)
+            self.assertEqual(sk.twice_circles, want, numbers)
+
     def test_no_choice_is_no_region(self):
         b, feats = part(CROSSED, crossed(), [], circles=[(1, 0.01), (3, 0.01)])
         regions.read(b, feats)

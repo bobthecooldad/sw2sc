@@ -725,6 +725,33 @@ fn circles_to_arcs(b: &[u8], sk: &mut Sketch, start: usize) {
     }
 }
 
+/// The circles with two or more whole records, none of which made a face. The profile may be
+/// meant without them, so the rebuild tries that too.
+fn twice_circles(b: &[u8], sk: &Sketch, start: usize) -> BTreeSet<usize> {
+    if sk.circles.is_empty() {
+        return BTreeSet::new();
+    }
+    let (records, numbers) = entities_numbered(b, start, sk.end);
+    let points: Vec<Point> = records.iter().filter_map(|x| if let Ent::P(id, x, y, located) = x { Some((*id, *x, *y, *located)) } else { None }).collect();
+    let at = |n: u16| points.get(n as usize).filter(|x| x.3).map(|x| (x.1, x.2));
+    // (number, centre, radius)
+    let whole: Vec<_> = records.iter().filter(|x| !matches!(x, Ent::P(..))).zip(numbers).filter_map(|(x, (number, _))| {
+        let (a, c, tail) = match x {
+            Ent::S(_, a, c, _, tail) => (*a, *c, *tail),
+            Ent::E(a, c, tail) => (*a, *c, *tail),
+            Ent::P(..) => return None,
+        };
+        (tail[1] == 0xFFFE).then_some(())?;
+        let (a, c, centre) = (at(a)?, at(c)?, at(tail[0])?);
+        (dist(a, c) < 1e-7).then(|| (number, centre, dist(a, centre)))
+    }).collect();
+    sk.circles.iter().enumerate().filter(|(n, &(pid, radius))| {
+        let Some(&middle) = sk.points.get(&pid).filter(|_| !sk.construction_circles.contains(n)) else { return false };
+        let here: Vec<_> = whole.iter().filter(|x| dist(x.1, middle) < 1e-7 && (x.2 - radius).abs() < 1e-7).collect();
+        here.len() > 1 && here.iter().all(|x| x.0 == 0)
+    }).map(|(n, _)| n).collect()
+}
+
 /// Give each extrude the regions its record picks (`Feature::regions`), the sketches of each sweep
 /// the curves of their chain, and each profile its curves by number (`Sketch::numbered`).
 pub(super) fn read(b: &[u8], feats: &mut [Feature]) {
@@ -734,6 +761,7 @@ pub(super) fn read(b: &[u8], feats: &mut [Feature]) {
             mark_construction(b, sk, start);
             settle_centres(b, sk, start);
             circles_to_arcs(b, sk, start);
+            sk.twice_circles = twice_circles(b, sk, start);
         }
     }
     read_regions(b, feats);
@@ -1175,6 +1203,16 @@ mod tests {
             let (sk, boss) = part(&points, &curves, &[edges], |sk| (sk.lines, sk.arcs) = (vec![(3, 2)], vec![(2, 3, 1); 2]), 0);
             assert_eq!(boss.regions, region(&want));
             assert_eq!((sk.arc_starts.get(&0), sk.arc_starts.get(&1)), (Some(&2), Some(&3)));
+        }
+    }
+
+    #[test]
+    fn a_circle_stored_twice_with_no_face_is_marked() {
+        for (numbers, want) in [(&[0u32, 0][..], vec![1]), (&[0, 2], vec![]), (&[0], vec![])] {
+            let mut curves = vec![drawn(1, 1, 1, Some(0), 1, false, 1)];
+            curves.extend(numbers.iter().map(|&n| drawn(n, 3, 3, Some(2), 1, false, 1)));
+            let (sk, _) = part(&CROSSED, &curves, &[], two, 0);
+            assert_eq!(sk.twice_circles.into_iter().collect::<Vec<_>>(), want);
         }
     }
 

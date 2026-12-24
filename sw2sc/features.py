@@ -413,6 +413,7 @@ class Sketch:
     spline_curves: list = field(default_factory=list)  # each spline's (degree, knots, poles) as stored, or None
     construction_splines: set = field(default_factory=set)  # indices into splines
     circles: list = field(default_factory=list)       # (centre id, radius m)
+    twice_circles: set = field(default_factory=set)   # indices into circles stored twice with no face (see regions)
     circle_markers: set = field(default_factory=set)  # point records used to describe whole-circle radii
     ellipses: list = field(default_factory=list)      # (centre id, major-axis endpoint id, minor radius m)
     conics: list = field(default_factory=list)        # (start id, end id, apex id, rho)

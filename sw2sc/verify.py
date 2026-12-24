@@ -2896,6 +2896,10 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                         preferred = supported_circle_drop(sk_f.sketch, (frame, origin), ref_edges)
                         if preferred is not None:
                             drops = [preferred] + [d for d in drops if d != preferred]
+                    # (a circle stored twice that made no face: without it first)
+                    twice = [f"c{n + 1}" for n in sorted(sk_f.sketch.twice_circles)]
+                    if twice:
+                        drops = [twice] + [d for d in drops if d != twice]
             sides = ["center", "inside", "outside"] if getattr(f, "thin_mm", None) else [None]
             from .sketchread import _outer_line_loops, unsettled_arcs
             sk_f = next((x for x in feats if x.name == f.profile), None)
