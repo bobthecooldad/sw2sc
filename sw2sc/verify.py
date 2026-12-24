@@ -2111,7 +2111,7 @@ def _going_on_from(i, order, feats, choices, picked, vol, planes):
 
     def made(k):
         what, _, name = k.partition(":")
-        return what in ("start", "span", "to", "flipside") and name in cuts
+        return what in ("start", "span", "to", "flipside", "draftout") and name in cuts
     known = [sorted(map(repr, m.items())) for m in picked.get("") or []]
     return repr((i, vol and round(vol, 6), known,
                  sorted((n, k) for n, k in planes.items() if any(f.profile == n for f in left)),
@@ -2944,8 +2944,10 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                                                       for s_ in _extrude_spans(f, o, end_spans, spans) if t is None or s_ != 0
                                                       for s2 in [None] + starts], normal, own_start)
                                                   for d2 in drops for outer in outlines)
-            for opt, op, to, off, side, sp, st, dr, fl, outer in _extrude_attempts(
-                    f, named_spans, named_pairs, ops, sides, drops, outlines, attempts, prefer_pair):
+            # walls with a draft lean in or, tried second, out
+            leans = [False, True] if f.draft_deg_sides else [False]
+            for (opt, op, to, off, side, sp, st, dr, fl, outer), lean in ((a, w) for a in _extrude_attempts(
+                    f, named_spans, named_pairs, ops, sides, drops, outlines, attempts, prefer_pair) for w in leans):
                 c2 = dict(choices, **{f.name: (opt, op)})
                 p_to = dict(picked, **{"to:" + f.name: to}) if to is not None else picked
                 if off is not None:
@@ -2962,6 +2964,8 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                     p_to = dict(p_to, **{"thin:" + f.name: side})
                 if fl:
                     p_to = dict(p_to, **{"flipside:" + f.name: True})
+                if lean:
+                    p_to = dict(p_to, **{"draftout:" + f.name: True})
                 if f.name in _shut["by_curves"]:
                     p_to = dict(p_to, **{"curves:" + f.name: True})
                 # (a profile that doesn't close fails every way: once is enough, and what is left of

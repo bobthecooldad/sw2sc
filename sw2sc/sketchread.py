@@ -11,7 +11,7 @@ import re
 import struct
 from collections import Counter
 
-from . import archive
+from . import archive, splines
 from .features import BOSS, CUT, FILLET, HOLE, SKETCH, Sketch, TOL, _data_start, is_feature_class
 
 
@@ -335,7 +335,6 @@ def _read_sketch(b: bytes, tags: dict, sk: Sketch, s: int, e: int, learned: dict
                 sk.__dict__.update(sk2.__dict__)
                 trial = trial2
             break
-    from . import splines
     splines.read(b, tags, sk, s, e)
     if learned is not None:
         learned.update(trial)
@@ -1236,6 +1235,8 @@ def select_sketch_loops(sk: Sketch, loops: list | None) -> Sketch:
     out.circles = [sk.circles[n] for n in circle_old]
     spline_old = [n for n in range(len(sk.splines)) if f"s{n + 1}" in keep]
     out.splines = [sk.splines[n] for n in spline_old]
+    out.spline_curves = [sk.spline_curves[n] for n in spline_old if n < len(sk.spline_curves)]
+    out.construction_splines = {new for new, old in enumerate(spline_old) if old in sk.construction_splines}
     out.construction_arcs = {new for new, old in enumerate(arc_old) if f"a{old + 1}" in added_curve_references}
     out.construction_circles = {new for new, old in enumerate(circle_old) if f"c{old + 1}" in added_curve_references}
     renumbered = {f"l{old + 1}": f"l{new + 1}" for old, new in new_lines.items()}
@@ -2018,6 +2019,8 @@ def _curves_from_records(b: bytes, sk: Sketch, s: int, e: int, partial: dict | N
             else:
                 arcs.append((pa, pc, pk))
                 curve_of[("arc", cid)] = f"a{len(arcs)}"
+        elif splines.is_record(tail):
+            continue        # (a spline: read by itself, `splines.read`)
         elif a == c:
             return          # an ellipse (its axis points listed): not read here
         else:
@@ -3638,6 +3641,13 @@ def _end_face_tags(refs, tags):
     return named
 
 
+def region_end_tags(refs, tags=None):
+    """The class tags whose references name the end of one region of an extrude: numbered 0 or 1, with
+    the region's number, from 100000, after it. A side has no such number. Where the file names the
+    class, an end face between three others is one too."""
+    return {r[0] for r in refs if r[2] in (0, 1) and (100000 <= r[3] < 101000 or (tags or {}).get(r[0]) == "moEndFace3IntSurfIdRep_c")}
+
+
 def resolve_end_faces(selections, blends, extrudes=frozenset(), unread=frozenset()):
     """The end-face class tags of each selection whose stream doesn't name the class, from every
     such selection of the file together.
@@ -3808,7 +3818,8 @@ def _edge_refs(b: bytes, recs: list, k: int | None, end: int, fids: set, own: in
         named = small if len(small) == 1 else {t for t, _fd, v, nxt, _o in refs if v in (0, 1) and nxt < 16}
         if tagged is not None:
             tagged.extend(r[:4] for r in refs)
-    faces = [("end" if t in named else "side", fd, v) for t, fd, v, _n, _o in refs]
+    regional = region_end_tags(refs, tags)
+    faces = [("end" if t in named or t in regional and v < 2 else "side", fd, v) for t, fd, v, _n, _o in refs]
     return [(faces[n], faces[n + 1], faces[n + 2], faces[n + 3]) for n in range(0, len(faces), 4)]
 
 
@@ -4280,8 +4291,13 @@ def _loops(sk: Sketch) -> list[tuple[list[str], list[tuple[float, float]]]]:
         edges.append((f"n{n + 1}", a, c, poly))
     loops = []
     for n, fit in enumerate(sk.splines):
-        if len(fit) >= 4 and all(pid in P for pid in fit):
-            edges.append((f"s{n + 1}", fit[0], fit[-1], [P[pid] for pid in fit]))
+        if n in sk.construction_splines:
+            continue
+        poly = splines.outline(sk, n)
+        if poly and math.dist(P[fit[0]], P[fit[-1]]) < TOL:     # (closed)
+            loops.append(([f"s{n + 1}"], poly[:-1]))
+        elif poly:
+            edges.append((f"s{n + 1}", fit[0], fit[-1], poly))
     for n, (ctr, r) in enumerate(sk.circles):
         if n in sk.construction_circles:  # construction circles bound no profile either
             continue

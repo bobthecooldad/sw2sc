@@ -260,6 +260,10 @@ pub struct Sketch {
     pub arcs: Vec<(u32, u32, u32)>,
     /// Ordered point ids of interpolating cubic spline handles.
     pub splines: Vec<Vec<u32>>,
+    /// Each spline's curve as stored.
+    pub spline_curves: Vec<Option<splines::Curve>>,
+    /// Indices into splines of construction splines.
+    pub construction_splines: BTreeSet<usize>,
     /// (centre id, radius m)
     pub circles: Vec<(u32, f64)>,
     /// Point records used to describe the radius of a whole circle.
@@ -469,6 +473,9 @@ pub struct Feature {
     /// A both-ways extrude's decoded sides: [(name, sign, mm)], the file's own per-direction
     /// depths. Empty unless `both_ways` is set. Mirrors sw2sc Feature.depth_sides_mm.
     pub depth_sides_mm: Vec<(String, i32, f64)>,
+    /// An extrude's draft angles: its first direction's, then its second's (None: straight).
+    /// Mirrors sw2sc Feature.draft_deg_sides.
+    pub draft_deg_sides: Option<[Option<f64>; 2]>,
     /// A revolve's angle.
     pub angle_deg: f64,
     /// SolidWorks' id of the feature (what face references name).

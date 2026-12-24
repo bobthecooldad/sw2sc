@@ -72,6 +72,46 @@ class EdgeRegionTests(unittest.TestCase):
         sk.points[5], sk.circles = (0.02, 0.0), [(5, 0.003)]
         self.assertEqual(edge_regions.ways(sk, [[("?9", None)]], [], FRAME), [{"?9": {"own": "c1"}}])
 
+    def test_an_arc_is_taken_where_it_reaches_and_its_circle_where_not(self):
+        # two arcs of one circle left on the body: over the strip's top, and off to its side
+        h = math.sqrt(3)
+        top, side = edge((h, 1), (-h, 1), (0, 2), 4 * math.pi / 3), edge((h, -1), (h, 1), (2, 0), 2 * math.pi / 3)
+        region = [[("l1", "right"), ("?7", None), ("l2", "left"), ("?8", None)]]
+        sk = strip()
+        sk.lines.append((1, 3))
+        way, = edge_regions.ways(sk, region, [top, side], FRAME)
+        self.assertEqual(sorted(k for v in way.values() for k in v), ["arc", "own"])
+        way, = edge_regions.ways(sk, region, [side], FRAME)
+        self.assertEqual(sorted(k for v in way.values() for k in v), ["circle", "own"])
+
+    def test_one_number_meets_its_neighbours_in_every_region(self):
+        # two strips that end at one circle; an arc over the first alone is not that number
+        sk = strip()
+        sk.points.update({5: (0.010, -0.008), 6: (0.010, 0.008), 7: (0.012, -0.008), 8: (0.012, 0.008),
+                          9: (0.001, 0.004), 10: (-0.001, 0.004), 11: (0.0, 0.0), 12: (0.0, 0.0)})
+        sk.lines += [(5, 6), (7, 8)]
+        sk.arcs, sk.circles = [(9, 10, 11)], [(12, 0.0122)]
+        regions = [[("l1", "right"), ("?4", None), ("l2", "left"), ("?4", None)],
+                   [("l3", "right"), ("?4", None), ("l4", "left"), ("?4", None)]]
+        self.assertEqual(edge_regions.ways(sk, regions, [], FRAME), [])     # (the circle passes over the first strip)
+        sk.points[1] = (-0.001, -0.013)
+        sk.points[3] = (0.001, -0.013)
+        self.assertEqual(edge_regions.ways(sk, regions, [], FRAME), [{"?4": {"own": "c1"}}])
+
+    def test_a_region_closes_without_curves_drawn_over(self):
+        # a triangle whose record names two old curves between sides that meet
+        sk = Sketch("Sketch1", 0)
+        sk.points = {1: (0.0, 0.0), 2: (0.004, 0.0), 3: (0.0, 0.003)}
+        sk.lines = [(1, 2), (2, 3), (3, 1)]
+        region = [[("?8", None), ("l1", "left"), ("l2", "left"), ("l3", "left"), ("?7", None)]]
+        way, = edge_regions.ways(sk, region, [], FRAME)
+        self.assertEqual(way, {"?7": {"own": "l3"}, "?8": {"own": "l3"}})
+        self.assertEqual(edge_regions.apply(sk, region, way)[1], [[("l1", "left"), ("l2", "left"), ("l3", "left")]])
+        # not where they do not
+        sk.points[4] = (0.0, 0.001)
+        sk.lines[2] = (3, 4)
+        self.assertEqual(edge_regions.ways(sk, region, [], FRAME), [])
+
     def test_no_edge_no_way(self):
         self.assertEqual(edge_regions.ways(strip(), REGION, [], FRAME), [])
         self.assertIsNone(edge_regions.apply(strip(), REGION, {}))

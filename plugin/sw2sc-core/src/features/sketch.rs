@@ -2613,6 +2613,8 @@ pub fn select_sketch_loops(sk: &Sketch, loops: &[Vec<String>]) -> Sketch {
     out.circles = circle_old.iter().map(|&n| sk.circles[n]).collect();
     let spline_old: Vec<usize> = (0..sk.splines.len()).filter(|n| keep.contains(&format!("s{}", n + 1))).collect();
     out.splines = spline_old.iter().map(|&n| sk.splines[n].clone()).collect();
+    out.spline_curves = spline_old.iter().filter_map(|&n| sk.spline_curves.get(n).cloned()).collect();
+    out.construction_splines = spline_old.iter().enumerate().filter(|(_, n)| sk.construction_splines.contains(n)).map(|(new, _)| new).collect();
     out.construction_arcs = (0..arc_old.len()).filter(|&new| added_curve_references.contains(&format!("a{}", arc_old[new] + 1))).collect();
     out.construction_circles = (0..circle_old.len()).filter(|&new| added_curve_references.contains(&format!("c{}", circle_old[new] + 1))).collect();
     // (the arcs the segment records call construction, renumbered with the arcs kept)
@@ -4295,6 +4297,8 @@ fn curves_from_records(b: &[u8], sk: &mut Sketch, s: usize, e: usize, partial: &
                 arcs.push((pa, pc, pk));
                 curve_of.insert(("arc".into(), cid as u16), format!("a{}", arcs.len()));
             }
+        } else if super::splines::is_record(&tail) {
+            continue; // (a spline: read by itself, `splines::read`)
         } else if a == c {
             return;
         } else {

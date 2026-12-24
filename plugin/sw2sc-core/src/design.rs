@@ -780,8 +780,7 @@ pub fn sketch_feature(sk: &mut Sketch, fid: i64, constraints: bool) -> Value {
     }
     let mut spline_samples = Vec::new();
     for (n, fit) in sk.splines.iter().enumerate() {
-        let Some(q) = fit.iter().map(|id| points.get(id).copied()).collect::<Option<Vec<_>>>() else { continue };
-        let Some((controls, knots)) = crate::features::splines::cubic(&q) else { continue };
+        let Some((degree, knots, controls)) = crate::features::splines::curve(sk, n) else { continue };
         spline_samples.extend(fit.iter().skip(1).take(fit.len()-2).copied());
         let mut ids = vec![pt(fit[0], &mut pts, &mut index)];
         for (k, &(x, y)) in controls.iter().enumerate().skip(1).take(controls.len()-2) {
@@ -789,8 +788,12 @@ pub fn sketch_feature(sk: &mut Sketch, fid: i64, constraints: bool) -> Value {
             pts.push(json!({"id": format!("sp{}_{}", n+1, k), "pos": [x*1000.0, y*1000.0], "fixed": true}));
         }
         ids.push(pt(*fit.last().unwrap(), &mut pts, &mut index));
-        curves.push(json!({"id": format!("s{}", n+1), "type": "spline", "pts": ids, "degree": 3,
-                           "control": true, "nurbs": {"knots": knots}}));
+        let mut curve = json!({"id": format!("s{}", n+1), "type": "spline", "pts": ids, "degree": degree,
+                               "control": true, "nurbs": {"knots": knots}});
+        if sk.construction_splines.contains(&n) {
+            curve["construction"] = json!(true);
+        }
+        curves.push(curve);
     }
     let mut ids: Vec<u32> = sk.points.keys().copied().collect();
     ids.sort();
@@ -3549,12 +3552,20 @@ pub fn loops(sk: &Sketch) -> Vec<(Vec<String>, Poly)> {
         });
         edges.push((format!("n{}", n + 1), a, b, poly.collect()));
     }
+    let mut out: Vec<(Vec<String>, Poly)> = Vec::new();
     for (n, fit) in sk.splines.iter().enumerate() {
-        if fit.len() >= 4 && fit.iter().all(|id| p.contains_key(id)) {
-            edges.push((format!("s{}", n+1), fit[0], *fit.last().unwrap(), fit.iter().map(|id| p[id]).collect()));
+        let mut poly = if sk.construction_splines.contains(&n) { Vec::new() } else { crate::features::splines::outline(sk, n) };
+        if poly.is_empty() {
+            continue;
+        }
+        let (a, c) = (fit[0], *fit.last().unwrap());
+        if (p[&a].0 - p[&c].0).hypot(p[&a].1 - p[&c].1) < crate::features::TOL {      // (closed)
+            poly.pop();
+            out.push((vec![format!("s{}", n + 1)], poly));
+        } else {
+            edges.push((format!("s{}", n + 1), a, c, poly));
         }
     }
-    let mut out: Vec<(Vec<String>, Poly)> = Vec::new();
     for (n, &(ctr, r)) in sk.circles.iter().enumerate() {
         if sk.construction_circles.contains(&n) {
             continue; // construction circles bound no profile either
@@ -3918,7 +3929,7 @@ fn sweep_path_curves(sk: &Sketch) -> Vec<String> {
     }
     let mut curves: Vec<String> = (0..sk.lines.len()).filter(|n| !sk.construction.contains(n)).map(|n| format!("l{}", n + 1)).collect();
     curves.extend((0..sk.arcs.len()).filter(|n| !construction_arc(sk, *n)).map(|n| format!("a{}", n + 1)));
-    curves.extend((0..sk.splines.len()).map(|n| format!("s{}", n + 1)));
+    curves.extend((0..sk.splines.len()).filter(|n| !sk.construction_splines.contains(n)).map(|n| format!("s{}", n + 1)));
     curves.extend(sk.spatial_lines.iter().map(|(id, _, _)| format!("w{}", *id as u32 + 1)));
     let circles: Vec<_> = sk.circles.iter().enumerate().filter(|(n, _)| !sk.construction_circles.contains(n)).collect();
     if curves.is_empty() && circles.len() == 1 {
@@ -4381,6 +4392,15 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                     let plain = e.get("to").is_none() && e.get("through_all").is_none() && e["direction"].as_str() != Some("symmetric");
                     if plain {
                         g["extent"]["distance2"] = json!(repr(round(d2, 9)));
+                    }
+                }
+                if let Some([one, two]) = f.draft_deg_sides {
+                    // walls that lean: inwards unless the search found them leaning out
+                    let sign = if pick(&format!("draftout:{}", f.name)).and_then(Value::as_bool).unwrap_or(false) { "" } else { "-" };
+                    let lean = |v: Option<f64>, k: &str| v.map_or("0 deg".to_string(), |_| format!("{sign}{}", param_name(&f.name, k)));
+                    g["extent"]["taper"] = json!(lean(one, "D3"));
+                    if g["extent"].get("distance2").is_some() {
+                        g["extent"]["taper2"] = json!(lean(two, "D4"));
                     }
                 }
                 if let Some(th) = f.thin_mm.filter(|v| *v != 0.0) {
@@ -5766,6 +5786,16 @@ pub fn design_tail(name: &str, feats: &[Feature], mut out: Vec<Value>, nid: i64)
             }
         }
     }
+    for g in &out {     // each extrude's draft angles, D3 and D4
+        let name = g["name"].as_str().unwrap_or("");
+        let Some(sides) = feats.iter().find(|f| f.name == name && (f.kind == "boss" || f.kind == "cut")).and_then(|f| f.draft_deg_sides) else { continue };
+        for (field, k, v) in [("taper", "D3", sides[0]), ("taper2", "D4", sides[1])] {
+            let pname = param_name(name, k);
+            if let Some(v) = v.filter(|_| g["extent"][field].as_str().is_some_and(|t| t.trim_start_matches('-') == pname)) {
+                params.push(json!({"name": pname, "expr": format!("{} deg", repr(round(v, 9))), "model": true, "unit": "deg"}));
+            }
+        }
+    }
     let mut d = json!({"format": "solidcraft/55", "name": name, "units": "mm", "params": params, "features": out, "next_id": nid});
     if let Some(sheet) = sheet_rules(feats) {
         d["sheet"] = sheet;
@@ -6214,6 +6244,36 @@ mod tests {
             assert_eq!(extent["distance2"], "4.0");
         }
         assert!(extrude_feature(&f, 2, 1, "symmetric", "new_body", &[], None)["extent"].get("distance2").is_none());
+    }
+
+    /// An extrude's draft angles become driven tapers, leaning in unless the search chose out.
+    #[test]
+    fn a_drafted_extrude_leans_by_its_own_dimension() {
+        let made = |drafts: Option<[Option<f64>; 2]>, two: bool, out: bool| {
+            let mut sk = Sketch::new("S", 0);
+            sk.points.insert(2, (0.0, 0.0));
+            sk.circles.push((2, 0.02));
+            sk.add_plane(&(crate::features::FRONT, [0.0; 3]), "test", false);
+            let mut profile = Feature::new("sketch", "S", 0, crate::features::SKETCH);
+            profile.sketch = Some(sk);
+            let mut boss = Feature::new("boss", "Boss", 1, crate::features::BOSS);
+            (boss.profile, boss.depth_mm, boss.draft_deg_sides) = (Some("S".into()), Some(8.0), drafts);
+            if two {
+                boss.both_ways = true;
+                boss.depth_sides_mm = vec![("D1".into(), 1, 8.0), ("D2".into(), -1, 4.0)];
+            }
+            let picks = if out { Picks::new().with("draftout:Boss", json!(true)) } else { Picks::new() };
+            let d = design("case", &mut [profile, boss], &Choices::new(), &HashMap::new(), true, &picks, None);
+            let params: Vec<String> = d["params"].as_array().unwrap().iter()
+                .filter(|p| p["unit"] == "deg").map(|p| format!("{}={}", p["name"].as_str().unwrap(), p["expr"].as_str().unwrap())).collect();
+            (d["features"][1]["extent"]["taper"].clone(), d["features"][1]["extent"]["taper2"].clone(), params)
+        };
+        assert_eq!(made(None, false, false), (Value::Null, Value::Null, vec![]));
+        assert_eq!(made(Some([Some(20.0), None]), false, false), (json!("-Boss_D3"), Value::Null, vec!["Boss_D3=20.0 deg".to_string()]));
+        assert_eq!(made(Some([Some(20.0), None]), false, true).0, "Boss_D3");
+        assert_eq!(made(Some([Some(20.0), None]), true, false).1, "0 deg");
+        assert_eq!(made(Some([Some(20.0), Some(5.0)]), true, false),
+                   (json!("-Boss_D3"), json!("-Boss_D4"), vec!["Boss_D3=20.0 deg".to_string(), "Boss_D4=5.0 deg".to_string()]));
     }
 
     #[test]

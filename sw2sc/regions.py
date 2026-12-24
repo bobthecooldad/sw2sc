@@ -36,6 +36,8 @@ import math
 import re
 import struct
 
+from .splines import is_record, outline as spline_outline
+
 _INTRO = rb"\xff\xff[\x00-\x40]\x00"
 _TAG = rb"[\x00-\xff][\x80-\xff]"
 _KIND = rb"[\x01-\x03]\0\0\0[\x00\x01]\0\0\0[\x04\x05]\0\0\0"
@@ -234,6 +236,9 @@ def _curve(sk, record, points: list, anticlockwise: bool):
             if len(found) == 2:     # the two parts of one circle: each runs from the end the other ends at
                 found = [(_part_of_circle(sk, *(int(cid[1:]) - 1 for cid, _along in found), pa if anticlockwise else pc),
                           anticlockwise)]
+    if is_record(tail):
+        found = [(f"s{n + 1}", near(fit[0], pa)) for n, fit in enumerate(sk.splines) if ends(fit[0], fit[-1]) or ends(fit[-1], fit[0])]
+        return found[0] if len(found) == 1 else None
     if found:
         return found[0] if len(found) == 1 else None
     ids = [points[n][1] if n < len(points) else None for n in (a, c, tail[0])]
@@ -275,6 +280,10 @@ def _extent(sk, ring: list) -> tuple:
             (x, y), r = sk.points[sk.circles[n][0]], sk.circles[n][1]
             xs += [x - r, x + r]
             ys += [y - r, y + r]
+        elif cid[0] == "s":
+            for x, y in spline_outline(sk, n):
+                xs.append(x)
+                ys.append(y)
         else:
             for pid in (sk.lines[n] if cid[0] == "l" else sk.arcs[n][:2]):
                 xs.append(sk.points[pid][0])
@@ -474,13 +483,18 @@ def _read_regions(b: bytes, feats: list) -> None:
         own = sketches.get(f.profile) if f.kind in ("boss", "cut") else None
         if own is None or f.thin_mm is not None or f.selected_loops is not None:
             continue
-        start = max((x for x in offsets if x < f.offset), default=0)
-        got = picked_contours(b, start, f.offset, set(by_id))
-        outlines = picked_outlines(b, start, f.offset)
+        start, end = max((x for x in offsets if x < f.offset), default=0), f.offset
+        if own.offset > f.offset:       # a copy of a sketch used before: the choice is in its own record
+            start, end = own.offset, min((x for x in offsets if x > own.offset), default=len(b))
+            first = sketches.get(own.name.rsplit("<", 1)[0], own)
+        else:
+            first = own
+        got = picked_contours(b, start, end, set(by_id))
+        outlines = picked_outlines(b, start, end)
         if got is None:
             if not outlines:
                 continue
-            got = own.fid, []
+            got = first.fid, []
         if not isinstance(got, str):
             source = by_id[got[0]]
             alone = sum(g.profile == f.profile for g in feats) == 1
@@ -505,9 +519,11 @@ def _with_construction_of(sk, source):
     import copy
     a, b = copy.copy(sk), copy.copy(source)
     lines, circles = set(sk.construction) | set(source.construction), set(sk.construction_circles) | set(source.construction_circles)
+    splines = set(sk.construction_splines) | set(source.construction_splines)
     arcs = set().union(sk.construction_arcs, sk.arc_construction, source.construction_arcs, source.arc_construction)
     for s in (a, b):
         s.construction, s.construction_arcs, s.construction_circles = set(lines), set(arcs), set(circles)
+        s.construction_splines = set(splines)
     return a if _same_curves(a, b) else None
 
 
@@ -519,7 +535,8 @@ def _same_curves(a, b) -> bool:
         try:
             return ([(at(u), at(v)) for u, v in sk.lines], [tuple(map(at, x)) for x in sk.arcs],
                     [(at(u), round(r, 8)) for u, r in sk.circles], set(sk.construction),
-                    set(sk.construction_arcs) | set(sk.arc_construction), set(sk.construction_circles))
+                    set(sk.construction_arcs) | set(sk.arc_construction), set(sk.construction_circles),
+                    [tuple(map(at, x)) for x in sk.splines], set(sk.construction_splines))
         except KeyError:
             return None
     return shape(a) is not None and shape(a) == shape(b)
@@ -585,7 +602,9 @@ def picked_regions(b: bytes, source, start: int, contours: list, sk=None, outlin
                 sk.construction = set(sk.construction) - {n}
             elif cid[0] == "c":
                 sk.construction_circles = set(sk.construction_circles) - {n}
-            elif _construction_arc(sk, n):
+            elif cid[0] == "s":
+                sk.construction_splines = set(sk.construction_splines) - {n}
+            elif cid[0] == "a" and _construction_arc(sk, n):
                 sk.construction_arcs = set(sk.construction_arcs) - {n}
                 sk.arc_construction = set(sk.arc_construction) - {n}
             if cid[0] == "a":       # the way round it is drawn
@@ -600,7 +619,7 @@ def picked_regions(b: bytes, source, start: int, contours: list, sk=None, outlin
             outline = []
             for _before, _after, number, cls in run:
                 cid, along = curves[number]
-                side = sides.get(cls) if cid[0] != "?" else None
+                side = sides.get(cls) if cid[0] not in "?s" else None
                 if side and cid[0] == "l" and not along:
                     side = "left" if side == "right" else "right"
                 elif side and cid[0] != "l":

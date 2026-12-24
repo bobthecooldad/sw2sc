@@ -212,6 +212,10 @@ Record each new finding here.
   numbered 1…N, one per edge). Only the remaining tags, numbered 0 or 1, are end faces. Read one
   selection at a time, four of the 11 public NIST parts had references with numbers above 1 taken
   for end faces. Checked against their raw records.
+  The end of one region of an extrude is written with 0 or 1 and then the region's number, from
+  100000. From our own count over the local parts, in the selections that name the class such a
+  reference is always an end-face class (`moEndFace3IntSurfIdRep_c` among them), never a sketch
+  entity's, and in the others it never has a number above 1. So it is an end whatever else its tag names.
   Compared with the faces of the saved solids of 199 parts, 491 of 510 such tags name one kind of
   face throughout. Face 0 of a boss or cut is an end in 270 of 271 cases, so a tag that names one is
   the end class, also where its references carry other trailing words or a feature that isn't read
@@ -1293,6 +1297,24 @@ still has to pass the shape comparison.
   twice, four zero bytes, the code 7000 and 16 bytes: length, point, direction. Found by comparing
   the frames with the hole positions of public parts.
 
+### Sketch spline curves
+
+A spline's curve record has its order and the class of its point list where an arc's has its centre. The
+list (`modifSplineList_c`, by name or by number) is a u16 count and one 12-byte reference per point: a
+class, the u16 place of the point among the sketch's points, FFFFFFFF and 0.
+
+- **The curve itself:** 86 bytes after the list, a u32 count of knots, the knots as doubles, a u32 count of
+  poles and x, y, z of each in the sketch, in metres. The number of knots less the poles is the order.
+- **Check:** the ends of the curve are the list's first and last points to 1e-9 m, and every z is 0.
+- **Closed curves:** the knots run past both ends, and the curve is the part between the knots at the
+  degree and at the pole count.
+
+### Extrude draft angles
+
+`swXmlContents/KeyWords` lists an extrude's draft in degrees as D3, and its second direction's as D4. The
+extrude's `moAngleParameter_c` has the exact value in radians. Whether the walls lean in or out is not
+found in the record: no flag is known, and the rebuild tries inwards first.
+
 ### Picked sketch regions
 
 An extrude of part of a sketch records what was picked between the sketch's record and its own:
@@ -1317,6 +1339,10 @@ of edges, then an edge reference (`moEdgeRef_c`) for each edge round the region.
   of its sketch close its regions in one way only.
 - **A sketch used twice:** its second reading has the same curves with few of their records, so fewer of
   them are marked construction.
+- **A copy of a sketch:** a second feature that uses a sketch gets an empty copy of it, `Sketch1<2>`. Its id
+  is the feature's and one (121 of 136 copies in 44 parts follow an extrusion so), its record comes after
+  the feature's, and the regions picked for the feature are in the copy's record, by the first sketch's
+  curves.
 - **The sketch's own list:** the sketch keeps a list of its regions in the same layout, each with a
   u32 from 100000 where the choice has its class and count. It is not a choice.
 - **Outlines picked whole:** these follow the regions: class, a u16 count, that many u32 segment

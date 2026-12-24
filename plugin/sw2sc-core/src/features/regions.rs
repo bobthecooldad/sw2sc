@@ -312,6 +312,11 @@ fn curve(sk: &mut Sketch, record: &Record, points: &[Point]) -> Option<(char, us
         (true, Some(m)) => sk.arcs.iter().enumerate()
             .filter(|(_, x)| near(x.2, m) && (ends(x.0, x.1) || ends(x.1, x.0))).map(|(n, _)| ('a', n, anticlockwise)).collect(),
     };
+    if super::splines::is_record(&tail) {
+        let found: Vec<_> = sk.splines.iter().enumerate().map(|(n, f)| (n, f[0], f[f.len() - 1]))
+            .filter(|x| ends(x.1, x.2) || ends(x.2, x.1)).map(|x| ('s', x.0, near(x.1, pa))).collect();
+        return (found.len() == 1).then(|| found[0]);
+    }
     if let (true, [('a', m, _), ('a', n, _)]) = (round && !whole, &found[..]) {      // the two parts of one circle
         // (each runs from the end the other ends at)
         let part = part_of_circle(sk, *m, *n, if anticlockwise { pa } else { pc })?;
@@ -374,6 +379,7 @@ fn extent(sk: &Sketch, region: &Region) -> [f64; 4] {
         match id.as_bytes()[0] {
             b'c' => { let (m, r) = sk.circles[n]; let p = sk.points[&m]; add(p.0, p.1, r); }
             b'l' => for pid in [sk.lines[n].0, sk.lines[n].1] { let p = sk.points[&pid]; add(p.0, p.1, 0.0); },
+            b's' => for (x, y) in super::splines::outline(sk, n) { add(x, y, 0.0); },
             _ => {
                 let (a, c) = design::arc_ends_at(sk, n);
                 let (m, a, c) = (sk.points[&sk.arcs[n].2], sk.points[&a], sk.points[&c]);
@@ -419,6 +425,7 @@ fn picked_regions(b: &[u8], source: &Sketch, start: usize, contours: &[Vec<Edge>
         match got.0 {
             'l' => { sk.construction.remove(&got.1); }
             'c' => { sk.construction_circles.remove(&got.1); }
+            's' => { sk.construction_splines.remove(&got.1); }
             _ => {
                 sk.construction_arcs.remove(&got.1);
                 sk.arc_construction.remove(&got.1);
@@ -437,7 +444,7 @@ fn picked_regions(b: &[u8], source: &Sketch, start: usize, contours: &[Vec<Edge>
             for edge in run {
                 let (kind, n, along) = curves[&edge.2];
                 let left = sides.iter().find(|(c, _)| *c == edge.3).map(|(_, side)| (*side == "left") == along);
-                let side = left.filter(|_| kind != '?').map(|left| match (kind, left) {
+                let side = left.filter(|_| !matches!(kind, '?' | 's')).map(|left| match (kind, left) {
                     ('l', true) => "left",
                     ('l', false) => "right",
                     (_, true) => "inside",
@@ -521,6 +528,7 @@ fn with_construction_of(sk: &Sketch, source: &Sketch) -> Option<Sketch> {
         s.construction = sk.construction.union(&source.construction).copied().collect();
         s.construction_circles = sk.construction_circles.union(&source.construction_circles).copied().collect();
         s.construction_arcs = arcs.clone();
+        s.construction_splines = sk.construction_splines.union(&source.construction_splines).copied().collect();
     }
     same_curves(&a, &b).then_some(a)
 }
@@ -533,6 +541,8 @@ fn same_curves(a: &Sketch, b: &Sketch) -> bool {
         && a.lines.iter().zip(&b.lines).all(|(x, y)| same(x.0, y.0) && same(x.1, y.1))
         && a.arcs.iter().zip(&b.arcs).all(|(x, y)| same(x.0, y.0) && same(x.1, y.1) && same(x.2, y.2))
         && a.circles.iter().zip(&b.circles).all(|(x, y)| same(x.0, y.0) && (x.1 - y.1).abs() < 1e-8)
+        && a.splines.len() == b.splines.len() && a.construction_splines == b.construction_splines
+        && a.splines.iter().zip(&b.splines).all(|(x, y)| x.len() == y.len() && x.iter().zip(y).all(|(p, q)| same(*p, *q)))
         && a.construction == b.construction && a.construction_circles == b.construction_circles && drawn(a) == drawn(b)
 }
 
@@ -755,10 +765,17 @@ fn read_regions(b: &[u8], feats: &mut [Feature]) {
             continue;
         }
         let Some(own) = feats.iter().rposition(|g| g.kind == "sketch" && g.sketch.is_some() && Some(&g.name) == f.profile.as_ref()) else { continue };
-        let start = feats.iter().map(|g| g.offset).filter(|x| *x < f.offset).max().unwrap_or(0);
-        let outlines = picked_outlines(b, start, f.offset);
-        let none = || (!outlines.is_empty()).then(|| Ok((feats[own].fid, Vec::new())));
-        let Some(got) = picked_contours(b, start, f.offset, &ids).or_else(none) else { continue };
+        let (mut start, mut end) = (feats.iter().map(|g| g.offset).filter(|x| *x < f.offset).max().unwrap_or(0), f.offset);
+        let mut first = own;
+        if feats[own].offset > f.offset {       // a copy of a sketch used before: the choice is in its own record
+            start = feats[own].offset;
+            first = feats[own].name.rsplit_once('<')
+                .and_then(|(base, _)| feats.iter().rposition(|g| g.kind == "sketch" && g.sketch.is_some() && g.name == base)).unwrap_or(own);
+            end = feats.iter().map(|g| g.offset).filter(|x| *x > start).min().unwrap_or(b.len());
+        }
+        let outlines = picked_outlines(b, start, end);
+        let none = || (!outlines.is_empty()).then(|| Ok((feats[first].fid, Vec::new())));
+        let Some(got) = picked_contours(b, start, end, &ids).or_else(none) else { continue };
         let got = got.and_then(|(id, contours)| {
             let source = sketches[&id];
             let (from, to) = (feats[source].sketch.as_ref().unwrap(), feats[own].sketch.as_ref().unwrap());
@@ -1166,6 +1183,33 @@ mod tests {
         let curves = [crossed(1), vec![drawn(2, 0, 2, None, 1, false, 1)]].concat();
         let (_, boss) = part(&CROSSED, &curves, &[vec![(2, 2, 1, LEFT), (1, 1, 2, RIGHT)]], two, 0);
         assert_eq!(boss.edge_regions.unwrap().1, vec![vec![("c1".to_string(), Some("inside")), ("?2".to_string(), None)]]);
+    }
+
+    #[test]
+    fn a_copy_of_a_sketch_has_its_own_choice_after_the_boss() {
+        for record in [Record::choice(&[vec![(2, 2, 2, LEFT)]], &[], false), [Record::choice(&[], &[], false), outlines(&[&[2]])].concat()] {
+            let mut b = vec![0u8; 16];
+            for (n, p) in CROSSED.iter().enumerate() {
+                b.extend(point(n as u32 + 1, *p));
+            }
+            b.extend(crossed(1).concat());
+            let mut sk = Sketch::new("Sketch1", 16);
+            sk.end = b.len();
+            sk.points = CROSSED.iter().enumerate().map(|(n, p)| (n as u32 + 1, *p)).collect();
+            sk.circles = vec![(1, 0.01), (3, 0.01)];
+            let mut sketch = Feature::new("sketch", "Sketch1", 16, "");
+            let mut again = Feature::new("sketch", "Sketch1<2>", sk.end + 4, "");
+            let mut boss = Feature::new("boss", "Boss1", sk.end + 2, "");
+            boss.profile = Some("Sketch1<2>".into());
+            (sketch.fid, again.fid) = (SKETCH, SKETCH + 9);
+            (sketch.sketch, again.sketch) = (Some(sk.clone()), Some(sk));
+            b.extend([0; 8]);
+            b.extend(record);
+            b.extend([0; 56]);
+            let mut feats = vec![sketch, again, boss];
+            read(&b, &mut feats);
+            assert_eq!(feats[2].regions, Some(vec![vec![("c2".to_string(), Some("inside"))]]));
+        }
     }
 
     #[test]

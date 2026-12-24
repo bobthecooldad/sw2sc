@@ -1,4 +1,5 @@
 """The regions of a sketch an extrude takes, read from its own record."""
+import copy
 import struct
 import unittest
 
@@ -258,6 +259,15 @@ class RegionTests(unittest.TestCase):
         self.assertEqual(again.construction, {1})
         again.points[3] = (0.0, 0.02)
         self.assertIsNone(regions._with_construction_of(again, first))
+
+    def test_a_copy_of_a_sketch_has_its_own_choice_after_the_boss(self):
+        circles = [(1, 0.01), (3, 0.01)]
+        for picked, outlines in (([alone(2, LEFT)], ()), ([], (2,))):
+            b, (sketch, boss) = part(CROSSED, crossed(), picked, circles=circles, outlines=outlines)
+            again = Feature("sketch", "Sketch1<2>", sketch.sketch.end + 4, "", sketch=copy.deepcopy(sketch.sketch))
+            again.fid, boss.offset, boss.profile = SKETCH + 9, sketch.sketch.end + 2, "Sketch1<2>"
+            regions.read(b, [sketch, again, boss])
+            self.assertEqual(boss.regions, [[("c2", "inside")]])
 
     def test_outlines_picked_by_a_curve_go_with_the_regions(self):
         points = [(0.0, 0.0), (0.01, 0.0), (0.05, 0.0), (0.06, 0.0)]

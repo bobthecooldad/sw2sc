@@ -114,9 +114,10 @@ def _unread_ids(edge_tags, feats) -> set:
 
 def _apply_end_faces(edge_tags, blends, extrudes=frozenset(), unread=frozenset()) -> None:
     """Tell end faces from sides in every fillet and chamfer by the whole file's class tags."""
-    from .sketchread import resolve_end_faces
+    from .sketchread import region_end_tags, resolve_end_faces
     parts = [refs for _f, tagged, alt in edge_tags for refs in (tagged, alt)]
-    named = resolve_end_faces(parts, blends, extrudes, unread)
+    regional = region_end_tags([r for refs in parts for r in refs])
+    named = [ends | regional for ends in resolve_end_faces(parts, blends, extrudes, unread)]
     for n, (f, tagged, alt) in enumerate(edge_tags):
         def groups(refs, ends):
             faces = [("end" if t in ends and v < 2 and fd not in blends else "side", fd, v) for t, fd, v, _n in refs]
@@ -164,12 +165,13 @@ def _variable_edge_refs(b, recs, start, end, own, fids, count):
         return []
     refs = [r for _n, pair in groups for r in pair]
     tags = _class_tags(recs)
-    from .sketchread import _end_face_tags
+    from .sketchread import _end_face_tags, region_end_tags
     named = _end_face_tags(refs, tags)
     if not named:
         small = {t for t, *_ in refs} - {t for t, _fd, v, _nxt in refs if v > 1}
         named = small if len(small) == 1 else {t for t, _fd, v, nxt in refs if v <= 1 and nxt < 16}
-    face = lambda r: ("end" if r[0] in named else "side", r[1], r[2])  # noqa: E731
+    regional = region_end_tags(refs, tags)
+    face = lambda r: ("end" if r[0] in named or r[0] in regional and r[2] < 2 else "side", r[1], r[2])  # noqa: E731
     return [(n, face(pair[0]), face(pair[1])) for n, pair in groups]
 
 
@@ -408,6 +410,8 @@ class Sketch:
     chain_curves: list = field(default_factory=list)  # those curves, for a sweep's path (see regions.chain_curves)
     arcs: list = field(default_factory=list)          # (start id, end id, centre id)
     splines: list = field(default_factory=list)       # ordered interpolating point ids
+    spline_curves: list = field(default_factory=list)  # each spline's (degree, knots, poles) as stored, or None
+    construction_splines: set = field(default_factory=set)  # indices into splines
     circles: list = field(default_factory=list)       # (centre id, radius m)
     circle_markers: set = field(default_factory=set)  # point records used to describe whole-circle radii
     ellipses: list = field(default_factory=list)      # (centre id, major-axis endpoint id, minor radius m)
@@ -493,6 +497,7 @@ class Feature:
     end_face: tuple | None = None  # face kind, feature id and entity number
     both_ways: bool = False      # opposing depth echoes with no end spec or a blind end spec
     depth_sides_mm: list = field(default_factory=list)  # a both-ways extrude's sides: [(name, sign, mm)]
+    draft_deg_sides: tuple = ()  # an extrude's draft angles: its first direction's, then its second's (None: straight)
     angle_deg: float = 360.0     # a revolve's angle
     fid: int = 0                 # SolidWorks' id of the feature (what face references name)
     hidden: bool = False         # hidden in every display state SolidWorks saved
@@ -766,6 +771,18 @@ def _triads(b: bytes, start: int, end: int):
 
 
 # --- the tree ---------------------------------------------------------------------------------
+def _extrude_drafts(dims: dict, b: bytes, lo: int, hi: int) -> tuple:
+    """The draft angles KeyWords lists for an extrude, in degrees: D3 its first direction's, D4 its
+    second's (None for a straight side); () where it has none. Which way the walls lean is not
+    read: the rebuild check tries both."""
+    out = []
+    for k in ("D3", "D4"):
+        t = html.unescape(dims.get(k) or "")
+        v = _kw_angle(t, b, lo, hi) if "\u00b0" in t else None
+        out.append(v if v is not None and 0 < v < 89 else None)
+    return tuple(out) if any(out) else ()
+
+
 def _depth_sides(b: bytes, recs: list, k: int, end: int) -> list:
     """The sides of a two-direction extrude, read from its length parameters: each record of
     feature-depth size keeps its depth twice - unsigned where _param_value reads it, and signed in
@@ -1089,6 +1106,7 @@ def read(sw) -> list[Feature] | None:
             dims = dict(re.findall(r'<Dimension Name="(D\d+)">([^<]*)</Dimension>', m.group(2))) if m else {}
             f.depth_mm = _kw_length(dims.get("D1"), b, r.offset, end, unit)
             f.thin_mm = _kw_length(dims.get("D5"), b, r.offset, end, unit)
+            f.draft_deg_sides = _extrude_drafts(dims, b, r.offset, end)
             if not f.depth_mm or not f.thin_mm:
                 f.kind, f.reason = "tbd", "thin extrude's depth or thickness not read"
         elif r.cls in (BOSS, CUT, "moCut_c", "moBoss_c"):   # moCut_c: KeyWords lists it as <Cut>
@@ -1143,6 +1161,8 @@ def read(sw) -> list[Feature] | None:
             # a thin extrude kept under the plain class (older files): KeyWords gives its wall as D5
             m = re.search(r'<Extrusion ([^>]*Name="%s"[^>/]*)>(.*?)</Extrusion>' % re.escape(html.escape(nm)), kw, re.S)
             d5 = re.search(r'<Dimension Name="D5">([^<]*)</Dimension>', m.group(2)) if m else None
+            f.draft_deg_sides = _extrude_drafts(dict(re.findall(r'<Dimension Name="(D\d+)">([^<]*)</Dimension>', m.group(2))) if m else {},
+                                                b, r.offset, end)
             thin_record = _has_thin_extrude_record(recs, k, end, out)
             if d5 and ("Thin" in nm or "Thin" in m.group(1) or thin_record):
                 f.thin_mm = _kw_length(d5.group(1), b, r.offset, end, unit)

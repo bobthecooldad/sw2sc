@@ -659,6 +659,14 @@ fn end_face_tags(refs: &[RawRef], tags: &Tags) -> HashSet<u16> {
     named
 }
 
+/// The class tags whose references name the end of one region of an extrude: numbered 0 or 1, with
+/// the region's number, from 100000, after it. A side has no such number. Where the file names the
+/// class, an end face between three others is one too.
+fn region_end_tags<'a>(refs: impl Iterator<Item = &'a RawRef>, tags: Option<&Tags>) -> HashSet<u16> {
+    refs.filter(|r| r.2 <= 1 && ((100000..101000).contains(&r.3)
+        || tags.and_then(|t| t.get(&(r.0 as u32))).is_some_and(|c| c == "moEndFace3IntSurfIdRep_c"))).map(|r| r.0).collect()
+}
+
 /// The end-face class tags of each selection whose stream doesn't name the class, from every such
 /// selection of the file together.
 ///
@@ -700,7 +708,8 @@ fn apply_end_faces(out: &mut [Feature], edge_tags: &[EdgeTags]) {
     let extrudes: HashSet<u32> = out.iter().filter(|f| f.kind == "boss" || f.kind == "cut").map(|f| f.fid).collect();
     let read: HashSet<u32> = out.iter().filter(|f| f.kind != "tbd").map(|f| f.fid).collect();
     let unread: HashSet<u32> = parts.iter().flat_map(|p| p.iter()).map(|r| r.1).filter(|fd| !read.contains(fd)).collect();
-    let named = resolve_end_faces(&parts, &blends, &extrudes, &unread);
+    let regional = region_end_tags(parts.iter().flat_map(|p| p.iter()), None);
+    let named: Vec<HashSet<u16>> = resolve_end_faces(&parts, &blends, &extrudes, &unread).into_iter().map(|n| &n | &regional).collect();
     let groups = |refs: &[RawRef], ends: &HashSet<u16>| -> (Vec<Edge>, Vec<Edge>) {
         let face = |r: &RawRef| FaceRef { side: r.2 > 1 || blends.contains(&r.1) || !ends.contains(&r.0), fid: r.1, v: r.2 };
         refs.chunks_exact(4).map(|c| ((face(&c[0]), face(&c[1])), (face(&c[2]), face(&c[3])))).unzip()
@@ -974,7 +983,8 @@ fn variable_edge_refs(b: &[u8], recs: &[Record], start: usize, end: usize, own: 
             refs.iter().filter(|r| r.2 <= 1 && r.3 < 16).map(|r| r.0).collect()
         };
     }
-    let face = |r: RawRef| FaceRef { side: !named.contains(&r.0), fid: r.1, v: r.2 };
+    let regional = region_end_tags(refs.iter(), Some(&tags));
+    let face = |r: RawRef| FaceRef { side: !(named.contains(&r.0) || regional.contains(&r.0) && r.2 <= 1), fid: r.1, v: r.2 };
     groups.into_iter().map(|(id, refs)| (id, (face(refs[0]), face(refs[1])))).collect()
 }
 
@@ -1148,7 +1158,9 @@ fn edge_refs_tagged(b: &[u8], recs: &[Record], k: Option<usize>, end: usize, fid
         let small: HashSet<u16> = all.difference(&big).copied().collect();
         named = if small.len() == 1 { small } else { refs.iter().filter(|r| r.2 <= 1 && r.3 < 16).map(|r| r.0).collect() };
     }
-    let faces: Vec<FaceRef> = refs.iter().map(|r| FaceRef { side: !named.contains(&r.0), fid: r.1, v: r.2 }).collect();
+    let regional = region_end_tags(refs.iter(), Some(&tags));
+    let faces: Vec<FaceRef> = refs.iter()
+        .map(|r| FaceRef { side: !(named.contains(&r.0) || regional.contains(&r.0) && r.2 <= 1), fid: r.1, v: r.2 }).collect();
     let groups = faces.chunks_exact(4).map(|c| [c[0], c[1], c[2], c[3]]).collect();
     (groups, if unnamed { refs } else { vec![] })
 }
@@ -2258,6 +2270,7 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
             if let Some(d2) = kw_length(dims.get("D2").map(|s| s.as_str()), b, r.offset, end, &mut unit).filter(|&x| x > 0.0) {
                 f.hole.insert("depth2_mm".into(), serde_json::json!(d2));
             }
+            f.draft_deg_sides = extrude_drafts(|k| dims.get(k).cloned(), b, r.offset, end);
             if f.depth_mm.is_none_or(|v| v == 0.0) || f.thin_mm.is_none_or(|v| v == 0.0) {
                 f.kind = "tbd".into();
                 f.reason = "thin extrude's depth or thickness not read".into();
@@ -2327,7 +2340,9 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
             let thin_record = !sheet
                 && recs[k.unwrap() + 1..].iter().take_while(|x| x.offset < end).any(|x| x.cls == "moThinOffsetSurfIdRep_c");
             if let Some(c) = re.captures(&kw) {
-                if let Some(d5) = kw_dims(&c[2]).into_iter().find(|d| d.0 == "D5") {
+                let dims = kw_dims(&c[2]);
+                f.draft_deg_sides = extrude_drafts(|k| dims.iter().find(|d| d.0 == k).map(|d| d.1.clone()), b, r.offset, end);
+                if let Some(d5) = dims.into_iter().find(|d| d.0 == "D5") {
                     if nm.contains("Thin") || c[1].contains("Thin") || thin_record {
                         f.thin_mm = kw_length(Some(&d5.1), b, r.offset, end, &mut unit);
                     }
@@ -3861,6 +3876,17 @@ fn absorb_surface_inputs(feats: &mut [Feature]) {
     }
 }
 
+/// The draft angles KeyWords lists for an extrude, in degrees: D3 its first direction's, D4 its
+/// second's (None for a straight side); None where it has none. Which way the walls lean is not
+/// read: the rebuild check tries both.
+fn extrude_drafts(dim: impl Fn(&str) -> Option<String>, b: &[u8], lo: usize, hi: usize) -> Option<[Option<f64>; 2]> {
+    let out = ["D3", "D4"].map(|k| {
+        let t = dim(k)?.replace("&#176;", "\u{b0}").replace("&deg;", "\u{b0}");
+        t.contains('\u{b0}').then(|| kw_angle(&t, b, lo, hi)).flatten().filter(|v| *v > 0.0 && *v < 89.0)
+    });
+    out.iter().any(Option::is_some).then_some(out)
+}
+
 /// A KeyWords angle in degrees ("12.5°"), exact where the record (`b[lo..hi]`) keeps a double
 /// in radians that rounds to it (see the Python `_kw_angle`).
 fn kw_angle(text: &str, b: &[u8], lo: usize, hi: usize) -> Option<f64> {
@@ -4403,11 +4429,31 @@ fn correct_repeated_sketches(sw: &SwFile, feats: &mut [Feature]) {
 fn shared_sketches(out: &mut Vec<Feature>) {
     static RE: OnceLock<Regex> = OnceLock::new();
     let re = RE.get_or_init(|| Regex::new(r"^(.*)<\d+>$").unwrap());
+    // SolidWorks makes the copy as the feature is made, so its id is the feature's and one, and its
+    // record comes after the feature's: the sketch before that one in the records is another feature's
+    let solid = |f: &Feature| ["boss", "cut", "revolve", "revcut"].contains(&f.kind.as_str());
+    let owner: HashMap<String, usize> = out.iter().filter(|f| f.kind == "sketch" && f.fid != 0 && re.is_match(&f.name))
+        .filter_map(|f| Some((f.name.clone(), out.iter().rposition(|g| g.fid != 0 && g.kind != "sketch" && g.fid == f.fid - 1)?))).collect();
+    let mut real: Option<String> = None;
+    for i in 0..out.len() {
+        if out[i].kind == "sketch" && !re.is_match(&out[i].name) {
+            real = Some(out[i].name.clone());
+        } else if real.is_some() && solid(&out[i]) && out[i].profile.as_ref().and_then(|p| owner.get(p)).is_some_and(|&o| o != i) {
+            out[i].profile = real.clone();
+        }
+    }
     let base: HashMap<String, Sketch> = out
         .iter()
         .filter_map(|f| f.sketch.as_ref().filter(|s| !s.points.is_empty()).map(|s| (f.name.clone(), s.clone())))
         .collect();
     let mut moves: Vec<(String, usize, String, usize)> = Vec::new();
+    for index in 0..out.len() {
+        let Some(&made) = owner.get(&out[index].name).filter(|_| out[index].kind == "sketch") else { continue };
+        if solid(&out[made]) && re.captures(&out[index].name).is_some_and(|m| base.contains_key(&m[1])) {
+            out[made].profile = Some(out[index].name.clone());
+            moves.push((out[index].name.clone(), out[index].offset, out[made].name.clone(), out[made].offset));
+        }
+    }
     for index in 0..out.len() {
         let Some(s) = out[index].sketch.as_ref() else { continue };
         if !s.points.is_empty() || !s.planes.is_empty() {
@@ -4423,6 +4469,9 @@ fn shared_sketches(out: &mut Vec<Feature>) {
         new.used = false;
         new.planes = src.planes.iter().map(|(fr, how)| (*fr, format!("shared sketch: {}'s {}", src.name, how))).collect();
         out[index].sketch = Some(new);
+        if owner.contains_key(&out[index].name) {
+            continue;
+        }
         let previous = (0..index).rev().find(|&i| {
             ["boss", "cut"].contains(&out[i].kind.as_str()) && out[i].profile.as_deref() == Some(base_name.as_str())
         });
@@ -5393,6 +5442,17 @@ mod tests {
         }
     }
 
+    /// The end of one region of an extrude has the region's number after it; no side has.
+    #[test]
+    fn a_region_number_after_a_face_makes_it_an_end() {
+        use super::*;
+        let refs: Vec<RawRef> = [(10, 5, 1, 100000), (20, 5, 1, 77), (30, 5, 0, 100001), (40, 5, 2, 100000), (50, 5, 1, 0)]
+            .iter().map(|r: &(u16, u32, u32, u32)| (r.0, r.1, r.2, r.3, 0)).collect();
+        assert_eq!(region_end_tags(refs.iter(), None), HashSet::from([10, 30]));
+        let tags: Tags = [(50, "moEndFace3IntSurfIdRep_c".to_string()), (20, "moFromSktEnt3IntSurfIdRep_c".to_string())].into_iter().collect();
+        assert_eq!(region_end_tags(refs.iter(), Some(&tags)), HashSet::from([10, 30, 50]));
+    }
+
     #[test]
     fn a_class_tag_is_one_kind_of_face_throughout_the_file() {
         use super::*;
@@ -5925,6 +5985,33 @@ mod tests {
         assert_eq!(sk.circles, [(2, 0.002)]);
     }
 
+    /// The copy of a sketch used again belongs to the feature whose id is one less, whose record
+    /// comes before it, and to no feature after it.
+    #[test]
+    fn a_sketch_copy_belongs_to_the_feature_made_with_it() {
+        let made = |kind: &str, name: &str, fid: u32, offset: usize, profile: Option<&str>| {
+            let mut f = Feature::new(kind, name, offset, if kind == "sketch" { SKETCH } else { BOSS });
+            (f.fid, f.profile) = (fid, profile.map(String::from));
+            if kind == "sketch" {
+                let mut sk = if name.contains('<') { Sketch::new(name, offset) } else { test_sketch(&[(1, (0.0, 0.0)), (2, (0.01, 0.0))]) };
+                (sk.name, sk.offset) = (name.into(), offset);
+                f.sketch = Some(sk);
+            }
+            f
+        };
+        let mut feats = vec![
+            made("sketch", "Sketch1", 10, 0, None), made("boss", "Boss1", 20, 10, Some("Sketch1")),
+            made("sketch", "Sketch2", 30, 20, None), made("cut", "Cut1", 40, 30, Some("Sketch2")),
+            made("boss", "Boss2", 50, 40, Some("Sketch2")), made("sketch", "Sketch1<3>", 51, 50, None),
+            made("cut", "Cut2", 60, 60, Some("Sketch1<3>")),
+        ];
+        shared_sketches(&mut feats);
+        let got: Vec<(&str, Option<&str>)> = feats.iter().map(|f| (f.name.as_str(), f.profile.as_deref())).collect();
+        assert_eq!(got, [("Sketch1", None), ("Boss1", Some("Sketch1")), ("Sketch2", None), ("Cut1", Some("Sketch2")),
+                         ("Sketch1<3>", None), ("Boss2", Some("Sketch1<3>")), ("Cut2", Some("Sketch2"))]);
+        assert_eq!(feats[4].sketch.as_ref().unwrap().points.len(), 2);
+    }
+
     #[test]
     fn shared_sketch_moves_before_and_reassigns_the_previous_extrude() {
         let mut source = test_sketch(&[(1, (0.0, 0.0)), (2, (0.01, 0.0))]);
@@ -6281,5 +6368,18 @@ mod tests {
         assert_eq!(hole_from_name("M6x0.75 Tapped Hole1"), Some(5.25));
         assert_eq!(hole_from_name("M8 Clearance Hole1"), Some(9.0));
         assert_eq!(hole_from_name("Hole1"), None);
+    }
+
+    /// An extrude's D3 and D4 are its drafts only where they are angles, exact from the record.
+    #[test]
+    fn draft_angles_are_read_exactly_and_lengths_are_not_angles() {
+        let mut b = vec![0u8; 16];
+        b.extend(12.25f64.to_radians().to_le_bytes());
+        b.extend([0u8; 16]);
+        let read = |dims: &[(&str, &str)]| extrude_drafts(|k| dims.iter().find(|d| d.0 == k).map(|d| d.1.to_string()), &b, 0, b.len());
+        assert_eq!(read(&[("D1", "8"), ("D3", "12.3&#176;")]), Some([Some(12.25f64.to_radians().to_degrees()), None]));
+        assert_eq!(read(&[("D3", "5\u{b0}"), ("D4", "7\u{b0}")]), Some([Some(5.0), Some(7.0)]));
+        assert_eq!(read(&[("D1", "8"), ("D3", "12")]), None);
+        assert_eq!(read(&[]), None);
     }
 }

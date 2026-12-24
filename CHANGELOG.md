@@ -48,6 +48,17 @@ Each release has a survey log in `logs/survey-<version>.md`.
   looked for among the sketch's curves that no region names. Also read now: regions inside an arc, regions bounded
   by one half of a circle drawn as two arcs, an outline written in pieces, and the regions of a sketch used twice.
   Both converters.
+- A region that names an old curve lying over one it already has is read, and a curve found for a region has to
+  meet its neighbours in every region it bounds. Both converters.
+- Sketch splines take the curve their record stores, of any degree, closed or open. Before, only cubic splines whose
+  points follow each other were read, as a curve drawn anew through the points. Splines can bound picked regions and
+  can be construction. Both converters.
+- A sketch used by a second extrude goes to that extrude, with the regions picked for it. The copy SolidWorks keeps
+  for it was often given to the extrude before or after, which then used the wrong sketch. Both converters.
+- Fillets, chamfers and variable fillets that name the end of one region of an extrude find its edges. Some of
+  these ends were taken for sides. Both converters.
+- Extrudes with a draft angle are written with it, one angle for each direction, driven by its own dimension. They
+  were written with straight walls. Both converters.
 - A picked region that SolidCraft doesn't find with the side of each curve given is asked for by its curves alone.
   Both converters.
 - A boss or cut that takes its whole sketch, but whose record names one outline of it, is no longer cut down to

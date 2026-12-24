@@ -7,6 +7,7 @@
 //! has at that point in the sketch's plane: one that meets each curve the record puts next to it. An
 //! edge is then drawn in the sketch, and the region picked.
 use std::collections::{BTreeMap, BTreeSet};
+use std::f64::consts::TAU;
 
 use serde_json::{json, Map, Value};
 
@@ -41,25 +42,55 @@ fn off_segment(p: P, a: P, b: P) -> f64 {
     dist(p, (a.0 + t * dx, a.1 + t * dy))
 }
 
-/// Whether two curves meet, an arc taken as its whole circle.
+fn round(c: Curve) -> Option<(P, f64)> {
+    match c { Curve::Circle(m, r) => Some((m, r)), Curve::Arc(p, _, m) => Some((m, dist(p, m))), Curve::Line(..) => None }
+}
+
+/// Whether a place is on a curve, between its ends.
+fn on(p: P, c: Curve) -> bool {
+    match c {
+        Curve::Line(a, b) => off_segment(p, a, b) < NEAR,
+        Curve::Circle(m, r) => (dist(p, m) - r).abs() < NEAR,
+        Curve::Arc(a, b, m) => {
+            let turn = |q: P| ((q.1 - m.1).atan2(q.0 - m.0) - (a.1 - m.1).atan2(a.0 - m.0)).rem_euclid(TAU);
+            (dist(p, m) - dist(a, m)).abs() < NEAR && (dist(p, a).min(dist(p, b)) < NEAR || turn(p) < turn(b))
+        }
+    }
+}
+
+/// Whether two curves meet, each between its ends.
 fn meet(a: Curve, b: Curve) -> bool {
-    let round = |c: Curve| match c { Curve::Circle(m, r) => Some((m, r)), Curve::Arc(p, _, m) => Some((m, dist(p, m))), Curve::Line(..) => None };
+    let mut at: Vec<P> = Vec::new();
+    for c in [a, b] {
+        if let Curve::Line(p, q) | Curve::Arc(p, q, _) = c { at.extend([p, q]); }
+    }
     match (a, b) {
         (Curve::Line(p, q), Curve::Line(u, v)) => {
             let side = |a: P, b: P, c: P| (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0);
-            side(p, q, u) * side(p, q, v) < 0.0 && side(u, v, p) * side(u, v, q) < 0.0
-                || off_segment(p, u, v).min(off_segment(q, u, v)).min(off_segment(u, p, q)).min(off_segment(v, p, q)) < NEAR
+            return side(p, q, u) * side(p, q, v) < 0.0 && side(u, v, p) * side(u, v, q) < 0.0
+                || off_segment(p, u, v).min(off_segment(q, u, v)).min(off_segment(u, p, q)).min(off_segment(v, p, q)) < NEAR;
         }
         (Curve::Line(p, q), other) | (other, Curve::Line(p, q)) => {
-            let (m, r) = round(other).unwrap();
-            off_segment(m, p, q) < r + NEAR && dist(m, p).max(dist(m, q)) > r - NEAR
+            let ((m, r), d) = (round(other).unwrap(), dist(p, q));
+            if d > NEAR {
+                let (ux, uy) = ((q.0 - p.0) / d, (q.1 - p.1) / d);
+                let (t, off) = ((m.0 - p.0) * ux + (m.1 - p.1) * uy, (m.0 - p.0) * uy - (m.1 - p.1) * ux);
+                let h = (r * r - off * off).max(0.0).sqrt();
+                at.extend([t + h, t - h].map(|k| (p.0 + k * ux, p.1 + k * uy)));
+            }
         }
         _ => {
             let ((m, r), (n, s)) = (round(a).unwrap(), round(b).unwrap());
             let d = dist(m, n);
-            d < r + s + NEAR && d > (r - s).abs() - NEAR
+            if d > NEAR {
+                let (ux, uy) = ((n.0 - m.0) / d, (n.1 - m.1) / d);
+                let along = (d * d + r * r - s * s) / (2.0 * d);
+                let h = (r * r - along * along).max(0.0).sqrt();
+                at.extend([h, -h].map(|k| (m.0 + along * ux - k * uy, m.1 + along * uy + k * ux)));
+            }
         }
     }
+    at.into_iter().any(|p| on(p, a) && on(p, b))
 }
 
 fn drawn(sk: &Sketch, id: &str) -> Option<Curve> {
@@ -145,33 +176,42 @@ type Way<'a> = BTreeMap<&'a str, usize>;
 
 /// The ways to take each curve the regions name that the sketch has no record of (`?n`): for a curve
 /// of the sketch they name nowhere (one drawn again has a new number), or for one of the body's
-/// edges. Each meets the curves next to it in its region.
+/// edges. Each meets the curves next to it in every region. An edge that is an arc may be what later
+/// features left of a circle, which is taken where the arc does not reach them all. A region with no
+/// such curve closes without them where its other curves meet (`closed`).
 pub fn ways(sk: &Sketch, regions: &[Region], edges: &Value, frame: &Frame) -> Vec<Value> {
     let mut pool: Vec<(Value, Curve)> = own_curves(sk, regions).into_iter().map(|(id, c)| (json!({"own": id}), c)).collect();
     // (an edge under a curve of the sketch is that curve)
     let known: Vec<Curve> = pool.iter().map(|x| x.1).chain(regions.iter().flatten().filter_map(|(id, _)| drawn(sk, id))).collect();
     pool.extend(in_plane(edges, frame).into_iter().filter(|c| !known.iter().any(|o| same(*o, *c))).map(|c| (written(c), c)));
+    for whole in (0..pool.len()).filter(|&n| is_arc_edge(&pool[n])).filter_map(|n| whole(pool[n].1)).collect::<Vec<_>>() {
+        if !known.iter().chain(pool.iter().map(|x| &x.1)).any(|o| same(*o, whole)) {
+            pool.push((written(whole), whole));
+        }
+    }
     let mut used_in: BTreeMap<&str, BTreeSet<usize>> = BTreeMap::new();
+    let mut around = Around { beside: BTreeMap::new(), alone: BTreeSet::new(), size: pool.len() };
     for (k, region) in regions.iter().enumerate() {
-        for (id, _) in region.iter().filter(|x| x.0.starts_with('?')) {
+        for (n, (id, _)) in region.iter().enumerate().filter(|(_, x)| x.0.starts_with('?')) {
             used_in.entry(id).or_default().insert(k);
+            let next = [&region[(n + 1) % region.len()].0, &region[(n + region.len() - 1) % region.len()].0];
+            around.beside.entry(id).or_default().extend(next.into_iter().filter(|o| *o != id).map(String::as_str));
+            if region.iter().all(|x| x.0 == *id) {
+                around.alone.insert(id);
+            }
         }
     }
     let mut steps = STEPS;
     let mut found: Vec<(Way, BTreeSet<BTreeSet<String>>)> = vec![(Way::new(), BTreeSet::new())];     // (and the regions so far)
     for region in regions {
-        let mut beside: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
-        for (n, (id, _)) in region.iter().enumerate().filter(|(_, x)| x.0.starts_with('?')) {
-            let next = [&region[(n + 1) % region.len()].0, &region[(n + region.len() - 1) % region.len()].0];
-            beside.entry(id).or_default().extend(next.into_iter().filter(|o| *o != id).map(String::as_str));
-        }
-        if beside.is_empty() {
+        let unknown: BTreeSet<&str> = region.iter().map(|x| x.0.as_str()).filter(|id| id.starts_with('?')).collect();
+        if unknown.is_empty() {
             continue;
         }
         let mut next: Vec<(Way, BTreeSet<BTreeSet<String>>)> = Vec::new();
         let mut keys = BTreeSet::new();
         for (way, made) in &found {
-            fill(way, &beside, &pool, sk, &mut steps, &mut |full| {
+            fill(way, &unknown, &around, &pool, sk, &mut steps, &mut |full| {
                 let mut made = made.clone();
                 made.insert(region.iter().map(|(id, _)| full.get(id.as_str()).map_or(id.clone(), usize::to_string)).collect());
                 let shared: Vec<(&str, usize)> = full.iter().filter(|(id, _)| used_in[*id].len() > 1).map(|(id, n)| (*id, *n)).collect();
@@ -180,6 +220,18 @@ pub fn ways(sk: &Sketch, regions: &[Region], edges: &Value, frame: &Frame) -> Ve
                 }
             });
         }
+        if next.is_empty() && unknown.iter().all(|id| used_in[id].len() == 1) {
+            if let Some(gaps) = closed(sk, region) {
+                let names: BTreeSet<&str> = gaps.values().copied().collect();
+                let at: BTreeMap<&str, usize> = names.iter().enumerate().map(|(n, id)| (*id, pool.len() + n)).collect();
+                pool.extend(names.iter().filter_map(|id| Some((json!({"own": id}), drawn(sk, id)?))));
+                for (mut way, mut made) in found {
+                    way.extend(gaps.iter().map(|(id, o)| (*id, at[o])));
+                    made.insert(region.iter().map(|x| x.0.clone()).collect());
+                    next.push((way, made));
+                }
+            }
+        }
         found = next;
     }
     let mut seen = BTreeSet::new();
@@ -187,12 +239,42 @@ pub fn ways(sk: &Sketch, regions: &[Region], edges: &Value, frame: &Frame) -> Ve
         .map(|(full, _)| Value::Object(full.into_iter().map(|(id, n)| (id.to_string(), pool[n].0.clone())).collect::<Map<_, _>>())).collect()
 }
 
+/// The curves next to each `?n` in any region, and those that are a whole region's outline.
+struct Around<'a> {
+    beside: BTreeMap<&'a str, BTreeSet<&'a str>>,
+    alone: BTreeSet<&'a str>,
+    /// How many of the pool's curves can be taken.
+    size: usize,
+}
+
+/// The curve of the sketch to take for each `?n` of a region whose other curves meet across it: the
+/// one before it. An old curve drawn over with the same curve bounds nothing.
+fn closed<'a>(sk: &Sketch, region: &'a Region) -> Option<BTreeMap<&'a str, &'a str>> {
+    let ring: Vec<&str> = region.iter().map(|x| x.0.as_str()).collect();
+    let count = ring.len();
+    let mut out = BTreeMap::new();
+    for (n, id) in ring.iter().enumerate().filter(|(_, id)| id.starts_with('?')) {
+        let before = (1..count).map(|k| ring[(n + count - k) % count]).find(|o| !o.starts_with('?'))?;
+        let after = (1..count).map(|k| ring[(n + k) % count]).find(|o| !o.starts_with('?'))?;
+        if ring.iter().filter(|o| *o == id).count() > 1 || before == after || !meet(drawn(sk, before)?, drawn(sk, after)?) {
+            return None;
+        }
+        out.insert(*id, before);
+    }
+    Some(out)
+}
+
+fn is_arc_edge(x: &(Value, Curve)) -> bool { matches!(x.1, Curve::Arc(..)) && x.0.get("arc").is_some() }
+
+fn whole(c: Curve) -> Option<Curve> { round(c).map(|(m, r)| Curve::Circle(m, r)) }
+
 /// Every way to go on from `way` with the unknown curves of one region; the one next to the most
 /// curves already known goes first.
-fn fill<'a>(way: &Way<'a>, beside: &BTreeMap<&'a str, BTreeSet<&'a str>>, pool: &[(Value, Curve)], sk: &Sketch, steps: &mut usize, out: &mut dyn FnMut(&Way<'a>)) {
+fn fill<'a>(way: &Way<'a>, unknown: &BTreeSet<&'a str>, around: &Around<'a>, pool: &[(Value, Curve)], sk: &Sketch, steps: &mut usize, out: &mut dyn FnMut(&Way<'a>)) {
+    let beside = &around.beside;
     let known = |id: &&str| beside[id].iter().filter(|o| !o.starts_with('?') || way.contains_key(*o)).count();
     let mut next: Option<(&'a str, usize)> = None;       // (the first of the most)
-    for id in beside.keys().filter(|id| !way.contains_key(*id)) {
+    for id in unknown.iter().filter(|id| !way.contains_key(*id)) {
         let n = known(id);
         if next.is_none_or(|x| n > x.1) {
             next = Some((id, n));
@@ -200,18 +282,23 @@ fn fill<'a>(way: &Way<'a>, beside: &BTreeMap<&'a str, BTreeSet<&'a str>>, pool: 
     }
     let Some((id, _)) = next else { return out(way) };
     let near: Vec<Curve> = beside[id].iter().filter_map(|o| way.get(o).map(|n| pool[*n].1).or_else(|| drawn(sk, o))).collect();
-    for (n, (_, curve)) in pool.iter().enumerate() {
+    for (n, (_, curve)) in pool.iter().enumerate().take(around.size) {
         if *steps == 0 {
             return;
         }
         *steps -= 1;
         // (a curve that is a whole region's outline closes by itself)
-        if way.values().any(|x| *x == n) || beside[id].is_empty() && !matches!(curve, Curve::Circle(..)) || !near.iter().all(|o| meet(*curve, *o)) {
+        if way.values().any(|x| *x == n) || around.alone.contains(id) && !matches!(curve, Curve::Circle(..)) || !near.iter().all(|o| meet(*curve, *o)) {
+            continue;
+        }
+        // (an edge's whole circle only where no edge on it does)
+        if matches!(curve, Curve::Circle(..)) && !around.alone.contains(id) && pool.iter().any(|x| is_arc_edge(x)
+            && whole(x.1).is_some_and(|c| same(c, *curve)) && near.iter().all(|o| meet(x.1, *o))) {
             continue;
         }
         let mut full = way.clone();
         full.insert(id, n);
-        fill(&full, beside, pool, sk, steps, out);
+        fill(&full, unknown, around, pool, sk, steps, out);
     }
 }
 
@@ -245,16 +332,32 @@ pub fn apply(sk: &Sketch, regions: &[Region], way: &Value) -> Option<(Sketch, Ve
         };
         names.insert(id.clone(), name);
     }
-    let regions = regions.iter().map(|r| r.iter().map(|(id, side)| {
-        if id.starts_with('?') { names.get(id).map(|n| (n.clone(), None)) } else { Some((id.clone(), *side)) }
-    }).collect::<Option<Region>>()).collect::<Option<Vec<_>>>()?;
-    Some((sk, regions))
+    let mut out = Vec::new();
+    for region in regions {
+        let mut run: Region = Vec::new();
+        for (id, side) in region {
+            // (one drawn over, after the curve it is taken as, is no other part of the outline)
+            if !id.starts_with('?') {
+                run.push((id.clone(), *side));
+            } else {
+                let name = names.get(id)?;
+                if run.last().is_none_or(|x| x.0 != *name) {
+                    run.push((name.clone(), None));
+                }
+            }
+        }
+        if run.len() > 1 && region[0].0.starts_with('?') && run[0].0 == run[run.len() - 1].0 {
+            run.remove(0);
+        }
+        out.push(run);
+    }
+    Some((sk, out))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::f64::consts::{PI, TAU};
+    use std::f64::consts::PI;
 
     const FRAME: Frame = ([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], [0.0, 0.0, 0.01]);     // 10 mm up
 
@@ -330,6 +433,55 @@ mod tests {
         sk.points.insert(5, (0.02, 0.0));
         sk.circles.push((5, 0.003));
         assert_eq!(ways(&sk, &[vec![("?9".into(), None)]], &Value::Null, &FRAME), [json!({"?9": {"own": "c1"}})]);
+    }
+
+    fn kinds(way: &Value) -> BTreeSet<String> { way.as_object().unwrap().values().flat_map(|v| v.as_object().unwrap().keys().cloned()).collect() }
+
+    #[test]
+    fn an_arc_is_taken_where_it_reaches_and_its_circle_where_not() {
+        // two arcs of one circle left on the body: over the strip's top, and off to its side
+        let h = 3f64.sqrt();
+        let (top, side) = (edge((h, 1.0), (-h, 1.0), (0.0, 2.0), 4.0 * PI / 3.0, 10.0), edge((h, -1.0), (h, 1.0), (2.0, 0.0), 2.0 * PI / 3.0, 10.0));
+        let (mut sk, _) = strip();
+        sk.lines.push((1, 3));
+        let region = [vec![("l1".to_string(), Some("right")), ("?7".into(), None), ("l2".into(), Some("left")), ("?8".into(), None)]];
+        let got = ways(&sk, &region, &json!([top, side]), &FRAME);
+        assert_eq!((got.len(), kinds(&got[0])), (1, ["arc".to_string(), "own".into()].into()));
+        let got = ways(&sk, &region, &json!([side]), &FRAME);
+        assert_eq!((got.len(), kinds(&got[0])), (1, ["circle".to_string(), "own".into()].into()));
+    }
+
+    #[test]
+    fn one_number_meets_its_neighbours_in_every_region() {
+        // two strips that end at one circle; an arc over the first alone is not that number
+        let (mut sk, mut regions) = strip();
+        sk.points.extend([(5, (0.010, -0.008)), (6, (0.010, 0.008)), (7, (0.012, -0.008)), (8, (0.012, 0.008)),
+                          (9, (0.001, 0.004)), (10, (-0.001, 0.004)), (11, (0.0, 0.0)), (12, (0.0, 0.0))]);
+        sk.lines.extend([(5, 6), (7, 8)]);
+        sk.arcs.push((9, 10, 11));
+        sk.circles.push((12, 0.0122));
+        regions.push(regions[0].iter().map(|(id, side)| (match id.as_str() { "l1" => "l3".into(), "l2" => "l4".into(), _ => id.clone() }, *side)).collect());
+        assert!(ways(&sk, &regions, &Value::Null, &FRAME).is_empty());      // (the circle passes over the first strip)
+        sk.points.insert(1, (-0.001, -0.013));
+        sk.points.insert(3, (0.001, -0.013));
+        assert_eq!(ways(&sk, &regions, &Value::Null, &FRAME), [json!({"?4": {"own": "c1"}})]);
+    }
+
+    #[test]
+    fn a_region_closes_without_curves_drawn_over() {
+        // a triangle whose record names two old curves between sides that meet
+        let mut sk = Sketch::default();
+        sk.points.extend([(1, (0.0, 0.0)), (2, (0.004, 0.0)), (3, (0.0, 0.003))]);
+        sk.lines = vec![(1, 2), (2, 3), (3, 1)];
+        let sides: Region = ["l1", "l2", "l3"].map(|l| (l.to_string(), Some("left"))).to_vec();
+        let region = [[vec![("?8".to_string(), None)], sides.clone(), vec![("?7".into(), None)]].concat()];
+        let got = ways(&sk, &region, &Value::Null, &FRAME);
+        assert_eq!(got, [json!({"?7": {"own": "l3"}, "?8": {"own": "l3"}})]);
+        assert_eq!(apply(&sk, &region, &got[0]).unwrap().1, [sides]);
+        // not where they do not
+        sk.points.insert(4, (0.0, 0.001));
+        sk.lines[2] = (3, 4);
+        assert!(ways(&sk, &region, &Value::Null, &FRAME).is_empty());
     }
 
     #[test]

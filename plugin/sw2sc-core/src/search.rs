@@ -492,7 +492,7 @@ impl Ctx<'_> {
             // why it didn't build (`SW2SC_TRACE=1`, on stderr)
             // (with the way it was made: its direction and operation, start, span and end)
             let mut way = choices.get(upto).map(|c| c.to_string()).unwrap_or_default();
-            for k in ["start", "span", "to", "drop", "flipside"] {
+            for k in ["start", "span", "to", "drop", "flipside", "draftout"] {
                 if let Some(v) = picks.get(&format!("{k}:{upto}")) {
                     way.push_str(&format!(" {k} {v}"));
                 }
@@ -4163,7 +4163,7 @@ fn going_on_from(ctx: &Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Pi
         return None;
     }
     let cuts: HashSet<&str> = done.iter().filter(|f| f.kind == "cut").map(|f| f.name.as_str()).collect();
-    let made = |k: &str| k.split_once(':').is_some_and(|(what, name)| ["start", "span", "to", "flipside"].contains(&what) && cuts.contains(name));
+    let made = |k: &str| k.split_once(':').is_some_and(|(what, name)| ["start", "span", "to", "flipside", "draftout"].contains(&what) && cuts.contains(name));
     let mut parts: Vec<String> = ctx.planes.iter().filter(|(n, _)| left.iter().any(|f| f.profile.as_ref() == Some(*n))).map(|(n, k)| format!("on {n}={k}")).collect();
     parts.extend(choices.iter().filter(|(k, _)| !cuts.contains(k.as_str())).map(|(k, v)| format!("way {k}={v}")));
     parts.extend(picks.v.iter().filter(|(k, _)| !made(k)).map(|(k, v)| format!("pick {k}={v}")));
@@ -4787,7 +4787,10 @@ fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Pick
             let mut mirrored: Vec<(Choices, Picks, Option<f64>, GeoKey)> = Vec::new();
             let mut center_later: Vec<(Choices, Picks, Option<f64>)> = Vec::new();
             let mut defer_by_center = true;
-            for (nth, (side, open, long, to, op, opt, sp, st, dr)) in attempts.into_iter().enumerate() {
+            // walls with a draft lean in or, tried second, out
+            let leans: &[bool] = if f.draft_deg_sides.is_some() { &[false, true] } else { &[false] };
+            for ((nth, (side, open, long, to, op, opt, sp, st, dr)), lean) in
+                attempts.into_iter().enumerate().flat_map(|a| leans.iter().map(move |w| (a.clone(), *w))) {
                 let mut c2 = choices.clone();
                 c2.insert(f.name.clone(), json!([opt, op]));
                 let mut p_to = picks.clone();
@@ -4814,6 +4817,9 @@ fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Pick
                 }
                 if nth >= unflipped {
                     p_to = p_to.with(&format!("flipside:{}", f.name), json!(true));
+                }
+                if lean {
+                    p_to = p_to.with(&format!("draftout:{}", f.name), json!(true));
                 }
                 let by_curves = format!("curves:{}", f.name);
                 if ctx.by_curves.contains(&f.name) {

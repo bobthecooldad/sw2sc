@@ -319,7 +319,7 @@ def _sweep_path_curves(sk):
         return list(sk.chain_curves)
     curves = ([f"l{n + 1}" for n in range(len(sk.lines)) if n not in sk.construction] +
               [f"a{n + 1}" for n in range(len(sk.arcs)) if not _construction_arc(sk, n)] +
-              [f"s{n + 1}" for n in range(len(sk.splines))] +
+              [f"s{n + 1}" for n in range(len(sk.splines)) if n not in sk.construction_splines] +
               [f"w{cid + 1}" for cid, _a, _b in sk.spatial_lines])
     circles = [(n, c, r) for n, (c, r) in enumerate(sk.circles) if n not in sk.construction_circles]
     if not curves and len(circles) == 1:
@@ -446,21 +446,23 @@ def sketch_feature(sk: Sketch, fid: int, constraints: bool = True) -> dict:
     for n, (a, b, apex, rho) in enumerate(getattr(sk, "conics", [])):
         curves.append({"a": pt(a), "b": pt(b), "apex": pt(apex), "rho": rho,
                        "construction": False, "id": f"n{n + 1}", "type": "conic"})
-    from .splines import cubic
+    from .splines import curve as spline_curve
     spline_samples = []
     for n, fit in enumerate(sk.splines):
-        data = cubic([sk.points[pid] for pid in fit])
+        data = spline_curve(sk, n)
         if data is None:
             continue
-        controls, knots = data
+        degree, knots, controls = data
         spline_samples.extend(fit[1:-1])
         ids = [pt(fit[0])]
         for k, (cx, cy) in enumerate(controls[1:-1], 1):
             ids.append(len(pts))
             pts.append({"id": f"sp{n+1}_{k}", "pos": [cx*1000, cy*1000], "fixed": True})
         ids.append(pt(fit[-1]))
-        curves.append({"id": f"s{n+1}", "type": "spline", "pts": ids, "degree": 3,
+        curves.append({"id": f"s{n+1}", "type": "spline", "pts": ids, "degree": degree,
                        "control": True, "nurbs": {"knots": knots}})
+        if n in sk.construction_splines:
+            curves[-1]["construction"] = True
     for pid in sorted(sk.points):   # the rest (virtual sharps, centres, points on no curve)
         pt(pid)
     plane = {"type": "custom", "plane": {"origin": [c * 1000 for c in t], "x_dir": list(x), "y_dir": list(y)}}
@@ -2770,6 +2772,12 @@ def design(name: str, feats: list[Feature], choices: dict, planes: dict | None =
             start = (fillets or {}).get("start:" + f.name)
             if start is not None:   # starting at a face of the body so far (verify)
                 g["extent"]["start_offset"] = repr(round(start, 9))
+            if f.draft_deg_sides:   # walls that lean: inwards unless the search found them leaning out
+                sign = "" if (fillets or {}).get("draftout:" + f.name) else "-"
+                one, two = f.draft_deg_sides
+                g["extent"]["taper"] = sign + param_name(f.name, "D3") if one else "0 deg"
+                if "distance2" in g["extent"]:
+                    g["extent"]["taper2"] = sign + param_name(f.name, "D4") if two else "0 deg"
             if f.thin_mm:   # a wall along all its sketch's curves, on the side the search chooses
                 sk = sk_of[f.profile]
                 cur = [f"l{n + 1}" for n in range(len(sk.lines)) if n not in sk.construction] + \
@@ -3458,6 +3466,11 @@ def design_tail(name: str, feats: list[Feature], out: list, nid: int, fillets: d
                 pname2 = param_name(g["name"], "D2")
                 params.append({"name": pname2, "expr": ext["distance2"], "model": True, "unit": "mm"})
                 ext["distance2"] = pname2
+    drafts = {f.name: f.draft_deg_sides for f in feats if f.kind in ("boss", "cut") and f.draft_deg_sides}
+    for g in out:  # each extrude's draft angles, D3 and D4
+        for field, k, n in (("taper", "D3", 0), ("taper2", "D4", 1)):
+            if g.get("type") == "extrude" and str(g["extent"].get(field, "")).lstrip("-") == param_name(g["name"], k):
+                params.append({"name": param_name(g["name"], k), "expr": f"{round(drafts[g['name']][n], 9)} deg", "model": True, "unit": "deg"})
     d = {"format": "solidcraft/55", "name": name, "units": "mm", "params": params, "features": out, "next_id": nid}
     f = next((f for f in feats if f.kind == "sheetrule"), None)
     if f:

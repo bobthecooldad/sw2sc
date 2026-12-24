@@ -29,21 +29,48 @@ def _round(c):
     return (v[4:6], math.dist(v[:2], v[4:6])) if kind == "arc" else (v[:2], v[2]) if kind == "circle" else None
 
 
+def _on(p, c) -> bool:
+    """Whether a place is on a curve, between its ends."""
+    kind, v = c
+    if kind == "line":
+        return _off_segment(p, v[:2], v[2:]) < NEAR
+    m, r = _round(c)
+    if abs(math.dist(p, m) - r) >= NEAR:
+        return False
+    if kind == "circle" or min(math.dist(p, v[:2]), math.dist(p, v[2:4])) < NEAR:
+        return True
+    turn = lambda q: (math.atan2(q[1] - m[1], q[0] - m[0]) - math.atan2(v[1] - m[1], v[0] - m[0])) % math.tau  # noqa: E731
+    return turn(p) < turn(v[2:4])
+
+
 def meet(a, b) -> bool:
-    """Whether two curves meet, an arc taken as its whole circle. A curve is its kind and numbers in
-    metres: a line's ends, an arc's ends (anticlockwise) and centre, a circle's centre and radius."""
+    """Whether two curves meet, each between its ends. A curve is its kind and numbers in metres: a
+    line's ends, an arc's ends (anticlockwise) and centre, a circle's centre and radius."""
     ra, rb = _round(a), _round(b)
+    if not ra and not rb:
+        p, q, u, v = a[1][:2], a[1][2:], b[1][:2], b[1][2:]
+        side = lambda a, b, c: (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])  # noqa: E731
+        return (side(p, q, u) * side(p, q, v) < 0 and side(u, v, p) * side(u, v, q) < 0
+                or min(_off_segment(p, u, v), _off_segment(q, u, v), _off_segment(u, p, q), _off_segment(v, p, q)) < NEAR)
+    at = [c[1][k:k + 2] for c in (a, b) if c[0] != "circle" for k in (0, 2)]
     if ra and rb:
-        d = math.dist(ra[0], rb[0])
-        return abs(ra[1] - rb[1]) - NEAR < d < ra[1] + rb[1] + NEAR
-    if ra or rb:
+        (m, r), (n, s) = ra, rb
+        d = math.dist(m, n)
+        if d > NEAR:
+            ux, uy = (n[0] - m[0]) / d, (n[1] - m[1]) / d
+            along = (d * d + r * r - s * s) / (2 * d)
+            h = math.sqrt(max(0.0, r * r - along * along))
+            at += [(m[0] + along * ux - k * uy, m[1] + along * uy + k * ux) for k in (h, -h)]
+    else:
         (m, r), line = (ra, b) if ra else (rb, a)
         p, q = line[1][:2], line[1][2:]
-        return _off_segment(m, p, q) < r + NEAR and max(math.dist(m, p), math.dist(m, q)) > r - NEAR
-    p, q, u, v = a[1][:2], a[1][2:], b[1][:2], b[1][2:]
-    side = lambda a, b, c: (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])  # noqa: E731
-    return (side(p, q, u) * side(p, q, v) < 0 and side(u, v, p) * side(u, v, q) < 0
-            or min(_off_segment(p, u, v), _off_segment(q, u, v), _off_segment(u, p, q), _off_segment(v, p, q)) < NEAR)
+        d = math.dist(p, q)
+        if d > NEAR:
+            ux, uy = (q[0] - p[0]) / d, (q[1] - p[1]) / d
+            t, off = (m[0] - p[0]) * ux + (m[1] - p[1]) * uy, (m[0] - p[0]) * uy - (m[1] - p[1]) * ux
+            h = math.sqrt(max(0.0, r * r - off * off))
+            at += [(p[0] + k * ux, p[1] + k * uy) for k in (t + h, t - h)]
+    return any(_on(p, a) and _on(p, b) for p in at)
 
 
 def _drawn(sk, cid: str):
@@ -126,33 +153,51 @@ def _own_curves(sk, regions: list) -> list:
 def ways(sk, regions: list, edges: list, frame) -> list:
     """The ways to take each curve the regions name that the sketch has no record of (`?n`): for a
     curve of the sketch they name nowhere (one drawn again has a new number), or for one of the
-    body's edges. Each meets the curves next to it in its region."""
+    body's edges. Each meets the curves next to it in every region. An edge that is an arc may be
+    what later features left of a circle, which is taken where the arc does not reach them all. A
+    region with no such curve closes without them where its other curves meet (`_closed`)."""
     pool = [({"own": cid}, curve) for cid, curve in _own_curves(sk, regions)]
     drawn = [c for c in (_drawn(sk, cid) for r in regions for cid, _side in r if cid[0] != "?") if c]
     # (an edge under a curve of the sketch is that curve)
     pool += [({c[0]: list(c[1])}, c) for c in in_plane(edges, frame)
              if not any(_same(o, c) for o in [q for _v, q in pool] + drawn)]
+    for whole in [("circle", (*m, r)) for m, r in (_round(c) for _v, c in pool if c[0] == "arc" and "arc" in _v)]:
+        if not any(_same(o, whole) for o in [q for _v, q in pool] + drawn):
+            pool.append(({"circle": list(whole[1])}, whole))
+    size = len(pool)
     used_in: dict = {}
+    beside: dict = {}       # (the curves next to it in any region)
+    alone = set()           # (a whole region's outline)
     for k, region in enumerate(regions):
         for cid, _side in region:
             if cid[0] == "?":
                 used_in.setdefault(cid, set()).add(k)
+                around = beside.setdefault(cid, [])
+                around += [o for n, (x, _s) in enumerate(region) if x == cid
+                           for o in (region[(n + 1) % len(region)][0], region[n - 1][0]) if o != cid and o not in around]
+                if all(x == cid for x, _s in region):
+                    alone.add(cid)
     steps = [STEPS]
     found = [({}, frozenset())]     # (what each `?n` is so far, in the pool; the regions so far)
     for k, region in enumerate(regions):
         ring = [cid for cid, _side in region]
-        beside = {cid: [o for n, x in enumerate(ring) if x == cid for o in (ring[(n + 1) % len(ring)], ring[n - 1]) if o != cid]
-                  for cid in ring if cid[0] == "?"}
-        if not beside:
+        unknown = sorted({cid for cid in ring if cid[0] == "?"})
+        if not unknown:
             continue
-        shared = {cid for cid in beside if len(used_in[cid]) > 1}
+        shared = {cid for cid in unknown if len(used_in[cid]) > 1}
         nxt: dict = {}
         for way, made in found:
-            for full in _fill(way, beside, pool, sk, steps):
+            for full in _fill(way, unknown, beside, alone, pool, size, sk, steps):
                 key = (made | {frozenset(str(full.get(cid, cid)) for cid in ring)},
                        tuple(sorted((cid, full[cid]) for x in (way, shared) for cid in x if len(used_in[cid]) > 1)))
                 if key not in nxt and len(nxt) < KEPT:
                     nxt[key] = full
+        gaps = _closed(sk, ring) if not nxt and not shared else None
+        if gaps:
+            names = sorted(set(gaps.values()))
+            at = {cid: len(pool) + n for n, cid in enumerate(names)}
+            pool += [({"own": cid}, _drawn(sk, cid)) for cid in names]
+            nxt = {(made | {frozenset(ring)}, n): {**way, **{cid: at[o] for cid, o in gaps.items()}} for n, (way, made) in enumerate(found)}
         found = [(full, made) for (made, _s), full in nxt.items()]
     out, seen = [], []
     for full, made in found:
@@ -162,24 +207,47 @@ def ways(sk, regions: list, edges: list, frame) -> list:
     return out[:WAYS]
 
 
-def _fill(way: dict, beside: dict, pool: list, sk, steps: list):
+def _closed(sk, ring: list):
+    """The curve of the sketch to take for each `?n` of a region whose other curves meet across it:
+    the one before it. An old curve drawn over with the same curve bounds nothing."""
+    out = {}
+    for n, cid in enumerate(ring):
+        if cid[0] != "?":
+            continue
+        if ring.count(cid) > 1:
+            return None
+        a, b = (next((ring[(n + s * k) % len(ring)] for k in range(1, len(ring)) if ring[(n + s * k) % len(ring)][0] != "?"), None)
+                for s in (-1, 1))
+        ends = a and (_drawn(sk, a), _drawn(sk, b))
+        if a is None or a == b or None in ends or not meet(*ends):
+            return None
+        out[cid] = a
+    return out
+
+
+def _fill(way: dict, unknown: list, beside: dict, alone: set, pool: list, size: int, sk, steps: list):
     """Every way to go on from `way` with the unknown curves of one region, each the place of its
     curve in the pool; the one next to the most curves already known goes first."""
-    todo = [cid for cid in sorted(beside) if cid not in way]
+    todo = [cid for cid in unknown if cid not in way]
     if not todo:
         yield way
         return
     known = lambda o: o[0] != "?" or o in way  # noqa: E731
     cid = max(todo, key=lambda c: len({o for o in beside[c] if known(o)}))      # (the first of the most)
     near = [c for c in (pool[way[o]][1] if o in way else _drawn(sk, o) for o in beside[cid] if known(o)) if c]
-    for n, (_value, curve) in enumerate(pool):
+    for n, (_value, curve) in enumerate(pool[:size]):
         if steps[0] <= 0:
             return
         steps[0] -= 1
         # (a curve that is a whole region's outline closes by itself)
-        if n in way.values() or not beside[cid] and curve[0] != "circle" or not all(meet(curve, o) for o in near):
+        if n in way.values() or cid in alone and curve[0] != "circle" or not all(meet(curve, o) for o in near):
             continue
-        yield from _fill({**way, cid: n}, beside, pool, sk, steps)
+        # (an edge's whole circle only where no edge on it does)
+        if curve[0] == "circle" and cid not in alone and any(
+                c[0] == "arc" and "arc" in v and _same(("circle", (*_round(c)[0], _round(c)[1])), curve)
+                and all(meet(c, o) for o in near) for v, c in pool):
+            continue
+        yield from _fill({**way, cid: n}, unknown, beside, alone, pool, size, sk, steps)
 
 
 def apply(sk, regions: list, way: dict):
@@ -211,4 +279,16 @@ def apply(sk, regions: list, way: dict):
             names[cid] = f"l{len(sk.lines)}"
     if any(cid[0] == "?" and cid not in names for r in regions for cid, _side in r):
         return None
-    return sk, [[(names[cid], None) if cid[0] == "?" else (cid, side) for cid, side in r] for r in regions]
+    out = []
+    for region in regions:
+        run: list = []
+        for cid, side in region:
+            # (one drawn over, after the curve it is taken as, is no other part of the outline)
+            if cid[0] != "?":
+                run.append((cid, side))
+            elif not run or run[-1][0] != names[cid]:
+                run.append((names[cid], None))
+        if len(run) > 1 and region[0][0][0] == "?" and run[0][0] == run[-1][0]:
+            del run[0]
+        out.append(run)
+    return sk, out

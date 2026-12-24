@@ -77,6 +77,15 @@ record structure and behavior. Avoid file-specific tests, identifiers and expect
 - Some such numbers are curves deleted and drawn again since. The rebuild tries the sketch's own curves that no region
   names first. In a count over the 457 local parts, by the sketch alone and without a rebuild, 29 bosses and cuts have
   a way to close their regions so, and 40 do not: those need an edge of the body, or are still not read.
+- Sketch splines are read with the curve their record stores. In 22 of the 457 local parts what is read changes.
+- The copy of a sketch used again goes to the feature with the id before its own. In 81 copies of 44 local parts that
+  could be checked, 40 went to another feature before; now 2 do, both of features not yet read.
+- An extrude's end over one picked region is no longer taken for a side by fillets and chamfers. In the 457 local
+  parts (8 of them not checked: too large, or not read) 17 fillets and chamfers of 12 parts are read differently.
+- None of these reading changes turned another local part into an editable tree yet. The 23 usual and 28 hard local
+  parts give the same results with them as before.
+- Extrudes with a draft angle are now written with it. 17 local parts list one; five of them are read as far as their
+  extrudes. Open: which way the walls lean is not read but tried, inwards first.
 - The list of outlines a boss or cut picks has a kind before it. In 105 local features it is 1, the outlines
   named; in 17 it is 2, and the outline named is no choice: regions picked with it stand (checked on one part by
   volume), else the whole sketch is used. One is 3, not understood.
