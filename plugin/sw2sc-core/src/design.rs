@@ -4472,6 +4472,9 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                     if pick(&format!("flip:{}", f.name)).and_then(Value::as_bool).unwrap_or(false) {
                         g["flip"] = json!(true);
                     }
+                    if pick(&format!("nochain:{}", f.name)).and_then(Value::as_bool).unwrap_or(false) {
+                        g["tangent_chain"] = json!(false);
+                    }
                 }
                 out.push(g);
             }

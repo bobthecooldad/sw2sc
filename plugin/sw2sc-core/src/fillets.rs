@@ -110,6 +110,27 @@ fn unnumbered(name: &str) -> &str {
     }
 }
 
+/// `edges` and the other pieces of each circle's rim among them, out of `all` (every edge as
+/// (mid point, name)): SolidWorks names a rim once where SolidCraft may have it in pieces
+/// (`F2:side:c5|F2:start~2`), each of them to pick where the tangent chain is off.
+fn with_pieces(edges: &[(Value, String)], all: &[(Value, String)]) -> Vec<(Value, String)> {
+    static R: OnceLock<Regex> = OnceLock::new();
+    let circle = R.get_or_init(|| Regex::new(r":side:c\d+(?:[#|)~]|$)").unwrap());
+    let mut out = edges.to_vec();
+    for (mid, name) in all {
+        let pair = unnumbered(name);
+        if pair != name && circle.is_match(pair) && !out.iter().any(|e| &e.1 == name) && edges.iter().any(|e| unnumbered(&e.1) == pair) {
+            out.push((mid.clone(), name.clone()));
+        }
+    }
+    out
+}
+
+/// `edges` with every piece of each circle's rim among them, in the design `prefix`.
+pub fn whole_circles(prefix: &Value, edges: &[(Value, String)], ev: &mut dyn Evaluator) -> Vec<(Value, String)> {
+    body_edges_raw(prefix, ev).map_or_else(|| edges.to_vec(), |(_, raw)| with_pieces(edges, &raw))
+}
+
 /// A sheet metal flange's face: `F3:top:l1`, `F3:end0:l1#[F8:side:a1]`, `F3:bend.outer:l3`.
 fn sheet_face_re() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
@@ -1572,6 +1593,16 @@ mod tests {
         let names: BTreeSet<BTreeSet<&str>> = found.iter().map(|s| s.0.iter().map(|e| e.1.as_str()).collect()).collect();
         let with = |rim| BTreeSet::from([rim, "F8:side:l1@F9.1|F8:side:l2@F9.1", "F8:side:l1@F9.1|F8:side:l3@F9.1"]);
         assert_eq!(names, BTreeSet::from([with("F4:top|F8:side:l1@F9.1"), with("F4:top|F8:side:l2@F9.1")]));
+    }
+
+    #[test]
+    fn a_circles_rim_in_pieces_is_picked_whole() {
+        let edge = |n: &str| (json!([0.0, 0.0, 0.0]), n.to_string());
+        let all: Vec<_> = ["F2:side:c5|F2:start~1", "F2:side:c5|F2:start~2", "F2:side:l1|F2:start~1", "F2:side:l1|F2:start~2", "F2:side:c6|F2:start~1"]
+            .iter().map(|n| edge(n)).collect();
+        let got: Vec<String> = super::with_pieces(&[all[1].clone(), all[2].clone()], &all).into_iter().map(|e| e.1).collect();
+        // the circle's other half; not a line's other piece, nor another circle's
+        assert_eq!(got, ["F2:side:c5|F2:start~2", "F2:side:l1|F2:start~1", "F2:side:c5|F2:start~1"]);
     }
 
     /// SolidWorks has a rim in two pieces between the same faces where SolidCraft has it whole.

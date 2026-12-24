@@ -2826,6 +2826,8 @@ def design(name: str, feats: list[Feature], choices: dict, planes: dict | None =
                     g["angle"] = f"{round(f.chamfer_deg, 9)} deg"
                 if (fillets or {}).get("flip:" + f.name):
                     g["flip"] = True
+                if (fillets or {}).get("nochain:" + f.name):
+                    g["tangent_chain"] = False
             out.append(g)
         elif f.kind == "shell":
             got = (fillets or {}).get("shell:" + f.name)

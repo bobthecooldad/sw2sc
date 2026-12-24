@@ -3506,6 +3506,13 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                     _d, r3 = _prefix(name, feats, choices, planes, constraints, p3, f.name, cli, tmp)
                     if r3 and not r3["errors"]:
                         p2, r = p3, r3
+                if f.kind == "chamfer" and r and r["errors"]:
+                    # the chain ran on along edges SolidWorks didn't name: without it, on every
+                    # piece of each circle's rim
+                    p3 = dict(p2, **{"nochain:" + f.name: True, f.name: fillets.whole_circles(d, edges, cli, tmp)})
+                    _d, r3 = _prefix(name, feats, choices, planes, constraints, p3, f.name, cli, tmp)
+                    if r3 and not r3["errors"]:
+                        p2, r = p3, r3
                 if not ok(r, i, planes) or not reachable(r, i):
                     continue
                 yield from advance(choices, p2, r["volume"])

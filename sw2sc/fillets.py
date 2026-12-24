@@ -29,6 +29,7 @@ _SHEET_FACE = re.compile(r"F(\d+):(top|bottom|end0|end1|far|near|bend\.[a-z0-9]+
 _COPIED_FACE = re.compile(r"(F\d+:.+)@F(\d+)\.(\d+)(?:#\[.*\])?(?:#\d+)?")
 _CUT_FACE = re.compile(r"#\[F(\d+):side:([A-Za-z]+\d+)\]")
 _PIECE_NUMBER = re.compile(r"~\d+$")
+_CIRCLE_FACE = re.compile(r":side:c\d+(?:[#|)~]|$)")
 _TAB_FACE = re.compile(r"#\[F(\d+):past\d+:[^\],]*\]$")
 
 
@@ -147,6 +148,26 @@ def body_faces(design: dict, cli: str, tmp: str) -> list | None:
     except (OSError, ValueError, subprocess.TimeoutExpired):
         return None
     return [face for r in (res if isinstance(res, list) else []) for face in r.get("faces", [])]
+
+
+def _with_pieces(edges: list, all_edges: list) -> list:
+    """`edges` and the other pieces of each circle's rim among them, out of `all_edges` (every
+    edge as (mid point, name)): SolidWorks names a rim once where SolidCraft may have it in
+    pieces (`F2:side:c5|F2:start~2`), each of them to pick where the tangent chain is off."""
+    picked = {_PIECE_NUMBER.sub("", n) for _m, n in edges}
+    out, have = list(edges), {n for _m, n in edges}
+    for mid, name in all_edges:
+        pair = _PIECE_NUMBER.sub("", name or "")
+        if pair != name and pair in picked and name not in have and _CIRCLE_FACE.search(pair):
+            out.append((mid, name))
+            have.add(name)
+    return out
+
+
+def whole_circles(design: dict, edges: list, cli: str, tmp: str) -> list:
+    """`edges` with every piece of each circle's rim among them, in the design so far."""
+    raw: list = []
+    return _with_pieces(edges, raw) if body_edges(design, cli, tmp, raw=raw) is not None else list(edges)
 
 
 def body_edges(design: dict, cli: str, tmp: str, raw: list | None = None, records: list | None = None) -> list | None:
