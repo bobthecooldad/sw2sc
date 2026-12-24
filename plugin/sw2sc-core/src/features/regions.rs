@@ -29,6 +29,8 @@ enum Class {
 
 /// (the number of the curve before, of the curve after, its own number, its own class)
 type Edge = (Option<u32>, Option<u32>, u32, Class);
+/// An edge as its record has it: one of the model may have no number.
+type Written = (Option<u32>, Option<u32>, Option<u32>, Class);
 
 /// The offset after class `name` at p: declared there, or given by a number.
 fn after(b: &[u8], p: usize, name: &[u8]) -> Option<usize> {
@@ -131,10 +133,14 @@ fn reference(b: &[u8], p: usize, sketches: &BTreeSet<u32>, known: Option<(u32, u
 fn contour(b: &[u8], p: usize, sketches: &BTreeSet<u32>, mut known: Option<(u32, u32)>) -> Option<(Vec<Edge>, (u32, u32), usize)> {
     let count = u16_at(b, p) as usize;
     let mut p = p + 2;
-    let mut edges = Vec::new();
+    let mut edges: Vec<Written> = Vec::new();
     for n in 0..count {
         p = search(b, p, if n == 0 { 0 } else { 100 }, edge_at)?;
-        p = if zeros(b, p, p + 2) { p + 2 } else { search(b, p, 2 * WRITTEN_OUT, vertex_end)? };
+        p = if zeros(b, p, p + 2) {
+            p + 2
+        } else {
+            search(b, p, 2 * WRITTEN_OUT, vertex_end).or_else(|| model_edge(b, p, sketches, known))?
+        };
         let mut refs = Vec::new();
         for _ in 0..4 {
             let got = reference(b, p, sketches, known)?;
@@ -143,9 +149,53 @@ fn contour(b: &[u8], p: usize, sketches: &BTreeSet<u32>, mut known: Option<(u32,
             refs.push((got.0, got.2));
         }
         let own = refs.pop()?;
-        edges.push((refs[1].1, refs[2].1, own.1?, own.0));
+        edges.push((refs[1].1, refs[2].1, own.1, own.0));
     }
-    Some((edges, known?, p))
+    Some((joined(edges)?, known?, p))
+}
+
+/// Where the references of a model edge start, after a vertex that does not end as the others do:
+/// the first place four references to faces read. None where there is none.
+fn model_edge(b: &[u8], p: usize, sketches: &BTreeSet<u32>, known: Option<(u32, u32)>) -> Option<usize> {
+    (p..p + 2 * WRITTEN_OUT).find(|&start| {
+        let (mut at, mut seen) = (start, known);
+        (0..4).all(|_| match reference(b, at, sketches, seen) {
+            Some((_, key, None, next)) => {
+                (at, seen) = (next, Some(key));
+                true
+            }
+            _ => false,
+        })
+    })
+}
+
+/// The edges without those that are no curve of the sketch (edges of the model, with no number),
+/// where one lies between two pieces of one curve: the pieces are that curve again. None where one
+/// lies anywhere else.
+fn joined(edges: Vec<Written>) -> Option<Vec<Edge>> {
+    let unnumbered = edges.iter().any(|e| e.2.is_none());
+    let (mut out, mut lead, mut gap): (Vec<Edge>, bool, bool) = (Vec::new(), false, false);
+    for (before, after, own, class) in edges {
+        let Some(own) = own else {
+            (lead, gap) = (lead || out.is_empty(), !out.is_empty());
+            continue;
+        };
+        match out.last_mut() {
+            Some(last) if unnumbered && last.2 == own && (gap || last.1.is_none() || before.is_none()) => {
+                (last.1, gap) = (after, false);
+            }
+            _ if gap => return None,
+            _ => out.push((before, after, own, class)),
+        }
+    }
+    if (lead || gap) && out.len() > 1 {
+        // (it lies between the last piece and the first)
+        if out[0].2 != out[out.len() - 1].2 {
+            return None;
+        }
+        out[0].0 = out.pop()?.0;
+    }
+    Some(out)
 }
 
 /// The last region choice in b[start..end], the one the extrude recorded at `end` reads: (sketch
@@ -970,6 +1020,11 @@ mod tests {
                         r.b.extend([0xff; 8]);
                         r.b.extend([0x22; 30]);
                         r.b.extend([2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+                    } else if (before, after, own) == (0, 0, 0) {
+                        // (a model edge can have a vertex that does not end as the others do)
+                        r.cls("moVertexRef_c");
+                        r.b.extend([0xff; 8]);
+                        r.b.extend([0x22; 30]);
                     } else {
                         r.b.extend([0, 0]);
                     }
@@ -1039,6 +1094,26 @@ mod tests {
         let (_, boss) = part(&CROSSED, &crossed(1), &[vec![(9, 9, 1, LEFT), (1, 1, 9, RIGHT)]], two, 0);
         assert!(boss.regions.is_none() && !boss.regions_unread.is_empty());
         assert_eq!(boss.edge_regions.unwrap().1, vec![vec![("c1".to_string(), Some("inside")), ("?9".to_string(), None)]]);
+    }
+
+    #[test]
+    fn model_edges_between_two_pieces_of_a_curve_are_passed_over() {
+        // (a number of 0 is an edge of the model; one with no numbers at all has its own vertex)
+        let mut edges = vec![(2, 0, 1, LEFT), (0, 0, 0, LEFT), (0, 2, 1, LEFT), (1, 1, 2, RIGHT)];
+        for _ in 0..4 {
+            let (_, boss) = part(&CROSSED, &crossed(1), &[edges.clone()], two, 0);
+            let mut got = boss.regions.unwrap().remove(0);
+            got.sort();
+            assert_eq!(got, region(&[("c1", "inside"), ("c2", "outside")]).unwrap()[0]);
+            edges.rotate_left(1);
+        }
+    }
+
+    #[test]
+    fn a_model_edge_between_two_curves_is_not_read() {
+        let (_, boss) = part(&CROSSED, &crossed(1), &[vec![(2, 0, 1, LEFT), (0, 0, 0, LEFT), (0, 1, 2, RIGHT)]], two, 0);
+        assert!(boss.regions.is_none());
+        assert_eq!(boss.regions_unread, "region 1 of its record does not read");
     }
 
     #[test]

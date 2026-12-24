@@ -61,7 +61,9 @@ class Record:
             out += self.cls("moOneContour_c") + struct.pack("<H", len(edges))
             for before, after, own, side in edges:
                 out += (self.cls("moEdgeRef_c") + b"\x01" + bytes(7) + struct.pack("<I", 4) + b"\x03\x00\0\0" + bytes(4) + b"\x11" * 16 +
-                        (self.cls("moVertexRef_c") + b"\xff" * 8 + b"\x22" * 30 + b"\x02" + bytes(11) if vertex else b"\0\0") + self.ref("moFaceRep_c", 0) + self.ref(side, before) + self.ref(side, after) + self.ref(side, own))
+                        (self.cls("moVertexRef_c") + b"\xff" * 8 + b"\x22" * 30 + b"\x02" + bytes(11) if vertex else
+                         # (a model edge can have a vertex that does not end as the others do)
+                         self.cls("moVertexRef_c") + b"\xff" * 8 + b"\x22" * 30 if not (before or after or own) else b"\0\0") + self.ref("moFaceRep_c", 0) + self.ref(side, before) + self.ref(side, after) + self.ref(side, own))
         return out
 
 
@@ -118,6 +120,18 @@ class RegionTests(unittest.TestCase):
         _sk, boss = self.read(CROSSED, crossed(), [[(9, 9, 1, LEFT), (1, 1, 9, RIGHT)]], circles=[(1, 0.01), (3, 0.01)])
         self.assertEqual((boss.regions, bool(boss.regions_unread)), (None, True))
         self.assertEqual(boss.edge_regions[1], [[("c1", "inside"), ("?9", None)]])
+
+    def test_model_edges_between_two_pieces_of_a_curve_are_passed_over(self):
+        # (a number of 0 is an edge of the model; one with no numbers at all has its own vertex)
+        edges = [(2, 0, 1, LEFT), (0, 0, 0, LEFT), (0, 2, 1, LEFT), (1, 1, 2, RIGHT)]
+        for start in range(4):
+            _sk, boss = self.read(CROSSED, crossed(), [edges[start:] + edges[:start]], circles=[(1, 0.01), (3, 0.01)])
+            self.assertEqual({frozenset(r) for r in boss.regions}, {frozenset([("c1", "inside"), ("c2", "outside")])})
+
+    def test_a_model_edge_between_two_curves_is_not_read(self):
+        edges = [(2, 0, 1, LEFT), (0, 0, 0, LEFT), (0, 1, 2, RIGHT)]
+        _sk, boss = self.read(CROSSED, crossed(), [edges], circles=[(1, 0.01), (3, 0.01)])
+        self.assertEqual((boss.regions, boss.regions_unread), (None, "region 1 of its record does not read"))
 
     def test_a_whole_loop_goes_by_its_curves(self):
         points = [(0.0, 0.0), (0.01, 0.0), (0.05, 0.0), (0.06, 0.0)]
