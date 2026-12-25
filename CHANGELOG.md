@@ -6,6 +6,8 @@ Each release has a survey log in `logs/survey-<version>.md`.
 ## [Unreleased]
 
 ### Added
+- Sketch relations whose point handles carry a tag the file gives no handle class are now read, so those
+  sketches keep their coincident, midpoint, symmetric and similar relations. Both converters.
 - A picked region whose record lists an edge of the model with no curve number, between two pieces of one
   curve, is now read. Both converters.
 - A chamfer that is refused with its edges' tangent chain is tried without it, on every piece of each circle's

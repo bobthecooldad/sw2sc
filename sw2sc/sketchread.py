@@ -3393,6 +3393,7 @@ def _read_relations(b: bytes, tags: dict, sk: Sketch, s: int, e: int) -> None:
     line / arc and the handle's own id. A 1 marks a relation no longer in force: it only ends the
     one before it."""
     heads = list(_REL_HEAD.finditer(b, s, e))
+    first = len(sk.relations)
     for n, m in enumerate(heads):
         if b[m.start() + 6]:
             continue
@@ -3411,6 +3412,33 @@ def _read_relations(b: bytes, tags: dict, sk: Sketch, s: int, e: int) -> None:
         if cur:
             groups.append(cur)
         sk.relations.append((m.group(1)[0], groups))
+    _name_point_handles(sk.relations[first:])
+
+
+def _name_point_handles(relations: list) -> None:
+    """A file can number its point handles by a tag its class numbering gives no handle class
+    (none at all, or another class's). Where a relation of the sketch settles that such a tag
+    names a point (horizontal or vertical points are two, a midpoint is one and a curve, a
+    symmetry is two and the line between), and no relation uses it as a curve, its handles are
+    read as points. The relation's own geometry is still checked before it is written."""
+    known = ("point", "line", "arc")
+    as_point, as_curve = set(), set()
+    for kind, groups in relations:
+        for g in groups:
+            other = [k for k, _h in g if k not in known]
+            if not other:
+                continue
+            rest = [k for k, _h in g if k in known]
+            if (kind in (25, 26) and len(g) == 2 and len(other) == 2
+                    or kind == 12 and len(g) == 2 and rest in (["line"], ["arc"])
+                    or kind == 11 and len(g) == 3 and len(other) == 2 and rest == ["line"]):
+                as_point.update(other)
+            elif kind in (4, 5, 7, 8, 27) or kind == 6 and len(g) == 2 and len(other) == 2:
+                as_curve.update(other)
+    as_point -= as_curve
+    for _kind, groups in relations:
+        for g in groups:
+            g[:] = [("point" if k in as_point else k, h) for k, h in g]
 
 
 # KeyWords' feature types (SolidWorks localizes them) for classes a feature can be recovered as
