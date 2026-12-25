@@ -4925,7 +4925,8 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                     g["extend"] = json!(true);
                 }
                 if f.draft_deg.is_some() {
-                    g["draft"] = json!(param_name(&f.name, "D3"));
+                    let lean = got.as_ref().and_then(|g| g.get(3)).and_then(Value::as_bool).unwrap_or(false);
+                    g["draft"] = json!(format!("{}{}", if lean { "-" } else { "" }, param_name(&f.name, "D3")));
                 }
                 out.push(g);
             }

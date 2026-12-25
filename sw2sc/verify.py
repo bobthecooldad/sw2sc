@@ -3219,8 +3219,10 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
             for side in (None, 0, 1, -1):
                 if (side is None and not f.rib) or (side is not None and f.rib and built):
                     continue
-                for extend, flip in ((True, False), (True, True), (False, False), (False, True)):
-                    p2 = dict(picked, **{"rib:" + f.name: (flip, extend, side)})
+                # (a drafted wall may lean either way: its record doesn't say)
+                for extend, flip, lean in ((e, fl, n) for n in ((False, True) if f.draft_deg else (False,))
+                                           for e, fl in ((True, False), (True, True), (False, False), (False, True))):
+                    p2 = dict(picked, **{"rib:" + f.name: (flip, extend, side, lean)})
                     d, res = _prefix(name, feats, choices, planes, constraints, p2, f.name, cli, tmp)
                     if not any(g["name"] == f.name for g in d["features"]):
                         break

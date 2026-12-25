@@ -5656,8 +5656,11 @@ fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Pick
                 if (side.is_none() && f.rib.is_none()) || (side.is_some() && f.rib.is_some() && built) {
                     continue;
                 }
-                for (flip, extend) in [(false, true), (true, true), (false, false), (true, false)] {
-                    let p2 = picks.with(&format!("rib:{}", f.name), json!([flip, extend, side]));
+                // (a drafted wall may lean either way: its record doesn't say)
+                let leans: &[bool] = if f.draft_deg.is_some() { &[false, true] } else { &[false] };
+                let ways = [(false, true), (true, true), (false, false), (true, false)];
+                for ((flip, extend), lean) in leans.iter().flat_map(|&n| ways.map(move |w| (w, n))) {
+                    let p2 = picks.with(&format!("rib:{}", f.name), json!([flip, extend, side, lean]));
                     let (d, r) = ctx.prefix(choices, &p2, &f.name);
                     if !d["features"].as_array().is_some_and(|a| a.iter().any(|g| g["name"] == json!(f.name))) {
                         break;

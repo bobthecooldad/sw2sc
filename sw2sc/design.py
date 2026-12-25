@@ -3128,7 +3128,7 @@ def design(name: str, feats: list[Feature], choices: dict, planes: dict | None =
             # a wall from its sketch's open chain to the body. Its side of the sketch is recorded
             # (tried in the rebuild where it isn't); which way it fills, and whether its ends run
             # on, is chosen in the rebuild (verify)
-            flip, extend, tried = (fillets or {}).get("rib:" + f.name, (False, True, None))
+            flip, extend, tried, *lean = (fillets or {}).get("rib:" + f.name, (False, True, None))
             sk = sk_of[f.profile]
             how = (("across", tried or 0) if tried is not None or not f.rib else
                    ribs.wall_side(f.rib["sides"], f.thin_mm, sk.plane, sk))
@@ -3169,7 +3169,7 @@ def design(name: str, feats: list[Feature], choices: dict, planes: dict | None =
             if extend:
                 g["extend"] = True
             if f.draft_deg:
-                g["draft"] = param_name(f.name, "D3")
+                g["draft"] = ("-" if lean and lean[0] else "") + param_name(f.name, "D3")
             out.append(g)
         elif f.kind == "pattern":
             got = (fillets or {}).get("pattern:" + f.name)
