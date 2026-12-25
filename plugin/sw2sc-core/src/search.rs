@@ -4394,7 +4394,13 @@ fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Pick
             let at = ctx.feats.iter().position(|x| x.name == f.name).unwrap_or(0);
             let first = !sh.order[..i].iter().any(|x| ["boss", "cut", "revolve", "revcut", "sweep", "sheetbase"].contains(&x.kind.as_str()))
                 && !ctx.feats[..at].iter().any(|x| x.kind == "import");
-            let ops = extrude_ops(&f, first);
+            let mut ops = extrude_ops(&f, first);
+            // the last solid feature may be left unmerged, where the two only touch: same volume,
+            // told apart by area
+            if f.kind == "boss" && !first && ops == [None]
+                && !sh.order[i + 1..].iter().any(|x| !["sketch", "plane", "absorbed"].contains(&x.kind.as_str())) {
+                ops.push(Some("new_body"));
+            }
             if f.from_face {
                 // its sketch has no curves of its own (model edges it selects): an extrude of a face
                 // of the body so far, each flat one tried, both ways (see the Python)
