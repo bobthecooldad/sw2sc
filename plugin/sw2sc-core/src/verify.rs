@@ -46,6 +46,8 @@ pub struct Eval {
     pub coms: Vec<Option<[f64; 3]>>,
     /// Each body's box (its least and greatest corner), in the order of `names`.
     pub boxes: Vec<Option<[f64; 6]>>,
+    /// Each body's volume, in the order of `names`.
+    pub volumes: Vec<Option<f64>>,
 }
 
 /// SolidCraft, as the rebuild check uses it.
@@ -103,7 +105,8 @@ pub fn eval_from(d: &Value) -> Eval {
     let boxes = d["bodies"].as_array().map_or(vec![], |b| {
         b.iter().filter(|x| x["name"].is_string()).map(|x| Some(v3_of(&x["bbox"]["min"])?).zip(v3_of(&x["bbox"]["max"])).map(|(l, h)| [l[0], l[1], l[2], h[0], h[1], h[2]])).collect()
     });
-    Eval { volume: t["volume_mm3"].as_f64(), area: t["area_mm2"].as_f64(), lo: side("min", f64::min), hi: side("max", f64::max), errors, failed, com, bodies: names.clone(), names, coms, boxes }
+    let volumes = d["bodies"].as_array().map_or(vec![], |b| b.iter().filter(|x| x["name"].is_string()).map(|x| x["volume_mm3"].as_f64()).collect());
+    Eval { volumes, volume: t["volume_mm3"].as_f64(), area: t["area_mm2"].as_f64(), lo: side("min", f64::min), hi: side("max", f64::max), errors, failed, com, bodies: names.clone(), names, coms, boxes }
 }
 
 /// Every body of an evaluation by volume and box; None where one lacks either.

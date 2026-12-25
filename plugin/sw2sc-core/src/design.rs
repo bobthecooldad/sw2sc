@@ -1723,6 +1723,35 @@ fn vertical_origin_diameters(sk: &Sketch) -> HashMap<String, u32> {
     out
 }
 
+/// A horizontal centreline through the origin that reads no curve, told by the diameters
+/// measured from it: two or more, each twice the height of a horizontal line.
+fn horizontal_origin_axis(sk: &Sketch) -> Option<u32> {
+    if !sk.origin_external { return None; }
+    let horizontal = |h: u32| sk.relations.iter().any(|r| r.kind == 4 && r.groups.iter().any(|g| g.len() == 1 && g[0].cls == "line" && g[0].id == h));
+    let height = |h: u32| -> Option<f64> {
+        let id = sk.curve_of.get(&curve_key("line", h))?.strip_prefix('l')?.parse::<usize>().ok()?;
+        let &(a, b) = sk.lines.get(id.checked_sub(1)?)?;
+        let (a, b) = (sk.points.get(&a)?.1, sk.points.get(&b)?.1);
+        ((a - b).abs() < 1e-9).then_some(a.abs())
+    };
+    let mut groups: HashMap<u32, Vec<f64>> = HashMap::new();
+    for d in sk.dims.iter().filter(|d| d.cls == "sgLLDist" && sk.diameter_names.contains(&d.name) && d.handles.len() == 2) {
+        if d.handles.iter().any(|h| h.cls != "sgLineHandle") { continue; }
+        for (axis, line) in [(d.handles[0].id, d.handles[1].id), (d.handles[1].id, d.handles[0].id)] {
+            // (no curve, or one drawn from its record along the origin)
+            let on_origin = !sk.curve_of.contains_key(&curve_key("line", axis)) || height(axis).is_some_and(|y| y < 1e-9);
+            if axis != 0 && on_origin && horizontal(axis) {
+                if let Some(y) = height(line).filter(|y| *y > 1e-9 && (2.0 * y - d.value.abs()).abs() < 1e-9) {
+                    let seen = groups.entry(axis).or_default();
+                    if !seen.iter().any(|v| (v - y).abs() < 1e-9) { seen.push(y); }
+                }
+            }
+        }
+    }
+    let mut found = groups.into_iter().filter(|(_, ys)| ys.len() >= 2).map(|(h, _)| h);
+    found.next().filter(|_| found.next().is_none())
+}
+
 /// The sketch's dimensions as SolidCraft driving dimensions, each with a model parameter named
 /// after the SolidWorks one; a dimension whose value doesn't match a reading is left out.
 /// The dimension loop, run twice: phase 1 with the point handles' curve table and the
@@ -1744,6 +1773,7 @@ fn run_dims(sk: &mut Sketch, dims: &[crate::features::Dim], index: &IndexMap<u32
     origin.extend(sk.origin_point());
     let pidx = |pid: u32| -> Option<usize> { if origin.contains(&pid) { Some(0) } else { index.get(&pid).copied() } };
     let vertical = vertical_origin_diameters(sk);
+    let axis = horizontal_origin_axis(sk);
     let mut by_record = if phase2 { HashMap::new() } else { record_line_dimensions(sk, &p) };
     // what the reader found a dimension's last record to measure exactly comes before any search
     let mut between: HashMap<String, (String, u32, u32)> = HashMap::new();
@@ -1829,10 +1859,11 @@ fn run_dims(sk: &mut Sketch, dims: &[crate::features::Dim], index: &IndexMap<u32
                 continue;
             }
         }
-        if origin_horizontal && ["sgLLDist", "sgPntLineDist"].contains(&cls) && crv.iter().any(|(kind, h)| kind == "line" && *h == 0) {
+        let on_axis = axis.is_some_and(|a| d.handles.iter().any(|h| h.cls == "sgLineHandle" && h.id == a));
+        if on_axis || (origin_horizontal && ["sgLLDist", "sgPntLineDist"].contains(&cls) && crv.iter().any(|(kind, h)| kind == "line" && *h == 0)) {
             let factor = if sk.diameter_names.contains(&d.name) { 2.0 } else { 1.0 };
             if cls == "sgLLDist" {
-                let other: Vec<String> = crv.iter().filter(|(_, h)| *h != 0 && sk.curve_of.contains_key(&("line".into(), *h))).map(|(_kind, h)| sk.curve_of[&("line".into(), *h)].clone()).collect();
+                let other: Vec<String> = crv.iter().filter(|(_, h)| (*h != 0 || axis.is_some()) && axis != Some(u32::from(*h)) && sk.curve_of.contains_key(&("line".into(), *h))).map(|(_kind, h)| sk.curve_of[&("line".into(), *h)].clone()).collect();
                 if other.len() == 1 && other[0].starts_with('l') && cindex.contains_key(&other[0]) {
                     if let Some(&(a, b)) = other[0][1..].parse::<usize>().ok().and_then(|n| sk.lines.get(n.saturating_sub(1))) {
                         if (p[&a].1 - p[&b].1).abs() < 1e-9 {
@@ -2011,13 +2042,26 @@ fn run_dims(sk: &mut Sketch, dims: &[crate::features::Dim], index: &IndexMap<u32
             };
             if let (Some(centre), true) = (centre, line_cid.starts_with('l') && cindex.contains_key(line_cid)) {
                 if let Some(&(a, b)) = line_cid[1..].parse::<usize>().ok().and_then(|n| sk.lines.get(n.saturating_sub(1))) {
+                    let points = &p;
                     let (pa, pb, p) = (p[&a], p[&b], p[&centre]);
                     let (dx, dy) = (pb.0 - pa.0, pb.1 - pa.1);
                     let length = dx.hypot(dy);
                     let distance = if length > 0.0 { ((p.0 - pa.0) * dy - (p.1 - pa.1) * dx).abs() / length } else { -1.0 };
+                    // else to the circle's edge, its far side or its near one
+                    let n = arc_cid[1..].parse::<usize>().ok().and_then(|n| n.checked_sub(1));
+                    let radius = match n {
+                        Some(n) if arc_cid.starts_with('c') => sk.circles.get(n).map(|c| c.1),
+                        Some(n) => sk.arcs.get(n).map(|a| dist(points[&a.0], p)),
+                        None => None,
+                    };
                     if (distance - val).abs() < 1e-9 {
                         if let Some(pi) = pidx(centre) {
                             con = Some(obj(json!({"type": "point_line_distance", "p": pi, "l": cindex[line_cid]})));
+                        }
+                    } else if let (Some(r), Some(&c)) = (radius, cindex.get(arc_cid)) {
+                        let far = (distance + r - val).abs() < 1e-9;
+                        if distance >= 0.0 && (far || (distance - r - val).abs() < 1e-9) {
+                            con = Some(obj(json!({"type": "line_circle_distance", "c": c, "l": cindex[line_cid], "far": far})));
                         }
                     }
                 }
