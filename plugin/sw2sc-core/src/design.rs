@@ -585,15 +585,13 @@ fn reference_points(sk: &Sketch) -> HashSet<u32> {
         .filter(|id| sk.points.contains_key(id) && !sk.point_flags.contains_key(id)).collect()
 }
 
-/// Where the one point of outside geometry lies, when it is off the sketch's origin and drawn
-/// geometry is centred or ends on it.
+/// Where the one point of outside geometry lies, when it is off the sketch's origin and a circle
+/// is centred on it. (Lines ending on it are no sign: each plane tried costs the search its time.)
 pub fn displaced_origin(sk: &Sketch) -> Option<(f64, f64)> {
     let refs: Vec<u32> = reference_points(sk).into_iter().collect();
     let [pid] = refs[..] else { return None };
     let (x, y) = sk.points[&pid];
-    let mut drawn = sk.lines.iter().flat_map(|&(a, b)| [a, b])
-        .chain(sk.arcs.iter().flat_map(|&(a, b, c)| [a, b, c]))
-        .chain(sk.circles.iter().map(|&(c, _)| c));
+    let mut drawn = sk.circles.iter().map(|&(c, _)| c);
     let on = |id: u32| id != pid && sk.points.get(&id).is_some_and(|p| (p.0 - x).abs().max((p.1 - y).abs()) < 1e-9);
     (x.abs().max(y.abs()) > 1e-9 && drawn.any(on)).then_some((x, y))
 }
