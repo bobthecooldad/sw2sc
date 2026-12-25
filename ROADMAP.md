@@ -125,6 +125,21 @@ The latest local reviews have completed. No assignments are currently active.
 - Record unsuccessful experiments in the working log so nobody repeats them. An interrupted or
   crashed worker is not an active claim unless someone resumes it.
 
+## Next target: dimensions that change nothing
+
+Checked on SolidCraft 0.72.0 with [tangency-labs/solidcraft#39487](https://github.com/tangency-labs/solidcraft/pull/39487)
+and [#39488](https://github.com/tangency-labs/solidcraft/pull/39488) applied. In 15 of 51 test parts,
+36 delivered sketch dimensions can be changed without changing the solid. This is the largest single
+cause of a failed dimension check. It is not yet diagnosed: first find out for each case whether the
+dimension should drive the solid, and whether the converter linked it wrongly or the check is wrong.
+Some of the parts are near copies, so count distinct causes before counting gains. Status: TBD.
+
+Other causes, in order: a dimension kept only without driving (6 parts, one layout), missing
+dimensions (6 parts), check time-outs (3), lost edge picks (2), conflicting constraints (2).
+
+`tests/test_left_out.py` expects the hair-smaller fillet workaround. With #39487 applied, SolidCraft
+builds the exact radius and that one test fails; update it when the fix is released.
+
 ## Targets from open issues
 
 As of 2026-12-25. Bench results are reported and ticked in issue #4.
