@@ -4,6 +4,8 @@ Versions follow [semantic versioning](https://semver.org). The version is in `VE
 Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
+- Plugin: old files that keep several sketches in the configuration's own stream now have each
+  one read, and a linear pattern whose two dimensions were renamed gets its count and spacing.
 - An imported body that features are built on is now found in the import's own records, so the
   features after it can be rebuilt. Both converters.
 - Plugin: straight sketch patterns keep their numbers of copies and spacings as parameters, and two
