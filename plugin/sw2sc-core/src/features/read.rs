@@ -1807,14 +1807,83 @@ fn helix_circle(sk: &Sketch) -> bool {
 /// The part's features in order, or None when the stream can't be numbered.
 pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
     let stream = feature_stream(sw)?;
-    let b: &[u8] = sw.streams.get(&stream)?;
+    let mut out = read_stream(sw, &stream)?;
+    // some files keep features in the configuration's own stream, whose numbering the feature
+    // stream carries on: read where KeyWords lists a solid feature the feature stream hasn't
+    if let Some(config) = stream.strip_suffix("-ResolvedFeatures") {
+        let kw = sw.xml("swXmlContents/KeyWords").unwrap_or_default();
+        let have: HashSet<&str> = out.iter().map(|f| f.name.as_str()).collect();
+        let missing = kw_features(&kw).into_iter().any(|(element, name, kind)| {
+            let kind = kind.unwrap_or(element);
+            !have.contains(name.as_str()) && ["Revolve", "Cut-Revolve", "Fillet", "Chamfer", "Extrusion", "Cut"].contains(&kind.as_str())
+        });
+        if missing {
+            if let Some(held) = read_stream(sw, config) {
+                add_config_features(&mut out, held, &kw);
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Put the solid features only the configuration's stream holds (`held`, with the sketches they
+/// use) into `out` where KeyWords' ids place them: before the first feature made after them.
+fn add_config_features(out: &mut Vec<Feature>, mut held: Vec<Feature>, kw: &str) {
+    let listed: HashSet<String> = kw_features(kw).into_iter().map(|x| x.1).collect();
+    let have: HashSet<String> = out.iter().map(|f| f.name.clone()).collect();
+    // a revolve or extrude is written before the sketch inside it, which the reader of a feature
+    // stream doesn't expect
+    let mut i = 0;
+    while i + 1 < held.len() {
+        let kind = match held[i].cls.as_str() {
+            "moRevolution_c" => "revolve",
+            "moRevCut_c" => "revcut",
+            "moExtrusion_c" => "boss",
+            "moCut_c" => "cut",
+            _ => "",
+        };
+        if !kind.is_empty() && held[i].kind == "tbd" && held[i].reason == NO_SKETCH && held[i + 1].kind == "sketch" {
+            held.swap(i, i + 1);
+            let name = held[i].name.clone();
+            if let Some(sk) = held[i].sketch.as_mut() {
+                sk.used = true;
+            }
+            let f = &mut held[i + 1];
+            f.kind = kind.into();
+            f.reason = String::new();
+            f.profile = Some(name);
+            i += 1;
+        }
+        i += 1;
+    }
+    let solid = |f: &Feature| ["boss", "cut", "revolve", "revcut", "fillet", "chamfer"].contains(&f.kind.as_str()) && listed.contains(&f.name) && !have.contains(&f.name);
+    let mut sketch: Option<Feature> = None;
+    for f in held {
+        if f.kind == "sketch" {
+            sketch = Some(f);
+            continue;
+        }
+        let own = sketch.take().filter(|s| f.profile.as_deref() == Some(s.name.as_str()) && !have.contains(&s.name));
+        if !solid(&f) {
+            continue;
+        }
+        let at = out.iter().position(|x| x.fid > f.fid).unwrap_or(out.len());
+        out.splice(at..at, own.into_iter().chain([f]));
+    }
+}
+
+const NO_SKETCH: &str = "the sketch it uses wasn't found";
+
+/// The features one stream's records hold, in order.
+fn read_stream(sw: &SwFile, stream: &str) -> Option<Vec<Feature>> {
+    let b: &[u8] = sw.streams.get(stream)?;
     if b.is_empty() {
         return None;
     }
     let mut start = archive::start_number(b);
     let old_file = start.is_none();
     let mut outside: Option<HashSet<i64>> = None;
-    if start.is_none() {
+    if start.is_none() && stream.ends_with("-ResolvedFeatures") {
         // files saved before 2015 carry on Contents/Config-0's numbering
         if let Some(main) = sw.streams.get(&stream.replace("-ResolvedFeatures", "")) {
             outside = Some(archive::class_numbers(&archive::records(main, Some(0), None, false)).values().copied().collect());
@@ -2475,6 +2544,19 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
             }
             if rad.is_none() && cls != CHAMFER {
                 rad = super::written_faces::shown_radius(b, r.offset, end);
+            }
+            // a radius renamed in SolidWorks (`Radius`): the length parameter taken may be
+            // another's, so where KeyWords shows the one radius otherwise, its own is used
+            if cls != CHAMFER {
+                let dims = kw_feature_own(&kw, nm).map(|i| kw_dims_any(&i)).unwrap_or_default();
+                if let [(name, v)] = &dims[..] {
+                    let v = unescape(v);
+                    if let Some(shown) = v.trim().strip_prefix('R').filter(|_| name != "D1") {
+                        if rad.is_some_and(|m| !shown_as(Some(shown), m * 1000.0)) {
+                            rad = kw_length(Some(shown), b, r.offset, end, &mut unit).map(|mm| mm / 1000.0);
+                        }
+                    }
+                }
             }
             let (groups, mut tagged) = edge_refs_tagged(b, &recs, k, end, &fids, fid(b, r), r.offset, true, false, f.kind == "fillet", false);
             f.edges = groups.iter().map(|g| (g[0], g[1])).collect();
@@ -4962,7 +5044,7 @@ fn place_holes(mut out: Vec<Feature>) -> Vec<Feature> {
     for f in out.iter_mut() {
         if ["boss", "cut", "revolve", "revcut"].contains(&f.kind.as_str()) && !f.profile.as_ref().is_some_and(|p| sketches.contains(p)) {
             f.kind = "tbd".into();
-            f.reason = "the sketch it uses wasn't found".into();
+            f.reason = NO_SKETCH.into();
         }
     }
     // one whose sketch has no curves read (an older layout) has nothing to build from
