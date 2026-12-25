@@ -4,6 +4,8 @@ Versions follow [semantic versioning](https://semver.org). The version is in `VE
 Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
+- An imported body that features are built on is now found in the import's own records, so the
+  features after it can be rebuilt. Both converters.
 - Plugin: straight sketch patterns keep their numbers of copies and spacings as parameters, and two
   patterns with the same number of copies are written instead of skipped.
 - Old files: fillets and chamfers whose face numbers lie close together where the file's own count

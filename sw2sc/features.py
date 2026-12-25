@@ -1635,6 +1635,13 @@ def read(sw) -> list[Feature] | None:
             srcs = []
         if len(srcs) == 1 and not srcs[0][0]:
             imp.import_body = srcs[0][1]
+    # Otherwise an import's own records may hold the body it brought in, ahead of the features
+    # built on it.
+    for f in out:
+        if f.kind == "import" and f.import_body is None:
+            from . import geometry
+            end = min((g.offset for g in out if g.offset > f.offset), default=len(b))
+            f.import_body = geometry.record_body(b[f.offset:end])
     from .drafts import planar_selection, move_mode, move_selection
     for f in out:
         if f.kind in ("draft", "moveface"):
