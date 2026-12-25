@@ -2287,6 +2287,7 @@ fn run_dims(sk: &mut Sketch, dims: &[crate::features::Dim], index: &IndexMap<u32
                 params.push(json!({"name": pname, "expr": repr(round(mm, 9)), "model": true, "unit": "mm"}));
                 continue;
             }
+            con = ring_offset(sk, &cindex, val, &cons);
         }
         if con.is_none() {
             con = recorded_axis_distance(sk, &d, index);
@@ -2454,6 +2455,24 @@ fn obj(v: Value) -> Map<String, Value> {
         Value::Object(m) => m,
         _ => Map::new(),
     }
+}
+
+/// An offset naming no curves, between two circles: the gap between the only two concentric
+/// circles whose radii differ by it, where no more than one of them has a size of its own.
+fn ring_offset(sk: &Sketch, cindex: &HashMap<String, usize>, val: f64, cons: &[Value]) -> Option<Map<String, Value>> {
+    let p = &sk.points;
+    let drawn: Vec<usize> = (0..sk.circles.len()).filter(|n| !sk.construction_circles.contains(n)).collect();
+    let mut pairs = drawn.iter().flat_map(|&i| drawn.iter().map(move |&j| (i, j))).filter(|&(i, j)| {
+        let (a, b) = (sk.circles[i], sk.circles[j]);
+        let (x, y) = (p[&a.0], p[&b.0]);
+        (x.0 - y.0).hypot(x.1 - y.1) < 1e-9 && val > 1e-7 && (a.1 - b.1 - val).abs() < 1e-8
+    });
+    let (outer, inner) = pairs.next()?;
+    let at = |n: usize| cindex.get(&format!("c{}", n + 1)).copied();
+    let (a, b) = (at(inner)?, at(outer)?);
+    let sized = |c: usize| cons.iter().any(|k| ["diameter", "radius"].contains(&k["type"].as_str().unwrap_or("")) && k["c"] == json!(c));
+    (pairs.next().is_none() && !(sized(a) && sized(b)))
+        .then(|| obj(json!({"type": "circle_circle_distance", "a": a, "b": b, "circles": "nested"})))
 }
 
 /// An offset (`sgSkOffsetDim`) as SolidCraft constraints: parallel + point-line distance for

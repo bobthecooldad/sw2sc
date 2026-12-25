@@ -225,7 +225,9 @@ fn sketch_unit(kw: &str, sk: &Sketch) -> Option<f64> {
             continue;
         }
         for u in UNITS {
-            if (d.value.abs() * 1000.0 - v.abs() * u).abs() <= 0.5 * 10f64.powi(-dec) * u + 1e-9 && v.abs() * u > 10f64.powi(-dec) * u {
+            // (a one-figure value rounds too widely to tell a unit, unless it is exact: Ø1 inch)
+            let off = (d.value.abs() * 1000.0 - v.abs() * u).abs();
+            if off <= 1e-9 || off <= 0.5 * 10f64.powi(-dec) * u + 1e-9 && v.abs() * u > 10f64.powi(-dec) * u {
                 return Some(u);
             }
         }
