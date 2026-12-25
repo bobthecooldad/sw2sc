@@ -1404,7 +1404,10 @@ def read(sw) -> list[Feature] | None:
         elif r.cls == "moRib_c":
             # its thickness, the side of its sketch the wall lies on and the sketch (ribs.py)
             f = Feature("rib", nm, r.offset, r.cls)
-            ribs.read_rib(f, b, r.offset, end, sheetread.own_dims(kw, nm), out, last_sketch)
+            dims = sheetread.own_dims(kw, nm)
+            # D3 is the angle of its draft
+            f.draft_deg = next((a for a in _extrude_drafts({k: v for k, v in dims if v.endswith("°")}, b, r.offset, end)[:1] if a), None)
+            ribs.read_rib(f, b, r.offset, end, dims, out, last_sketch)
         elif r.cls == "moDome_c":
             # a dome: its height is KeyWords' D1 for it; the face it sits on is chosen in the rebuild
             f = Feature("dome", nm, r.offset, r.cls)

@@ -290,7 +290,7 @@ def read_rib(f, b: bytes, start: int, end: int, dims: list, feats: list, last) -
     # where the sketch's own record ends
     stop = min([g.offset for g in feats if prof and g.offset > prof.offset] + [start])
     why = None
-    if any(k != "D1" for k, _v in dims):
+    if any(k != "D1" and not (k == "D3" and f.draft_deg) for k, _v in dims):
         why = "rib: a dimension besides its thickness (a draft) isn't decoded"
     elif wall is None:
         why = _NO_THICKNESS

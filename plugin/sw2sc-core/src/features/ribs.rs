@@ -370,7 +370,7 @@ fn read_rib_as(writes_walls: bool, f: &mut Feature, b: &[u8], (start, end): (usi
     });
     let chained = prof.filter(|&i| apart.is_some() || feats[i].sketch.as_ref().is_some_and(|sk| open_chain(sk).is_some()));
     let why = match (&wall, chained) {
-        _ if dims.iter().any(|k| k != "D1") => "rib: a dimension besides its thickness (a draft) isn't decoded",
+        _ if dims.iter().any(|k| k != "D1" && !(k == "D3" && f.draft_deg.is_some())) => "rib: a dimension besides its thickness (a draft) isn't decoded",
         (None, _) => NO_THICKNESS,
         _ if apart.is_some() && !writes_walls => {
             f.rib_walls = apart.unwrap_or_default();

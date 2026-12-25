@@ -349,6 +349,9 @@ impl Selection {
 /// round, and off by a few objects more after each round. A round's first number is then close to
 /// its first face's record: the one its own numbers give where that is close, else the one there
 /// that most numbers used by any round land on.
+const RUN_GAP: i64 = 8;
+const RUN_DRIFT: i64 = 16;
+
 fn by_records(read: &BTreeMap<usize, Selection>, faces: &BTreeMap<usize, Face>, records: &[Record], classes: &HashMap<&str, i64>) -> HashMap<i64, Face> {
     let numbers: BTreeMap<usize, i64> = records.iter().map(|r| (r.offset, r.number)).collect();
     let Some(&first) = read.keys().next() else { return HashMap::new() };
@@ -387,6 +390,37 @@ fn by_records(read: &BTreeMap<usize, Selection>, faces: &BTreeMap<usize, Face>, 
 /// The edges of each round, by where it starts: (side, side, end, end). Only in a file that names
 /// faces by number, and only for rounds read whole. `spans`: each round's start and end; `tags`:
 /// the classes by tag; `records`: the stream's records numbered plainly.
+/// Numbers still unnamed that lie close together name faces written together, whose record
+/// numbers are all off by one amount there. Where exactly one such amount puts every one of three or
+/// more of them on a face written before the selections that use them, they are those faces.
+fn by_run(read: &BTreeMap<usize, Selection>, faces: &BTreeMap<usize, Face>, records: &[Record], known: &mut HashMap<i64, Face>) {
+    let number: HashMap<usize, i64> = records.iter().map(|r| (r.offset, r.number)).collect();
+    let at: HashMap<i64, (usize, &Face)> = faces.iter().filter_map(|(&o, f)| Some((*number.get(&o)?, (o, f)))).collect();
+    let mut used: BTreeMap<i64, usize> = BTreeMap::new();
+    for (&s, x) in read {
+        for w in x.words.iter().flatten() {
+            if let Word::Number(v) = w {
+                if *v != 0 && !known.contains_key(v) {
+                    used.entry(*v).or_insert(s); // the selections come in order: the first use
+                }
+            }
+        }
+    }
+    let mut groups: Vec<Vec<i64>> = Vec::new();
+    for &w in used.keys() {
+        match groups.last_mut() {
+            Some(g) if w - g[g.len() - 1] <= RUN_GAP => g.push(w),
+            _ => groups.push(vec![w]),
+        }
+    }
+    for g in groups.iter().filter(|g| g.len() >= 3) {
+        let fits: Vec<i64> = (-RUN_DRIFT..=RUN_DRIFT).filter(|d| g.iter().all(|w| at.get(&(w + d)).is_some_and(|x| x.0 < used[w]))).collect();
+        if let [d] = fits[..] {
+            known.extend(g.iter().map(|w| (*w, at[&(w + d)].1.clone())));
+        }
+    }
+}
+
 pub fn edges(b: &[u8], spans: &[(usize, usize)], fids: &HashSet<u32>, tags: &Tags, records: impl FnOnce() -> Vec<Record>) -> HashMap<usize, Vec<[FaceRef; 4]>> {
     let read: BTreeMap<usize, Selection> = spans.iter().filter_map(|&(s, e)| Some((s, Selection::read(b, s, e, fids)?))).collect();
     if !read.values().any(|x| x.numbered) {
@@ -457,8 +491,14 @@ pub fn edges(b: &[u8], spans: &[(usize, usize)], fids: &HashSet<u32>, tags: &Tag
     };
     let mut out = take(&known);
     if out.len() < read.len() {
+        let records = records();
+        by_run(&read, &all, &records, &mut known);
+        out = take(&known);
+        if out.len() == read.len() {
+            return out;
+        }
         // the reading that gets more of the rounds decides where the two differ
-        let numbered = by_records(&read, &all, &records(), &classes);
+        let numbered = by_records(&read, &all, &records, &classes);
         let mut other = take(&numbered);
         if other.len() > out.len() {
             out.extend(other);
