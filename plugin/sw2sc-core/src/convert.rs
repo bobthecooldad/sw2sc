@@ -172,6 +172,29 @@ pub fn convert_part(sw: &SwFile, name: &str, file_name: &str, ev: &mut dyn Evalu
 /// How far (a fraction of the volume) recognising sheet metal may change the solid.
 const RECOGNISE_TOL: f64 = 0.01;
 
+/// How far (mm, and as a fraction of a body's longest side) recognising sheet metal may move a side
+/// of any body's box.
+const RECOGNISE_BOX_MM: f64 = 0.05;
+const RECOGNISE_BOX_REL: f64 = 0.001;
+
+/// Whether every body of `before` is still there with the same box and, within RECOGNISE_TOL, its
+/// own volume. The whole part's volume can't tell: one body of many may be remade far thinner and
+/// hardly move it.
+fn bodies_kept(before: &crate::verify::Eval, after: &crate::verify::Eval) -> bool {
+    before.names.iter().enumerate().all(|(i, name)| {
+        let j = after.names.iter().position(|n| n == name);
+        let boxed = before.boxes.get(i).copied().flatten().is_none_or(|b| {
+            let side = (0..3).map(|k| b[k + 3] - b[k]).fold(0.0, f64::max);
+            let tol = RECOGNISE_BOX_MM.max(RECOGNISE_BOX_REL * side);
+            j.and_then(|j| after.boxes.get(j).copied().flatten()).is_some_and(|a| (0..6).all(|k| (a[k] - b[k]).abs() <= tol))
+        });
+        let filled = before.volumes.get(i).copied().flatten().is_none_or(|v| {
+            j.and_then(|j| after.volumes.get(j).copied().flatten()).is_some_and(|a| (a - v).abs() <= RECOGNISE_TOL * v.abs())
+        });
+        boxed && filled
+    })
+}
+
 /// Preserve readable sketch geometry when no saved solid can be decoded.
 /// Without a reference solid this is always a partial, unverified delivery.
 fn sketches_without_solid(name: &str, file_name: &str, mut feats: Vec<Feature>) -> Option<(Value, Report)> {
@@ -222,12 +245,14 @@ fn sketches_without_solid(name: &str, file_name: &str, mut feats: Vec<Feature>) 
 /// Adds SolidCraft's "recognise sheet metal" for each body, with the part's own sheet metal rule
 /// (its thickness, bend radius and K-factor, so the flat pattern comes out as SolidWorks'); a
 /// body SolidCraft can't take as sheet metal (two thicknesses, …) is left as it is, and so is
-/// one the rule would change by more than RECOGNISE_TOL (SolidCraft remakes the body at the
+/// one the rule would change by more than RECOGNISE_TOL, in the part or in any body, or would move
+/// a side of a body's box (SolidCraft remakes the body at the
 /// rule's thickness: a rule whose thickness isn't the body's would change the part). `rules` are
 /// the candidates; the one changing the volume least is kept. Returns the bodies recognised.
 fn recognise_sheet(design: &mut Value, bodies: &[String], rules: &[Value], ev: &mut dyn Evaluator) -> Vec<String> {
     let mut kept: Vec<String> = Vec::new();
-    let Some(before) = ev.evaluate(design).and_then(|e| e.volume).filter(|v| *v > 0.0) else { return kept };
+    let Some(solid) = ev.evaluate(design) else { return kept };
+    let Some(before) = solid.volume.filter(|v| *v > 0.0) else { return kept };
     // SolidCraft remakes the bends as it takes them (a few tenths of a percent of the volume on
     // the parts tried); a rule of the wrong thickness changes it by far more
     let off = |v: f64| (v - before).abs() / before.abs().max(1.0);
@@ -252,7 +277,7 @@ fn recognise_sheet(design: &mut Value, bodies: &[String], rules: &[Value], ev: &
                 let t = rules["rules"][0]["thickness"].clone();
                 eprintln!("trace: recognise {b} at {t}: volume {:?} (solid {before}), errors {:?}", got.as_ref().and_then(|e| e.volume), got.as_ref().map(|e| &e.errors));
             }
-            if let Some(o) = got.filter(|e| e.errors.is_empty()).and_then(|e| e.volume).map(off).filter(|o| *o <= RECOGNISE_TOL) {
+            if let Some(o) = got.filter(|e| e.errors.is_empty() && bodies_kept(&solid, e)).and_then(|e| e.volume).map(off).filter(|o| *o <= RECOGNISE_TOL) {
                 if best.as_ref().is_none_or(|(bo, _)| o < *bo) {
                     best = Some((o, trial));
                 }
@@ -560,6 +585,20 @@ mod sketch_only_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_body_that_moves_is_not_kept_as_recognised() {
+        let eval = |top: f64, volume: f64| crate::verify::Eval {
+            volumes: vec![Some(10000.0), Some(volume)],
+            names: vec!["a".into(), "b".into()],
+            boxes: vec![Some([0.0, 0.0, 0.0, 100.0, 50.0, 2.0]), Some([0.0, 0.0, 10.0, 100.0, 50.0, top])],
+            ..Default::default()
+        };
+        assert!(super::bodies_kept(&eval(12.0, 10000.0), &eval(12.001, 10020.0)));
+        assert!(!super::bodies_kept(&eval(12.0, 10000.0), &eval(15.0, 10000.0)));
+        assert!(!super::bodies_kept(&eval(12.0, 10000.0), &eval(12.0, 2500.0)));
+        assert!(!super::bodies_kept(&eval(12.0, 10000.0), &crate::verify::Eval::default()));
+    }
+
     use super::*;
 
     #[test]
