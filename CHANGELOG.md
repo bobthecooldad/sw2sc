@@ -12,6 +12,7 @@ Each release has a survey log in `logs/survey-<version>.md`.
 - Plugin: a sweep whose path sketch writes its plane after its curves is rebuilt.
 - Plugin: in an inch file, a one-figure dimension such as a 1 inch diameter now tells the unit.
 - Plugin: an offset between two circles that names neither is kept.
+- Plugin: a last boss that only touches the part is tried unmerged, as a body of its own.
 - Plugin: diameters measured across a horizontal centreline that reads no curve are kept.
 - Plugin: a dimension from a line to the edge of an arc or circle is kept.
 - Plugin: a sweep that only touches the part is tried as a body of its own.
