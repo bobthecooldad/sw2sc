@@ -551,6 +551,8 @@ pub struct Feature {
     pub path: Option<String>,
     /// A helical sweep's recorded pitch in mm and number of turns.
     pub helix: Option<(f64, f64)>,
+    /// A sweep of a circle of this diameter (mm) along its path: no profile sketch is drawn.
+    pub circle_mm: Option<f64>,
     /// A scale's factors (x, y, z).
     pub scale: Option<[f64; 3]>,
     /// A body move's translation (mm).
