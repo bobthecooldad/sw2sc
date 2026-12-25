@@ -3269,6 +3269,13 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
             out[i].import_body = sources.pop().map(|(_, data)| data);
         }
     }
+    // Otherwise an import's own records may hold the body it brought in, ahead of the features
+    // built on it.
+    let starts: Vec<usize> = out.iter().map(|f| f.offset).collect();
+    for f in out.iter_mut().filter(|f| f.kind == "import" && f.import_body.is_none()) {
+        let end = starts.iter().copied().filter(|&o| o > f.offset).min().unwrap_or(b.len()).min(b.len());
+        f.import_body = b.get(f.offset..end).and_then(crate::step::record_body);
+    }
     let selections: Vec<_> = out.iter().map(|f| {
         if !matches!(f.kind.as_str(), "draft" | "moveface") {
             return (None, Vec::new(), Some(MoveMode::Offset));
