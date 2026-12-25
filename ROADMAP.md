@@ -125,6 +125,27 @@ The latest local reviews have completed. No assignments are currently active.
 - Record unsuccessful experiments in the working log so nobody repeats them. An interrupted or
   crashed worker is not an active claim unless someone resumes it.
 
+## Targets from open issues
+
+As of 2026-12-25. Bench results are reported and ticked in issue #4.
+
+| Issue | Item | Whose fault | State |
+|---|---|---|---|
+| [#20](https://github.com/bobthecooldad/sw2sc/issues/20) | Old-file fillets and chamfers: sizes read, edges not (face words given by number) | Ours | TBD |
+| [#20](https://github.com/bobthecooldad/sw2sc/issues/20) | Rib draft not decoded | Ours | TBD |
+| [#20](https://github.com/bobthecooldad/sw2sc/issues/20) | Face fillets (between two faces, no edge picked) not read | Ours | TBD |
+| [#20](https://github.com/bobthecooldad/sw2sc/issues/20) | Keep the editable tree with a refused fillet suppressed and named in the report | Ours (request) | TBD |
+| [#20](https://github.com/bobthecooldad/sw2sc/issues/20) | Fillet corner where a convex and a concave round leave a vertex along one tangent is refused | SolidCraft; not covered by tangency-labs 39487 or 39488 | Waits on SolidCraft |
+| [#4](https://github.com/bobthecooldad/sw2sc/issues/4) | Extrudes: T09 original file (T09v2 passes) | Unknown | Not verified |
+| [#4](https://github.com/bobthecooldad/sw2sc/issues/4) | Thin boss, revolve, revolved cut: T10, T12, T13 | Unknown | Not yet tested |
+| [#4](https://github.com/bobthecooldad/sw2sc/issues/4) | Fillets and chamfers: T14 to T19 (T16 variable is F-032) | Unknown | Not yet tested |
+| [#4](https://github.com/bobthecooldad/sw2sc/issues/4) | Hole Wizard: T20 to T22 | Unknown | Not yet tested |
+| [#4](https://github.com/bobthecooldad/sw2sc/issues/4) | Patterns and mirror: T23 to T26 (T25 is F-034) | Unknown | Not yet tested |
+| [#4](https://github.com/bobthecooldad/sw2sc/issues/4) | Shell, rib, draft: T27 to T29 (F-046) | Unknown | Not yet tested |
+| [#4](https://github.com/bobthecooldad/sw2sc/issues/4) | Sweeps, loft, 3D sketch: T30 to T32 (F-006) | Unknown | Not yet tested |
+| [#4](https://github.com/bobthecooldad/sw2sc/issues/4) | Sheet metal: T33 | Unknown | Not yet tested |
+| [#4](https://github.com/bobthecooldad/sw2sc/issues/4) | Sketch relations, angles, construction geometry: T34 to T36 | Unknown | Not yet tested |
+
 ## Priority 1: shared readers that unlock whole groups
 
 These tasks normally change `sw2sc/features.py`, the corresponding modules under
