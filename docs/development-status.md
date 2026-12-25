@@ -1232,3 +1232,15 @@ record structure and behavior. Avoid file-specific tests, identifiers and expect
   before the last seconds were trimmed as well.
 - The comparison by faces and edges was checked on generated right and wrong solids and on that one part. A
   boolean comparison that starts late can still run past the limit, where faces or edges don't pair up.
+
+## 2026-12-25: issue #20, a fillet with one unnamed face
+
+- One of 22 edges' face numbers names a face that no reader finds (6 edges mention it, 2 of them as
+  a side). Accepting edges with all four faces known left too few (16). Now an unknown face at an
+  edge's end is stood in for by a side, and only the 2 edges with it as a side are dropped. The
+  plugin then reads the whole tree and the rebuild matches. Both converters.
+- Checked: Python reads of 387 public sample parts are unchanged, round for round. Rust library
+  tests 487 pass; 438 Python tests run, 29 skipped. One test fails in each language on the SolidCraft
+  nightly: the hair-smaller fillet workaround is no longer needed there.
+- The Python converter keeps this part's imported solid: its rebuild search gives up early, before
+  this fillet. Not looked into.

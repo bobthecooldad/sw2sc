@@ -153,6 +153,23 @@ def test_a_number_that_names_no_known_face_leaves_the_round_unread():
     assert wf.edges(w.b[cut:], [(s - cut, e - cut)], {26, 28, 31}, TAGS) == {}
 
 
+def test_one_number_that_names_nothing_costs_only_the_edges_with_it_as_a_side():
+    E = (SIDE, 99, 5)                       # a face of no feature of the tree: no reader finds it
+
+    def read(last):
+        w = Writer(700)
+        first = w.round(28, [(A, B, TOP, BOTTOM), (C, D, TOP, BOTTOM)])
+        w.face(*E)
+        span = w.round(31, last)
+        return wf.edges(w.b, [first, span], {26, 28, 31}, TAGS).get(span[0])
+
+    # an unknown face at an end is given as a side; the edge with it as a side is left out
+    got = read([(A, B, E, TOP), (B, C, TOP, BOTTOM), (C, D, TOP, BOTTOM), (A, E, TOP, BOTTOM)])
+    assert got == [plain(q) for q in [(A, B, A, TOP), (B, C, TOP, BOTTOM), (C, D, TOP, BOTTOM)]]
+    # two edges in four without their sides leave the round unread
+    assert read([(A, B, TOP, BOTTOM), (B, C, TOP, BOTTOM), (A, E, TOP, BOTTOM), (E, C, TOP, BOTTOM)]) is None
+
+
 def test_a_file_that_writes_every_face_in_full_is_left_to_the_other_reader():
     w = Writer(700)
     span = w.round(28, [(A, B, TOP, BOTTOM)])

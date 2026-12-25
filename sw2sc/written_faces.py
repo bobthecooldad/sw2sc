@@ -7,7 +7,9 @@ once one object near it is. A selection is a count and that many lists of four w
 that meet at the edge, then the two at its ends. Each word is a face in full or a number.
 
 The first number of a selection isn't written. It is the one at which every number the selection
-uses lands on a face written before it. A selection whose words don't all resolve is left out."""
+uses lands on a face written before it. A selection whose words don't all resolve is left out,
+unless a single number names nothing: the faces at an edge's ends only help find it, and the edges
+with that face as a side are left to the rebuild, which has to match the part's solid as always."""
 from __future__ import annotations
 
 import re
@@ -305,6 +307,19 @@ def edges(b: bytes, spans: list, fids: set, tags: dict, records=list) -> dict:
         end = f.ended and f.value < 2 and "Skt" not in name and f.tag not in higher
         return "end" if end else "side", f.fid, f.value
 
+    def partial(x, numbered):
+        """The edges of a selection in which one number names nothing: those with both sides known,
+        when that is at least three in four of them. An unknown end face is given as a side."""
+        missing = {w for words in x.words for here, w in words if not here and w not in numbered}
+        if len(missing) != 1:
+            return None
+        quads = []
+        for words in x.words:
+            q = [face(x.faces[w]) if here else face(numbered[w]) if w in numbered else None for here, w in words]
+            if q[0] and q[1] and q[0] != q[1]:
+                quads.append((q[0], q[1], q[2] or q[0], q[3] or q[0]))
+        return quads if 4 * len(quads) >= 3 * len(x.words) else None
+
     def take(numbered):
         out = {}
         for s, x in read.items():
@@ -318,8 +333,14 @@ def edges(b: bytes, spans: list, fids: set, tags: dict, records=list) -> dict:
     out = take(known)
     if len(out) < len(read):
         # the reading that gets more of the rounds decides where the two differ
-        other = take(_by_records(read, faces, records(), classes))
+        by_records = _by_records(read, faces, records(), classes)
+        other = take(by_records)
         out = {**out, **other} if len(other) > len(out) else {**other, **out}
+        for s, x in read.items():
+            if s not in out:
+                found = [q for q in (partial(x, known), partial(x, by_records)) if q]   # (of equals the first)
+                if found:
+                    out[s] = max(found, key=len)
     return out
 
 

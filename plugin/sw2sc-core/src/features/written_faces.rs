@@ -435,15 +435,46 @@ pub fn edges(b: &[u8], spans: &[(usize, usize)], fids: &HashSet<u32>, tags: &Tag
             Some((*s, quads))
         }).collect()
     };
+    // the edges of a selection in which one number names nothing: those with both sides known, when
+    // that is at least three in four of them. An unknown end face is given as a side.
+    let partial = |x: &Selection, known: &HashMap<i64, Face>| -> Option<Vec<[FaceRef; 4]>> {
+        let missing: BTreeSet<i64> = x.words.iter().flatten().filter_map(|w| match w {
+            Word::Number(v) if !known.contains_key(v) => Some(*v),
+            _ => None,
+        }).collect();
+        if missing.len() != 1 {
+            return None;
+        }
+        let at = |w: &Word| match w {
+            Word::Here(n) => x.faces.get(n).map(&as_ref),
+            Word::Number(v) => known.get(v).map(&as_ref),
+        };
+        let quads: Vec<[FaceRef; 4]> = x.words.iter().filter_map(|w| {
+            let (a, b) = (at(&w[0])?, at(&w[1])?);
+            (a != b).then(|| [a, b, at(&w[2]).unwrap_or(a), at(&w[3]).unwrap_or(a)])
+        }).collect();
+        (4 * quads.len() >= 3 * x.words.len()).then_some(quads)
+    };
     let mut out = take(&known);
     if out.len() < read.len() {
         // the reading that gets more of the rounds decides where the two differ
-        let mut other = take(&by_records(&read, &all, &records(), &classes));
+        let numbered = by_records(&read, &all, &records(), &classes);
+        let mut other = take(&numbered);
         if other.len() > out.len() {
             out.extend(other);
         } else {
             other.extend(out);
             out = other;
+        }
+        for (s, x) in &read {
+            if out.contains_key(s) {
+                continue;
+            }
+            let (plain, records) = (partial(x, &known), partial(x, &numbered));
+            // of equals the plain numbering's
+            if let Some(q) = records.into_iter().chain(plain).max_by_key(Vec::len) {
+                out.insert(*s, q);
+            }
         }
     }
     out
@@ -688,6 +719,23 @@ mod tests {
         let cut = w.b.len();
         let (s, e) = w.round(31, &[[A, C, TOP, BOTTOM]], None);
         assert!(edges(&w.b[cut..], &[(s - cut, e - cut)], &[26, 28, 31].into(), &tags(), Vec::new).is_empty());
+    }
+
+    #[test]
+    fn one_number_that_names_nothing_costs_only_the_edges_with_it_as_a_side() {
+        let e: Named = (SIDE, 99, 5); // a face of no feature of the tree: no reader finds it
+        let read = |last: &[[Named; 4]]| {
+            let mut w = Writer::new(700);
+            let first = w.round(28, &[[A, B, TOP, BOTTOM], [C, D, TOP, BOTTOM]], None);
+            w.face(e);
+            let span = w.round(31, last, None);
+            edges(&w.b, &[first, span], &[26, 28, 31].into(), &tags(), Vec::new).remove(&span.0)
+        };
+        let got = read(&[[A, B, e, TOP], [B, C, TOP, BOTTOM], [C, D, TOP, BOTTOM], [A, e, TOP, BOTTOM]]);
+        // an unknown face at an end is given as a side; the edge with it as a side is left out
+        assert_eq!(got, Some(plain(&[[A, B, A, TOP], [B, C, TOP, BOTTOM], [C, D, TOP, BOTTOM]])));
+        // two edges in four without their sides leave the round unread
+        assert_eq!(read(&[[A, B, TOP, BOTTOM], [B, C, TOP, BOTTOM], [A, e, TOP, BOTTOM], [e, C, TOP, BOTTOM]]), None);
     }
 
     #[test]
