@@ -4983,6 +4983,9 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                 if extend {
                     g["extend"] = json!(true);
                 }
+                if f.draft_deg.is_some() {
+                    g["draft"] = json!(param_name(&f.name, "D3"));
+                }
                 out.push(g);
             }
             "pattern" => {
@@ -5805,6 +5808,11 @@ pub fn design_tail(name: &str, feats: &[Feature], mut out: Vec<Value>, nid: i64)
     }
     for f in feats.iter().filter(|f| f.kind == "rib" && written.contains(&f.name)) {
         params.push(json!({"name": param_name(&f.name, "D1"), "expr": repr(round(f.thin_mm.unwrap_or(0.0), 9)), "model": true, "unit": "mm"}));
+    }
+    for f in feats.iter().filter(|f| f.kind == "rib" && written.contains(&f.name)) {
+        if let Some(a) = f.draft_deg {
+            params.push(json!({"name": param_name(&f.name, "D3"), "expr": format!("{} deg", repr(round(a, 9))), "model": true, "unit": "deg"}));
+        }
     }
     for f in feats.iter().filter(|f| f.kind == "rib") {
         let half = format!("{}_half", param_name(&f.name, "D1"));

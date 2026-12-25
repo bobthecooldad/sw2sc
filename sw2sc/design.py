@@ -3168,6 +3168,8 @@ def design(name: str, feats: list[Feature], choices: dict, planes: dict | None =
                 g["flip"] = True
             if extend:
                 g["extend"] = True
+            if f.draft_deg:
+                g["draft"] = param_name(f.name, "D3")
             out.append(g)
         elif f.kind == "pattern":
             got = (fillets or {}).get("pattern:" + f.name)
@@ -3446,6 +3448,8 @@ def design_tail(name: str, feats: list[Feature], out: list, nid: int, fillets: d
                for f in feats if f.kind == "moveface" and f.name in written]
     params += [{"name": param_name(f.name, "D1"), "expr": repr(round(f.thin_mm, 9)), "model": True, "unit": "mm"}
                for f in feats if f.kind == "rib" and f.name in written]
+    params += [{"name": param_name(f.name, "D3"), "expr": f"{round(f.draft_deg, 9)} deg", "model": True, "unit": "deg"}
+               for f in feats if f.kind == "rib" and f.draft_deg and f.name in written]
     halves = {c.get("param") for g in out if g.get("type") == "sketch" for c in g["sketch"]["constraints"]}
     params += [{"name": half, "expr": param_name(f.name, "D1") + " / 2", "model": True, "unit": "mm"}
                for f in feats if f.kind == "rib" and (half := param_name(f.name, "D1") + "_half") in halves]

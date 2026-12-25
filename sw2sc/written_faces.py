@@ -24,6 +24,7 @@ _SHOWN = re.compile(rb"\xff{4}([\x00-\xff]{8})\x08\x00\x00\x00\x10\x00\x00\x00[\
 _SHOWN_TWICE = re.compile(rb"(?=\xff{4}([\x00-\xff]{8})\x08\x00\x00\x00\x10\x00\x00\x00[\x00-\xff]{8}([\x00-\xff]{8}))", re.S)
 _RADIUS_MARK = b"\xff\xfe\xff\x01R\x00"
 _MAX_EDGES = 400
+_RUN_GAP, _RUN_DRIFT = 8, 16
 
 
 class _Unread(Exception):
@@ -332,6 +333,9 @@ def edges(b: bytes, spans: list, fids: set, tags: dict, records=list) -> dict:
 
     out = take(known)
     if len(out) < len(read):
+        _by_run(read, faces, records(), known)
+        out = take(known)
+    if len(out) < len(read):
         # the reading that gets more of the rounds decides where the two differ
         by_records = _by_records(read, faces, records(), classes)
         other = take(by_records)
@@ -377,6 +381,33 @@ def _by_records(read: dict, faces: dict, records: list, classes: dict) -> dict:
         behind = start + rel - here
         known.update({start + n: f for n, f in x.faces.items()})
     return known
+
+
+def _by_run(read: dict, faces: dict, records: list, known: dict) -> None:
+    """Numbers still unnamed that lie close together name faces written together, whose record
+    numbers are all off by one amount there. Where exactly one such amount puts every one of three or
+    more of them on a face written before the selections that use them, they are those faces."""
+    number = {r.offset: r.number for r in records}
+    at = {number[o]: (o, f) for o, f in faces.items() if o in number}
+    used: dict = {}
+    for s, x in read.items():
+        for words in x.words:
+            for here, w in words:
+                if not here and w and w not in known:
+                    used[w] = min(s, used.get(w, s))
+    groups: list = []
+    for w in sorted(used):
+        if groups and w - groups[-1][-1] <= _RUN_GAP:
+            groups[-1].append(w)
+        else:
+            groups.append([w])
+    for g in groups:
+        if len(g) < 3:
+            continue
+        fits = [d for d in range(-_RUN_DRIFT, _RUN_DRIFT + 1)
+                if all(w + d in at and at[w + d][0] < used[w] for w in g)]
+        if len(fits) == 1:
+            known.update({w: at[w + fits[0]][1] for w in g})
 
 
 def shown_distance(b: bytes, s: int, e: int, listed) -> float | None:

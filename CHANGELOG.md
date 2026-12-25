@@ -4,6 +4,9 @@ Versions follow [semantic versioning](https://semver.org). The version is in `VE
 Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
+- Old files: fillets and chamfers whose face numbers lie close together where the file's own count
+  drifts are now read. Both converters.
+- A rib with a draft angle is now read, and written with its draft as a parameter. Both converters.
 - Old files: more fillets and chamfers that name faces by number are read, including faces first written
   by the feature that made them.
 - Old files: a fillet or chamfer where one face number names nothing is now read. The edges with that

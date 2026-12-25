@@ -2699,6 +2699,11 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
             // its thickness, the side of its sketch the wall lies on and the sketch (ribs.rs)
             f = Feature::new("rib", nm, r.offset, cls);
             let dims: Vec<String> = kw_feature_own(&kw, nm).map(|i| kw_dims_any(&i)).unwrap_or_default().into_iter().map(|d| d.0).collect();
+            // D3 is the angle of its draft
+            let shown = kw_feature_own(&kw, nm).map(|i| kw_dims_any(&i)).unwrap_or_default();
+            f.draft_deg = extrude_drafts(|k| shown.iter().find(|d| d.0 == k && unescape(&d.1).ends_with('°')).map(|d| d.1.clone()), b, r.offset, end)
+                .and_then(|d| d[0])
+                .filter(|&a| a != 0.0);
             super::ribs::read_rib(&mut f, b, r.offset, end, &dims, &mut out, last_sketch);
         } else if cls == "moMoveFace_c" {
             // a move face (offset): KeyWords' D1 its distance. Which faces are found from the
