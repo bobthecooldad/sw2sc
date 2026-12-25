@@ -1,8 +1,9 @@
 import math
 import os
+import struct
 import unittest
 
-from sw2sc import features
+from sw2sc import features, sketchread
 
 def sketch(points, lines=(), arcs=(), circles=()):
     s = features.Sketch("S", 0)
@@ -522,6 +523,25 @@ class SavedSketchGeometryTests(unittest.TestCase):
             diagonal.dims = [("D9", cls, value, [("sgPointHandle", 0), ("sgPointHandle", 1)])]
             features.sketch_feature(diagonal, 1)
             self.assertEqual(diagonal.params, [])
+
+    def test_a_point_handle_tag_without_a_handle_class_is_read_as_points(self):
+        def relation(kind, *handles):
+            return struct.pack("<IHH4x", kind, 2, 0) + b"\xfe\xff\x00\x00" + b"".join(
+                struct.pack("<HH", tag, hid) + b"\xff" * 4 + bytes(4) for tag, hid in handles)
+
+        tags = {0x80b4: "sgLineHandle", 0x80aa: "moOriginProfileFeature_c"}
+
+        def kinds(raw):
+            sk = features.Sketch("S", 0)
+            sketchread._read_relations(raw, tags, sk, 0, len(raw))
+            return [[k for k, _h in groups[0]] for _t, groups in sk.relations]
+
+        for tag in (0x80aa, 0x8099):
+            self.assertEqual(kinds(relation(26, (tag, 1), (tag, 2)) + relation(9, (0x80b4, 0), (tag, 3))),
+                             [["point", "point"], ["line", "point"]])
+        # nothing that needs a point there, or a use as a curve: left as it was read
+        self.assertEqual(kinds(relation(9, (0x80b4, 0), (0x8099, 3))), [["line", "?"]])
+        self.assertEqual(kinds(relation(12, (0x8099, 1), (0x80b4, 0)) + relation(4, (0x8099, 2)))[1], ["?"])
 
     def test_contour_filter_preserves_positional_dimension_references(self):
         sk = sketch({9: (99, 0), 20: (0, 0), 4: (5, 0), 8: (10, 0)}, lines=[(20, 4), (4, 8)])

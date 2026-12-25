@@ -5,6 +5,16 @@ lists open work and [clean-room notes](clean-room.md) describe the format eviden
 Keep detailed local diagnostics in the ignored working log. Describe inputs by their
 record structure and behavior. Avoid file-specific tests, identifiers and expectations.
 
+## 2026-12-25: relations lost with their point handles
+
+- Some files number the point handles in sketch relations by a tag their class numbering gives no handle class
+  (none, or another class's), so every relation naming a point was dropped. The tag is now read as a point
+  where a relation of that sketch needs a point there (two points made level or upright, a midpoint, a
+  symmetry) and no relation uses it as a curve. Each relation's geometry is still checked before it is written.
+- Looked at for dimensions that change nothing: the other cases seen are sketches whose own records leave the
+  geometry free of the dimension, features that remove no material, and single losses not fixed here (a
+  curve handle numbered apart from the lines', an offset relation, an undecoded relation kind 32).
+
 ## 2026-12-24: a circle stored twice
 
 - A cut over a whole sketch made one hole more than its solid has. That circle alone had two whole-circle

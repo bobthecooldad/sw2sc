@@ -3849,6 +3849,7 @@ fn read_relations(b: &[u8], tags: &Tags, sk: &mut Sketch, s: usize, e: usize) {
             (s + m.start(), s + m.end(), c.get(1).unwrap().as_bytes()[0])
         })
         .collect();
+    let first = sk.relations.len();
     for (n, &(st, mend, kind)) in heads.iter().enumerate() {
         if b[st + 6] != 0 {
             continue; // no longer in force: it only ends the one before it
@@ -3879,6 +3880,36 @@ fn read_relations(b: &[u8], tags: &Tags, sk: &mut Sketch, s: usize, e: usize) {
             groups.push(cur);
         }
         sk.relations.push(Relation { kind: kind as u32, groups });
+    }
+    name_point_handles(&mut sk.relations[first..]);
+}
+
+/// As `_name_point_handles`: a point handle tag the class numbering gives no handle class, settled
+/// by a relation that needs a point there, with no relation using it as a curve.
+fn name_point_handles(relations: &mut [Relation]) {
+    let known = |k: &str| matches!(k, "point" | "line" | "arc");
+    let (mut as_point, mut as_curve) = (HashSet::new(), HashSet::new());
+    for r in relations.iter() {
+        for g in &r.groups {
+            let other: Vec<&String> = g.iter().map(|h| &h.cls).filter(|k| !known(k)).collect();
+            if other.is_empty() {
+                continue;
+            }
+            let rest: Vec<&str> = g.iter().map(|h| h.cls.as_str()).filter(|k| known(k)).collect();
+            if (matches!(r.kind, 25 | 26) && g.len() == 2 && other.len() == 2)
+                || (r.kind == 12 && g.len() == 2 && matches!(rest[..], ["line"] | ["arc"]))
+                || (r.kind == 11 && g.len() == 3 && other.len() == 2 && matches!(rest[..], ["line"]))
+            {
+                as_point.extend(other.into_iter().cloned());
+            } else if matches!(r.kind, 4 | 5 | 7 | 8 | 27) || (r.kind == 6 && g.len() == 2 && other.len() == 2) {
+                as_curve.extend(other.into_iter().cloned());
+            }
+        }
+    }
+    for h in relations.iter_mut().flat_map(|r| r.groups.iter_mut()).flatten() {
+        if as_point.contains(&h.cls) && !as_curve.contains(&h.cls) {
+            h.cls = "point".into();
+        }
     }
 }
 
@@ -4738,6 +4769,34 @@ mod tests {
         let got: Vec<(u32, Vec<Vec<u32>>)> = sk.relations.iter()
             .map(|r| (r.kind, r.groups.iter().map(|g| g.iter().map(|h| h.id).collect()).collect())).collect();
         assert_eq!(got, [(13, vec![vec![3, 2, 0]]), (9, vec![vec![1, 2]])]);
+    }
+
+    #[test]
+    fn a_point_handle_tag_without_a_handle_class_is_read_as_points_where_a_relation_needs_points() {
+        let relation = |kind: u32, handles: &[(u16, u16)]| {
+            let mut r = kind.to_le_bytes().to_vec();
+            r.extend([2, 0, 0, 0, 0, 0, 0, 0, 0xfe, 0xff, 0, 0]);
+            for (tag, id) in handles {
+                r.extend(tag.to_le_bytes());
+                r.extend(id.to_le_bytes());
+                r.extend([0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0]);
+            }
+            r
+        };
+        let tags: Tags = [(0x80b4, "sgLineHandle".to_string()), (0x80aa, "moOriginProfileFeature_c".to_string())].into();
+        let kinds = |raw: Vec<u8>| {
+            let mut sk = Sketch::new("S", 0);
+            read_relations(&raw, &tags, &mut sk, 0, raw.len());
+            sk.relations.iter().map(|r| r.groups[0].iter().map(|h| h.cls.clone()).collect::<Vec<_>>()).collect::<Vec<_>>()
+        };
+        for tag in [0x80aa, 0x8099] {
+            let got = kinds([relation(26, &[(tag, 1), (tag, 2)]), relation(9, &[(0x80b4, 0), (tag, 3)])].concat());
+            assert_eq!(got, [["point", "point"], ["line", "point"]]);
+        }
+        // nothing that needs a point there, or a use as a curve: left as it was read
+        assert_eq!(kinds(relation(9, &[(0x80b4, 0), (0x8099, 3)])), [["line", "?"]]);
+        let got = kinds([relation(12, &[(0x8099, 1), (0x80b4, 0)]), relation(4, &[(0x8099, 2)])].concat());
+        assert_eq!(got[1], ["?"]);
     }
 
     #[test]
