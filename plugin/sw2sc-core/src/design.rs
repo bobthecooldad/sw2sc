@@ -5492,6 +5492,15 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                 if f.draft_deg.is_some() {
                     let lean = got.as_ref().and_then(|g| g.get(3)).and_then(Value::as_bool).unwrap_or(false);
                     g["draft"] = json!(format!("{}{}", if lean { "-" } else { "" }, param_name(&f.name, "D3")));
+                    // SolidWorks sizes a drafted wall at its sketch line, SolidCraft midway between
+                    // the contour's ends: an in-plane wall is widened by what the draft takes over that rise
+                    if matches!(how, ribs::Wall::Across(0)) {
+                        let h = out.iter().find(|x| x["id"] == json!(sid)).map_or(0.0, |x| ribs::rise(&x["sketch"], &chain));
+                        if h > 0.0 {
+                            let (sign, wide) = (if lean { '-' } else { '+' }, (2.0 * h * 1e9).round() / 1e9);
+                            g["thickness"] = json!(format!("{pname} {sign} {wide} mm * tan({})", param_name(&f.name, "D3")));
+                        }
+                    }
                 }
                 out.push(g);
             }
