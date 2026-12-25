@@ -2350,7 +2350,10 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
                     }
                 }
             }
-            if thin_record && f.thin_mm.is_none_or(|v| v == 0.0) {
+            // (a cut through a thin wall carries the wall's record too: one KeyWords lists with
+            // no dimension at all is not thin itself)
+            let bare = Regex::new(&format!(r#"<Extrusion [^>]*Name="{}"[^>]*/>"#, regex::escape(&escape(nm)))).unwrap().is_match(&kw);
+            if thin_record && !bare && f.thin_mm.is_none_or(|v| v == 0.0) {
                 f.kind = "tbd".into();
                 f.reason = "thin extrude's thickness not read".into();
             }
@@ -3213,6 +3216,13 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
         if sources.len() == 1 && sources[0].0.is_empty() {
             out[i].import_body = sources.pop().map(|(_, data)| data);
         }
+    }
+    // Otherwise an import's own records may hold the body it brought in, ahead of the features
+    // built on it.
+    let starts: Vec<usize> = out.iter().map(|f| f.offset).collect();
+    for f in out.iter_mut().filter(|f| f.kind == "import" && f.import_body.is_none()) {
+        let end = starts.iter().copied().filter(|&o| o > f.offset).min().unwrap_or(b.len()).min(b.len());
+        f.import_body = b.get(f.offset..end).and_then(crate::step::record_body);
     }
     let selections: Vec<_> = out.iter().map(|f| {
         if !matches!(f.kind.as_str(), "draft" | "moveface") {
