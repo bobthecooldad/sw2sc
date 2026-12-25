@@ -1,5 +1,6 @@
 """Rounds of old files, whose faces are named by number once they have been written."""
 import struct
+from types import SimpleNamespace
 
 from sw2sc import written_faces as wf
 
@@ -12,6 +13,7 @@ class Writer:
 
     def __init__(self, start):
         self.b, self.n, self.at, self.record = b"", start, {}, None
+        self.older = False              # as records kept from an older save are written
 
     def u16(self, *v):
         self.b += struct.pack("<%dH" % len(v), *v)
@@ -41,13 +43,14 @@ class Writer:
             self.text("")
             self.text("")
             self.b += bytes(1) + b"\x11\x22\x33\x34" + bytes(8) + b"\1\0\0\0"
+            self.b += bytes(5 if self.older else 0)
             self.text("")
             self.b += b"\xff" * 4 + bytes(4) + b"\x11\x22\x33\x34"
         else:
             self.u16(self.record)
         self.b += struct.pack("<I4sI", fid, b"\x40\x1a\x0a\x35", value)
         if tag == END:
-            self.b += b"\xff" * 4
+            self.b += (b"\xfe" if self.older else b"\xff") + b"\xff" * 3
 
     def round(self, own, edges, name=None):
         """One round; returns where it starts and ends."""
@@ -76,6 +79,8 @@ class Writer:
             for f in quad:
                 self.face(*f)
             self.b += bytes(8)
+            if self.older:
+                self.b += b"\xf0\x0a" + bytes(6)
         self.tag(EDGE)
         self.u16(len(edges))
         for number in lists[::-1]:
@@ -104,6 +109,30 @@ def test_every_edge_of_a_chain_of_rounds_is_read():
     got = wf.edges(w.b, spans, {26, 28, 30, 31, 33}, TAGS)
     want = [[plain(q) for q in e] for e in (first, second, closed)]
     assert [got[s] for s, _e in spans] == want
+
+
+def test_a_longer_save_record_another_end_mark_and_longer_lists_are_read():
+    w = Writer(700)
+    w.older = True
+    first = [(TOP, A, B, D), (A, B, TOP, BOTTOM), (BOTTOM, A, B, D)]
+    second = [(TOP, C, B, D), (C, D, TOP, BOTTOM)]
+    spans = [w.round(28, first), w.round(31, second)]
+    got = wf.edges(w.b, spans, {26, 28, 31}, TAGS)
+    assert [got[s] for s, _e in spans] == [[plain(q) for q in e] for e in (first, second)]
+
+
+def test_faces_first_written_outside_a_round_are_numbered_by_the_records():
+    w = Writer(700)
+    at = {}
+    for f in (A, B, TOP, BOTTOM):           # written by the feature that made them
+        at[len(w.b)] = w.n
+        w.face(*f)
+    records = [SimpleNamespace(offset=o, number=n) for o, n in at.items()]
+    edges = [(A, B, TOP, BOTTOM), (B, A, TOP, BOTTOM)]
+    span = w.round(28, edges)
+    records.append(SimpleNamespace(offset=span[0], number=w.at[ROUND, 28, 1]))
+    got = wf.edges(w.b, [span], {26, 28}, TAGS, lambda: records)
+    assert got == {span[0]: [plain(q) for q in edges]}
 
 
 def test_a_class_written_with_the_first_face_gives_the_number():

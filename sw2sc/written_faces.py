@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import re
 import struct
+from bisect import bisect_right
 
 _HEAD = re.compile(rb"\x01\x00{7}\x04\x00\x00\x00\x00[\x02\x03]\x00\x00", re.S)
 _FACE = re.compile(rb"[\x00-\xff][\x80-\xff][\x00-\xff][\x00-\x7f](?=[\x00-\xff][\x80-\xff])", re.S)
@@ -89,13 +90,17 @@ def _face(b, i, n):
                 i = _text(b, i)
             else:
                 i += 2
-        i = _text(b, _text(b, i + 7)) + 17
-        i = _text(b, i) + 12
+        i = _text(b, _text(b, i + 7))
+        # a last text stands 17 bytes on, or a few more in a record kept from an older save
+        j = b.find(b"\xff\xfe\xff", i + 17, i + 30)
+        if j < 0:
+            raise _Unread
+        i = _text(b, j) + 12
     else:
         i += 2
     f.fid, f.value = _u32(b, i), _u32(b, i + 8)
     i += 12
-    f.ended = b[i:i + 4] == b"\xff" * 4
+    f.ended = b[i:i + 4] in (b"\xff" * 4, b"\xfe" + b"\xff" * 3)
     f.next, f.after = n, i + 4 * f.ended
     return f
 
@@ -174,6 +179,10 @@ class _Selection:
             while z < i + 8 and b[z:z + 1] == b"\0":
                 z += 1
             i = z
+            # some lists hold more before the next one's class tag: go on at the next list
+            if len(self.words) < count and _u16(b, i) < 0x8000:
+                m = _HEAD.search(b, i, i + 40)
+                i = m.start() - 2 if m else i
         self.numbered = any(not here and w for words in self.words for here, w in words)
         self.made = self._made(b, i, e, n)
 
@@ -220,9 +229,10 @@ class _Selection:
             at = j
         return number
 
-    def start(self, classes, above):
+    def start(self, classes, above, known=()):
         """The number of the selection's first object, or None. `classes`: numbers of the classes
-        this stream names; `above`: the last number known to be used before."""
+        this stream names; `above`: the last number known to be used before; `known`: numbers of faces
+        written before, where they are known."""
         if self.first_tag is not None:
             return self.first_tag
         used = {w for words in self.words for here, w in words if not here and w}
@@ -235,7 +245,7 @@ class _Selection:
         for start in cand:
             if start <= above or any(x >= start and x - start not in self.saves_here for x in self.saves):
                 continue
-            score = 20 * len({w for w in used if w >= start}) + 20 * len({x for x in self.saves if x >= start})
+            score = 20 * len({w for w in used if w >= start or w in known}) + 20 * len({x for x in self.saves if x >= start})
             score += 18 * (self.made == self.lists[-1] + start)
             for number, words in zip(self.lists, self.words):
                 top = number
@@ -255,10 +265,11 @@ class _Selection:
         return best[0][1] if best and (len(best) == 1 or best[0][0] > best[1][0]) else None
 
 
-def edges(b: bytes, spans: list, fids: set, tags: dict) -> dict:
+def edges(b: bytes, spans: list, fids: set, tags: dict, records=list) -> dict:
     """The edges of each round, by where it starts: [(side, side, end, end)], each face as
     ("side" | "end", feature id, number). Only in a file that names faces by number, and only for
-    rounds read whole. `spans`: each round's start and end; `tags`: the classes by tag."""
+    rounds read whole. `records()`: the stream's records numbered plainly. `spans`: each round's start and end; `tags`: the classes by tag.
+    """
     read = {}
     for s, e in spans:
         try:
@@ -268,9 +279,10 @@ def edges(b: bytes, spans: list, fids: set, tags: dict) -> dict:
     if not any(x.numbered for x in read.values()):
         return {}
     known: dict = {}
+    faces = _faces(b, 0, len(b), fids)
     # a face written with a save record: the next new number of such a record is that one's
     seen, last, higher = set(), None, set()
-    for _at, f in sorted(_faces(b, 0, len(b), fids).items()):
+    for _at, f in sorted(faces.items()):
         if f.value > 1:
             higher.add(f.tag)
         if f.save_here is not None:
@@ -293,14 +305,57 @@ def edges(b: bytes, spans: list, fids: set, tags: dict) -> dict:
         end = f.ended and f.value < 2 and "Skt" not in name and f.tag not in higher
         return "end" if end else "side", f.fid, f.value
 
-    out = {}
-    for s, x in read.items():
-        found = [[x.faces[w] if here else known.get(w) for here, w in words] for words in x.words]
-        if all(f is not None for words in found for f in words):
-            quads = [tuple(face(f) for f in words) for words in found]
-            if all(q[0] != q[1] for q in quads):
-                out[s] = quads
+    def take(numbered):
+        out = {}
+        for s, x in read.items():
+            found = [[x.faces[w] if here else numbered.get(w) for here, w in words] for words in x.words]
+            if all(f is not None for words in found for f in words):
+                quads = [tuple(face(f) for f in words) for words in found]
+                if all(q[0] != q[1] for q in quads):
+                    out[s] = quads
+        return out
+
+    out = take(known)
+    if len(out) < len(read):
+        # the reading that gets more of the rounds decides where the two differ
+        other = take(_by_records(read, faces, records(), classes))
+        out = {**out, **other} if len(other) > len(out) else {**other, **out}
     return out
+
+
+def _by_records(read: dict, faces: dict, records: list, classes: dict) -> dict:
+    """Faces by number, from the records' own numbering: exact for faces written before the first
+    round, and behind by a few objects more after each round. A round's first number is then close
+    to its first face's record: the one its own numbers give where that is close, else the one there
+    that most numbers used by any round land on."""
+    numbers = {r.offset: r.number for r in records}
+    offsets = sorted(numbers)
+    first = min(read)
+    known = {numbers[at]: f for at, f in faces.items() if at < first and at in numbers}
+    wanted = {w for x in read.values() for words in x.words for here, w in words if not here and w}
+    behind, above = 0, 0
+    for s in sorted(read):
+        x = read[s]
+        if not x.faces:
+            continue
+        rel, own = min(x.faces.items())
+        at = next((o for o, f in sorted(faces.items()) if o >= s and (f.fid, f.value, f.tag, f.name)
+                   == (own.fid, own.value, own.tag, own.name)), None)
+        i = bisect_right(offsets, at) - 1 if at is not None else -1
+        if i < 0:
+            continue
+        here = numbers[offsets[i]]               # the last record at or before the face
+        low = here - rel + behind
+        start = x.start(classes, above, known)
+        if start is None or not low <= start < low + 6:
+            votes = sorted(((len({w for w in wanted if w - n in x.faces}), -n) for n in range(low, low + 6)), reverse=True)
+            if not votes[0][0]:
+                continue
+            start = -votes[0][1]
+        above = start + x.lists[-1]
+        behind = start + rel - here
+        known.update({start + n: f for n, f in x.faces.items()})
+    return known
 
 
 def shown_distance(b: bytes, s: int, e: int, listed) -> float | None:

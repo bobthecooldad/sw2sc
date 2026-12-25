@@ -1844,7 +1844,7 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
         .filter(|(_, (_, r, nm))| r.cls == CHAMFER || r.cls != "VarFillet_c" && is_fillet_class(&r.cls, kw_saved_types.get(nm).map(String::as_str)))
         .map(|(n, (_, r, _))| (r.offset, named.get(n + 1).map_or(b.len(), |x| x.1.offset)))
         .collect();
-    let old_edges = super::written_faces::edges(b, &spans, &fids, &tags);
+    let old_edges = super::written_faces::edges(b, &spans, &fids, &tags, || archive::records(b, start, outside.as_ref(), false));
     let shown: Vec<(usize, usize, &[(String, String)])> = named.iter().enumerate().filter(|(_, x)| x.1.cls == SKETCH)
         .map(|(n, (_, r, nm))| (r.offset, named.get(n + 1).map_or(b.len(), |x| x.1.offset), kw_sk_shown.get(nm).map_or(&[][..], |v| v)))
         .collect();

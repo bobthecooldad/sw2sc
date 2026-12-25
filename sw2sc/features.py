@@ -1021,7 +1021,8 @@ def read(sw) -> list[Feature] | None:
     starts = [r.offset for _k, r, _nm in named] + [len(b)]
     old_edges = written_faces.edges(b, [(r.offset, starts[n + 1]) for n, (_k, r, nm) in enumerate(named)
                                         if r.cls == CHAMFER or r.cls != "VarFillet_c"
-                                        and _is_fillet_class(r.cls, kw_feature_types.get(nm))], fids, tags)
+                                        and _is_fillet_class(r.cls, kw_feature_types.get(nm))], fids, tags,
+                                    lambda: archive.records(b, start, outside))
     shown_unit = _shown_unit(b, [(r.offset, starts[n + 1], kw_shown.get(nm, [])) for n, (_k, r, nm) in enumerate(named) if r.cls == SKETCH])
     for n, (k, r, nm) in enumerate(named):
         # LOOP PREVENTION: stop after MAX_FEATURE_ITERATIONS if no features are being added

@@ -4,6 +4,8 @@ Versions follow [semantic versioning](https://semver.org). The version is in `VE
 Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
+- Old files: more fillets and chamfers that name faces by number are read, including faces first written
+  by the feature that made them.
 
 ### Added
 - Sketch relations whose point handles carry a tag the file gives no handle class are now read, so those

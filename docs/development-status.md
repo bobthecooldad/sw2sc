@@ -5,6 +5,14 @@ lists open work and [clean-room notes](clean-room.md) describe the format eviden
 Keep detailed local diagnostics in the ignored working log. Describe inputs by their
 record structure and behavior. Avoid file-specific tests, identifiers and expectations.
 
+## 2026-12-25 — Old files: faces written outside a round
+
+- Public test part from issue 20: 0 of 7 fillets read before, 6 now. Three layout causes (longer save record,
+  a second end mark, longer lists) and faces numbered by the stream's records for those written before the first
+  round. The seventh has one face no reading names.
+- A second part from the issue (3 chamfers, 2 face fillets) is unchanged: the records' numbering drifts inside
+  its stream, so the numbers of its faces cannot be told yet.
+
 ## 2026-12-25: relations lost with their point handles
 
 - Some files number the point handles in sketch relations by a tag their class numbering gives no handle class

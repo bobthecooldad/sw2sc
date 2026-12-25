@@ -18,6 +18,7 @@ use std::sync::OnceLock;
 use regex::bytes::Regex;
 
 use super::sketch::Tags;
+use crate::archive::Record;
 use super::{find_in, FaceRef};
 
 const MAX_EDGES: usize = 400;
@@ -126,14 +127,16 @@ fn face(b: &[u8], i: usize, n: i64) -> Option<Face> {
                 i += 2;
             }
         }
-        i = text(b, text(b, i + 7)?)? + 17;
-        i = text(b, i)? + 12;
+        i = text(b, text(b, i + 7)?)?;
+        // a last text stands 17 bytes on, or a few more in a record kept from an older save
+        let last = find_in(b, &[0xff, 0xfe, 0xff], i + 17, i + 30)?;
+        i = text(b, last)? + 12;
     } else {
         i += 2;
     }
     let (fid, value) = (u32_in(b, i)?, u32_in(b, i + 8)?);
     i += 12;
-    let ended = b.get(i..i + 4) == Some(&[0xff; 4]);
+    let ended = matches!(b.get(i..i + 4), Some([0xff | 0xfe, 0xff, 0xff, 0xff]));
     Some(Face { name, tag, fid, value, ended, number, next: n, after: i + 4 * ended as usize, save, save_here })
 }
 
@@ -238,6 +241,10 @@ impl Selection {
             }
             x.words.push(words);
             i += b[i.min(b.len())..(i + 8).min(b.len())].iter().take_while(|&&c| c == 0).count();
+            // some lists hold more before the next one's class tag: go on at the next list
+            if x.words.len() < count && u16_in(b, i)? < 0x8000 {
+                i = search(head_re(), b, i, i + 40).map_or(i, |m| m.0 - 2);
+            }
         }
         x.numbered = x.words.iter().flatten().any(|w| matches!(w, Word::Number(v) if *v != 0));
         x.made = x.read_made(b, i, e, n);
@@ -291,8 +298,9 @@ impl Selection {
     }
 
     /// The number of the selection's first object, or None. `classes`: numbers of the classes this
-    /// stream names; `above`: the last number known to be used before.
-    fn start(&self, classes: &HashMap<&str, i64>, above: i64) -> Option<i64> {
+    /// stream names; `above`: the last number known to be used before; `known`: the faces
+    /// numbered before this selection, where they are known.
+    fn start(&self, classes: &HashMap<&str, i64>, above: i64, known: &HashMap<i64, Face>) -> Option<i64> {
         if self.first_tag.is_some() {
             return self.first_tag;
         }
@@ -310,7 +318,8 @@ impl Selection {
             if start <= above || self.saves.iter().any(|x| *x >= start && !self.saves_here.contains(&(x - start))) {
                 continue;
             }
-            let mut score = 20 * used.range(start..).count() as i64 + 20 * self.saves.range(start..).count() as i64;
+            let lands = used.iter().filter(|w| **w >= start || known.contains_key(w)).count();
+            let mut score = 20 * lands as i64 + 20 * self.saves.range(start..).count() as i64;
             score += 18 * (self.made == Some(last + start)) as i64;
             for (number, words) in self.lists.iter().zip(&self.words) {
                 let mut top = *number;
@@ -336,10 +345,49 @@ impl Selection {
     }
 }
 
+/// Faces by number, from the records' own numbering: exact for faces written before the first
+/// round, and off by a few objects more after each round. A round's first number is then close to
+/// its first face's record: the one its own numbers give where that is close, else the one there
+/// that most numbers used by any round land on.
+fn by_records(read: &BTreeMap<usize, Selection>, faces: &BTreeMap<usize, Face>, records: &[Record], classes: &HashMap<&str, i64>) -> HashMap<i64, Face> {
+    let numbers: BTreeMap<usize, i64> = records.iter().map(|r| (r.offset, r.number)).collect();
+    let Some(&first) = read.keys().next() else { return HashMap::new() };
+    let mut known: HashMap<i64, Face> = faces.range(..first).filter_map(|(at, f)| Some((*numbers.get(at)?, f.clone()))).collect();
+    let wanted: BTreeSet<i64> = read.values().flat_map(|x| x.words.iter().flatten()).filter_map(|w| match w {
+        Word::Number(v) if *v != 0 => Some(*v),
+        _ => None,
+    }).collect();
+    let (mut behind, mut above) = (0, 0);
+    for (&s, x) in read {
+        let Some((&rel, own)) = x.faces.iter().next() else { continue };
+        let same = |f: &&Face| (f.fid, f.value, f.tag, &f.name) == (own.fid, own.value, own.tag, &own.name);
+        let Some((&at, _)) = faces.range(s..).find(|(_, f)| same(f)) else { continue };
+        // the last record at or before the face
+        let Some((_, &here)) = numbers.range(..=at).next_back() else { continue };
+        let low = here - rel + behind;
+        let start = match x.start(classes, above, &known).filter(|n| (low..low + 6).contains(n)) {
+            Some(n) => n,
+            None => {
+                let votes = |n: i64| wanted.iter().filter(|w| x.faces.contains_key(&(**w - n))).count();
+                // the most votes; of equals the smallest number
+                let best = (low..low + 6).rev().max_by_key(|&n| votes(n)).unwrap();
+                if votes(best) == 0 {
+                    continue;
+                }
+                best
+            }
+        };
+        above = start + x.lists.last().copied().unwrap_or(0);
+        behind = start + rel - here;
+        known.extend(x.faces.iter().map(|(n, f)| (start + n, f.clone())));
+    }
+    known
+}
+
 /// The edges of each round, by where it starts: (side, side, end, end). Only in a file that names
 /// faces by number, and only for rounds read whole. `spans`: each round's start and end; `tags`:
-/// the classes by tag.
-pub fn edges(b: &[u8], spans: &[(usize, usize)], fids: &HashSet<u32>, tags: &Tags) -> HashMap<usize, Vec<[FaceRef; 4]>> {
+/// the classes by tag; `records`: the stream's records numbered plainly.
+pub fn edges(b: &[u8], spans: &[(usize, usize)], fids: &HashSet<u32>, tags: &Tags, records: impl FnOnce() -> Vec<Record>) -> HashMap<usize, Vec<[FaceRef; 4]>> {
     let read: BTreeMap<usize, Selection> = spans.iter().filter_map(|&(s, e)| Some((s, Selection::read(b, s, e, fids)?))).collect();
     if !read.values().any(|x| x.numbered) {
         return HashMap::new();
@@ -347,7 +395,8 @@ pub fn edges(b: &[u8], spans: &[(usize, usize)], fids: &HashSet<u32>, tags: &Tag
     let mut known: HashMap<i64, Face> = HashMap::new();
     // a face written with a save record: the next new number of such a record is that one's
     let (mut seen, mut last, mut higher) = (HashSet::new(), None::<Face>, HashSet::new());
-    for f in faces(b, 0, b.len(), fids).into_values() {
+    let all = faces(b, 0, b.len(), fids);
+    for f in all.values().cloned() {
         if f.value > 1 {
             higher.insert(f.tag);
         }
@@ -364,7 +413,7 @@ pub fn edges(b: &[u8], spans: &[(usize, usize)], fids: &HashSet<u32>, tags: &Tag
     let classes: HashMap<&str, i64> = by_tag.into_iter().map(|(t, name)| (name.as_str(), (t & 0x7fff) as i64)).collect();
     let mut above = 0;
     for x in read.values() {
-        if let Some(start) = x.start(&classes, above) {
+        if let Some(start) = x.start(&classes, above, &HashMap::new()) {
             above = start + x.lists[x.lists.len() - 1];
             known.extend(x.faces.iter().map(|(n, f)| (start + n, f.clone())));
         }
@@ -374,16 +423,30 @@ pub fn edges(b: &[u8], spans: &[(usize, usize)], fids: &HashSet<u32>, tags: &Tag
         let end = f.ended && f.value < 2 && !name.contains("Skt") && !higher.contains(&f.tag);
         FaceRef { side: !end, fid: f.fid, v: f.value }
     };
-    read.iter().filter_map(|(s, x)| {
-        let quads = x.words.iter().map(|words| {
-            let mut q = [FaceRef { side: true, fid: 0, v: 0 }; 4];
-            for (to, w) in q.iter_mut().zip(words) {
-                *to = as_ref(match w { Word::Here(n) => x.faces.get(n)?, Word::Number(v) => known.get(v)? });
-            }
-            (q[0] != q[1]).then_some(q)
-        }).collect::<Option<Vec<_>>>()?;
-        Some((*s, quads))
-    }).collect()
+    let take = |known: &HashMap<i64, Face>| -> HashMap<usize, Vec<[FaceRef; 4]>> {
+        read.iter().filter_map(|(s, x)| {
+            let quads = x.words.iter().map(|words| {
+                let mut q = [FaceRef { side: true, fid: 0, v: 0 }; 4];
+                for (to, w) in q.iter_mut().zip(words) {
+                    *to = as_ref(match w { Word::Here(n) => x.faces.get(n)?, Word::Number(v) => known.get(v)? });
+                }
+                (q[0] != q[1]).then_some(q)
+            }).collect::<Option<Vec<_>>>()?;
+            Some((*s, quads))
+        }).collect()
+    };
+    let mut out = take(&known);
+    if out.len() < read.len() {
+        // the reading that gets more of the rounds decides where the two differ
+        let mut other = take(&by_records(&read, &all, &records(), &classes));
+        if other.len() > out.len() {
+            out.extend(other);
+        } else {
+            other.extend(out);
+            out = other;
+        }
+    }
+    out
 }
 
 /// A chamfer's distance (m) as its dimension shows it, for one whose size is not under its name D1:
@@ -447,11 +510,13 @@ mod tests {
         n: u16,
         at: HashMap<Named, u16>,
         record: Option<u16>,
+        /// As records kept from an older save are written.
+        older: bool,
     }
 
     impl Writer {
         fn new(start: u16) -> Writer {
-            Writer { b: vec![], n: start, at: HashMap::new(), record: None }
+            Writer { b: vec![], n: start, at: HashMap::new(), record: None, older: false }
         }
         fn u16(&mut self, v: u16) {
             self.b.extend(v.to_le_bytes());
@@ -470,7 +535,7 @@ mod tests {
             self.b.extend([0x40, 0x1a, 0x0a, 0x35]);
             self.b.extend(f.2.to_le_bytes());
             if f.0 == END {
-                self.b.extend([0xff; 4]);
+                self.b.extend([if self.older { 0xfe } else { 0xff }, 0xff, 0xff, 0xff]);
             }
         }
         fn face(&mut self, f: Named) {
@@ -494,6 +559,7 @@ mod tests {
                 self.text("");
                 self.text("");
                 self.b.extend([0, 0x11, 0x22, 0x33, 0x34, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0]);
+                self.b.resize(self.b.len() + 5 * self.older as usize, 0);
                 self.text("");
                 self.b.extend([0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0, 0x11, 0x22, 0x33, 0x34]);
             }
@@ -530,6 +596,9 @@ mod tests {
                 self.b.extend([0, 0]);
                 quad.iter().for_each(|&f| self.face(f));
                 self.b.extend([0; 8]);
+                if self.older {
+                    self.b.extend([0xf0, 0x0a, 0, 0, 0, 0, 0, 0]);
+                }
             }
             self.tag(0x8157);
             self.u16(edges.len() as u16);
@@ -563,10 +632,39 @@ mod tests {
         let second = [[TOP, C, B, D], [(ROUND, 28, 1), C, TOP, TOP], [C, D, TOP, BOTTOM]];
         let closed = [[TOP, (SIDE, 30, 1), (SIDE, 30, 1), (SIDE, 30, 1)]];
         let spans = [w.round(28, &first, None), w.round(31, &second, None), w.round(33, &closed, None)];
-        let got = edges(&w.b, &spans, &[26, 28, 30, 31, 33].into(), &tags());
+        let got = edges(&w.b, &spans, &[26, 28, 30, 31, 33].into(), &tags(), Vec::new);
         assert_eq!(got.get(&spans[0].0), Some(&plain(&first)));
         assert_eq!(got.get(&spans[1].0), Some(&plain(&second)));
         assert_eq!(got.get(&spans[2].0), Some(&plain(&closed)));
+    }
+
+    #[test]
+    fn a_longer_save_record_another_end_mark_and_longer_lists_are_read() {
+        let mut w = Writer::new(700);
+        w.older = true;
+        let first = [[TOP, A, B, D], [A, B, TOP, BOTTOM], [BOTTOM, A, B, D]];
+        let second = [[TOP, C, B, D], [C, D, TOP, BOTTOM]];
+        let spans = [w.round(28, &first, None), w.round(31, &second, None)];
+        let got = edges(&w.b, &spans, &[26, 28, 31].into(), &tags(), Vec::new);
+        assert_eq!(got.get(&spans[0].0), Some(&plain(&first)));
+        assert_eq!(got.get(&spans[1].0), Some(&plain(&second)));
+    }
+
+    #[test]
+    fn faces_first_written_outside_a_round_are_numbered_by_the_records() {
+        let mut w = Writer::new(700);
+        let record = |offset, number| Record { offset, number, cls: String::new(), new_class: false };
+        let mut records = vec![];
+        for f in [A, B, TOP, BOTTOM] {
+            // written by the feature that made them
+            records.push(record(w.b.len(), w.n as i64));
+            w.face(f);
+        }
+        let around = [[A, B, TOP, BOTTOM], [B, A, TOP, BOTTOM]];
+        let span = w.round(28, &around, None);
+        records.push(record(span.0, w.at[&(ROUND, 28, 1)] as i64));
+        let got = edges(&w.b, &[span], &[26, 28].into(), &tags(), || records);
+        assert_eq!(got.get(&span.0), Some(&plain(&around)));
     }
 
     #[test]
@@ -579,7 +677,7 @@ mod tests {
         let mut t = tags();
         t.remove(&0x8328);
         t.insert(0x8111, "moFilletSurfIdRep_c".into());
-        let got = edges(&w.b, &[before, span], &[26, 27, 28].into(), &t);
+        let got = edges(&w.b, &[before, span], &[26, 27, 28].into(), &t, Vec::new);
         assert_eq!(got.get(&span.0), Some(&plain(&two)));
     }
 
@@ -589,14 +687,14 @@ mod tests {
         w.round(28, &[[A, B, TOP, BOTTOM]], None);
         let cut = w.b.len();
         let (s, e) = w.round(31, &[[A, C, TOP, BOTTOM]], None);
-        assert!(edges(&w.b[cut..], &[(s - cut, e - cut)], &[26, 28, 31].into(), &tags()).is_empty());
+        assert!(edges(&w.b[cut..], &[(s - cut, e - cut)], &[26, 28, 31].into(), &tags(), Vec::new).is_empty());
     }
 
     #[test]
     fn a_file_that_writes_every_face_in_full_is_left_to_the_other_reader() {
         let mut w = Writer::new(700);
         let span = w.round(28, &[[A, B, TOP, BOTTOM]], None);
-        assert!(edges(&w.b, &[span], &[26, 28].into(), &tags()).is_empty());
+        assert!(edges(&w.b, &[span], &[26, 28].into(), &tags(), Vec::new).is_empty());
     }
 
     #[test]
