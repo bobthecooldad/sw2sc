@@ -3169,7 +3169,12 @@ def design(name: str, feats: list[Feature], choices: dict, planes: dict | None =
             if extend:
                 g["extend"] = True
             if f.draft_deg:
-                g["draft"] = ("-" if lean and lean[0] else "") + param_name(f.name, "D3")
+                sign = "-" if lean and lean[0] else ""
+                g["draft"] = sign + param_name(f.name, "D3")
+                # SolidWorks sizes a drafted wall at its sketch line, SolidCraft midway between the
+                # contour's ends: an in-plane wall is widened by what the draft takes over that rise
+                if how == ("across", 0) and (h := ribs.rise(next(x for x in out if x["id"] == sid)["sketch"], chain)) > 0:
+                    g["thickness"] = f"{pname} {'-' if sign else '+'} {round(2 * h, 9)} mm * tan({param_name(f.name, 'D3')})"
             out.append(g)
         elif f.kind == "pattern":
             got = (fillets or {}).get("pattern:" + f.name)
