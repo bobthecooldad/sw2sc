@@ -6,7 +6,7 @@ Each release has a survey log in `logs/survey-<version>.md`.
 ## [Unreleased]
 - Old files: fillets and chamfers whose face numbers lie close together where the file's own count
   drifts are now read. Both converters.
-- A rib with a draft angle is now read, and written with its draft as a parameter. Both converters. The rebuild tries the draft leaning each way.
+- A rib with a draft angle is now read, and written with its draft as a parameter. Both converters. An in-plane rib keeps SolidWorks' thickness at its sketch line, and the rebuild tries the draft leaning each way.
 - Plugin: a sweep whose path sketch writes its plane after its curves is rebuilt.
 - Plugin: in an inch file, a one-figure dimension such as a 1 inch diameter now tells the unit.
 - Plugin: an offset between two circles that names neither is kept.
