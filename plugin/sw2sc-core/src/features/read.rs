@@ -2350,7 +2350,10 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
                     }
                 }
             }
-            if thin_record && f.thin_mm.is_none_or(|v| v == 0.0) {
+            // (a cut through a thin wall carries the wall's record too: one KeyWords lists with
+            // no dimension at all is not thin itself)
+            let bare = Regex::new(&format!(r#"<Extrusion [^>]*Name="{}"[^>]*/>"#, regex::escape(&escape(nm)))).unwrap().is_match(&kw);
+            if thin_record && !bare && f.thin_mm.is_none_or(|v| v == 0.0) {
                 f.kind = "tbd".into();
                 f.reason = "thin extrude's thickness not read".into();
             }
