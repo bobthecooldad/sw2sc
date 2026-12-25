@@ -2484,7 +2484,23 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
                     f.reason = "a dimension's record, not a feature (KeyWords doesn't list it)".into();
                 }
                 _ if f.full_round => {}
-                Some(v) if v != 0.0 && 1e-7 < v && v < 10.0 && !f.edges.is_empty() => f.radius_mm = Some(v * 1000.0),
+                Some(v) if v != 0.0 && 1e-7 < v && v < 10.0 && !f.edges.is_empty() => {
+                    f.radius_mm = Some(v * 1000.0);
+                    // a fillet with a radius to each edge names each size as a dimension of its own
+                    if f.kind == "fillet" {
+                        let mut at = unit;
+                        for (name, value) in kw_feature_own(&kw, nm).map(|x| kw_dims(&x)).unwrap_or_default() {
+                            if name == "D1" || !name.strip_prefix('D').is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit())) || !value.starts_with('R') {
+                                continue;
+                            }
+                            if let Some(x) = kw_length(Some(&value), b, r.offset, end, &mut at).filter(|x| x.is_finite() && *x > 0.0) {
+                                if (x - v * 1000.0).abs() > 1e-6 && f.variable_radii_mm.iter().all(|w| (w.1 - x).abs() > 1e-6) {
+                                    f.variable_radii_mm.push((name, x));
+                                }
+                            }
+                        }
+                    }
+                }
                 // in sheet metal, a fillet whose edges aren't read rounds corners through the
                 // sheet's thickness as a rule: tried as a break corner is
                 Some(v) if sheet && f.kind == "fillet" && 1e-7 < v && v < 10.0 => {
@@ -3021,6 +3037,38 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
         for (p, how) in more {
             sk.add_plane(&p, &how, false);
         }
+    }
+    // a sketch whose own origin is not where the model's falls on its plane keeps the model's as a
+    // point of outside geometry: geometry drawn on that point also has its plane tried shifted so
+    for f in out.iter_mut().filter(|f| f.kind == "sketch") {
+        let sk = f.sketch.as_mut().unwrap();
+        let Some((x, y)) = crate::design::displaced_origin(sk) else { continue };
+        let more: Vec<(Frame, String)> = sk
+            .planes
+            .iter()
+            .map(|((r, t), how)| ((*r, [0, 1, 2].map(|k| t[k] - x * r[0][k] - y * r[1][k])), format!("{how}, the model's origin at its outside point")))
+            .collect();
+        for (p, how) in more {
+            sk.add_plane(&p, &how, false);
+        }
+    }
+    // an extrusion ending up to something keeps no base point to place its sketch by: the plane of
+    // the extrusion before it, where that lies the same way, is also tried
+    let mut before: Option<usize> = None;
+    for k in 0..out.len() {
+        if !matches!(out[k].kind.as_str(), "boss" | "cut") {
+            continue;
+        }
+        let Some(at) = out[k].profile.as_ref().and_then(|p| out[..k].iter().rposition(|f| f.kind == "sketch" && &f.name == p)) else { continue };
+        if let (Some(last), None, Some(2..=5)) = (before, out[k].depth_mm, out[k].end_type) {
+            let was = out[last].sketch.as_ref().and_then(|sk| sk.planes.first()).map(|p| p.0);
+            if let (Some((r, t)), Some(sk)) = (was, out[at].sketch.as_mut()) {
+                if sk.planes.first().is_some_and(|p| p.0 .0 == r) {
+                    sk.add_plane(&(r, t), "the plane of the extrusion before it", false);
+                }
+            }
+        }
+        before = Some(at);
     }
     // a solid made sheet metal: a sketch before it that a feature after it takes as its profile or
     // path is not one of its rip sketches

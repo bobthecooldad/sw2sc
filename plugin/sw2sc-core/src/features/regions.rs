@@ -558,6 +558,18 @@ fn picked_regions(b: &[u8], source: &Sketch, start: usize, contours: &[Vec<Edge>
     if boxes.iter().any(|x| boxes.iter().any(|y| x[0] < y[0] && x[1] < y[1] && x[2] > y[2] && x[3] > y[3])) {
         return Err("a picked outline may be a hole in another".into());
     }
+    // a picked outline is filled: the loops inside it go with it (a region's record names its holes' outline
+    // only by leaving them out, so those are not filled)
+    let loops: Vec<Region> = design::loops(&sk).into_iter()
+        .map(|(ids, _)| ids.into_iter().map(|c| { let side = c.starts_with('c').then_some("inside"); (c, side) }).collect()).collect();
+    for x in &boxes {
+        for inner in &loops {
+            let y = extent(&sk, inner);
+            if x[0] < y[0] && x[1] < y[1] && x[2] > y[2] && x[3] > y[3] {
+                whole.push(inner.clone());
+            }
+        }
+    }
     for region in whole {
         if out.iter().all(|r| names(r) != names(&region)) {
             out.push(region);

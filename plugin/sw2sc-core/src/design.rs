@@ -585,6 +585,19 @@ fn reference_points(sk: &Sketch) -> HashSet<u32> {
         .filter(|id| sk.points.contains_key(id) && !sk.point_flags.contains_key(id)).collect()
 }
 
+/// Where the one point of outside geometry lies, when it is off the sketch's origin and drawn
+/// geometry is centred or ends on it.
+pub fn displaced_origin(sk: &Sketch) -> Option<(f64, f64)> {
+    let refs: Vec<u32> = reference_points(sk).into_iter().collect();
+    let [pid] = refs[..] else { return None };
+    let (x, y) = sk.points[&pid];
+    let mut drawn = sk.lines.iter().flat_map(|&(a, b)| [a, b])
+        .chain(sk.arcs.iter().flat_map(|&(a, b, c)| [a, b, c]))
+        .chain(sk.circles.iter().map(|&(c, _)| c));
+    let on = |id: u32| id != pid && sk.points.get(&id).is_some_and(|p| (p.0 - x).abs().max((p.1 - y).abs()) < 1e-9);
+    (x.abs().max(y.abs()) > 1e-9 && drawn.any(on)).then_some((x, y))
+}
+
 /// Put the point standing for the model's origin at the origin. Its record can keep another
 /// place. It is the origin where the sketch declares it, no other point stands for outside
 /// geometry, and two or more distances of different values that name the point by record position
@@ -4521,6 +4534,12 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                     } else {
                         json!(param_name(&f.name, "D1"))
                     };
+                    // a size to each edge, as the rebuild settles which takes which
+                    if let Some(which) = pick(&format!("radii:{}", f.name)).and_then(Value::as_array) {
+                        let names: Vec<String> = std::iter::once("D1".to_string()).chain(f.variable_radii_mm.iter().map(|r| r.0.clone())).collect();
+                        g["edge_radii"] = json!(which.iter().filter_map(Value::as_u64)
+                            .filter_map(|n| names.get(n as usize)).map(|n| param_name(&f.name, n)).collect::<Vec<_>>());
+                    }
                 } else {
                     g["distance"] = json!(param_name(&f.name, "D1"));
                     if f.chamfer_mm2.is_some() {
@@ -5793,6 +5812,11 @@ pub fn design_tail(name: &str, feats: &[Feature], mut out: Vec<Value>, nid: i64)
     }
     for f in feats.iter().filter(|f| (f.kind == "fillet" || f.kind == "chamfer") && !f.full_round && written.contains(&f.name)) {
         params.push(json!({"name": param_name(&f.name, "D1"), "expr": repr(round(f.radius_mm.unwrap_or(0.0), 9)), "model": true, "unit": "mm"}));
+        if out.iter().any(|g| g["name"].as_str() == Some(f.name.as_str()) && g.get("edge_radii").is_some()) {
+            for (name, size) in &f.variable_radii_mm {
+                params.push(json!({"name": param_name(&f.name, name), "expr": repr(round(*size, 9)), "model": true, "unit": "mm"}));
+            }
+        }
     }
     // (a draft's angle as its parameter only where it was written so: one placed by its pick's
     // faces writes it as it is)
