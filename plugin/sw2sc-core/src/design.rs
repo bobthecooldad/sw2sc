@@ -4055,6 +4055,40 @@ mod profile_line_tests {
 }
 
 /// Write recorded sweep path curves, including a sole full circle.
+/// The plane square to a sweep's path where it starts (an end no other curve shares, else the
+/// first curve's start): origin (mm) and axes.
+fn path_start_frame(sk: &Sketch) -> Option<([f64; 3], [f64; 3], [f64; 3])> {
+    // (each curve's two ends, with the direction it leaves that end in, in the sketch plane)
+    let mut ends: Vec<((f64, f64), (f64, f64))> = Vec::new();
+    for id in sweep_path_curves(sk) {
+        let n = id.get(1..)?.parse::<usize>().ok()?.checked_sub(1)?;
+        if id.starts_with('l') {
+            let (a, c) = *sk.lines.get(n)?;
+            let (p, q) = (*sk.points.get(&a)?, *sk.points.get(&c)?);
+            ends.push((p, (q.0 - p.0, q.1 - p.1)));
+            ends.push((q, (p.0 - q.0, p.1 - q.1)));
+        } else if id.starts_with('a') {
+            let (a, c, ctr) = *sk.arcs.get(n)?;
+            let o = *sk.points.get(&ctr)?;
+            for k in [a, c] {
+                let p = *sk.points.get(&k)?;
+                ends.push((p, (o.1 - p.1, p.0 - o.0)));
+            }
+        }
+    }
+    let shared = |p: (f64, f64)| ends.iter().filter(|e| (e.0 .0 - p.0).hypot(e.0 .1 - p.1) < 1e-7).count() > 1;
+    let &(p, d) = ends.iter().find(|e| !shared(e.0)).or_else(|| ends.first())?;
+    let ([x, y, normal], o) = sk.plane()?;
+    let len = d.0.hypot(d.1);
+    if len < 1e-12 {
+        return None;
+    }
+    let along = [0, 1, 2].map(|k| (d.0 * x[k] + d.1 * y[k]) / len);
+    let across = [along[1] * normal[2] - along[2] * normal[1], along[2] * normal[0] - along[0] * normal[2], along[0] * normal[1] - along[1] * normal[0]];
+    let origin = [0, 1, 2].map(|k| round(1000.0 * (o[k] + p.0 * x[k] + p.1 * y[k]), 9));
+    Some((origin, across, normal))
+}
+
 fn sweep_path_curves(sk: &Sketch) -> Vec<String> {
     // (the sketch's own chain is the path where it reads: a sketch can hold other curves besides)
     if !sk.chain_curves.is_empty() {
@@ -4881,6 +4915,35 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                         "sketch": ids[f.profile.as_ref().unwrap()], "profiles": profiles, "base": base, "axis": axis,
                         "pitch": repr(round(pitch, 9)), "turns": repr(round(turns, 9)), "clockwise": clockwise, "operation": op});
                     if first { g["body_names"] = json!([f.name]); }
+                    out.push(g);
+                    first = false;
+                    nid += 1;
+                    if Some(f.name.as_str()) == upto { break; }
+                    continue;
+                }
+                if let Some(across) = f.circle_mm {
+                    // a circle square to the path at one of its ends
+                    let path = f.path.clone().unwrap_or_default();
+                    let psk = &sk_of[&path];
+                    let Some((origin, x_dir, y_dir)) = path_start_frame(psk) else {
+                        return pending(name, feats, planes, choices, constraints, &selected, &face_of, loose_curves(out, &ids, &sk_of), nid, &f.name.clone());
+                    };
+                    let apart = pick(&format!("apart:{}", f.name)).and_then(Value::as_bool).unwrap_or(false);
+                    let pname = param_name(&f.name, f.thread.get("dim").and_then(Value::as_str).unwrap_or("D1"));
+                    out.push(json!({"id": nid, "name": format!("{} profile", f.name), "type": "sketch", "suppressed": false,
+                                    "plane": {"type": "custom", "plane": {"origin": origin, "x_dir": x_dir, "y_dir": y_dir}},
+                                    "sketch": {"constraints": [{"id": "k1", "type": "diameter", "c": 0, "param": pname, "value": round(across, 9)}],
+                                               "points": [{"fixed": true, "id": "origin", "pos": [0.0, 0.0]}],
+                                               "curves": [{"c": 0, "construction": false, "id": "c1", "r": round(across / 2.0, 9), "type": "circle"}]}}));
+                    let prof_id = nid;
+                    nid += 1;
+                    let op = if first || apart { "new_body" } else if f.kind == "sweepcut" { "cut" } else { "join" };
+                    let mut g = json!({"id": nid, "name": f.name, "type": "sweep", "suppressed": false, "sketch": prof_id,
+                                       "profiles": {"type": "curves", "loops": [["c1"]]},
+                                       "path_sketch": ids[&path], "path": sweep_path_curves(psk), "operation": op});
+                    if op == "new_body" {
+                        g["body_names"] = json!([f.name]);
+                    }
                     out.push(g);
                     first = false;
                     nid += 1;
@@ -5919,6 +5982,12 @@ pub fn design_tail(name: &str, feats: &[Feature], mut out: Vec<Value>, nid: i64)
             if ["diameter", "depth", "cs_diameter", "cb_diameter", "cb_depth"].contains(&k.as_str()) {
                 params.push(json!({"name": param_name(&f.name, k), "expr": crate::pyfmt::str_num(v), "model": true, "unit": "mm"}));
             }
+        }
+    }
+    for f in feats.iter().filter(|f| f.circle_mm.is_some()) {
+        if out.iter().any(|g| g["name"] == f.name.as_str() && g["type"] == "sweep") {
+            let pname = param_name(&f.name, f.thread.get("dim").and_then(Value::as_str).unwrap_or("D1"));
+            params.push(json!({"name": pname, "expr": repr(round(f.circle_mm.unwrap(), 9)), "model": true, "unit": "mm"}));
         }
     }
     for n in 0..out.len() {

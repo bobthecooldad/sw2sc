@@ -1754,6 +1754,16 @@ fn helix_dimensions(b: &[u8], start: usize, end: usize, kw: &str) -> Option<Opti
     Some(Some((pitch * 1000.0, turns)))
 }
 
+/// A sweep with a circular profile: its own record lists one dimension, the diameter
+/// (name, value as shown).
+fn circular_profile(kw: &str, name: &str) -> Option<(String, String)> {
+    let inner = kw_feature(kw, name)?;
+    let one = Regex::new(r#"^\s*<Dimension Name="([^"]+)">([^<]*)</Dimension>\s*$"#).unwrap();
+    let c = one.captures(&inner)?;
+    let value = unescape(&c[2]);
+    Some((c[1].to_string(), value.strip_prefix("<MOD-DIAM>")?.to_string()))
+}
+
 fn helix_circle(sk: &Sketch) -> bool {
     sk.circles.len() == 1 && !sk.construction_circles.contains(&0)
         && sk.points.contains_key(&sk.circles[0].0) && sk.circles[0].1.is_finite() && sk.circles[0].1 > 0.0
@@ -2659,7 +2669,25 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
             // with a closed loop; the search tries them the other way round too)
             f = Feature::new(if cls == "moSweep_c" { "sweep" } else { "sweepcut" }, nm, r.offset, cls);
             let two: Vec<usize> = out.iter().enumerate().filter(|(_, x)| x.kind == "sketch").map(|(i, _)| i).collect();
-            if two.len() >= 2 {
+            if let Some((dim, shown)) = circular_profile(&kw, nm) {
+                let mm = kw_length(Some(&shown), b, r.offset, end, &mut unit);
+                if let (Some(mm), Some(&path)) = (mm.filter(|d| *d > 0.0), two.last()) {
+                    f.path = Some(out[path].name.clone());
+                    f.circle_mm = Some(mm);
+                    f.thread.insert("dim".into(), json!(dim));
+                    out[path].sketch.as_mut().unwrap().used = true;
+                    // the path's plane may be written after the sketch, among its own records
+                    // (a rotation there is the plane it is drawn on)
+                    for (o, nc) in plane_refs(b, &recs, out[path].offset, r.offset).into_iter().rev() {
+                        let (pl, how) = plane_from_ref(b, &recs, o, nc, &by_id, &by_off);
+                        let own = how == "rotation in the plane reference";
+                        add_got(out[path].sketch.as_mut().unwrap(), pl, &format!("plane reference after the path sketch: {how}"), own);
+                    }
+                } else {
+                    f.kind = "tbd".into();
+                    f.reason = "circular sweep's diameter or path not read".into();
+                }
+            } else if two.len() >= 2 {
                 let (a, c) = (two[two.len() - 2], two[two.len() - 1]);
                 let closed = |i: usize| !crate::design::profile_loops(out[i].sketch.as_ref().unwrap()).is_empty();
                 let (prof, path) = if closed(a) && !closed(c) { (a, c) } else { (c, a) };
