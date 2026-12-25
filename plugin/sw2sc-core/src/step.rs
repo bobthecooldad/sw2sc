@@ -531,6 +531,23 @@ pub fn local_bodies(sw: &SwFile) -> std::collections::HashMap<String, Vec<u8>> {
     out
 }
 
+/// The one body a feature's own records hold (an imported body as it was imported, where the
+/// local bodies don't keep it). None if they hold none, or more than one.
+pub fn record_body(records: &[u8]) -> Option<Vec<u8>> {
+    let guid = [0x23, 0x1d, 0xd5, 0x71, 0xda, 0x81, 0x48, 0xa2, 0xa8, 0x58, 0x98, 0xb2, 0x1b, 0x89, 0xef, 0x99];
+    let mut found = Vec::new();
+    let mut i = find(records, &guid, 0);
+    while let Some(at) = i {
+        let sec = unzlb(&records[at..]).unwrap_or_default();
+        let head = &sec[..sec.len().min(80)];
+        if sec.starts_with(b"PS\0\0") && find(head, b"(deltas)", 0).is_none() && find(head, b"(partition)", 0).is_none() {
+            found.push(sec);
+        }
+        i = find(records, &guid, at + 16);
+    }
+    if found.len() == 1 { found.pop() } else { None }
+}
+
 /// One Parasolid body as STEP text (None if it doesn't convert).
 pub fn body_step(data: &[u8], name: &str) -> Option<String> {
     let part = crate::parasolid::read(data).ok()?;

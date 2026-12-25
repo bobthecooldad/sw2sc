@@ -84,6 +84,22 @@ def local_bodies(sw: SwFile) -> dict:
     return out
 
 
+def record_body(records: bytes) -> bytes | None:
+    """The one body a feature's own records hold (an imported body as it was imported, where the
+    local bodies don't keep it). None if they hold none, or more than one."""
+    found = []
+    i = records.find(ZLB_GUID)
+    while i >= 0:
+        try:
+            sec = unzlb(records[i:])
+        except Exception:
+            sec = b""
+        if sec[:4] == b"PS\x00\x00" and b"(deltas)" not in sec[:80] and b"(partition)" not in sec[:80]:
+            found.append(sec)
+        i = records.find(ZLB_GUID, i + 16)
+    return found[0] if len(found) == 1 else None
+
+
 def body_step(data: bytes, name: str) -> str | None:
     """One Parasolid body as STEP text (None if it doesn't convert)."""
     try:
