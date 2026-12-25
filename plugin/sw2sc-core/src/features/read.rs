@@ -1676,6 +1676,23 @@ fn no_curves(sk: &Sketch) -> bool {
     sk.lines.is_empty() && sk.arcs.is_empty() && sk.circles.is_empty() && sk.ellipses.is_empty() && sk.conics.is_empty() && sk.splines.is_empty()
 }
 
+/// Where each `sgSketch` of a configuration's stream starts. Only the first names its class; the
+/// records list doesn't number this stream far enough to know the later ones by their tag, so
+/// they're found by their head: the class's tag, a `u32` count, six zero bytes and the first
+/// entity's `01 00 00 00 FF FF 07 00` (`1F` in newer files).
+fn config_sketch_starts(c: &[u8], recs: &[archive::Record]) -> Vec<usize> {
+    let mut at: Vec<usize> = recs.iter().filter(|x| x.cls == "sgSketch").map(|x| x.offset).collect();
+    let Some(&first) = at.first() else { return at };
+    static HEAD: OnceLock<regex::bytes::Regex> = OnceLock::new();
+    let re = HEAD.get_or_init(|| regex::bytes::Regex::new(r"(?s-u)[\x00-\xff][\x80-\xfe]..\x00\x00\x00{6}\x01\x00\x00\x00\xff\xff[\x07\x1f]\x00").unwrap());
+    // (their tag is the one the class's own number gives)
+    let tag = recs.iter().find(|x| x.offset == first).map(|x| (0x8000 | x.number as u16).to_le_bytes());
+    at.extend(re.find_iter(c).map(|m| m.start()).filter(|&o| o > first && tag.is_some_and(|t| c[o..o + 2] == t)));
+    at.sort();
+    at.dedup();
+    at
+}
+
 /// A sketch whose curves the feature stream doesn't hold (its record has a chain of points at
 /// most): the first `sgSketch` of the configuration's stream `c` not taken yet, read as the
 /// feature stream's sketches are (up to the next one), that has curves and dimensions, each one
@@ -1684,10 +1701,7 @@ fn no_curves(sk: &Sketch) -> bool {
 /// the ones written with its curves.
 fn config_sketch(c: &[u8], tags: &Tags, at: &[usize], sk: &Sketch, kw_dims: Option<&HashSet<String>>, used: &mut HashSet<usize>, old: bool) -> Option<Sketch> {
     let kw_dims = kw_dims.filter(|d| !d.is_empty())?;
-    for (i, &s) in at.iter().enumerate() {
-        if used.contains(&s) {
-            continue;
-        }
+    let read = |i: usize, s: usize| {
         let e = at.get(i + 1).copied().unwrap_or(c.len());
         let mut alt = Sketch::new(&sk.name, sk.offset);
         alt.diameter_names = sk.diameter_names.clone();
@@ -1698,15 +1712,43 @@ fn config_sketch(c: &[u8], tags: &Tags, at: &[usize], sk: &Sketch, kw_dims: Opti
             let names = |x: &Sketch| x.dims.iter().map(|d| d.name.clone()).collect::<Vec<_>>();
             eprintln!("config sketch at {s}..{e} for {}: {} points, {} lines, {} arcs, {} circles; dims {:?}; its own {:?}", sk.name, alt.points.len(), alt.lines.len(), alt.arcs.len(), alt.circles.len(), names(&alt), names(sk));
         }
-        if no_curves(&alt) || alt.dims.is_empty() || !alt.dims.iter().all(|d| kw_dims.contains(&d.name)) {
-            continue;
-        }
+        alt
+    };
+    let take = |mut alt: Sketch, s: usize, used: &mut HashSet<usize>| {
         used.insert(s);
         alt.end = sk.end;
         alt.chain = sk.chain.clone();
-        return Some(alt);
+        Some(alt)
+    };
+    for (i, &s) in at.iter().enumerate().filter(|(_, s)| !used.contains(s)) {
+        let alt = read(i, s);
+        if no_curves(&alt) || alt.dims.is_empty() || !alt.dims.iter().all(|d| kw_dims.contains(&d.name)) {
+            continue;
+        }
+        return take(alt, s, used);
     }
-    None
+    // A dimension renamed in SolidWorks (`Depth`) isn't decoded by its new name, and one read under
+    // a `D` name may be another's. The one sketch of the stream that writes every name KeyWords
+    // lists for this one, a new name among them, is it.
+    let renamed = |n: &String| n.strip_prefix('D').is_none_or(|d| d.is_empty() || !d.bytes().all(|x| x.is_ascii_digit()));
+    if at.len() < 2 || !kw_dims.iter().any(renamed) {
+        return None;
+    }
+    let writes = |i: usize, s: usize| {
+        let e = at.get(i + 1).copied().unwrap_or(c.len());
+        kw_dims.iter().all(|n| {
+            let mut key = vec![0xff, 0xfe, 0xff, n.encode_utf16().count() as u8];
+            key.extend(n.encode_utf16().flat_map(u16::to_le_bytes));
+            find_in(c, &key, s, e).is_some()
+        })
+    };
+    let hits: Vec<(usize, usize)> = at.iter().copied().enumerate().filter(|&(i, s)| !used.contains(&s) && writes(i, s)).collect();
+    let [(i, s)] = hits[..] else { return None };
+    let alt = read(i, s);
+    if no_curves(&alt) {
+        return None;
+    }
+    take(alt, s, used)
 }
 
 /// An unnamed partition can represent only a single, unmodified import.
@@ -1823,7 +1865,7 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
     // sketches' curves there and an empty sketch in the feature stream
     let c0 = sw.streams.get(&stream.replace("-ResolvedFeatures", "")).map(|c| {
         let rc = archive::records(c, None, None, true);
-        let at: Vec<usize> = rc.iter().filter(|x| x.cls == "sgSketch").map(|x| x.offset).collect();
+        let at = config_sketch_starts(c, &rc);
         (c.as_slice(), class_tags(&rc), at)
     });
     let mut c0_used: HashSet<usize> = HashSet::new();
