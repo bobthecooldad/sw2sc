@@ -2672,6 +2672,15 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
                 }
                 out[prof].sketch.as_mut().unwrap().used = true;
                 out[path].sketch.as_mut().unwrap().used = true;
+                // a profile can't lie along its path's plane, so one of the two planes read is
+                // wrong: the path's may be written after the sketch, among its own records
+                let normal = |i: usize| out[i].sketch.as_ref().unwrap().planes.first().map(|p| p.0 .0[2]);
+                if f.helix.is_none() && normal(prof).zip(normal(path)).is_some_and(|(a, c)| (a[0] * c[0] + a[1] * c[1] + a[2] * c[2]).abs() > 0.999) {
+                    for (o, nc) in plane_refs(b, &recs, out[path].offset, r.offset).into_iter().rev() {
+                        let (pl, how) = plane_from_ref(b, &recs, o, nc, &by_id, &by_off);
+                        add_got(out[path].sketch.as_mut().unwrap(), pl, &format!("plane reference after the path sketch: {how}"), false);
+                    }
+                }
             } else {
                 f.kind = "tbd".into();
                 f.reason = "sweep's profile and path not found".into();

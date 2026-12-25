@@ -7,6 +7,7 @@ Each release has a survey log in `logs/survey-<version>.md`.
 - Old files: fillets and chamfers whose face numbers lie close together where the file's own count
   drifts are now read. Both converters.
 - A rib with a draft angle is now read, and written with its draft as a parameter. Both converters. The rebuild tries the draft leaning each way.
+- Plugin: a sweep whose path sketch writes its plane after its curves is rebuilt.
 - Plugin: diameters measured across a horizontal centreline that reads no curve are kept.
 - Plugin: a dimension from a line to the edge of an arc or circle is kept.
 - Plugin: a sweep that only touches the part is tried as a body of its own.
