@@ -4,6 +4,7 @@ Versions follow [semantic versioning](https://semver.org). The version is in `VE
 Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
+- Plugin: a sweep that only touches the part is tried as a body of its own.
 - Plugin: a contour picked by its outline is filled, loops inside it included.
 - Plugin: a sketch whose own origin is away from the model's is also tried placed by the model's.
 - Plugin: an extrusion ending up to a face is also tried from the plane of the extrusion before it.

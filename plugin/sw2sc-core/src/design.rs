@@ -4831,8 +4831,10 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                 let (prof, path) = (prof.unwrap_or_default(), path.unwrap_or_default());
                 let psk = &sk_of[&path];
                 let path_curves = sweep_path_curves(psk);
+                // a sweep not merged into what it touches is a body of its own
+                let apart = f.kind == "sweep" && pick(&format!("apart:{}", f.name)).and_then(Value::as_bool).unwrap_or(false);
 
-                let op = if first { "new_body" } else if f.kind == "sweepcut" { "cut" } else { "join" };
+                let op = if first || apart { "new_body" } else if f.kind == "sweepcut" { "cut" } else { "join" };
                 let perp = if f.kind == "sweepcut" && !first { sweep_perp_profile(&sk_of[&prof], psk) } else { None };
                 if let Some((origin, x_dir, y_dir, [cx, cy], rad, path_ids)) = perp {
                     // the path lies in the profile's plane, which SolidCraft's sweep refuses: sweep

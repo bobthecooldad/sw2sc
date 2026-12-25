@@ -5587,10 +5587,17 @@ fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Pick
                 return false;
             }
             let mut seen = Vec::new();
-            for swap in [false, true] {
-                let p2 = picks.with(&format!("swap:{}", f.name), json!(swap));
-                if try_pick(ctx, sh, i, choices, p2, &mut seen, true, sink) {
-                    return true;
+            // (merged into the body it touches, then as a body of its own)
+            for apart in [false, true] {
+                if apart && (f.kind != "sweep" || i == 0) { break; }
+                for swap in [false, true] {
+                    let mut p2 = picks.with(&format!("swap:{}", f.name), json!(swap));
+                    if apart { p2 = p2.with(&format!("apart:{}", f.name), json!(true)); }
+                    // (the two ways have one volume and box, told apart by their area alone)
+                    let mut own = Vec::new();
+                    if try_pick(ctx, sh, i, choices, p2, if apart { &mut own } else { &mut seen }, true, sink) {
+                        return true;
+                    }
                 }
             }
             false
