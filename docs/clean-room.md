@@ -69,7 +69,11 @@ Record each new finding here.
   fixed run of fields, `00 00 F0 3F 1E 00` and the point's x and y as doubles in the sketch
   plane (metres). Here the points were (0.05, 0.05), (−0.05, −0.05), (−0.05, 0.05) and
   (0.05, −0.05). Point id 1 is the sketch's origin (0, 0). Newer files (SolidWorks version
-  15000) put 8 more zero bytes between `F0 3F` and `1E 00`. A dimension's or relation's point
+  15000) put 8 more zero bytes between `F0 3F` and `1E 00`. The u16 `1E 00` is a set of bits: in some
+  records one or two of bits 2 to 4 are clear (`0E`, `12`, `1A`, `16`), and x and y follow all the
+  same. What the bits mean is not known. In 3D sketches, read elsewhere, `0E` is common and z follows. A curve's record has its two ends there, then its flag (0
+  or 1), two zero bytes and the double 1 or −1. Curves name their ends by place in the list of point
+  records, so a point missed there moves every later end by one. A dimension's or relation's point
   handle h names point h + 1 (handle 0 the origin). Some sketches number their points one
   later (no point 3, point 1 a point on a circle, point 2 at the origin): there handle h names
   point h + 2. Found on a plate whose two 20 and 45 mm point-to-point dimensions measure 28
@@ -186,6 +190,16 @@ Record each new finding here.
   side, an end, the other side, the other end). Some fillets list the faces before the edges; the
   selection is then the edge lists up to the first one repeated. Checked on the public NIST
   parts: in the fillets read right before, the edge lists give the same edges.
+- **Faces named by number in old files:** each object is written in full once, and later uses give only its
+  number: a u16 below 0x8000. Each class name written and each object takes the next number of the stream. A
+  selection is the round's own faces, a u16 count, then that many lists of four words, each a face or a number.
+  Between the class tag and the feature reference stands a number too, where newer files have two zero bytes.
+  A feature reference can hold a save record with the folder and name of a file; later ones give its number.
+  The edges the round made follow, each with the number of its list. From our own byte comparison: in one
+  file with 28 fillets the numbers resolve in 24, and two stay out because the faces they name are first
+  written elsewhere. A radius dimension also shows its value after the text `R`:
+  `FF FF FF FF`, the value, `08 00 00 00 10 00 00 00`, 8 bytes, the value again. It equals the named size
+  in all 449 fillets that have one size and both.
 - **Full round fillets:** a `Fillet_c` that KeyWords lists without any dimension has exactly three of
   those face lists, each headed `<n> 00 00 00 00 03 00 00`: one side, the other side and the face
   between them, each with the faces around it in order. The third borders both others, which gives
@@ -198,6 +212,10 @@ Record each new finding here.
   numbered 1…N, one per edge). Only the remaining tags, numbered 0 or 1, are end faces. Read one
   selection at a time, four of the 11 public NIST parts had references with numbers above 1 taken
   for end faces. Checked against their raw records.
+  The end of one region of an extrude is written with 0 or 1 and then the region's number, from
+  100000. From our own count over the local parts, in the selections that name the class such a
+  reference is always an end-face class (`moEndFace3IntSurfIdRep_c` among them), never a sketch
+  entity's, and in the others it never has a number above 1. So it is an end whatever else its tag names.
   Compared with the faces of the saved solids of 199 parts, 491 of 510 such tags name one kind of
   face throughout. Face 0 of a boss or cut is an end in 270 of 271 cases, so a tag that names one is
   the end class, also where its references carry other trailing words or a feature that isn't read
@@ -894,6 +912,14 @@ check each proposed pair against the saved distances that involve either member.
 Independent pairs are evaluated separately. Missing or contradictory references
 remain unresolved.
 
+### Relations no longer in force
+
+A relation's head is a u32 kind, u16 2, a u16 that is 0 or 1, 2 or 4 zero bytes and `FE FF 00 00`. With 1 the
+relation is no longer in force. Of 5447 heads in a sixth of the local parts 1603 have it. No line there is both
+horizontal and vertical by two relations with 0, but nine are with one of each. Of the horizontal and vertical ones
+whose line was read, 57 of 149 with 1 hold wrongly, against 21 of 1046 with 0. Such a head still ends the relation
+before it, whose list of handles ran on into it.
+
 ### Point handles in raw record order
 
 Some point handles index the raw point records, including gaps. A fallback can
@@ -920,12 +946,30 @@ bytes after the version, it has `FF FF FF FF`, a u16 (4 in the ones seen) and `F
 record also holds the id of the next one, which shows where one was passed over. Left out, every
 line after it was numbered one too low.
 
+A reference (handle) in files saved by SolidWorks 2012 is 8 bytes, class number, u16 number and
+`FF FF FF FF`; later files add four zero bytes. It is the same in the operands of a dimension, in relations and
+in the list of curves through a point. All five older saves of the public test parts have it, and
+three other public files. No file tried mixes the two. In a draft, the count of its face points follows
+16 zero bytes, but 12 in those files where the last reference ends in a plain number. One later file
+has 12 as well; in all of them the list ends 6 zero bytes before the end of the record.
+
+A parameter record has `FF FF FF FF` and six zero bytes before its value (since 2015 with an empty text
+field among them), and two zero bytes in files saved by 2012. Then come three zero bytes and the
+parameter's own number, a u32. No file tried mixes the two; the older one was seen in five different parts.
+
 The class number is one per kind all through a file: in thirteen saves of the public files, the
 distances between two points with one number all run along one axis, or are all straight, wherever
 the points tell the two apart. So where both axes measure the value, the number gives the axis.
 
 A dimension that was deleted can leave its records. `swXmlContents/KeyWords` lists the current ones
 of each sketch with the values SolidWorks shows, rounded, in the document's unit.
+
+The last record under a name is not always the state in force: some sketches keep a later one of a dimension
+that had the name for a while. The value shown tells: of 30 dimensions read with another value than shown, 29 had
+a record under their name that fits it. A shown text has a degree sign for an angle and for nothing else (43 of 43
+angles read otherwise surely). The unit is the one in which most shown lengths of the file fit a record.
+On every fifth local part, dimensions read as a length where an angle is shown, or the reverse, went from 16 to 0,
+those with neither value from 30 to 5, and unread ones from 152 to 120.
 
 ### Curves on model edges
 
@@ -946,6 +990,11 @@ Circles and arcs are numbered by themselves, in the order of their own records. 
 place in the whole list. A distance (`sgPntPntDist`) whose two handles are circles with one centre is
 the gap between them, the difference of their radii; one of them can lie on a model edge, where
 its record names the centre and one point on the circle. Other circles in a distance stand for their centres.
+
+The points' own list of curves leaves some construction circles and arcs out; their curve records are read all
+the same (flag 0). In every fifth local part 21 circles were missing so. A dimension or relation names one by its place
+among the round curves. With them, and sizes and angles read by place, 33 more dimensions there are written and none
+is lost.
 
 ### Number of copies in a sketch pattern
 
@@ -1053,7 +1102,10 @@ centre and sweep evidence.
 Read from public parts, by comparing records with each other. A 3D sketch keeps
 its geometry in model space, in metres. Each entity starts with a 32-bit id,
 `FF FF`, `1F 00` or `07 00`, and a -1.0 float at byte 13. Id `FFFFFFFF` marks a
-scratch entity. A referenced model entity has non-zero bytes at 35. The body
+scratch entity. A referenced model entity has non-zero bytes at 35. (In planar
+sketches too: a point there with zeros at 35 is the sketch's own, such as the
+place where two curves meet that a relation of kind 13 holds, though it has no
+point flags either. A model vertex names an `sgExtEnt_c` object.) The body
 follows a 1.0 double (and eight zero bytes in the checked layout):
 
 - point: `0E 00`, x, y, z as doubles, a 16-bit kind (1 a sketch point, 0 a
@@ -1067,6 +1119,13 @@ Points, lines, arcs and planes are counted apart. The class tags of the handles
 can drift, so the kind each tag stands for is taken from the assignment that
 satisfies the most recorded relations, dimensions and curve ends. A tied
 assignment stays unread.
+
+Relations of planar sketches can number both points and curves this way. Their
+own geometry says when. Where no point id is missing or out of order, a point's
+place and its id less one are the same number, so the points alone can't tell.
+In every eighth local part 55 of 391 sketches have more relations written so,
+and none has fewer. The constraints written there, dimensions apart, went from
+1887 to 2143.
 
 Relation kinds seen: 64, 65 and 50 hold a line along model X, Y and Z. 9 is
 coincident, 10 concentric and 13 a point on two curves. A dimension can have
@@ -1096,6 +1155,15 @@ A complete named record can still establish the identity of an untyped extrusion
 Both readers retain it as a TBD when the fixed prefix and bounded nonzero
 ID agree. Later face references can use that ID. The TBD prevents a full
 feature-tree match from being claimed until the operation is resolved.
+
+### Boss or cut in the extrude's own record
+
+After an extrude's name come 4 zero bytes and a u16: 0x0140 is a boss, 0x01CA or 0x02CA a cut. Found by
+comparing the records of extrudes whose kind is known from another place in the file. A thin extrude has
+0x0140 for a cut as well: so in all 8 thin cuts seen, each with a dimension D5 (the wall) in KeyWords. With
+that dimension 0x0140 is left aside. In the other extrudes the u16 contradicts no type or default name. It goes before the class number, the type in the feature list and the name, because class
+numbers drift in some files and names can be changed or be in any language. Any other value leaves the
+kind as those give it.
 
 ### Overclaimed arc centres
 
@@ -1229,6 +1297,24 @@ still has to pass the shape comparison.
   twice, four zero bytes, the code 7000 and 16 bytes: length, point, direction. Found by comparing
   the frames with the hole positions of public parts.
 
+### Sketch spline curves
+
+A spline's curve record has its order and the class of its point list where an arc's has its centre. The
+list (`modifSplineList_c`, by name or by number) is a u16 count and one 12-byte reference per point: a
+class, the u16 place of the point among the sketch's points, FFFFFFFF and 0.
+
+- **The curve itself:** 86 bytes after the list, a u32 count of knots, the knots as doubles, a u32 count of
+  poles and x, y, z of each in the sketch, in metres. The number of knots less the poles is the order.
+- **Check:** the ends of the curve are the list's first and last points to 1e-9 m, and every z is 0.
+- **Closed curves:** the knots run past both ends, and the curve is the part between the knots at the
+  degree and at the pole count.
+
+### Extrude draft angles
+
+`swXmlContents/KeyWords` lists an extrude's draft in degrees as D3, and its second direction's as D4. The
+extrude's `moAngleParameter_c` has the exact value in radians. Whether the walls lean in or out is not
+found in the record: no flag is known, and the rebuild tries inwards first.
+
 ### Picked sketch regions
 
 An extrude of part of a sketch records what was picked between the sketch's record and its own:
@@ -1246,7 +1332,17 @@ of edges, then an edge reference (`moEdgeRef_c`) for each edge round the region.
   An arc or circle with the i32 sense -1 is drawn clockwise, which turns the side round. The sense also
   says which of its two ways an arc runs.
 - **Neighbours:** a missing one is 0. An outline can be written with its holes as one run; its edges
-  then lack a neighbour on one side at least.
+  then lack a neighbour on one side at least. A loop that others touch is written in pieces there, and a
+  piece can have the loop itself on both sides.
+- **A number no record has:** an edge of the body in the sketch's plane, or a curve deleted and drawn
+  again since, which has a new number. Of the second kind, one cut names 30 such numbers and the curves
+  of its sketch close its regions in one way only.
+- **A sketch used twice:** its second reading has the same curves with few of their records, so fewer of
+  them are marked construction.
+- **A copy of a sketch:** a second feature that uses a sketch gets an empty copy of it, `Sketch1<2>`. Its id
+  is the feature's and one (121 of 136 copies in 44 parts follow an extrusion so), its record comes after
+  the feature's, and the regions picked for the feature are in the copy's record, by the first sketch's
+  curves.
 - **The sketch's own list:** the sketch keeps a list of its regions in the same layout, each with a
   u32 from 100000 where the choice has its class and count. It is not a choice.
 - **Outlines picked whole:** these follow the regions: class, a u16 count, that many u32 segment
@@ -1279,3 +1375,10 @@ of them a sketch used by no feature names the 1 for the first state, and the sav
 it: a rectangle with its corner points, and an arc with two arrowheads. A cross in the second
 file, and two sketches in a third, name the 0 throughout and are not in the previews.
 Which display state is active is not decoded.
+
+### A circle stored twice
+
+A curve record's segment number is also the number of the face the curve made, 0 for none. In one local part a
+circle of a cut's sketch has two whole-circle records, both numbered 0, and the saved solid has no hole there;
+the other circles of the sketch each have one numbered record and a hole. One case only, so the reading is not
+changed: the rebuild tries the profile without the circle and checks it against the solid.

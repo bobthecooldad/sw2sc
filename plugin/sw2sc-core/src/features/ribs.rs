@@ -151,7 +151,7 @@ fn chain_ends(sk: &Sketch) -> Option<Vec<(String, u32, u32)>> {
     let mut curves: Vec<(String, u32, u32)> = Vec::new();
     curves.extend(sk.lines.iter().enumerate().filter(|(n, _)| !sk.construction.contains(n)).map(|(n, l)| (format!("l{}", n + 1), l.0, l.1)));
     curves.extend(sk.arcs.iter().enumerate().filter(|(n, _)| !sk.arc_construction.contains(n) && !sk.construction_arcs.contains(n)).map(|(n, a)| (format!("a{}", n + 1), a.0, a.1)));
-    curves.extend(sk.splines.iter().enumerate().filter(|(_, s)| !s.is_empty()).map(|(n, s)| (format!("s{}", n + 1), s[0], s[s.len() - 1])));
+    curves.extend(sk.splines.iter().enumerate().filter(|(n, s)| !s.is_empty() && !sk.construction_splines.contains(n)).map(|(n, s)| (format!("s{}", n + 1), s[0], s[s.len() - 1])));
     if curves.is_empty() {
         return None;
     }

@@ -13,7 +13,7 @@ use exports::craft::plugin::importer::Guest;
 use serde_json::{json, Value};
 use sw2sc_core::convert::convert_part;
 use sw2sc_core::swfile::SwFile;
-use sw2sc_core::verify::{check_shape_by_faces, eval_from, same, same_volume, shape_differences_within, Eval, Evaluator};
+use sw2sc_core::verify::{check_shape_by_faces, eval_from, same, same_boundary, same_volume, shape_differences_within, Eval, Evaluator};
 
 const CHUNK: usize = 1 << 20;
 
@@ -119,6 +119,82 @@ fn difference_design(target: &Value, tool: &Value, target_name: &str, tool_name:
     Some((result, cut_id))
 }
 
+/// A design that measures both differences between a part and the solid it should be, in one build.
+struct BothWays {
+    design: Value,
+    /// The cuts: the part out of a box round both, the solid out of what is left of the box, the
+    /// solid out of the part.
+    cuts: [u64; 3],
+    box_name: String,
+    box_volume: f64,
+}
+
+/// `difference_design` for both directions at once. What the part has too much is the part without
+/// the solid, as there. What it lacks is what the solid takes from a box with the part cut out of it:
+/// cutting the part from the solid itself takes SolidCraft up to twenty times as long.
+fn both_ways_design(part: &Value, solid: &Value, part_name: &str, solid_name: &str, lo: [f64; 3], hi: [f64; 3]) -> Option<BothWays> {
+    let (mut design, last) = difference_design(part, solid, part_name, solid_name)?;
+    let fs = design["features"].as_array_mut()?;
+    let cut = fs.pop()?;
+    if cut["target"] != part_name { return None; } // (the part is an import itself)
+    let import = fs.pop()?;
+    let box_name = "__comparison_box";
+    if fs.iter().any(|f| f.to_string().contains(box_name)) { return None; }
+    let size: [f64; 3] = std::array::from_fn(|k| hi[k] - lo[k]);
+    let margin = 1.0 + 0.1 * size.iter().copied().fold(0.0, f64::max);
+    if !margin.is_finite() || size.iter().any(|s| *s < 0.0) { return None; }
+    let side: [f64; 3] = std::array::from_fn(|k| (size[k] + 2.0 * margin).ceil());
+    let corner: [f64; 3] = std::array::from_fn(|k| lo[k] - margin);
+    let cuts = [last + 1, last + 2, last + 3];
+    let step = |id: u64, name: &str, target: &str, tools: &Value| {
+        let mut c = cut.clone();
+        c["id"] = json!(id);
+        c["name"] = json!(name);
+        c["target"] = json!(target);
+        c["tools"] = tools.clone();
+        c["keep_tools"] = json!(true);
+        c
+    };
+    let mut block = json!({"id": last, "name": box_name, "type": "box", "suppressed": false, "corner": corner,
+        "length": side[0].to_string(), "width": side[1].to_string(), "height": side[2].to_string(),
+        "operation": "new_body", "body_names": [box_name]});
+    if let Some(c) = cut.get("component") { block["component"] = c.clone(); }
+    let around = step(cuts[0], "__comparison_box_1", box_name, &json!([part_name]));
+    let lacking = step(cuts[1], "__comparison_box_2", box_name, &cut["tools"]);
+    let mut extra = cut.clone();
+    extra["id"] = json!(cuts[2]);
+    fs.extend([import, block, around, lacking, extra]);
+    design["next_id"] = json!(last + 4);
+    Some(BothWays { design, cuts, box_name: box_name.into(), box_volume: side.iter().product() })
+}
+
+/// (Too much, lacking) as `both_ways_design` measured them, where every step did what it should.
+/// What the box still has shows that the part went out of it whole: a step that did nothing leaves
+/// far too much, and the part is refused.
+fn read_both_ways(b: &BothWays, timeline: &[Value], bodies: &[Value], part_volume: f64) -> Option<(f64, f64)> {
+    if timeline.iter().any(|f| f.get("error").is_some_and(|e| !e.is_null() && e.as_str() != Some(""))) { return None; }
+    let volume = |b: &Value| b["volume_mm3"].as_f64().filter(|v| v.is_finite() && *v > 0.0);
+    // (a part with a closed cavity leaves a piece of the box in it, which the second cut passes by)
+    let piece = format!("{} (", b.box_name);
+    if bodies.iter().any(|x| x["name"].as_str().is_some_and(|n| n.starts_with(&piece))) { return None; }
+    let (left, too_much): (Vec<&Value>, Vec<&Value>) = bodies.iter().partition(|x| x["name"] == b.box_name.as_str());
+    let [left] = left[..] else { return None };
+    let extra = too_much.iter().map(|x| volume(x)).sum::<Option<f64>>()?;
+    for (k, id) in b.cuts.iter().enumerate() {
+        let cut = timeline.iter().find(|f| f["id"].as_u64() == Some(*id))?;
+        if cut["type"] != "CombineFeature" || cut["suppressed"] == true || cut["rolled_back"] == true { return None; }
+        let note = cut.get("warning");
+        let text = note.and_then(Value::as_str).unwrap_or("");
+        let usual = match k {
+            0 => text.starts_with(&format!("the cut leaves a closed cavity inside `{}` that opens on no face", b.box_name)),
+            1 => text == format!("the cut removes no material; check that the tool bodies overlap `{}`", b.box_name),
+            _ => cut_note_allows(note, too_much.is_empty()),
+        };
+        if !usual && !cut_note_allows(note, false) { return None; }
+    }
+    Some((extra, b.box_volume - part_volume - volume(left)?))
+}
+
 /// What SolidCraft was last given and what it measured, so it does not build a design again only
 /// to be asked something else about it (a large part takes ten seconds and more to build). Designs
 /// are compared by all their bytes: only the very same design is answered from here.
@@ -174,16 +250,20 @@ struct HostEvaluator {
     shape_note: Option<&'static str>,
     /// Why the last evaluation that failed failed (for the import report).
     last_error: std::cell::RefCell<String>,
+    /// How many seconds the latest design took the host (`elapsed_seconds`).
+    last_seconds: std::cell::Cell<u64>,
 }
 
 /// Bound search work in seconds when the host clock is available. A missing or backwards
 /// clock after a valid start cannot establish elapsed time, so stop the search safely.
-fn elapsed_seconds(start: u64, current: u64, evaluations: u64) -> f64 {
+/// `last`: how long the host took for the latest design; one that takes as long again must end
+/// within the budget too, for nothing stops a call once it runs.
+fn elapsed_seconds(start: u64, current: u64, evaluations: u64, last: u64) -> f64 {
     let elapsed = if start == 0 { evaluations as f64 } else {
         if current == 0 || current < start { return f64::INFINITY; }
         (current - start) as f64
     };
-    if elapsed >= sw2sc_core::verify::TIME_BUDGET { f64::INFINITY } else { elapsed }
+    if elapsed + last as f64 >= sw2sc_core::verify::TIME_BUDGET { f64::INFINITY } else { elapsed }
 }
 
 impl HostEvaluator {
@@ -200,9 +280,23 @@ impl HostEvaluator {
         Ok(v)
     }
 
+    /// The host's clock in whole Unix seconds, or 0 where it isn't to be asked.
+    fn clock(&self) -> u64 {
+        if self.start_seconds == 0 { 0 } else { clock::now() }
+    }
+
     /// Stage a design and run commands on it, one reply per command (None for a failed one).
     fn run(&mut self, d: &Value, commands: &[(&str, Value)]) -> Option<Vec<Value>> {
         if !self.now().is_finite() { return None; }
+        let started = self.clock();
+        // (while it runs, only the limit itself counts)
+        self.last_seconds.set(0);
+        let out = self.run_design(d, commands);
+        self.last_seconds.set(self.clock().saturating_sub(started));
+        out
+    }
+
+    fn run_design(&mut self, d: &Value, commands: &[(&str, Value)]) -> Option<Vec<Value>> {
         let bytes = serde_json::to_vec(d).ok()?;
         // (the host refuses a staged design over 256 MiB, and stops the import with it)
         if bytes.len() > sw2sc_core::assembly::EVAL_LIMIT {
@@ -294,6 +388,56 @@ impl HostEvaluator {
         Some((Value::Array(all), json!({"volume_mm3": volume, "area_mm2": area})))
     }
 
+    /// (Too much, lacking) of a part against its solid, from one build (`both_ways_design`).
+    fn both_differences(&mut self, part: &Value, solid: &Value) -> Option<(f64, f64)> {
+        let (p, s) = (self.evaluate(part)?, self.evaluate(solid)?);
+        let (part_name, solid_name) = (self.only_body(part, &p)?, self.only_body(solid, &s)?);
+        let (a, b, c, d) = (p.lo?, s.lo?, p.hi?, s.hi?);
+        let lo = std::array::from_fn(|k| a[k].min(b[k]));
+        let hi = std::array::from_fn(|k| c[k].max(d[k]));
+        let both = both_ways_design(part, solid, &part_name, &solid_name, lo, hi)?;
+        let replies = self.run(&both.design, &[("document.inspect", json!({"timeline": "summary", "bodies": false})),
+            ("inspect.measure", json!({"names_only": true}))])?;
+        let (bodies, _) = self.measure_all()?;
+        let bodies = bodies.as_array()?;
+        // (a body that can't be measured is left out of the list)
+        if replies[1]["body_count"].as_u64()? != bodies.len() as u64 { return None; }
+        read_both_ways(&both, replies[0]["timeline"].as_array()?, bodies, p.volume?)
+    }
+
+    /// Target minus tool: the bodies left, measured, and their volume.
+    fn difference(&mut self, target: &Value, tool: &Value) -> Option<(Value, f64)> {
+        let single_body = |ev: &mut Self, d: &Value| -> Option<String> {
+            let e = ev.evaluate(d)?;
+            ev.only_body(d, &e)
+        };
+        let target_name = single_body(self, target)?;
+        let tool_name = single_body(self, tool)?;
+        let (design, cut_id) = difference_design(target, tool, &target_name, &tool_name)?;
+        let replies = self.run(&design, &[("document.inspect", json!({"timeline": "summary", "bodies": false})),
+            ("inspect.measure", json!({"names_only": true}))])?;
+        let timeline = replies[0]["timeline"].as_array()?;
+        let cut = timeline.iter().find(|f| f["id"].as_u64() == Some(cut_id))?;
+        // An empty result is meaningful only after the cut actually completed. An error,
+        // suppressed cut, missing timeline, or ambiguous body count cannot prove equality.
+        if cut["type"] != "CombineFeature" || cut["suppressed"] == true || cut["rolled_back"] == true
+            || timeline.iter().any(|f| f.get("error").is_some_and(|e| !e.is_null() && e.as_str() != Some("")))
+        {
+            return None;
+        }
+        let (bodies, total) = self.measure_all()?;
+        let count = bodies.as_array()?.len();
+        let body_count = replies[1]["body_count"].as_u64()?;
+        let volume = total["volume_mm3"].as_f64()?;
+        if !volume.is_finite() || volume < 0.0 || body_count != count as u64
+            || (count == 0 && volume != 0.0) || (count > 0 && volume == 0.0)
+            || !cut_note_allows(cut.get("warning"), count == 0)
+        {
+            return None;
+        }
+        Some((bodies, volume))
+    }
+
     fn fail(&self, why: &str) {
         log::log(log::Level::Warn, why);
         *self.last_error.borrow_mut() = why.to_string();
@@ -343,35 +487,12 @@ impl Evaluator for HostEvaluator {
     }
 
     fn difference_volume(&mut self, target: &Value, tool: &Value) -> Option<f64> {
-        let single_body = |ev: &mut Self, d: &Value| -> Option<String> {
-            let e = ev.evaluate(d)?;
-            ev.only_body(d, &e)
-        };
-        let target_name = single_body(self, target)?;
-        let tool_name = single_body(self, tool)?;
-        let (design, cut_id) = difference_design(target, tool, &target_name, &tool_name)?;
-        let replies = self.run(&design, &[("document.inspect", json!({"timeline": "summary", "bodies": false})),
-            ("inspect.measure", json!({"names_only": true}))])?;
-        let timeline = replies[0]["timeline"].as_array()?;
-        let cut = timeline.iter().find(|f| f["id"].as_u64() == Some(cut_id))?;
-        // An empty result is meaningful only after the cut actually completed. An error,
-        // suppressed cut, missing timeline, or ambiguous body count cannot prove equality.
-        if cut["type"] != "CombineFeature" || cut["suppressed"] == true || cut["rolled_back"] == true
-            || timeline.iter().any(|f| f.get("error").is_some_and(|e| !e.is_null() && e.as_str() != Some("")))
-        {
-            return None;
-        }
-        let (bodies, total) = self.measure_all()?;
-        let bodies = bodies.as_array()?;
-        let body_count = replies[1]["body_count"].as_u64()?;
-        let volume = total["volume_mm3"].as_f64()?;
-        if !volume.is_finite() || volume < 0.0 || body_count > 1 || body_count != bodies.len() as u64
-            || (bodies.is_empty() && volume != 0.0) || (!bodies.is_empty() && volume == 0.0)
-            || !cut_note_allows(cut.get("warning"), bodies.is_empty())
-        {
-            return None;
-        }
-        Some(volume)
+        let (bodies, volume) = self.difference(target, tool)?;
+        (bodies.as_array()?.len() <= 1).then_some(volume)
+    }
+
+    fn difference_pieces(&mut self, target: &Value, tool: &Value) -> Option<Vec<sw2sc_core::left_out::Piece>> {
+        sw2sc_core::verify::pieces_from(&self.difference(target, tool)?.0)
     }
 
     fn shape_matches(&mut self, reference: &Value, candidate: &Value) -> bool {
@@ -392,8 +513,17 @@ impl Evaluator for HostEvaluator {
             if result.is_ok() { self.shape_note = Some("Open shell compared by exact face measurements."); }
             return result.is_ok();
         };
-        let extra = self.difference_volume(candidate, reference);
-        let missing = self.difference_volume(reference, candidate);
+        if same_boundary(self, reference, candidate) {
+            self.shape_note = Some("Solid geometry checked face by face and edge by edge.");
+            return true;
+        }
+        let both = self.both_differences(candidate, reference)
+            .filter(|(extra, missing)| shape_differences_within(Some(*extra), Some(*missing), volume));
+        // (where that doesn't show a match, each direction in a build of its own decides)
+        let (extra, missing) = match both {
+            Some((extra, missing)) => (Some(extra), Some(missing)),
+            None => (self.difference_volume(candidate, reference), self.difference_volume(reference, candidate)),
+        };
         if extra.is_none() || missing.is_none() {
             self.shape_failure = Some("shape check: a two-way volume difference could not be verified");
             return false;
@@ -414,8 +544,8 @@ impl Evaluator for HostEvaluator {
         }
         // The host clock is in whole Unix seconds. Only use the evaluation count when the
         // permission was not granted, so fast evaluations do not consume a second each.
-        let current = if self.start_seconds == 0 { 0 } else { clock::now() };
-        elapsed_seconds(self.start_seconds, current, self.evals.get())
+        let current = self.clock();
+        elapsed_seconds(self.start_seconds, current, self.evals.get(), self.last_seconds.get())
     }
 }
 
@@ -505,7 +635,7 @@ impl Guest for Importer {
         }
         .map_err(|e| invalid("file", e.0))?;
         drop(bytes);
-        let mut ev = HostEvaluator { memory: Memory::default(), start_seconds: clock::now(), evals: std::cell::Cell::new(0), shape_failure: None, shape_note: None, last_error: Default::default() };
+        let mut ev = HostEvaluator { memory: Memory::default(), start_seconds: clock::now(), evals: std::cell::Cell::new(0), shape_failure: None, shape_note: None, last_error: Default::default(), last_seconds: Default::default() };
         let (d, mut report) = if sw.streams.contains_key("swXmlContents/COMPINSTANCETREE") {
             open_assembly(&sw, &name, &mut ev)?
         } else {
@@ -530,16 +660,20 @@ export!(Importer);
 #[cfg(test)]
 mod comparison_tests {
     use super::*;
+    use std::collections::HashSet;
 
     #[test]
     fn clock_uses_seconds_and_ignores_fast_evaluation_counts() {
-        assert_eq!(elapsed_seconds(1_000, 1_001, 900), 1.0);
-        assert_eq!(elapsed_seconds(1_000, 1_299, 1), 299.0);
-        assert!(elapsed_seconds(1_000, 1_300, 1).is_infinite());
-        assert_eq!(elapsed_seconds(0, 0, 12), 12.0);
-        assert!(elapsed_seconds(0, 0, 300).is_infinite());
-        assert!(elapsed_seconds(1_000, 0, 0).is_infinite());
-        assert!(elapsed_seconds(1_000, 999, 0).is_infinite());
+        assert_eq!(elapsed_seconds(1_000, 1_001, 900, 0), 1.0);
+        assert_eq!(elapsed_seconds(1_000, 1_299, 1, 0), 299.0);
+        assert!(elapsed_seconds(1_000, 1_300, 1, 0).is_infinite());
+        assert_eq!(elapsed_seconds(0, 0, 12, 0), 12.0);
+        assert!(elapsed_seconds(0, 0, 300, 0).is_infinite());
+        assert!(elapsed_seconds(1_000, 0, 0, 0).is_infinite());
+        assert!(elapsed_seconds(1_000, 999, 0, 0).is_infinite());
+        // a design that takes as long as the latest one would end past the limit
+        assert_eq!(elapsed_seconds(1_000, 1_270, 1, 29), 270.0);
+        assert!(elapsed_seconds(1_000, 1_270, 1, 30).is_infinite());
     }
 
     #[test]
@@ -644,6 +778,47 @@ mod comparison_tests {
     }
 
     #[test]
+    fn both_differences_are_read_only_where_every_step_did_its_part() {
+        let part = block("Candidate", 0.0);
+        let b = both_ways_design(&part, &imported("STEP data"), "Candidate", "Reference", [0.0; 3], [10.0; 3]).unwrap();
+        let fs = b.design["features"].as_array().unwrap();
+        assert_eq!(fs[0], part["features"][0]);
+        assert_eq!(fs.iter().map(|f| f["type"].as_str().unwrap()).collect::<Vec<_>>(), ["box", "import", "box", "combine", "combine", "combine"]);
+        let cut = |k: usize| (fs[k]["target"].as_str().unwrap(), fs[k]["tools"][0].as_str().unwrap(), fs[k]["keep_tools"] == true);
+        assert_eq!([cut(3), cut(4), cut(5)], [("__comparison_box", "Candidate", true), ("__comparison_box", "__comparison_body", true),
+            ("Candidate", "__comparison_body", false)]);
+        let ids: HashSet<u64> = fs.iter().map(|f| f["id"].as_u64().unwrap()).collect();
+        assert!(ids.len() == 6 && ids.iter().all(|i| *i < b.design["next_id"].as_u64().unwrap()));
+        assert_eq!(b.box_volume, 14.0f64.powi(3));
+
+        let cavity = "the cut leaves a closed cavity inside `__comparison_box` that opens on no face, taking 1000 mm³";
+        let nothing = "the cut removes no material; check that the tool bodies overlap `__comparison_box`";
+        let gone = "the cut removes all of `Candidate`";
+        let read = |notes: [&str; 3], left: f64, extra: Option<f64>, change: &dyn Fn(&mut Vec<Value>)| {
+            let mut t: Vec<Value> = b.cuts.iter().zip(notes).map(|(id, n)| json!({"id": id, "type": "CombineFeature", "warning": n, "error": null})).collect();
+            change(&mut t);
+            let mut bodies = vec![json!({"name": "__comparison_box", "volume_mm3": left})];
+            bodies.extend(extra.map(|v| json!({"name": "Candidate", "volume_mm3": v})));
+            read_both_ways(&b, &t, &bodies, 1000.0)
+        };
+        let same = |_: &mut Vec<Value>| {};
+        assert_eq!(read([cavity, nothing, gone], 1744.0, None, &same), Some((0.0, 0.0)));
+        assert_eq!(read([cavity, nothing, ""], 1744.0, Some(3.0), &same), Some((3.0, 0.0)));
+        assert_eq!(read([cavity, "", gone], 1740.0, None, &same), Some((0.0, 4.0)));
+        // the part never went out of the box: far too much is left
+        assert_eq!(read([cavity, nothing, gone], 2744.0, None, &same), Some((0.0, -1000.0)));
+        // another note, a note that doesn't go with what is left, an error, a step that didn't run
+        assert!(read(["the tool does not overlap the body", nothing, gone], 1744.0, None, &same).is_none());
+        assert!(read([cavity, cavity, gone], 1744.0, None, &same).is_none());
+        assert!(read([cavity, nothing, gone], 1744.0, Some(3.0), &same).is_none());
+        assert!(read([cavity, nothing, gone], 1744.0, None, &|t| t[1]["error"] = json!("the kernel failed")).is_none());
+        assert!(read([cavity, nothing, gone], 1744.0, None, &|t| t[0]["suppressed"] = json!(true)).is_none());
+        assert!(read([cavity, nothing, gone], 1744.0, None, &|t| { t.pop(); }).is_none());
+        // a part that has the box's name in it, or is an import itself, is left to the separate builds
+        assert!(both_ways_design(&block("__comparison_box", 0.0), &imported("STEP data"), "__comparison_box", "Reference", [0.0; 3], [10.0; 3]).is_none());
+    }
+
+    #[test]
     fn a_cut_that_leaves_nothing_may_say_so() {
         let allows = |note: &str, nothing_left| cut_note_allows(Some(&json!(note)), nothing_left);
         assert!(cut_note_allows(None, false) && cut_note_allows(Some(&Value::Null), false) && allows("", false));
@@ -686,8 +861,26 @@ mod comparison_tests {
             assert!(e.errors.is_empty(), "{:?}", e.errors);
             e.volume.expect("difference volume")
         };
+        // the same from one build
+        let solidcraft = std::ffi::OsString::from(&cli);
+        let both = |ev: &mut CliEvaluator, part: &Value, solid: &Value| -> Option<(f64, f64)> {
+            let (p, s) = (ev.evaluate(part).unwrap(), ev.evaluate(solid).unwrap());
+            let (lo, hi) = ([-20.0; 3], [40.0; 3]);
+            let b = both_ways_design(part, solid, &p.names[0], &s.names[0], lo, hi).unwrap();
+            fs::write(&design_path, serde_json::to_vec(&b.design).unwrap()).unwrap();
+            let out = Command::new(&solidcraft).arg("eval").arg(&design_path).output().unwrap();
+            let r: Value = serde_json::from_slice(&out.stdout).unwrap();
+            read_both_ways(&b, r["timeline"].as_array().unwrap(), r["bodies"].as_array().unwrap(), p.volume.unwrap())
+        };
+        let near = |a: Option<(f64, f64)>, b: (f64, f64)| {
+            let a = a.expect("both differences");
+            assert!((a.0 - b.0).abs() < 1e-5 && (a.1 - b.1).abs() < 1e-5, "{a:?} {b:?}")
+        };
         let candidate = block("Candidate", 0.0);
         let reference = export(&block("Block", 0.0));
+        near(both(&mut ev, &candidate, &reference), (0.0, 0.0));
+        near(both(&mut ev, &block("Block", 0.0), &reference), (0.0, 0.0));
+        near(both(&mut ev, &block("Candidate", 2.0), &reference), (200.0, 200.0));
         assert!(difference(&mut ev, &candidate, &reference).abs() < 1e-6);
         assert!(difference(&mut ev, &reference, &candidate).abs() < 1e-6);
         let same_name = block("Block", 0.0);
@@ -705,6 +898,9 @@ mod comparison_tests {
         ]);
         with_cut["next_id"] = json!(4);
         let cut_reference = export(&with_cut);
+        near(both(&mut ev, &candidate, &cut_reference), (8.0, 0.0));
+        // a part with a closed cavity splits the box: two builds decide
+        assert!(both(&mut ev, &with_cut, &reference).is_none());
         assert!((difference(&mut ev, &candidate, &cut_reference) - 8.0).abs() < 1e-6);
         assert!(difference(&mut ev, &cut_reference, &candidate).abs() < 1e-6);
         fs::remove_file(&design_path).unwrap();

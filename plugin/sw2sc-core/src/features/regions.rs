@@ -29,6 +29,8 @@ enum Class {
 
 /// (the number of the curve before, of the curve after, its own number, its own class)
 type Edge = (Option<u32>, Option<u32>, u32, Class);
+/// An edge as its record has it: one of the model may have no number.
+type Written = (Option<u32>, Option<u32>, Option<u32>, Class);
 
 /// The offset after class `name` at p: declared there, or given by a number.
 fn after(b: &[u8], p: usize, name: &[u8]) -> Option<usize> {
@@ -131,10 +133,14 @@ fn reference(b: &[u8], p: usize, sketches: &BTreeSet<u32>, known: Option<(u32, u
 fn contour(b: &[u8], p: usize, sketches: &BTreeSet<u32>, mut known: Option<(u32, u32)>) -> Option<(Vec<Edge>, (u32, u32), usize)> {
     let count = u16_at(b, p) as usize;
     let mut p = p + 2;
-    let mut edges = Vec::new();
+    let mut edges: Vec<Written> = Vec::new();
     for n in 0..count {
         p = search(b, p, if n == 0 { 0 } else { 100 }, edge_at)?;
-        p = if zeros(b, p, p + 2) { p + 2 } else { search(b, p, 2 * WRITTEN_OUT, vertex_end)? };
+        p = if zeros(b, p, p + 2) {
+            p + 2
+        } else {
+            search(b, p, 2 * WRITTEN_OUT, vertex_end).or_else(|| model_edge(b, p, sketches, known))?
+        };
         let mut refs = Vec::new();
         for _ in 0..4 {
             let got = reference(b, p, sketches, known)?;
@@ -143,9 +149,53 @@ fn contour(b: &[u8], p: usize, sketches: &BTreeSet<u32>, mut known: Option<(u32,
             refs.push((got.0, got.2));
         }
         let own = refs.pop()?;
-        edges.push((refs[1].1, refs[2].1, own.1?, own.0));
+        edges.push((refs[1].1, refs[2].1, own.1, own.0));
     }
-    Some((edges, known?, p))
+    Some((joined(edges)?, known?, p))
+}
+
+/// Where the references of a model edge start, after a vertex that does not end as the others do:
+/// the first place four references to faces read. None where there is none.
+fn model_edge(b: &[u8], p: usize, sketches: &BTreeSet<u32>, known: Option<(u32, u32)>) -> Option<usize> {
+    (p..p + 2 * WRITTEN_OUT).find(|&start| {
+        let (mut at, mut seen) = (start, known);
+        (0..4).all(|_| match reference(b, at, sketches, seen) {
+            Some((_, key, None, next)) => {
+                (at, seen) = (next, Some(key));
+                true
+            }
+            _ => false,
+        })
+    })
+}
+
+/// The edges without those that are no curve of the sketch (edges of the model, with no number),
+/// where one lies between two pieces of one curve: the pieces are that curve again. None where one
+/// lies anywhere else.
+fn joined(edges: Vec<Written>) -> Option<Vec<Edge>> {
+    let unnumbered = edges.iter().any(|e| e.2.is_none());
+    let (mut out, mut lead, mut gap): (Vec<Edge>, bool, bool) = (Vec::new(), false, false);
+    for (before, after, own, class) in edges {
+        let Some(own) = own else {
+            (lead, gap) = (lead || out.is_empty(), !out.is_empty());
+            continue;
+        };
+        match out.last_mut() {
+            Some(last) if unnumbered && last.2 == own && (gap || last.1.is_none() || before.is_none()) => {
+                (last.1, gap) = (after, false);
+            }
+            _ if gap => return None,
+            _ => out.push((before, after, own, class)),
+        }
+    }
+    if (lead || gap) && out.len() > 1 {
+        // (it lies between the last piece and the first)
+        if out[0].2 != out[out.len() - 1].2 {
+            return None;
+        }
+        out[0].0 = out.pop()?.0;
+    }
+    Some(out)
 }
 
 /// The last region choice in b[start..end], the one the extrude recorded at `end` reads: (sketch
@@ -177,7 +227,28 @@ fn picked_contours(b: &[u8], start: usize, end: usize, sketches: &BTreeSet<u32>)
     Some(Ok((known?.0, out)))
 }
 
-/// The outlines picked in b[start..end], in order, each as the segment numbers it is named by.
+/// Where the class that ends at p starts, as its number or as the declaration of `name`.
+fn class_before(b: &[u8], p: usize, name: &[u8]) -> Option<usize> {
+    let declared = p.checked_sub(name.len() + 6)?;
+    if b[declared + 6..p] == *name && b[declared..declared + 2] == [0xff, 0xff] {
+        return Some(declared);
+    }
+    (b[p - 1] >= 0x80).then_some(p - 2)
+}
+
+/// Whether the list of outlines whose first has its count at p picks none of them, whichever are
+/// named, only the sketch they belong to: `<u16 kind> <suObArray class> <u16 count> <moSketchChain_c class>`
+/// goes before it, and the kind is 2 there, 1 where it picks the outlines.
+fn whole_sketch(b: &[u8], p: usize) -> bool {
+    let kind = || {
+        let count = class_before(b, p, b"moSketchChain_c")?.checked_sub(2)?;
+        class_before(b, count, b"suObArray")?.checked_sub(2)
+    };
+    kind().is_some_and(|k| u16_at(b, k) == 2)
+}
+
+/// The outlines picked in b[start..end], in order, each as the segment numbers it is named by; none
+/// where the list only names the sketch they belong to.
 fn picked_outlines(b: &[u8], start: usize, end: usize) -> Vec<Vec<u32>> {
     let (mut out, mut p, end) = (Vec::new(), start, end.min(b.len()));
     while p + 22 <= end {
@@ -188,6 +259,9 @@ fn picked_outlines(b: &[u8], start: usize, end: usize) -> Vec<Vec<u32>> {
                 for n in 1..4096.min((p - start).saturating_sub(4) / 4 + 1) {
                     let at = p - 4 * n;
                     if u16_at(b, at - 2) as usize == n {
+                        if out.is_empty() && whole_sketch(b, at - 2) {
+                            return out;
+                        }
                         out.push((0..n).map(|k| u32_at(b, at + 4 * k)).collect());
                         break;
                     }
@@ -209,7 +283,9 @@ fn picked_outlines(b: &[u8], start: usize, end: usize) -> Vec<Vec<u32>> {
 /// edges name no neighbour on one side at least, and each curve there is a whole loop of its own.
 fn rings(edges: &[Edge]) -> Option<Vec<Vec<&Edge>>> {
     if edges.iter().any(|e| e.0.is_none() != e.1.is_none()) {
-        let (joined, rest): (Vec<&Edge>, Vec<&Edge>) = edges.iter().partition(|e| e.0.is_none() || e.1.is_none());
+        let (joined, mut rest): (Vec<&Edge>, Vec<&Edge>) = edges.iter().partition(|e| e.0.is_none() || e.1.is_none());
+        // (a loop other curves touch is written in pieces, some between two of its own)
+        rest.retain(|e| !joined.iter().any(|x| x.2 == e.2));
         let mut seen = BTreeSet::new();
         let mut out: Vec<Vec<&Edge>> = joined.into_iter().filter(|e| seen.insert(e.2)).map(|e| vec![e]).collect();
         if !rest.is_empty() {
@@ -286,6 +362,16 @@ fn curve(sk: &mut Sketch, record: &Record, points: &[Point]) -> Option<(char, us
         (true, Some(m)) => sk.arcs.iter().enumerate()
             .filter(|(_, x)| near(x.2, m) && (ends(x.0, x.1) || ends(x.1, x.0))).map(|(n, _)| ('a', n, anticlockwise)).collect(),
     };
+    if super::splines::is_record(&tail) {
+        let found: Vec<_> = sk.splines.iter().enumerate().map(|(n, f)| (n, f[0], f[f.len() - 1]))
+            .filter(|x| ends(x.1, x.2) || ends(x.2, x.1)).map(|x| ('s', x.0, near(x.1, pa))).collect();
+        return (found.len() == 1).then(|| found[0]);
+    }
+    if let (true, [('a', m, _), ('a', n, _)]) = (round && !whole, &found[..]) {      // the two parts of one circle
+        // (each runs from the end the other ends at)
+        let part = part_of_circle(sk, *m, *n, if anticlockwise { pa } else { pc })?;
+        return Some(('a', part, anticlockwise));
+    }
     if !found.is_empty() {
         return (found.len() == 1).then(|| found[0]);
     }
@@ -313,18 +399,52 @@ fn curve(sk: &mut Sketch, record: &Record, points: &[Point]) -> Option<(char, us
     Some(('a', sk.arcs.len() - 1, anticlockwise))
 }
 
+/// Which of the arcs m and n, between the same ends round the same centre, is drawn anticlockwise
+/// from `start`. Where neither is settled yet, m starts at its first end and n at the other.
+fn part_of_circle(sk: &mut Sketch, m: usize, n: usize, start: (f64, f64)) -> Option<usize> {
+    let apart = |x: u32, y: u32| dist(sk.points[&x], sk.points[&y]) > 1e-7;
+    let (of_m, of_n) = ([sk.arcs[m].0, sk.arcs[m].1], [sk.arcs[n].0, sk.arcs[n].1]);
+    let first = sk.arc_starts.get(&m).copied().or_else(|| {
+        let other = *sk.arc_starts.get(&n)?;
+        of_m.into_iter().find(|p| apart(*p, other))
+    }).unwrap_or(of_m[0]);
+    let last = of_n.into_iter().find(|p| apart(*p, first))?;
+    let from_first = dist(sk.points[&first], start) < 1e-7;
+    sk.arc_starts.insert(m, first);
+    sk.arc_starts.insert(n, last);
+    Some(if from_first { m } else { n })
+}
+
+/// Why regions are left out where the sketch lacks one of their curves.
+const NO_CURVE: &str = "a region has a curve the sketch does not";
+
 /// The box round a region's curves, each taken whole.
 fn extent(sk: &Sketch, region: &Region) -> [f64; 4] {
     let mut out = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
     let mut add = |x: f64, y: f64, r: f64| {
         out = [out[0].min(x - r), out[1].min(y - r), out[2].max(x + r), out[3].max(y + r)];
     };
-    for (id, _) in region {
+    for (id, _) in region.iter().filter(|(id, _)| !id.starts_with('?')) {
         let n = id[1..].parse::<usize>().unwrap_or(1) - 1;
         match id.as_bytes()[0] {
             b'c' => { let (m, r) = sk.circles[n]; let p = sk.points[&m]; add(p.0, p.1, r); }
             b'l' => for pid in [sk.lines[n].0, sk.lines[n].1] { let p = sk.points[&pid]; add(p.0, p.1, 0.0); },
-            _ => for pid in [sk.arcs[n].0, sk.arcs[n].1] { let p = sk.points[&pid]; add(p.0, p.1, 0.0); },
+            b's' => for (x, y) in super::splines::outline(sk, n) { add(x, y, 0.0); },
+            _ => {
+                let (a, c) = design::arc_ends_at(sk, n);
+                let (m, a, c) = (sk.points[&sk.arcs[n].2], sk.points[&a], sk.points[&c]);
+                add(a.0, a.1, 0.0);
+                add(c.0, c.1, 0.0);
+                // where it goes furthest out between its ends
+                let (r, first) = (dist(a, m), (a.1 - m.1).atan2(a.0 - m.0));
+                let turn = |to: f64| (to - first).rem_euclid(std::f64::consts::TAU);
+                let sweep = turn((c.1 - m.1).atan2(c.0 - m.0));
+                for (k, (dx, dy)) in [(1.0, 0.0), (0.0, 1.0), (-1.0, 0.0), (0.0, -1.0)].into_iter().enumerate() {
+                    if turn(k as f64 * std::f64::consts::FRAC_PI_2) < sweep {
+                        add(m.0 + r * dx, m.1 + r * dy, 0.0);
+                    }
+                }
+            }
         }
     }
     out
@@ -345,13 +465,17 @@ fn picked_regions(b: &[u8], source: &Sketch, start: usize, contours: &[Vec<Edge>
         if curves.contains_key(&edge.2) {
             continue;
         }
-        let missing = || "a region has a curve the sketch does not".to_string();
-        let record = *by_number.get(&edge.2).filter(|x| x.len() == 1).ok_or_else(missing)?.first().unwrap();
-        let got = curve(&mut sk, &record, &points).ok_or_else(missing)?;
+        let record = by_number.get(&edge.2).filter(|x| x.len() == 1).map(|x| x[0]);
+        let Some((record, got)) = record.and_then(|x| Some((x, curve(&mut sk, &x, &points)?))) else {
+            // (an edge of the body the sketch lies on, or a curve drawn again since)
+            curves.insert(edge.2, ('?', edge.2 as usize, true));
+            continue;
+        };
         curves.insert(edge.2, got);
         match got.0 {
             'l' => { sk.construction.remove(&got.1); }
             'c' => { sk.construction_circles.remove(&got.1); }
+            's' => { sk.construction_splines.remove(&got.1); }
             _ => {
                 sk.construction_arcs.remove(&got.1);
                 sk.arc_construction.remove(&got.1);
@@ -370,13 +494,13 @@ fn picked_regions(b: &[u8], source: &Sketch, start: usize, contours: &[Vec<Edge>
             for edge in run {
                 let (kind, n, along) = curves[&edge.2];
                 let left = sides.iter().find(|(c, _)| *c == edge.3).map(|(_, side)| (*side == "left") == along);
-                let side = left.map(|left| match (kind, left) {
+                let side = left.filter(|_| !matches!(kind, '?' | 's')).map(|left| match (kind, left) {
                     ('l', true) => "left",
                     ('l', false) => "right",
                     (_, true) => "inside",
                     (_, false) => "outside",
                 });
-                let item = (format!("{kind}{}", n + 1), side);
+                let item = (if kind == '?' { format!("?{n}") } else { format!("{kind}{}", n + 1) }, side);
                 if outline.last() != Some(&item) {
                     outline.push(item);
                 }
@@ -386,7 +510,10 @@ fn picked_regions(b: &[u8], source: &Sketch, start: usize, contours: &[Vec<Edge>
             }
             outlines.push(outline);
         }
-        if outlines.len() > 1 {
+        let edges = |r: &Region| r.iter().filter(|(id, _)| id.starts_with('?')).count();
+        if let Some(n) = outlines.iter().position(|r| edges(r) == r.len()) {      // (all round it: an edge of the body)
+            outlines.swap(0, n);
+        } else if outlines.len() > 1 {
             let boxes: Vec<[f64; 4]> = outlines.iter().map(|r| extent(&sk, r)).collect();
             let outer: Vec<usize> = (0..boxes.len()).filter(|&n| boxes.iter().enumerate().all(|(m, y)| {
                 let x = &boxes[n];
@@ -442,6 +569,20 @@ fn picked_regions(b: &[u8], source: &Sketch, start: usize, contours: &[Vec<Edge>
     Ok((sk, out))
 }
 
+/// The sketch `sk`, a second reading of `source`, with what either has as construction: a sketch used
+/// again has few of its curve records the second time. None where their curves differ.
+fn with_construction_of(sk: &Sketch, source: &Sketch) -> Option<Sketch> {
+    let (mut a, mut b) = (sk.clone(), source.clone());
+    let arcs: BTreeSet<usize> = [&sk.construction_arcs, &sk.arc_construction, &source.construction_arcs, &source.arc_construction].into_iter().flatten().copied().collect();
+    for s in [&mut a, &mut b] {
+        s.construction = sk.construction.union(&source.construction).copied().collect();
+        s.construction_circles = sk.construction_circles.union(&source.construction_circles).copied().collect();
+        s.construction_arcs = arcs.clone();
+        s.construction_splines = sk.construction_splines.union(&source.construction_splines).copied().collect();
+    }
+    same_curves(&a, &b).then_some(a)
+}
+
 /// Whether two readings of a sketch hold the same curves in the same places.
 fn same_curves(a: &Sketch, b: &Sketch) -> bool {
     let same = |x: u32, y: u32| matches!((a.points.get(&x), b.points.get(&y)), (Some(p), Some(q)) if dist(*p, *q) < 1e-8);
@@ -450,6 +591,8 @@ fn same_curves(a: &Sketch, b: &Sketch) -> bool {
         && a.lines.iter().zip(&b.lines).all(|(x, y)| same(x.0, y.0) && same(x.1, y.1))
         && a.arcs.iter().zip(&b.arcs).all(|(x, y)| same(x.0, y.0) && same(x.1, y.1) && same(x.2, y.2))
         && a.circles.iter().zip(&b.circles).all(|(x, y)| same(x.0, y.0) && (x.1 - y.1).abs() < 1e-8)
+        && a.splines.len() == b.splines.len() && a.construction_splines == b.construction_splines
+        && a.splines.iter().zip(&b.splines).all(|(x, y)| x.len() == y.len() && x.iter().zip(y).all(|(p, q)| same(*p, *q)))
         && a.construction == b.construction && a.construction_circles == b.construction_circles && drawn(a) == drawn(b)
 }
 
@@ -510,8 +653,178 @@ fn chain_curves(b: &[u8], sk: &mut Sketch, start: usize) -> Vec<String> {
     out
 }
 
-/// Give each extrude the regions its record picks (`Feature::regions`).
+/// The sketch's curves by the number their records carry, which is also the number of the side face
+/// an extrude or a revolve makes from the curve. Only where one record has the number and it is one
+/// curve as read; a curve drawn twice has two numbers.
+fn numbered_curves(b: &[u8], sk: &mut Sketch, start: usize) -> BTreeMap<u32, String> {
+    let (points, by_number) = numbered(b, start, sk.end);
+    let drawn = |s: &Sketch| (s.lines.len(), s.arcs.len(), s.circles.len());
+    let before = drawn(sk);
+    let mut out: BTreeMap<u32, String> = BTreeMap::new();
+    for (&number, got) in by_number.iter().filter(|(n, got)| **n != 0 && got.len() == 1) {
+        let found = curve(sk, &got[0], &points);
+        if drawn(sk) != before { // a curve the handles did not give
+            sk.lines.truncate(before.0);
+            sk.arcs.truncate(before.1);
+            sk.circles.truncate(before.2);
+        } else if let Some((kind, n, _)) = found {
+            out.insert(number, format!("{kind}{}", n + 1));
+        }
+    }
+    out
+}
+
+/// Lines every record of which says construction (its flag is 0) are construction lines.
+fn mark_construction(b: &[u8], sk: &mut Sketch, start: usize) {
+    let (records, _) = entities_numbered(b, start, sk.end);
+    let points: Vec<Option<(f64, f64)>> = records.iter().filter_map(|x| if let Ent::P(_, x, y, located) = x { Some(located.then_some((*x, *y))) } else { None }).collect();
+    let at = |n: u16| points.get(n as usize).copied().flatten();
+    let drawn: Vec<_> = records.iter().filter_map(|x| match x {
+        Ent::S(_, a, c, flag, tail) if tail[1] != 0xFFFE => Some((at(*a)?, at(*c)?, *flag)),
+        _ => None,
+    }).collect();
+    for (n, line) in sk.lines.iter().enumerate() {
+        let (Some(&u), Some(&v)) = (sk.points.get(&line.0), sk.points.get(&line.1)) else { continue };
+        let near = |p, q| dist(p, q) < 1e-7;
+        let mut flags = drawn.iter().filter(|(p, q, _)| near(u, *p) && near(v, *q) || near(u, *q) && near(v, *p)).map(|x| x.2).peekable();
+        if flags.peek().is_some() && flags.all(|flag| flag == 0) {
+            sk.construction.insert(n);
+        }
+    }
+}
+
+/// Take an arc whose centre can be either of two points (`Sketch::alt_centres`) as its own record
+/// draws it: the record has its centre, and is taken where that is as far from both ends.
+fn settle_centres(b: &[u8], sk: &mut Sketch, start: usize) {
+    if sk.alt_centres.is_empty() {
+        return;
+    }
+    let (points, by_number) = numbered(b, start, sk.end);
+    let at = |n: u16| points.get(n as usize).filter(|x| x.3).map(|x| (x.1, x.2));
+    for n in sk.alt_centres.keys().copied().collect::<Vec<_>>() {
+        let arc = sk.arcs[n];
+        let (Some(&u), Some(&v)) = (sk.points.get(&arc.0), sk.points.get(&arc.1)) else { continue };
+        let mut said: BTreeMap<u16, (f64, f64)> = BTreeMap::new();
+        for &(a, c, tail, _) in by_number.values().flatten().filter(|x| x.2[1] == 0xFFFE) {
+            let (Some(pa), Some(pc), Some(m)) = (at(a), at(c), at(tail[0])) else { continue };
+            let same = |p, q| dist(p, u) < 1e-7 && dist(q, v) < 1e-7;
+            if (same(pa, pc) || same(pc, pa)) && dist(pa, m) > 1e-7 && (dist(pa, m) - dist(pc, m)).abs() < 1e-7 {
+                said.insert(tail[0], m);
+            }
+        }
+        let [(place, m)] = said.into_iter().collect::<Vec<_>>()[..] else { continue };
+        let pid = sk.points.iter().find(|(_, q)| dist(**q, m) < 1e-7).map_or(points[place as usize].0, |(p, _)| *p);
+        if sk.points.get(&pid).is_some_and(|q| dist(*q, m) >= 1e-7) {
+            continue;
+        }
+        sk.points.insert(pid, m);
+        sk.arcs[n].2 = pid;
+        sk.alt_centres.shift_remove(&n);
+    }
+}
+
+/// Take a circle for the arc it is: no record draws it, and one arc's record round the same
+/// centre made a face and is not in the sketch.
+fn circles_to_arcs(b: &[u8], sk: &mut Sketch, start: usize) {
+    if sk.circles.is_empty() {
+        return;
+    }
+    let (records, numbers) = entities_numbered(b, start, sk.end);
+    let points: Vec<Point> = records.iter().filter_map(|x| if let Ent::P(id, x, y, located) = x { Some((*id, *x, *y, *located)) } else { None }).collect();
+    let at = |n: u16| points.get(n as usize).filter(|x| x.3).map(|x| (x.1, x.2));
+    let same = |p, q| dist(p, q) < 1e-7;
+    // (whether it made a face, the record, its ends, its centre)
+    let rounds: Vec<_> = records.iter().filter(|x| !matches!(x, Ent::P(..))).zip(numbers).filter_map(|(x, (number, anticlockwise))| {
+        let (a, c, flag, tail) = match x {
+            Ent::S(_, a, c, flag, tail) => (*a, *c, *flag, *tail),
+            Ent::E(a, c, tail) => (*a, *c, 1, *tail),
+            Ent::P(..) => return None,
+        };
+        (tail[1] == 0xFFFE).then_some(())?;
+        Some((number != 0 && flag != 0, (a, c, tail, anticlockwise), at(a)?, at(c)?, at(tail[0])?))
+    }).collect();
+    for n in (0..sk.circles.len()).rev() {
+        let (pid, radius) = sk.circles[n];
+        let Some(&middle) = sk.points.get(&pid).filter(|_| !sk.construction_circles.contains(&n)) else { continue };
+        let here = || rounds.iter().filter(move |x| same(x.4, middle));
+        if here().any(|x| same(x.2, x.3) && (dist(x.2, x.4) - radius).abs() < 1e-7) {
+            continue;
+        }
+        let known = |p: (f64, f64), q: (f64, f64)| sk.arcs.iter().any(|(u, v, w)| match (sk.points.get(u), sk.points.get(v), sk.points.get(w)) {
+            (Some(&u), Some(&v), Some(&w)) => same(w, middle) && (same(u, p) && same(v, q) || same(u, q) && same(v, p)),
+            _ => false,
+        });
+        let left: Vec<_> = here().filter(|x| x.0 && !same(x.2, x.3) && !known(x.2, x.3)).collect();
+        let [one] = left[..] else { continue };
+        let before = sk.arcs.len();
+        if curve(sk, &one.1, &points).is_none() || sk.arcs.len() == before {
+            continue;
+        }
+        let from = arc_start(sk, before, &one.1, &points);
+        sk.arc_starts.insert(before, from);
+        sk.circles.remove(n);
+        sk.construction_circles = sk.construction_circles.iter().map(|&i| if i > n { i - 1 } else { i }).collect();
+        for id in sk.curve_of.values_mut() {
+            let Some(k) = id.strip_prefix('c').and_then(|k| k.parse::<usize>().ok()) else { continue };
+            if k == n + 1 {
+                *id = format!("a{}", before + 1);
+            } else if k > n + 1 {
+                *id = format!("c{}", k - 1);
+            }
+        }
+    }
+}
+
+/// The circles with two or more whole records, none of which made a face. The profile may be
+/// meant without them, so the rebuild tries that too.
+fn twice_circles(b: &[u8], sk: &Sketch, start: usize) -> BTreeSet<usize> {
+    if sk.circles.is_empty() {
+        return BTreeSet::new();
+    }
+    let (records, numbers) = entities_numbered(b, start, sk.end);
+    let points: Vec<Point> = records.iter().filter_map(|x| if let Ent::P(id, x, y, located) = x { Some((*id, *x, *y, *located)) } else { None }).collect();
+    let at = |n: u16| points.get(n as usize).filter(|x| x.3).map(|x| (x.1, x.2));
+    // (number, centre, radius)
+    let whole: Vec<_> = records.iter().filter(|x| !matches!(x, Ent::P(..))).zip(numbers).filter_map(|(x, (number, _))| {
+        let (a, c, tail) = match x {
+            Ent::S(_, a, c, _, tail) => (*a, *c, *tail),
+            Ent::E(a, c, tail) => (*a, *c, *tail),
+            Ent::P(..) => return None,
+        };
+        (tail[1] == 0xFFFE).then_some(())?;
+        let (a, c, centre) = (at(a)?, at(c)?, at(tail[0])?);
+        (dist(a, c) < 1e-7).then(|| (number, centre, dist(a, centre)))
+    }).collect();
+    sk.circles.iter().enumerate().filter(|(n, &(pid, radius))| {
+        let Some(&middle) = sk.points.get(&pid).filter(|_| !sk.construction_circles.contains(n)) else { return false };
+        let here: Vec<_> = whole.iter().filter(|x| dist(x.1, middle) < 1e-7 && (x.2 - radius).abs() < 1e-7).collect();
+        here.len() > 1 && here.iter().all(|x| x.0 == 0)
+    }).map(|(n, _)| n).collect()
+}
+
+/// Give each extrude the regions its record picks (`Feature::regions`), the sketches of each sweep
+/// the curves of their chain, and each profile its curves by number (`Sketch::numbered`).
 pub(super) fn read(b: &[u8], feats: &mut [Feature]) {
+    for f in feats.iter_mut().filter(|f| f.kind == "sketch") {
+        let start = f.offset;
+        if let Some(sk) = f.sketch.as_mut() {
+            mark_construction(b, sk, start);
+            settle_centres(b, sk, start);
+            circles_to_arcs(b, sk, start);
+            sk.twice_circles = twice_circles(b, sk, start);
+        }
+    }
+    read_regions(b, feats);
+    let profiles: BTreeSet<String> = feats.iter().filter(|f| matches!(f.kind.as_str(), "boss" | "cut" | "revolve" | "revcut")).filter_map(|f| f.profile.clone()).collect();
+    for name in profiles {
+        let Some(f) = feats.iter_mut().rev().find(|g| g.kind == "sketch" && g.sketch.is_some() && g.name == name) else { continue };
+        let start = f.offset;
+        let sk = f.sketch.as_mut().unwrap();
+        sk.numbered = numbered_curves(b, sk, start);
+    }
+}
+
+fn read_regions(b: &[u8], feats: &mut [Feature]) {
     let sketches: BTreeMap<u32, usize> = feats.iter().enumerate().filter(|(_, f)| f.kind == "sketch" && f.sketch.is_some())
         .map(|(n, f)| (f.fid, n)).collect();
     let ids: BTreeSet<u32> = sketches.keys().copied().collect();
@@ -530,24 +843,36 @@ pub(super) fn read(b: &[u8], feats: &mut [Feature]) {
             continue;
         }
         let Some(own) = feats.iter().rposition(|g| g.kind == "sketch" && g.sketch.is_some() && Some(&g.name) == f.profile.as_ref()) else { continue };
-        let start = feats.iter().map(|g| g.offset).filter(|x| *x < f.offset).max().unwrap_or(0);
-        let outlines = picked_outlines(b, start, f.offset);
-        let none = || (!outlines.is_empty()).then(|| Ok((feats[own].fid, Vec::new())));
-        let Some(got) = picked_contours(b, start, f.offset, &ids).or_else(none) else { continue };
+        let (mut start, mut end) = (feats.iter().map(|g| g.offset).filter(|x| *x < f.offset).max().unwrap_or(0), f.offset);
+        let mut first = own;
+        if feats[own].offset > f.offset {       // a copy of a sketch used before: the choice is in its own record
+            start = feats[own].offset;
+            first = feats[own].name.rsplit_once('<')
+                .and_then(|(base, _)| feats.iter().rposition(|g| g.kind == "sketch" && g.sketch.is_some() && g.name == base)).unwrap_or(own);
+            end = feats.iter().map(|g| g.offset).filter(|x| *x > start).min().unwrap_or(b.len());
+        }
+        let outlines = picked_outlines(b, start, end);
+        let none = || (!outlines.is_empty()).then(|| Ok((feats[first].fid, Vec::new())));
+        let Some(got) = picked_contours(b, start, end, &ids).or_else(none) else { continue };
         let got = got.and_then(|(id, contours)| {
             let source = sketches[&id];
             let (from, to) = (feats[source].sketch.as_ref().unwrap(), feats[own].sketch.as_ref().unwrap());
-            if source != own && !same_curves(from, to) {
-                return Err("its regions are of another sketch".to_string());
-            }
+            let shared = if source == own { None } else {
+                Some(with_construction_of(to, from).ok_or("its regions are of another sketch")?)
+            };
+            let to = shared.as_ref().unwrap_or(to);
             let got = picked_regions(b, from, feats[source].offset, &contours, to, &outlines)?;
             // (another feature uses the sketch as it is)
             if feats.iter().filter(|g| g.profile == f.profile).count() > 1 && !same_curves(to, &got.0) {
-                return Err("a region has a curve the sketch does not".into());
+                return Err(NO_CURVE.into());
             }
             Ok(got)
         });
         match got {
+            Ok((sk, regions)) if regions.iter().flatten().any(|(id, _)| id.starts_with('?')) => {
+                feats[k].regions_unread = NO_CURVE.into();
+                feats[k].edge_regions = Some(Box::new((sk, regions)));
+            }
             Ok((sk, regions)) => {
                 feats[own].sketch = Some(sk);
                 feats[k].regions = Some(regions);
@@ -565,7 +890,9 @@ pub fn area(sk: &Sketch, regions: &[Region]) -> f64 {
 
 /// The regions as a SolidCraft profile: by their curves where each is a whole closed loop of the
 /// sketch, else with the side of each curve too, which tells apart the regions the same curves bound.
-pub fn profiles(sk: &Sketch, regions: &[Region]) -> Value {
+/// `by_curves` leaves the sides out: a region where one curve ends partway along another can be one
+/// SolidCraft knows by its curves only.
+pub fn profiles(sk: &Sketch, regions: &[Region], by_curves: bool) -> Value {
     let loops: Vec<Vec<&str>> = regions.iter().map(|r| {
         let mut out: Vec<&str> = Vec::new();
         for (c, _) in r {
@@ -577,7 +904,7 @@ pub fn profiles(sk: &Sketch, regions: &[Region]) -> Value {
     }).collect();
     let whole: Vec<BTreeSet<String>> = design::loops(sk).into_iter().map(|(ids, _)| ids.into_iter().collect()).collect();
     let closed = loops.iter().all(|l| whole.contains(&l.iter().map(|c| c.to_string()).collect()));
-    if closed || regions.iter().flatten().any(|(_, side)| side.is_none()) {
+    if by_curves || closed || regions.iter().flatten().any(|(_, side)| side.is_none()) {
         return json!({"type": "curves", "loops": loops});
     }
     let sided: Vec<Vec<Value>> = loops.iter().zip(regions).map(|(l, r)| l.iter().map(|c| {
@@ -693,6 +1020,11 @@ mod tests {
                         r.b.extend([0xff; 8]);
                         r.b.extend([0x22; 30]);
                         r.b.extend([2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+                    } else if (before, after, own) == (0, 0, 0) {
+                        // (a model edge can have a vertex that does not end as the others do)
+                        r.cls("moVertexRef_c");
+                        r.b.extend([0xff; 8]);
+                        r.b.extend([0x22; 30]);
                     } else {
                         r.b.extend([0, 0]);
                     }
@@ -752,8 +1084,36 @@ mod tests {
     fn the_part_of_one_circle_outside_the_other() {
         let (sk, boss) = part(&CROSSED, &crossed(1), &[vec![(2, 2, 1, LEFT), (1, 1, 2, RIGHT)]], two, 0);
         assert_eq!(boss.regions, region(&[("c1", "inside"), ("c2", "outside")]));
-        assert_eq!(profiles(&sk, boss.regions.as_ref().unwrap()), json!({"type": "sided_curves", "loops": [
+        assert_eq!(profiles(&sk, boss.regions.as_ref().unwrap(), false), json!({"type": "sided_curves", "loops": [
             [{"curve": "c1", "side": "inside"}, {"curve": "c2", "side": "outside"}]]}));
+        assert_eq!(profiles(&sk, boss.regions.as_ref().unwrap(), true), json!({"type": "curves", "loops": [["c1", "c2"]]}));
+    }
+
+    #[test]
+    fn a_curve_no_record_draws_is_an_edge_of_the_body() {
+        let (_, boss) = part(&CROSSED, &crossed(1), &[vec![(9, 9, 1, LEFT), (1, 1, 9, RIGHT)]], two, 0);
+        assert!(boss.regions.is_none() && !boss.regions_unread.is_empty());
+        assert_eq!(boss.edge_regions.unwrap().1, vec![vec![("c1".to_string(), Some("inside")), ("?9".to_string(), None)]]);
+    }
+
+    #[test]
+    fn model_edges_between_two_pieces_of_a_curve_are_passed_over() {
+        // (a number of 0 is an edge of the model; one with no numbers at all has its own vertex)
+        let mut edges = vec![(2, 0, 1, LEFT), (0, 0, 0, LEFT), (0, 2, 1, LEFT), (1, 1, 2, RIGHT)];
+        for _ in 0..4 {
+            let (_, boss) = part(&CROSSED, &crossed(1), &[edges.clone()], two, 0);
+            let mut got = boss.regions.unwrap().remove(0);
+            got.sort();
+            assert_eq!(got, region(&[("c1", "inside"), ("c2", "outside")]).unwrap()[0]);
+            edges.rotate_left(1);
+        }
+    }
+
+    #[test]
+    fn a_model_edge_between_two_curves_is_not_read() {
+        let (_, boss) = part(&CROSSED, &crossed(1), &[vec![(2, 0, 1, LEFT), (0, 0, 0, LEFT), (0, 1, 2, RIGHT)]], two, 0);
+        assert!(boss.regions.is_none());
+        assert_eq!(boss.regions_unread, "region 1 of its record does not read");
     }
 
     #[test]
@@ -766,7 +1126,7 @@ mod tests {
     fn a_whole_loop_goes_by_its_curves() {
         let points = [(0.0, 0.0), (0.01, 0.0), (0.05, 0.0), (0.06, 0.0)];
         let (sk, boss) = part(&points, &crossed(1), &[vec![(2, 2, 2, LEFT)]], two, 0);
-        assert_eq!(profiles(&sk, boss.regions.as_ref().unwrap()), json!({"type": "curves", "loops": [["c2"]]}));
+        assert_eq!(profiles(&sk, boss.regions.as_ref().unwrap(), false), json!({"type": "curves", "loops": [["c2"]]}));
     }
 
     #[test]
@@ -780,6 +1140,61 @@ mod tests {
         assert_eq!(design::arc_ends(&sk, 2, 3, 1), (3, 2));
         assert!(design::short_arcs(&sk).is_empty());
         assert_eq!(boss.regions, region(&[("l1", "left"), ("a1", "inside")]));
+    }
+
+    #[test]
+    fn a_line_its_records_call_construction_is_construction() {
+        // a square with its diagonals: one is construction, the other is drawn over a real line
+        let points = [(0.0, 0.0), (0.01, 0.0), (0.01, 0.01), (0.0, 0.01)];
+        let line = |number, a, c, flag| drawn(number, a, c, None, 1, false, flag);
+        let curves = [line(1, 0, 1, 1), line(2, 1, 2, 1), line(3, 2, 3, 1), line(4, 3, 0, 1), line(0, 2, 0, 0), line(0, 1, 3, 0), line(5, 3, 1, 1)];
+        let (sk, _) = part(&points, &curves, &[], |sk| sk.lines = vec![(1, 2), (2, 3), (3, 4), (4, 1), (1, 3), (2, 4)], 0);
+        assert_eq!(sk.construction, BTreeSet::from([4]));
+    }
+
+    #[test]
+    fn a_circle_only_an_arcs_record_has_is_that_arc() {
+        // two circles: one is a hole, the other was taken for a circle through a wrong point
+        let points = [(-0.004, 0.0), (0.004, 0.0), (0.0, 0.003), (0.05, 0.0), (0.052, 0.0)];
+        let curves = [drawn(1, 0, 1, None, 1, false, 1), drawn(2, 0, 1, Some(2), 1, false, 1), drawn(3, 4, 4, Some(3), 1, false, 1)];
+        let read = |radius: f64| part(&points, &curves, &[], |sk| {
+            sk.lines = vec![(1, 2)];
+            sk.circles = vec![(3, radius), (4, radius)];
+            sk.curve_of = [(("arc".to_string(), 7), "c1".to_string()), (("arc".to_string(), 8), "c2".to_string())].into_iter().collect();
+        }, 0).0;
+        let sk = read(0.002);
+        assert_eq!((sk.arcs.clone(), sk.circles.clone()), (vec![(1, 2, 3)], vec![(4, 0.002)]));
+        assert_eq!(sk.curve_of.values().collect::<Vec<_>>(), ["a1", "c1"]);
+        assert_eq!(sk.numbered, BTreeMap::from([(1, "l1".into()), (2, "a1".into()), (3, "c1".into())]));
+    }
+
+    #[test]
+    fn an_arc_between_two_centres_takes_the_one_its_record_has() {
+        // a chord with an arc; the handles left its centre open between (0, 3) and (0, -8)
+        let points = [(-0.004, 0.0), (0.004, 0.0), (0.0, 0.003)];
+        let curves = [drawn(1, 0, 1, None, 1, false, 1), drawn(2, 0, 1, Some(2), 1, false, 1)];
+        let (sk, _) = part(&points, &curves, &[], |sk| {
+            sk.lines = vec![(1, 2)];
+            sk.points.insert(9, (0.0, -0.008));
+            sk.arcs = vec![(1, 2, 9)];
+            sk.alt_centres.insert(0, (0.0, 0.008));
+        }, 0);
+        assert_eq!((sk.arcs.clone(), sk.alt_centres.len()), (vec![(1, 2, 3)], 0));
+        assert_eq!(sk.numbered, BTreeMap::from([(1, "l1".into()), (2, "a1".into())]));
+    }
+
+    #[test]
+    fn a_profile_has_its_curves_by_their_records_numbers() {
+        // a square and a circle; number 3 is on two records, and 5 is a line the handles did not give
+        let points = [(0.0, 0.0), (0.01, 0.0), (0.01, 0.01), (0.0, 0.01), (0.05, 0.0), (0.055, 0.0)];
+        let line = |number, a, c| drawn(number, a, c, None, 1, false, 1);
+        let curves = [line(17, 1, 2), line(4, 0, 1), line(3, 2, 3), line(3, 3, 0), line(5, 0, 2), drawn(9, 5, 5, Some(4), 1, false, 1), line(11, 1, 0)];
+        let (sk, _) = part(&points, &curves, &[], |sk| {
+            sk.lines = vec![(1, 2), (2, 3), (3, 4), (4, 1)];
+            sk.circles = vec![(5, 0.005)];
+        }, 0);
+        assert_eq!(sk.numbered, BTreeMap::from([(17, "l2".into()), (4, "l1".into()), (9, "c1".into()), (11, "l1".into())]));
+        assert_eq!(sk.lines.len(), 4);
     }
 
     #[test]
@@ -833,6 +1248,95 @@ mod tests {
         assert_eq!(boss.regions, region(&[("c1", "inside")]));
     }
 
+    #[test]
+    fn an_outline_in_pieces_and_its_hole_in_one_run() {
+        let points = [(0.0, 0.0), (0.01, 0.0), (0.001, 0.0), (0.003, 0.0)];
+        let edges = vec![(0, 0, 1, LEFT), (1, 1, 1, LEFT), (0, 1, 2, RIGHT), (0, 0, 2, RIGHT), (0, 2, 1, LEFT)];
+        let (_, boss) = part(&points, &crossed(1), &[edges], |sk| sk.circles = vec![(1, 0.01), (3, 0.002)], 0);
+        assert_eq!(boss.regions, region(&[("c1", "inside")]));
+    }
+
+    #[test]
+    fn a_hole_under_an_arc() {
+        // half a disc, with a hole above both ends of its arc
+        let points = [(0.0, 0.0), (0.01, 0.0), (-0.01, 0.0), (0.0, 0.005), (0.002, 0.005)];
+        let curves = [drawn(1, 2, 1, None, 1, false, 1), drawn(2, 1, 2, Some(0), 1, false, 1), drawn(3, 4, 4, Some(3), 1, false, 1)];
+        let edges = vec![(2, 2, 1, LEFT), (1, 1, 2, LEFT), (3, 3, 3, RIGHT)];
+        let (_, boss) = part(&points, &curves, &[edges], |sk| {
+            (sk.lines, sk.arcs, sk.circles) = (vec![(3, 2)], vec![(2, 3, 1)], vec![(4, 0.002)]);
+        }, 0);
+        assert_eq!(boss.regions, region(&[("l1", "left"), ("a1", "inside")]));
+    }
+
+    #[test]
+    fn the_two_halves_of_one_circle() {
+        // two arcs with the same ends and centre: their records say which is which
+        let points = [(0.0, 0.0), (0.01, 0.0), (-0.01, 0.0)];
+        let curves = [drawn(1, 2, 1, None, 1, false, 1), drawn(2, 1, 2, Some(0), 1, false, 1), drawn(3, 2, 1, Some(0), 1, false, 1)];
+        for (number, side, want) in [(2, LEFT, [("l1", "left"), ("a1", "inside")]), (3, RIGHT, [("l1", "right"), ("a2", "inside")])] {
+            let edges = vec![(number, number, 1, side), (1, 1, number, LEFT)];
+            let (sk, boss) = part(&points, &curves, &[edges], |sk| (sk.lines, sk.arcs) = (vec![(3, 2)], vec![(2, 3, 1); 2]), 0);
+            assert_eq!(boss.regions, region(&want));
+            assert_eq!((sk.arc_starts.get(&0), sk.arc_starts.get(&1)), (Some(&2), Some(&3)));
+        }
+    }
+
+    #[test]
+    fn a_circle_stored_twice_with_no_face_is_marked() {
+        for (numbers, want) in [(&[0u32, 0][..], vec![1]), (&[0, 2], vec![]), (&[0], vec![])] {
+            let mut curves = vec![drawn(1, 1, 1, Some(0), 1, false, 1)];
+            curves.extend(numbers.iter().map(|&n| drawn(n, 3, 3, Some(2), 1, false, 1)));
+            let (sk, _) = part(&CROSSED, &curves, &[], two, 0);
+            assert_eq!(sk.twice_circles.into_iter().collect::<Vec<_>>(), want);
+        }
+    }
+
+    #[test]
+    fn a_number_on_two_records_is_an_edge_to_look_for() {
+        let curves = [crossed(1), vec![drawn(2, 0, 2, None, 1, false, 1)]].concat();
+        let (_, boss) = part(&CROSSED, &curves, &[vec![(2, 2, 1, LEFT), (1, 1, 2, RIGHT)]], two, 0);
+        assert_eq!(boss.edge_regions.unwrap().1, vec![vec![("c1".to_string(), Some("inside")), ("?2".to_string(), None)]]);
+    }
+
+    #[test]
+    fn a_copy_of_a_sketch_has_its_own_choice_after_the_boss() {
+        for record in [Record::choice(&[vec![(2, 2, 2, LEFT)]], &[], false), [Record::choice(&[], &[], false), outlines(&[&[2]])].concat()] {
+            let mut b = vec![0u8; 16];
+            for (n, p) in CROSSED.iter().enumerate() {
+                b.extend(point(n as u32 + 1, *p));
+            }
+            b.extend(crossed(1).concat());
+            let mut sk = Sketch::new("Sketch1", 16);
+            sk.end = b.len();
+            sk.points = CROSSED.iter().enumerate().map(|(n, p)| (n as u32 + 1, *p)).collect();
+            sk.circles = vec![(1, 0.01), (3, 0.01)];
+            let mut sketch = Feature::new("sketch", "Sketch1", 16, "");
+            let mut again = Feature::new("sketch", "Sketch1<2>", sk.end + 4, "");
+            let mut boss = Feature::new("boss", "Boss1", sk.end + 2, "");
+            boss.profile = Some("Sketch1<2>".into());
+            (sketch.fid, again.fid) = (SKETCH, SKETCH + 9);
+            (sketch.sketch, again.sketch) = (Some(sk.clone()), Some(sk));
+            b.extend([0; 8]);
+            b.extend(record);
+            b.extend([0; 56]);
+            let mut feats = vec![sketch, again, boss];
+            read(&b, &mut feats);
+            assert_eq!(feats[2].regions, Some(vec![vec![("c2".to_string(), Some("inside"))]]));
+        }
+    }
+
+    #[test]
+    fn a_sketch_read_again_has_the_construction_of_the_first() {
+        let mut first = Sketch::new("Sketch1", 0);
+        first.points = [(1, (0.0, 0.0)), (2, (0.01, 0.0)), (3, (0.0, 0.01))].into_iter().collect();
+        first.lines = vec![(1, 2), (2, 3), (3, 1)];
+        let mut again = first.clone();
+        (first.construction, again.construction) = (BTreeSet::from([1, 2]), BTreeSet::from([1]));
+        assert_eq!(with_construction_of(&again, &first).unwrap().construction, BTreeSet::from([1, 2]));
+        again.points.insert(3, (0.0, 0.02));
+        assert!(with_construction_of(&again, &first).is_none());
+    }
+
     fn outlines(picked: &[&[u32]]) -> Vec<u8> {
         let mut b = Vec::new();
         for (n, numbers) in picked.iter().enumerate() {
@@ -861,6 +1365,25 @@ mod tests {
         assert!(boss.regions.is_none() && !boss.regions_unread.is_empty());
         let (_, boss) = with(&points, &crossed(1), &outlines(&[&[1], &[2]]), two);      // all there is: no choice
         assert!(boss.regions.is_none() && boss.regions_unread.is_empty());
+    }
+
+    #[test]
+    fn a_list_of_outlines_can_pick_the_whole_sketch() {
+        let points = [(0.0, 0.0), (0.01, 0.0), (0.05, 0.0), (0.06, 0.0)];
+        let declared = [&b"\xff\xff\x01\0\x09\0suObArray\x01\0\xff\xff\x01\0\x0f\0moSketchChain_c"[..], &b"\x10\x91\x01\0"[..]];
+        for class in declared {
+            let class = if class.len() > 4 { class.to_vec() } else { [class, &[0x12, 0x91]].concat() };
+            for (kind, want) in [(1u8, region(&[("c1", "")])), (2, None)] {
+                let mut list = outlines(&[&[1]]);
+                list.splice(..2, [&[kind, 0], &class[..]].concat()); // (its class goes where the outline's was)
+                let (_, boss) = with(&points, &crossed(1), &list, two);
+                assert_eq!(boss.regions.map(|r| r.len()), want.map(|r| r.len()), "{kind}");
+            }
+            let mut list = outlines(&[&[1]]);
+            list.splice(..2, [&[2, 0], &class[..]].concat());
+            let picked = [Record::choice(&[vec![(2, 2, 2, LEFT)]], &[], false), list].concat();
+            assert_eq!(with(&points, &crossed(1), &picked, two).1.regions, region(&[("c2", "inside")]));
+        }
     }
 
     #[test]

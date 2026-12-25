@@ -1,4 +1,5 @@
 import json
+import math
 from pathlib import Path
 import sys
 
@@ -7,6 +8,7 @@ import pytest
 TOOLS = Path(__file__).resolve().parents[1] / "plugin/tools"
 sys.path.insert(0, str(TOOLS))
 import check_dimensions  # noqa: E402
+import source_freedom  # noqa: E402
 import tester_cases  # noqa: E402
 from sw2sc import verify  # noqa: E402
 
@@ -51,17 +53,37 @@ def test_an_angle_under_a_distance_class_is_told_by_its_lines():
     assert not check_dimensions.angle_kept_as_distance(sketch, [*d3[:3], [["sgLineHandle", 1], ["sgLineHandle", 3]]])
 
 
-def test_a_dimension_tied_to_no_profile_is_told_apart():
-    sketch = {"points": [[1, 0, 0], [2, 1, 0], [3, 0, 1], [4, 1, 1]], "lines": [[1, 2], [3, 4]], "construction": [1],
-              "arcs": [], "circles": [], "handle_shift": 0, "problems": [], "relations": [],
-              "curve_of": [["line", 1, "l1"], ["line", 2, "l2"]]}
-    profile = ["D1", "sgPntPntDist", 1.0, [["sgPointHandle", 0], ["sgPointHandle", 1]]]
-    spare = ["D2", "sgPntPntDist", 1.0, [["sgPointHandle", 2], ["sgPointHandle", 3]]]
-    assert not check_dimensions.reference_only(sketch, profile)
-    assert check_dimensions.reference_only(sketch, spare)
-    # a relation to the profile, or one that cannot be followed, leaves the dimension suspect
-    assert not check_dimensions.reference_only(dict(sketch, relations=[[27, [[["line", 1], ["line", 2]]]]]), spare)
-    assert not check_dimensions.reference_only(dict(sketch, relations=[[27, [[["line", 9]]]]]), spare)
+def test_a_dimension_the_profile_does_without_is_told_apart():
+    def spare(name, **changes):
+        return source_freedom.shapes_nothing({**sketch, **changes}, name)
+    sketch = next(f for f in CASES["good_reference_circle"]["source"] if f["name"] == "Sketch2")["sketch"]
+    assert [d[0] for d in sketch["dims"] if spare(d[0])] == ["D2"]
+    # without the distance that places the hole, its place may hang on a relation that was not read
+    assert not spare("D2", dims=[d for d in sketch["dims"] if d[0] != "D5"])
+    # tied to the hole as well, the circle can't change
+    tie = [9, [[["point", 1], ["arc", 1]]]]
+    assert not spare("D2", relations=sketch["relations"] + [tie])
+    # what can't be followed, or isn't so in the sketch, leaves the dimension suspect
+    for bad in ([9, [[["point", 1], ["arc", 7]]]], [99, [[["point", 1]]]], [9, [[["point", 0], ["point", 1]]]]):
+        assert not spare("D2", relations=sketch["relations"] + [bad])
+    assert not spare("D2", raw_points=None)
+    assert not spare("D2", problems=["unread"])
+    # a circle that is no construction is a profile, and its size is held too
+    assert not spare("D2", construction_circles=[])
+
+
+def test_a_line_that_runs_into_its_arc_is_settled():
+    # a line from the origin, 10 long and level, an arc of radius 5 that goes on from its end, whose own
+    # end is level with its centre, and a loose construction line with a length
+    sketch = {"points": [[1, 0, 0], [2, 0.01, 0], [3, 0.015, 0.005], [4, 0.01, 0.005], [5, 0.02, 0.02], [6, 0.03, 0.02]],
+              "raw_points": [1, 2, 3, 4, 5, 6], "record_lines": [[1, 2, False, True], [5, 6, False, False]], "record_rounds": [[4, 2, False]],
+              "lines": [[1, 2], [5, 6]], "construction": [1], "arcs": [[2, 3, 4]], "arc_construction": [], "circles": [], "construction_circles": [],
+              "relations": [[4, [[["line", 0]]]], [6, [[["line", 0], ["arc", 0]]]], [4, [[["point", 2], ["point", 3]]]]],
+              "dims": [["D1", "sgPntPntDist", 0.01, [["sgPointHandle", 0], ["sgPointHandle", 1]]],
+                       ["D2", "sgCircleDim", 0.005, [["sgArcHandle", 0]]],
+                       ["D3", "sgPntPntDist", 0.01, [["sgPointHandle", 4], ["sgPointHandle", 5]]]]}
+    assert [d[0] for d in sketch["dims"] if source_freedom.shapes_nothing(sketch, d[0])] == ["D3"]
+    assert not source_freedom.shapes_nothing(dict(sketch, relations=sketch["relations"][:1] + sketch["relations"][2:]), "D3")
 
 
 def test_a_parameter_counts_as_used_through_another():
@@ -113,6 +135,31 @@ def test_dimension_check_judges_the_case(name, tmp_path):
     design = json.loads((tmp_path / "delivered.solidcraft").read_text(encoding="utf-8"))
     result = check_dimensions.check(CLI, tmp_path, CASES[name]["source"], design)
     assert result["status"] == ("verified" if CASES[name]["fault"] is None else "failed"), result
+
+
+@pytest.mark.skipif(not CLI, reason="needs solidcraft-cli")
+@pytest.mark.parametrize("name,dim,outcome", [("good_spaced_holes", "Sketch2_D2", "responds"), ("spare_spacing", "Sketch2_D2", "no_effect"),
+                                              ("good_cut_away", "Sketch2_D1", "hidden"), ("cut_away_unlinked", "Cut_Extrude1_D1", "unlinked"),
+                                              ("cut_away_wrong_value", "Sketch2_D1", "wrong_value"), ("spare_circle", "Sketch2_D2", "no_effect"),
+                                              ("spare_circle_tie_unread", "Sketch2_D2", "no_effect"),
+                                              ("good_reference_circle", "Sketch2_D2", "reference_only")])
+def test_a_change_the_volume_does_not_show(name, dim, outcome, tmp_path):
+    tester_cases.prepare(CASES[name], tmp_path, CLI)
+    design = json.loads((tmp_path / "delivered.solidcraft").read_text(encoding="utf-8"))
+    assert check_dimensions.check(CLI, tmp_path, CASES[name]["source"], design)["dimensions"][dim] == outcome
+
+
+def test_where_a_circle_starts_is_no_corner():
+    def step(start, x=5.0):
+        points = [(x + 2 * math.cos(start), 2 * math.sin(start), 0.0), (0.0, 0.0, 0.0), (9.0, 0.0, 0.0), (x, 0.0, 0.0)]
+        rows = [f"#{n}=CARTESIAN_POINT('',({p[0]!r},{p[1]!r},{p[2]!r}));" for n, p in enumerate(points, 1)]
+        rows += [f"#1{n}=VERTEX_POINT('',#{n});" for n in (1, 2, 3)]
+        rows += ["#20=AXIS2_PLACEMENT_3D('',#4,#8,#9);", "#21=CIRCLE('',#20,2.);", "#22=EDGE_CURVE('',#11,#11,#21,.T.);",
+                 "#23=LINE('',#2,#7);", "#24=SURFACE_CURVE('',#23,(#30),.CURVE_3D.);", "#25=EDGE_CURVE('',#12,#13,#24,.T.);"]
+        return check_dimensions.corners("\n".join(rows))
+    assert sorted(step(0.0)) == [(0.0, 0.0, 0.0, 0.0), (5.0, 0.0, 0.0, 2.0), (9.0, 0.0, 0.0, 0.0)]
+    assert not check_dimensions.outline_moved(step(0.0), step(1.0))
+    assert check_dimensions.outline_moved(step(0.0), step(0.0, x=5.01))
 
 
 def test_bodies_are_matched_by_place_not_by_order():

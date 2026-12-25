@@ -1,4 +1,5 @@
 """The regions of a sketch an extrude takes, read from its own record."""
+import copy
 import struct
 import unittest
 
@@ -60,7 +61,9 @@ class Record:
             out += self.cls("moOneContour_c") + struct.pack("<H", len(edges))
             for before, after, own, side in edges:
                 out += (self.cls("moEdgeRef_c") + b"\x01" + bytes(7) + struct.pack("<I", 4) + b"\x03\x00\0\0" + bytes(4) + b"\x11" * 16 +
-                        (self.cls("moVertexRef_c") + b"\xff" * 8 + b"\x22" * 30 + b"\x02" + bytes(11) if vertex else b"\0\0") + self.ref("moFaceRep_c", 0) + self.ref(side, before) + self.ref(side, after) + self.ref(side, own))
+                        (self.cls("moVertexRef_c") + b"\xff" * 8 + b"\x22" * 30 + b"\x02" + bytes(11) if vertex else
+                         # (a model edge can have a vertex that does not end as the others do)
+                         self.cls("moVertexRef_c") + b"\xff" * 8 + b"\x22" * 30 if not (before or after or own) else b"\0\0") + self.ref("moFaceRep_c", 0) + self.ref(side, before) + self.ref(side, after) + self.ref(side, own))
         return out
 
 
@@ -106,11 +109,29 @@ class RegionTests(unittest.TestCase):
         self.assertEqual(boss.regions, [[("c1", "inside"), ("c2", "outside")]])
         self.assertEqual(regions.profiles(sk, boss.regions), {"type": "sided_curves", "loops": [
             [{"curve": "c1", "side": "inside"}, {"curve": "c2", "side": "outside"}]]})
+        self.assertEqual(regions.profiles(sk, boss.regions, True), {"type": "curves", "loops": [["c1", "c2"]]})
 
     def test_a_clockwise_circle_has_its_inside_on_the_right(self):
         edges = [(2, 2, 1, RIGHT), (1, 1, 2, LEFT)]
         _sk, boss = self.read(CROSSED, crossed(-1), [edges], circles=[(1, 0.01), (3, 0.01)])
         self.assertEqual(boss.regions, [[("c1", "inside"), ("c2", "outside")]])
+
+    def test_a_curve_no_record_draws_is_an_edge_of_the_body(self):
+        _sk, boss = self.read(CROSSED, crossed(), [[(9, 9, 1, LEFT), (1, 1, 9, RIGHT)]], circles=[(1, 0.01), (3, 0.01)])
+        self.assertEqual((boss.regions, bool(boss.regions_unread)), (None, True))
+        self.assertEqual(boss.edge_regions[1], [[("c1", "inside"), ("?9", None)]])
+
+    def test_model_edges_between_two_pieces_of_a_curve_are_passed_over(self):
+        # (a number of 0 is an edge of the model; one with no numbers at all has its own vertex)
+        edges = [(2, 0, 1, LEFT), (0, 0, 0, LEFT), (0, 2, 1, LEFT), (1, 1, 2, RIGHT)]
+        for start in range(4):
+            _sk, boss = self.read(CROSSED, crossed(), [edges[start:] + edges[:start]], circles=[(1, 0.01), (3, 0.01)])
+            self.assertEqual({frozenset(r) for r in boss.regions}, {frozenset([("c1", "inside"), ("c2", "outside")])})
+
+    def test_a_model_edge_between_two_curves_is_not_read(self):
+        edges = [(2, 0, 1, LEFT), (0, 0, 0, LEFT), (0, 1, 2, RIGHT)]
+        _sk, boss = self.read(CROSSED, crossed(), [edges], circles=[(1, 0.01), (3, 0.01)])
+        self.assertEqual((boss.regions, boss.regions_unread), (None, "region 1 of its record does not read"))
 
     def test_a_whole_loop_goes_by_its_curves(self):
         points = [(0.0, 0.0), (0.01, 0.0), (0.05, 0.0), (0.06, 0.0)]
@@ -128,6 +149,53 @@ class RegionTests(unittest.TestCase):
         self.assertEqual(sk.arc_starts, {0: 3})
         self.assertEqual(_arc_ends(sk, 2, 3, 1, 0), (3, 2))
         self.assertEqual(boss.regions, [[("l1", "left"), ("a1", "inside")]])
+
+    def test_a_list_of_outlines_can_pick_the_whole_sketch(self):
+        points = [(0.0, 0.0), (0.01, 0.0), (0.05, 0.0), (0.06, 0.0)]
+        for classes in ((declared("suObArray"), declared("moSketchChain_c")), (b"\x10\x91", b"\x12\x91")):
+            for kind, picked, want in ((1, [], [[("c1", "inside")]]), (2, [], None), (2, [alone(2, LEFT)], [[("c2", "inside")]])):
+                b, feats = part(points, crossed(), picked, circles=[(1, 0.01), (3, 0.01)], outlines=(1,))
+                at = b.rindex(b"\x10\x90")
+                head = struct.pack("<H", kind) + classes[0] + b"\x01\0" + classes[1]
+                feats[1].offset += len(head) - 2
+                regions.read(b[:at] + head + b[at + 2:], feats)
+                self.assertEqual(feats[1].regions, want)
+
+    def test_a_line_its_records_call_construction_is_construction(self):
+        # a square with its diagonals: one is construction, the other is drawn over a real line
+        points = [(0.0, 0.0), (0.01, 0.0), (0.01, 0.01), (0.0, 0.01)]
+        curves = [curve(1, 0, 1), curve(2, 1, 2), curve(3, 2, 3), curve(4, 3, 0), curve(0, 2, 0, flag=0), curve(0, 1, 3, flag=0), curve(5, 3, 1)]
+        sk, _boss = self.read(points, curves, [], lines=[(1, 2), (2, 3), (3, 4), (4, 1), (1, 3), (2, 4)])
+        self.assertEqual(sk.construction, {4})
+
+    def test_a_circle_only_an_arcs_record_has_is_that_arc(self):
+        # two circles: one is a hole, the other was taken for a circle through a wrong point
+        points = [(-0.004, 0.0), (0.004, 0.0), (0.0, 0.003), (0.05, 0.0), (0.052, 0.0)]
+        b, feats = part(points, [curve(1, 0, 1), curve(2, 0, 1, 2), curve(3, 4, 4, 3)], [], lines=[(1, 2)], circles=[(3, 0.002), (4, 0.002)])
+        sk = feats[0].sketch
+        sk.curve_of = {("arc", 7): "c1", ("arc", 8): "c2"}
+        regions.read(b, feats)
+        self.assertEqual((sk.arcs, sk.circles), ([(1, 2, 3)], [(4, 0.002)]))
+        self.assertEqual(sk.curve_of, {("arc", 7): "a1", ("arc", 8): "c1"})
+        self.assertEqual(sk.numbered, {1: "l1", 2: "a1", 3: "c1"})
+
+    def test_an_arc_between_two_centres_takes_the_one_its_record_has(self):
+        # a chord with an arc; the handles left its centre open between (0, 3) and (0, -8)
+        points = [(-0.004, 0.0), (0.004, 0.0), (0.0, 0.003)]
+        b, feats = part(points, [curve(1, 0, 1), curve(2, 0, 1, 2)], [], lines=[(1, 2)], arcs=[(1, 2, 9)])
+        sk = feats[0].sketch
+        sk.points[9], sk.alt_centres = (0.0, -0.008), {0: (0.0, 0.008)}
+        regions.read(b, feats)
+        self.assertEqual((sk.arcs, sk.alt_centres), ([(1, 2, 3)], {}))
+        self.assertEqual(sk.numbered, {1: "l1", 2: "a1"})
+
+    def test_a_profile_has_its_curves_by_their_records_numbers(self):
+        # a square and a circle; number 3 is on two records, and 5 is a line the handles did not give
+        points = [(0.0, 0.0), (0.01, 0.0), (0.01, 0.01), (0.0, 0.01), (0.05, 0.0), (0.055, 0.0)]
+        curves = [curve(17, 1, 2), curve(4, 0, 1), curve(3, 2, 3), curve(3, 3, 0), curve(5, 0, 2), curve(9, 5, 5, 4), curve(11, 1, 0)]
+        sk, _boss = self.read(points, curves, [], lines=[(1, 2), (2, 3), (3, 4), (4, 1)], circles=[(5, 0.005)])
+        self.assertEqual(sk.numbered, {17: "l2", 4: "l1", 9: "c1", 11: "l1"})
+        self.assertEqual(len(sk.lines), 4)
 
     def test_what_does_not_read_leaves_the_feature_as_it_was(self):
         circles = [(1, 0.01), (3, 0.01)]
@@ -168,6 +236,53 @@ class RegionTests(unittest.TestCase):
         _sk, boss = self.read(points, crossed(), [edges], circles=[(1, 0.01), (3, 0.002)])
         self.assertEqual(boss.regions, [[("c1", "inside")]])
 
+    def test_an_outline_in_pieces_and_its_hole_in_one_run(self):
+        points = [(0.0, 0.0), (0.01, 0.0), (0.001, 0.0), (0.003, 0.0)]
+        edges = [(None, None, 1, LEFT), (1, 1, 1, LEFT), (None, 1, 2, RIGHT), (None, None, 2, RIGHT), (None, 2, 1, LEFT)]
+        _sk, boss = self.read(points, crossed(), [edges], circles=[(1, 0.01), (3, 0.002)])
+        self.assertEqual(boss.regions, [[("c1", "inside")]])
+
+    def test_a_hole_under_an_arc(self):
+        # half a disc, with a hole above both ends of its arc
+        points = [(0.0, 0.0), (0.01, 0.0), (-0.01, 0.0), (0.0, 0.005), (0.002, 0.005)]
+        curves = [curve(1, 2, 1), curve(2, 1, 2, 0), curve(3, 4, 4, 3)]
+        edges = [(2, 2, 1, LEFT), (1, 1, 2, LEFT), (3, 3, 3, RIGHT)]
+        _sk, boss = self.read(points, curves, [edges], lines=[(3, 2)], arcs=[(2, 3, 1)], circles=[(4, 0.002)])
+        self.assertEqual(boss.regions, [[("l1", "left"), ("a1", "inside")]])
+
+    def test_the_two_halves_of_one_circle(self):
+        # two arcs with the same ends and centre: their records say which is which
+        points = [(0.0, 0.0), (0.01, 0.0), (-0.01, 0.0)]
+        curves = [curve(1, 2, 1), curve(2, 1, 2, 0), curve(3, 2, 1, 0)]
+        for number, side, want in ((2, LEFT, [("l1", "left"), ("a1", "inside")]), (3, RIGHT, [("l1", "right"), ("a2", "inside")])):
+            edges = [(number, number, 1, side), (1, 1, number, LEFT)]
+            sk, boss = self.read(points, curves, [edges], lines=[(3, 2)], arcs=[(2, 3, 1), (2, 3, 1)])
+            self.assertEqual(boss.regions, [want])
+            self.assertEqual(sk.arc_starts, {0: 2, 1: 3})
+
+    def test_a_number_on_two_records_is_an_edge_to_look_for(self):
+        _sk, boss = self.read(CROSSED, crossed() + [curve(2, 0, 2)], [[(2, 2, 1, LEFT), (1, 1, 2, RIGHT)]], circles=[(1, 0.01), (3, 0.01)])
+        self.assertEqual(boss.edge_regions[1], [[("c1", "inside"), ("?2", None)]])
+
+    def test_a_sketch_read_again_has_the_construction_of_the_first(self):
+        first, again = Sketch("Sketch1", 0), Sketch("Sketch1", 0)
+        for sk in (first, again):
+            sk.points, sk.lines = {1: (0.0, 0.0), 2: (0.01, 0.0), 3: (0.0, 0.01)}, [(1, 2), (2, 3), (3, 1)]
+        first.construction, again.construction = {1, 2}, {1}
+        self.assertEqual(regions._with_construction_of(again, first).construction, {1, 2})
+        self.assertEqual(again.construction, {1})
+        again.points[3] = (0.0, 0.02)
+        self.assertIsNone(regions._with_construction_of(again, first))
+
+    def test_a_copy_of_a_sketch_has_its_own_choice_after_the_boss(self):
+        circles = [(1, 0.01), (3, 0.01)]
+        for picked, outlines in (([alone(2, LEFT)], ()), ([], (2,))):
+            b, (sketch, boss) = part(CROSSED, crossed(), picked, circles=circles, outlines=outlines)
+            again = Feature("sketch", "Sketch1<2>", sketch.sketch.end + 4, "", sketch=copy.deepcopy(sketch.sketch))
+            again.fid, boss.offset, boss.profile = SKETCH + 9, sketch.sketch.end + 2, "Sketch1<2>"
+            regions.read(b, [sketch, again, boss])
+            self.assertEqual(boss.regions, [[("c2", "inside")]])
+
     def test_outlines_picked_by_a_curve_go_with_the_regions(self):
         points = [(0.0, 0.0), (0.01, 0.0), (0.05, 0.0), (0.06, 0.0)]
         circles = [(1, 0.01), (3, 0.01)]
@@ -194,6 +309,13 @@ class RegionTests(unittest.TestCase):
             _sk, boss = self.read(points, curves, picked, lines=lines, outlines=(numbers,))
             self.assertEqual(boss.regions and [{c for c, _side in r} for r in boss.regions], want)
             self.assertEqual(bool(boss.regions_unread), want is None)
+
+    def test_a_circle_stored_twice_with_no_face_is_marked(self):
+        circles = [(1, 0.01), (3, 0.01)]
+        for numbers, want in (((0, 0), {1}), ((0, 2), set()), ((0,), set())):
+            curves = [curve(1, 1, 1, 0)] + [curve(n, 3, 3, 2) for n in numbers]
+            sk, _boss = self.read(CROSSED, curves, [], circles=circles)
+            self.assertEqual(sk.twice_circles, want, numbers)
 
     def test_no_choice_is_no_region(self):
         b, feats = part(CROSSED, crossed(), [], circles=[(1, 0.01), (3, 0.01)])

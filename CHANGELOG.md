@@ -6,6 +6,99 @@ Each release has a survey log in `logs/survey-<version>.md`.
 ## [Unreleased]
 
 ### Added
+- A picked region whose record lists an edge of the model with no curve number, between two pieces of one
+  curve, is now read. Both converters.
+- A chamfer that is refused with its edges' tangent chain is tried without it, on every piece of each circle's
+  rim: SolidWorks names a rim once where SolidCraft may have it in two. Both converters.
+- A circle a sketch stores twice, neither record having made a face, is first left out of the extrude that
+  uses the whole sketch, then kept if that does not fit. It cut one hole too many. Both converters.
+- A sketch dimension is now read from the record whose value SolidWorks shows for it, and as an angle where that
+  has a degree sign. An earlier state, or another dimension that once had its name, was read before in some
+  sketches, and some were not read at all. Both converters.
+- Construction circles and arcs that only a curve record holds are now drawn, so the sizes and relations that name
+  them are written. Both converters.
+- A radius or diameter finds its circle or arc by its place among the records, and an angle can be measured to a
+  model edge. Both converters.
+- A sketch relation that is no longer in force is no longer written, nor joined to the one before it. Both converters.
+- A sketch's relations now say by which numbering they name its points, where its dimensions don't. Both converters.
+- A sketch relation can also name its lines and arcs by their place among the curve records, as it does its points.
+  Where that is a sketch's way, many of its relations were not written, mirror relations above all, and changing a
+  size could then fail. Both converters.
+- The place where two curves meet (a virtual sharp) is no longer pinned, so a size measured from it can change.
+  Both converters.
+- A part of several bodies whose own solid comes in as one body can now arrive as a tree. The plugin compared such
+  a rebuild by volume cuts only, which need one body on each side, and searched on until its time was up. The line
+  where a rounded face closes on itself no longer counts as an edge the part lacks.
+- A sketch drawn on a face now moves with that face when an earlier size changes. Every sketch was written on a
+  fixed plane, so a thicker plate left a cut below its top. Only a sketch the file records as drawn on a face is put
+  on one, only where exactly one flat face lies in its plane, and only where the solid stays the same. Others keep
+  their fixed plane. Both converters. The plugin leaves this out where a part has used half its time.
+- Read whether a boss merges with the bodies it touches. One that doesn't is written as a body of its own.
+  Before, every boss after the first was joined. Both converters.
+- Rounds and chamfers on faces a mirror or pattern copied are matched with those copies. SolidWorks gives all
+  the copies one number, or a few, so the sets of copied edges that fit are tried. Both converters.
+- A part with a sweep can come out as a tree. The sweep's path was left behind when the features were numbered
+  anew for the delivered design, so no such part passed its last check. Both converters.
+- The search for a round's edges matches each outline with one of as many sides first. A plate with every rim
+  of its outline, slots and holes rounded ran out of time before. Both converters.
+- Where a round's edges can't all be named, they are searched for again without what earlier rounds took the
+  faces for, and with the edges the sketch draws smooth. An edge SolidWorks has in two pieces can be one whole
+  edge, and a pad of several outlines keeps its faces' names where they lie flush with another's. Both converters.
+- The search for a round's or chamfer's edges starts from edges the finished part no longer has, and knows a whole
+  circle wherever it starts: a plate with many like holes used up the search on the wrong end. Both converters.
+- A side face a round or chamfer names is now read, not searched for: its number is that of the record of the
+  sketch curve it was made from. The search is kept for faces with no such record. Both converters.
+- A picked region of a sketch can end at an edge of the body the sketch lies on: the edge is found on the rebuilt
+  body and drawn in the sketch. Before, all the regions picked with it were lost. Both converters.
+- A picked region can name a curve that was deleted and drawn again since, which has another number now. It is
+  looked for among the sketch's curves that no region names. Also read now: regions inside an arc, regions bounded
+  by one half of a circle drawn as two arcs, an outline written in pieces, and the regions of a sketch used twice.
+  Both converters.
+- A region that names an old curve lying over one it already has is read, and a curve found for a region has to
+  meet its neighbours in every region it bounds. Both converters.
+- Sketch splines take the curve their record stores, of any degree, closed or open. Before, only cubic splines whose
+  points follow each other were read, as a curve drawn anew through the points. Splines can bound picked regions and
+  can be construction. Both converters.
+- A sketch used by a second extrude goes to that extrude, with the regions picked for it. The copy SolidWorks keeps
+  for it was often given to the extrude before or after, which then used the wrong sketch. Both converters.
+- Fillets, chamfers and variable fillets that name the end of one region of an extrude find its edges. Some of
+  these ends were taken for sides. Both converters.
+- Extrudes with a draft angle are written with it, one angle for each direction, driven by its own dimension. They
+  were written with straight walls. Both converters.
+- A picked region that SolidCraft doesn't find with the side of each curve given is asked for by its curves alone.
+  Both converters.
+- A boss or cut that takes its whole sketch, but whose record names one outline of it, is no longer cut down to
+  that outline. Both converters.
+- A circle that only an arc's record explains is now read as that arc. Both converters.
+- A line whose own record says it is construction is now always read so. Some were taken for part of the outline.
+  Both converters.
+- Of two readings of a round's edges, one that names the same edge twice is tried last; an edge named several
+  times counts once, and a straight edge a neighbouring round shortened counts as still there. Both converters.
+- A chamfer given by two distances is now read as such; it was read as its first distance at 45 degrees.
+  Both converters.
+- An arc whose centre could be either of two points takes the one its own record has. Both converters.
+- A Hole Wizard slot may lie outside the body and cut nothing, where no other way gives the part. Both converters.
+- A round face that SolidCraft and the file cut open along different lines no longer counts as a different
+  shape. Both converters.
+- Keep the editable tree where SolidCraft can't build a fillet or chamfer. A fillet that is exactly as wide as
+  a round face beside its edge is made 0.0001 mm smaller, and its dimension keeps its value. Up to three others
+  stay in the tree suppressed, only where every difference from the part's own solid lies at their edges and is
+  no larger than they can make. The report names them and says the shape is not the original. Both converters.
+- A rebuild is told to be the part by its faces and edges first: each must be one of the part's own, within
+  0.01 mm. SolidCraft can take minutes to cut two solids from each other that lie within thousandths of a
+  millimetre, and may give no answer then. Where faces or edges don't pair up, cutting decides as before. A
+  design found not to be the part is not compared again. Both converters.
+- The plugin keeps to its 300 s. Past the limit the search still wrote out a design for each way it had left,
+  for up to 80 s, and a last build could start just before the limit.
+- Read the edges of fillets and chamfers in old files, which write a face in full once and name it by a number
+  after that, the radius of a fillet whose dimension has a name of its own or is another one's, and the distance
+  of a chamfer that has no name in the record. Both converters.
+- Read the spacing and direction of linear patterns in older files, which store both without the
+  empty text and with a shorter lead than newer ones. Both converters.
+- A search is given up where the features left cannot make up what the build has too little of. This check
+  was written before but never ran unless the part had a scale feature. At first it also turns back where
+  the features left are only unlikely to make up the difference. Both converters.
+- The search for a fillet's or chamfer's edges now stops when the time for the rebuild is up. It could run on for minutes past the 300 s, because it asks SolidCraft nothing and never looked at the clock.
 - Checks that a delivered model follows every source dimension and matches the
   saved solid by surface distance and by picture, and generated right and wrong
   models that test the delivery audit itself.
@@ -27,10 +120,29 @@ Each release has a survey log in `logs/survey-<version>.md`.
   and an arc runs the way its record says. A choice that does not read whole is left as before. An
   outline picked whole is read whether one of its curves names it or all of them do. Both converters.
 
+- Read whether an extrude adds or removes material from its own record. Its class number, type or name,
+  used before, could say the wrong one. Both converters.
+
+- Complete an outline from the sketch's own curve records where a line has only one end named by the
+  points. The missing curve was looked for among the free points before, and often left out without a
+  note. The curves already read keep their numbers and dimensions. Both converters.
+
 ### Changed
 - The plugin rebuilds large parts in less time, so more of them arrive with their feature tree inside
   its 300 s. It no longer has SolidCraft build a design again only to ask something else about it, and
   it matches the edges of fillets about three times as fast. The checks and the limit are the same.
+- Compare the rebuilt part with its solid once, in the form that is delivered. The search compared its
+  own form first and the delivered one after it. Anything changed after the comparison is still
+  compared again. Both converters.
+- Stop sooner where nothing more can be found. The edges of a fillet are not searched again for faces
+  it does not ask about, the search goes on once from each solid that different ways to make a cut
+  come to, and a build is given up when the holes still to come cannot take away what is too much.
+  Both converters.
+- The Python reader lists the same sketches as the plugin. It took a sketch that is listed without
+  dimensions by its name alone, such as a flat pattern's bend lines, and missed a hole's placement
+  sketch listed that way.
+- Read sketch points whose record has another mark before the coordinates. They were taken for curves,
+  and every curve that names its ends by a later place in the list got the wrong points. Both converters.
 - Do not take a curve record for a point where the curve starts at the 31st point of its sketch. It
   moved the point with its number to the origin, and the curve was lost. Both converters.
 - `check_shape.py` draws matched bodies under one name. SolidCraft hatches a cut face by the body's
@@ -55,7 +167,15 @@ Each release has a survey log in `logs/survey-<version>.md`.
 - Write a circular sketch pattern as a SolidCraft pattern with its number of copies as a parameter,
   and extrude such a sketch as the area drawn, so that added copies count. Partial circles, linear
   patterns and copies that share a corner are still separate curves. Both converters.
-- Do not read a sketch pattern's number of copies as a distance of nearly 0. Both converters.
+- Read drafts whose list of face points comes after 12 zero bytes, not 16, as in files saved by
+  SolidWorks 2012 and one later file. Both converters.
+- Read all curves, dimensions and relations of sketches in files saved by SolidWorks 2012. A reference
+  is 8 bytes there, not 12, so only the first curve of each point was read, no current dimension and
+  half of each relation. Both converters.
+- Read round sizes (such as 500 mm) in files saved by SolidWorks 2012. They were read four bytes off,
+  as nearly 0. Both converters.
+- Do not read a sketch pattern's number of copies as a distance of nearly 0, or give it a size its
+  name stood for earlier. Both converters.
 - Take the axis of a distance from its record's class where its points are as far apart both ways.
   It was always taken as horizontal, and changing it could conflict. Both converters.
 - Find a sketch's ellipses faster in the Python reader, with the same result. One public part took

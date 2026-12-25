@@ -17,6 +17,8 @@ use crate::verify::Evaluator;
 
 pub const MAX_SOLUTIONS: usize = 40;
 pub const BUDGET: usize = 200_000;
+/// How many steps of the edge search go by before it asks the clock again.
+const STEPS_PER_LOOK: usize = 32;
 
 /// A SolidCraft face: (side | end | blend, design feature id, curve / start|top|bottom|end / edge).
 pub type ScFace = (&'static str, i64, String);
@@ -106,6 +108,27 @@ fn unnumbered(name: &str) -> &str {
         Some((pair, n)) if !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()) => pair,
         _ => name,
     }
+}
+
+/// `edges` and the other pieces of each circle's rim among them, out of `all` (every edge as
+/// (mid point, name)): SolidWorks names a rim once where SolidCraft may have it in pieces
+/// (`F2:side:c5|F2:start~2`), each of them to pick where the tangent chain is off.
+fn with_pieces(edges: &[(Value, String)], all: &[(Value, String)]) -> Vec<(Value, String)> {
+    static R: OnceLock<Regex> = OnceLock::new();
+    let circle = R.get_or_init(|| Regex::new(r":side:c\d+(?:[#|)~]|$)").unwrap());
+    let mut out = edges.to_vec();
+    for (mid, name) in all {
+        let pair = unnumbered(name);
+        if pair != name && circle.is_match(pair) && !out.iter().any(|e| &e.1 == name) && edges.iter().any(|e| unnumbered(&e.1) == pair) {
+            out.push((mid.clone(), name.clone()));
+        }
+    }
+    out
+}
+
+/// `edges` with every piece of each circle's rim among them, in the design `prefix`.
+pub fn whole_circles(prefix: &Value, edges: &[(Value, String)], ev: &mut dyn Evaluator) -> Vec<(Value, String)> {
+    body_edges_raw(prefix, ev).map_or_else(|| edges.to_vec(), |(_, raw)| with_pieces(edges, &raw))
 }
 
 /// A sheet metal flange's face: `F3:top:l1`, `F3:end0:l1#[F8:side:a1]`, `F3:bend.outer:l3`.
@@ -211,6 +234,14 @@ fn faces_typed(name: &str, type_of: &dyn Fn(i64) -> Option<String>) -> Option<Sc
             });
             continue;
         }
+        // a face a mirror or pattern copied (`F8:side:l4@F9.1`): SolidWorks names it as a side of the
+        // mirror or pattern, whichever kind of face it copies
+        static COPIED: OnceLock<Regex> = OnceLock::new();
+        let copied = COPIED.get_or_init(|| Regex::new(r"^(F\d+:.+)@F(\d+)\.(\d+)(?:#\[.*\])?(?:#\d+)?$").unwrap());
+        if let Some(c) = copied.captures(&part).filter(|c| c[1].matches('[').count() == c[1].matches(']').count()) {
+            out.push(("side", c[2].parse().ok()?, format!("{}@{}", &c[1], &c[3])));
+            continue;
+        }
         let m = face_re().captures(&part)?;
         let fid: i64 = m[1].parse().ok()?;
         out.push(if let Some(c) = m.get(2) {
@@ -296,6 +327,15 @@ pub fn body_faces(design: &Value, ev: &mut dyn Evaluator) -> Vec<Value> {
     ev.faces(design).and_then(|v| v.as_array().cloned()).unwrap_or_default()
 }
 
+/// `from` and all that meets it, or what meets it, and so on.
+fn reached<T: Copy + Eq + std::hash::Hash>(from: T, meets: &HashMap<T, HashSet<T>>) -> HashSet<T> {
+    let (mut all, mut left) = (HashSet::from([from]), vec![from]);
+    while let Some(x) = left.pop() {
+        left.extend(meets.get(&x).into_iter().flatten().filter(|y| all.insert(**y)));
+    }
+    all
+}
+
 fn key_pair(a: &ScFace, b: &ScFace) -> (ScFace, ScFace) {
     if a <= b { (a.clone(), b.clone()) } else { (b.clone(), a.clone()) }
 }
@@ -311,16 +351,49 @@ pub fn solve(
     sw_edges: &[Edge], sc_edges: &[ScEdge], design_id: &HashMap<u32, Vec<i64>>, sketch_curves: &HashMap<i64, Vec<String>>,
     known: Option<&[Amap]>, blends: &HashMap<i64, Vec<String>>, ends: &[Edge], all_edges: &[ScEdge],
 ) -> Vec<Solution> {
-    solve_skipping(sw_edges, sc_edges, design_id, sketch_curves, known, blends, ends, all_edges, 0, false)
+    solve_skipping(sw_edges, sc_edges, design_id, sketch_curves, known, blends, ends, all_edges, 0, false, &|| false)
 }
 
 /// `solve`, leaving out up to `max_skip` of SolidWorks' edges that no assignment can name at all
-/// (each answer then has fewer edges; those with more come first).
+/// (each answer then has fewer edges; those with more come first). It stops once `late`, with what it
+/// has: a search over many edges can take minutes, and nothing is built after that.
 #[allow(clippy::too_many_arguments)]
 fn solve_skipping(
     sw_edges: &[Edge], sc_edges: &[ScEdge], design_id: &HashMap<u32, Vec<i64>>, sketch_curves: &HashMap<i64, Vec<String>>,
-    known: Option<&[Amap]>, blends: &HashMap<i64, Vec<String>>, ends: &[Edge], all_edges: &[ScEdge], max_skip: usize, distinct: bool,
+    known: Option<&[Amap]>, blends: &HashMap<i64, Vec<String>>, ends: &[Edge], all_edges: &[ScEdge], max_skip: usize, distinct: bool, late: &dyn Fn() -> bool,
 ) -> Vec<Solution> {
+    if late() {
+        return vec![];
+    }
+    let kinds_fit = |r: &FaceRef, face: &ScFace| -> bool {
+        if !design_id.get(&r.fid).is_some_and(|ds| ds.contains(&face.1)) {
+            return false;
+        }
+        let d = face.1;
+        if !r.side {
+            return face.0 == "end";
+        }
+        face.0 == if blends.contains_key(&d) { "blend" } else { "side" }
+    };
+    // SolidWorks gives the faces a mirror or pattern copied one number for all of them or several, so
+    // such a reference can be any of its copies and is bound to none. Beside one, a face can be a
+    // copy of its own (`F8:side:l1@1` for a side of F8)
+    let copy_of = |r: &FaceRef, face: &ScFace, beside_copy: bool| -> bool {
+        r.side && face.2.contains('@') && design_id.get(&r.fid).is_some_and(|ds| ds.contains(&face.1)
+            || beside_copy && ds.iter().any(|d| face.2.starts_with(&format!("F{d}:side:"))))
+    };
+    let copied_ref = |r: &FaceRef| r.side && design_id.get(&r.fid)
+        .is_some_and(|ds| sc_edges.iter().flat_map(|e| [&e.0 .0, &e.0 .1]).any(|f| ds.contains(&f.1) && f.2.contains('@')));
+    let copied: HashSet<FaceRef> = sw_edges.iter().flat_map(|e| [e.0, e.1]).collect::<HashSet<_>>().into_iter().filter(copied_ref).collect();
+    let pair_fits = |a: &FaceRef, f1: &ScFace, b: &FaceRef, f2: &ScFace| (kinds_fit(a, f1) || copy_of(a, f1, copied.contains(b))) && (kinds_fit(b, f2) || copy_of(b, f2, copied.contains(a)));
+    let can_be = |(a, b): &Edge, (f1, f2): &ScPair| pair_fits(a, f1, b, f2)
+        || pair_fits(a, f2, b, f1)
+        || (a == b && !copied.contains(a) && (kinds_fit(a, f1) || kinds_fit(a, f2)));
+    // (an edge no edge of the body can be, by kind and feature alone: more than may be left out end
+    // it here. `candidates_less_one` asks once for each edge and face, hundreds of times)
+    if sw_edges.iter().filter(|e| !sc_edges.iter().any(|x| can_be(e, &x.0))).nth(max_skip).is_some() {
+        return vec![];
+    }
     let all_edges = if all_edges.is_empty() { sc_edges } else { all_edges };
     let touching: HashSet<(ScFace, ScFace)> = all_edges.iter().map(|(fc, _, _)| key_pair(&fc.0, &fc.1)).collect();
     // (face ref, face ref) pairs that must touch: an edge's end faces border its faces
@@ -335,6 +408,21 @@ fn solve_skipping(
             }
         }
     }
+    // the outline a side is of, as the number of the feature's sides that meet one after another (1:
+    // a closed curve's, a hole's or a disc's), and in SolidWorks whether its edges name all of it
+    let mut meets: HashMap<&ScFace, HashSet<&ScFace>> = HashMap::new();
+    for (a, b) in all_edges.iter().map(|e| (&e.0 .0, &e.0 .1)).filter(|(a, b)| a != b && a.0 == "side" && b.0 == "side" && a.1 == b.1) {
+        meets.entry(a).or_default().insert(b);
+        meets.entry(b).or_default().insert(a);
+    }
+    let own: HashMap<FaceRef, HashSet<FaceRef>> = borders.iter().map(|(r, bs)| (*r, bs.iter().filter(|b| b.fid == r.fid).copied().collect())).collect();
+    let outline: HashMap<FaceRef, (usize, bool)> = if ends.is_empty() { HashMap::new() } else {
+        sw_edges.iter().flat_map(|e| [e.0, e.1]).filter(|r| r.side).map(|r| {
+            let all = reached(r, &own);
+            let whole = if all.len() == 1 { !borders.contains_key(&r) } else { all.iter().all(|x| own[x].len() > 1) };
+            (r, (all.len(), whole))
+        }).collect()
+    };
     // a curve whose face comes in pieces can be several SolidWorks entities
     static PIECE: OnceLock<Regex> = OnceLock::new();
     let piece = PIECE.get_or_init(|| Regex::new(r"F(\d+):side:([A-Za-z]+\d+)(#\[[^\]]*\])").unwrap());
@@ -352,6 +440,8 @@ fn solve_skipping(
         in_pool: bool,
         /// How many SolidWorks entities it can stand for.
         hosts: usize,
+        /// How many of its feature's sides are of the same outline.
+        outline: usize,
     }
     struct PoolEdge<'a> {
         edge: &'a ScEdge,
@@ -372,6 +462,7 @@ fn solve_skipping(
                 face: f,
                 in_pool: f.0 == (if blend.is_some() { "blend" } else { "side" }) && pool.contains(&f.2),
                 hosts: split_n.get(&(f.1, f.2.clone())).copied().unwrap_or(1),
+                outline: reached(f, &meets).len(),
             });
             faces.len() - 1
         });
@@ -380,8 +471,11 @@ fn solve_skipping(
         .filter_map(|(a, b)| Some((*number.get(a)?, *number.get(b)?))).flat_map(|(a, b)| [(a, b), (b, a)]).collect();
     let get = |r: &FaceRef, bound: &Bound| bound.iter().find(|x| x.0 == *r).map(|x| x.1);
     // whether `r` can be `face`: what that binds (nothing where it is bound so already)
-    let fits = |r: &FaceRef, face: usize, bound: &Bound| -> Option<Option<(FaceRef, usize)>> {
+    let fits = |r: &FaceRef, face: usize, bound: &Bound, beside: &FaceRef| -> Option<Option<(FaceRef, usize)>> {
         let f = &faces[face];
+        if copy_of(r, f.face, copied.contains(beside)) {
+            return Some(None);
+        }
         if !design_id.get(&r.fid)?.contains(&f.face.1) {
             return None;
         }
@@ -412,16 +506,6 @@ fn solve_skipping(
         }
         Some(Some((*r, face)))
     };
-    let kinds_fit = |r: &FaceRef, face: &ScFace| -> bool {
-        if !design_id.get(&r.fid).is_some_and(|ds| ds.contains(&face.1)) {
-            return false;
-        }
-        let d = face.1;
-        if !r.side {
-            return face.0 == "end";
-        }
-        face.0 == if blends.contains_key(&d) { "blend" } else { "side" }
-    };
     // edges on a flange's whole end go before those on a numbered piece of it (`F10:end1:…#2`):
     // the walls a cut through the flange's far edge leaves, which SolidCraft numbers as pieces of
     // its end
@@ -441,66 +525,76 @@ fn solve_skipping(
     let pool: Vec<Vec<&PoolEdge>> = sw_edges
         .iter()
         // (an edge SolidWorks gives as one face twice, a cylinder's rim: any edge of that face)
-        .map(|(a, b)| {
-            numbered
-                .iter()
-                .filter(|e| {
-                    let (f1, f2) = (&e.edge.0 .0, &e.edge.0 .1);
-                    (kinds_fit(a, f1) && kinds_fit(b, f2))
-                        || (kinds_fit(a, f2) && kinds_fit(b, f1))
-                        || (a == b && (kinds_fit(a, f1) || kinds_fit(a, f2)))
-                })
-                .collect()
-        })
+        .map(|e| numbered.iter().filter(|x| can_be(e, &x.edge.0)).collect())
         .collect();
 
     struct Ctx<'a> {
         solutions: Vec<(Vec<&'a PoolEdge<'a>>, Bound)>,
         work: usize,
         edges: usize,
+        /// For each edge on copied faces, the first that SolidWorks names as it does.
+        alike: Vec<Option<usize>>,
+        /// Steps taken (the clock is asked every `STEPS_PER_LOOK`), and whether time was up.
+        steps: usize,
+        stopped: bool,
+        late: &'a dyn Fn() -> bool,
     }
     /// An edge that can be taken, and the faces that binds.
     type Opt<'a> = (&'a PoolEdge<'a>, [Option<(FaceRef, usize)>; 2]);
-    let matches = |work: &mut usize, i: usize, bound: &mut Bound, used: &[usize]| -> Vec<Opt> {
+    let matches = |work: &mut usize, i: usize, bound: &mut Bound, used: &[(usize, usize)]| -> Vec<Opt> {
         let (a, b) = sw_edges[i];
-        let mut out: Vec<(usize, Opt)> = Vec::new();
+        let mut out: Vec<((usize, usize), usize, Opt)> = Vec::new();
         for &e in &pool[i] {
             *work += 1;
             for (f1, f2) in [e.faces, (e.faces.1, e.faces.0)] {
-                let Some(b1) = fits(&a, f1, bound) else { continue };
-                let b2 = if a == b {
+                let Some(b1) = fits(&a, f1, bound, &b) else { continue };
+                let b2 = if a == b && !copied.contains(&a) {
                     // SolidWorks gives one face for it (a cylinder's rim between its end and its
                     // side): an edge of that face, the other face left open
                     None
                 } else {
                     let n = bound.len();
                     bound.extend(b1);
-                    let b2 = fits(&b, f2, bound);
+                    let b2 = fits(&b, f2, bound, &a);
                     bound.truncate(n);
                     let Some(b2) = b2 else { continue };
                     b2
                 };
-                if used.contains(&e.name) {
+                let mut twin = 0;
+                if used.iter().any(|u| u.1 == e.name) {
                     if distinct {
                         continue; // (each SolidWorks edge its own: a solid's bends)
                     }
                     // an edge already taken: only by an entity sharing its curve with a neighbour
                     let shared = [(&a, f1), (&b, f2)].iter().any(|(r, f)| r.side && bound.iter().any(|(r2, v)| r2 != *r && v == f));
                     if !shared {
-                        continue;
+                        // or by its twin, last: an edge SolidWorks has in pieces, each with the same
+                        // two faces, can be whole here
+                        if copied.contains(&a) || copied.contains(&b) || !used.iter().any(|&(j, n)| n == e.name && (sw_edges[j] == (a, b) || sw_edges[j] == (b, a))) {
+                            continue;
+                        }
+                        twin = 1;
                     }
                 }
                 let taken = [b1, b2].iter().flatten().filter(|(_, f)| bound.iter().any(|(_, v)| v == f)).count();
-                out.push((taken, (e, [b1, b2])));
+                // (only the order: whether SolidWorks' face is of an outline with as many sides)
+                let unlike = [b1, b2].iter().flatten().filter(|(r, f)| outline.get(r).is_some_and(|&(n, whole)| if whole { faces[*f].outline != n } else { faces[*f].outline < n })).count();
+                out.push(((twin, taken), unlike, (e, [b1, b2])));
             }
         }
-        // faces no other entity has first: sharing a split curve is the exception
-        out.sort_by_key(|(taken, o)| (*taken, o.0.end_pieces)); // stable
-        out.into_iter().map(|o| o.1).collect()
+        // faces no other entity has first: sharing a split curve is the exception. Then those of an
+        // outline with as many sides: a hole's rim or a slot's on a plate's outline is found wrong
+        // only once the outline runs out of edges, after thousands of steps
+        out.sort_by_key(|(taken, unlike, o)| (*taken, *unlike, o.0.end_pieces)); // stable
+        out.into_iter().map(|o| o.2).collect()
     };
-    type Matches<'a, 'b> = &'b dyn Fn(&mut usize, usize, &mut Bound, &[usize]) -> Vec<Opt<'a>>;
-    fn walk<'a>(ctx: &mut Ctx<'a>, left: &[usize], bound: &mut Bound, used: &mut Vec<usize>, picked: &mut Vec<(usize, &'a PoolEdge<'a>)>, matches: Matches<'a, '_>) {
-        if ctx.solutions.len() >= MAX_SOLUTIONS || ctx.work > BUDGET {
+    type Matches<'a, 'b> = &'b dyn Fn(&mut usize, usize, &mut Bound, &[(usize, usize)]) -> Vec<Opt<'a>>;
+    fn walk<'a>(ctx: &mut Ctx<'a>, left: &[usize], bound: &mut Bound, used: &mut Vec<(usize, usize)>, picked: &mut Vec<(usize, &'a PoolEdge<'a>)>, matches: Matches<'a, '_>) {
+        ctx.steps += 1;
+        if ctx.steps % STEPS_PER_LOOK == 0 {
+            ctx.stopped |= (ctx.late)();
+        }
+        if ctx.stopped || ctx.solutions.len() >= MAX_SOLUTIONS || ctx.work > BUDGET {
             return;
         }
         if left.is_empty() {
@@ -518,12 +612,16 @@ fn solve_skipping(
                 best = Some((i, opts));
             }
         }
-        let (i, opts) = best.unwrap();
+        let (i, mut opts) = best.unwrap();
+        // edges SolidWorks names alike, on copied faces: in the body's order, not in every order
+        if let Some(last) = picked.iter().filter(|(j, _)| ctx.alike[i].is_some() && ctx.alike[*j] == ctx.alike[i]).map(|(_, e)| e.name).max() {
+            opts.retain(|(e, _)| e.name > last);
+        }
         let rest: Vec<usize> = left.iter().copied().filter(|j| *j != i).collect();
         for (e, binds) in opts {
             let n = bound.len();
             bound.extend(binds.into_iter().flatten());
-            used.push(e.name);
+            used.push((i, e.name));
             picked.push((i, e));
             walk(ctx, &rest, bound, used, picked, matches);
             picked.pop();
@@ -531,7 +629,9 @@ fn solve_skipping(
             bound.truncate(n);
         }
     }
-    let mut ctx = Ctx { solutions: Vec::new(), work: 0, edges: sw_edges.len() };
+    let alike: Vec<Option<usize>> = sw_edges.iter().map(|e| (copied.contains(&e.0) || copied.contains(&e.1))
+        .then(|| sw_edges.iter().position(|x| x == e || (x.1, x.0) == *e)).flatten()).collect();
+    let mut ctx = Ctx { solutions: Vec::new(), work: 0, edges: sw_edges.len(), alike, steps: 0, stopped: false, late };
     // restarts: each way of placing the most constrained edge is searched on its own budget
     let every: Vec<usize> = (0..sw_edges.len()).collect();
     let empty = [Amap::new()];
@@ -539,7 +639,25 @@ fn solve_skipping(
         Some(k) if !k.is_empty() => k,
         _ => &empty,
     };
+    // all the search asks of a start: the faces of these edges' references, of those beside them and
+    // of their features' other ends, and what else is on a face an edge could take. Starts that
+    // differ in other faces only (an earlier fillet's, elsewhere) are one search: where that found
+    // nothing it isn't run again
+    let asked: HashSet<FaceRef> = sw_edges.iter().flat_map(|e| [e.0, e.1])
+        .flat_map(|r| borders.get(&r).into_iter().flatten().copied().chain([r, FaceRef { side: false, fid: r.fid, v: 1u32.wrapping_sub(r.v) }])).collect();
+    let taken_faces: HashSet<usize> = pool.iter().flatten().flat_map(|e| [e.faces.0, e.faces.1]).collect();
+    let mut nothing: HashSet<BTreeSet<(bool, u32, u32, usize)>> = HashSet::new();
     for k in starts {
+        ctx.stopped |= late();
+        if ctx.stopped {
+            break;
+        }
+        let same: BTreeSet<_> = k.iter().map(|(r, f)| (r, number[f])).filter(|(r, f)| asked.contains(r) || taken_faces.contains(f))
+            .map(|(r, f)| (r.side, r.fid, r.v, f)).collect();
+        if nothing.contains(&same) {
+            continue;
+        }
+        let had = ctx.solutions.len();
         let mut bound: Bound = k.iter().map(|(r, f)| (*r, number[f])).collect();
         let firsts: Vec<(usize, Vec<Opt>)> = every.iter().map(|&i| (i, matches(&mut ctx.work, i, &mut bound, &[]))).collect();
         let dead = firsts.iter().filter(|(_, o)| o.is_empty()).count();
@@ -553,11 +671,14 @@ fn solve_skipping(
             ctx.work = 0;
             let n = bound.len();
             bound.extend(binds.into_iter().flatten());
-            walk(&mut ctx, &rest, &mut bound, &mut vec![e.name], &mut vec![(i0, e)], &matches);
+            walk(&mut ctx, &rest, &mut bound, &mut vec![(i0, e.name)], &mut vec![(i0, e)], &matches);
             bound.truncate(n);
-            if ctx.solutions.len() >= MAX_SOLUTIONS {
+            if ctx.stopped || ctx.solutions.len() >= MAX_SOLUTIONS {
                 break;
             }
+        }
+        if ctx.solutions.len() == had {
+            nothing.insert(same);
         }
     }
     let solutions: Vec<(Vec<(Value, String)>, Amap)> = ctx.solutions.into_iter().map(|(found, bound)| {
@@ -586,8 +707,8 @@ fn solve_skipping(
 
 /// The edge sets the fillet could round in the design `prefix` (everything before it), each with
 /// the assignments that reach it. Smooth edges (an arc running on from a line) are left out.
-pub fn candidates(prefix: &Value, fillet: &Feature, feats: &[Feature], ev: &mut dyn Evaluator, known: Option<&[Amap]>) -> Vec<Solution> {
-    grouped_candidates(prefix, fillet, feats, ev, known, false)
+pub fn candidates(prefix: &Value, fillet: &Feature, feats: &[Feature], ev: &mut dyn Evaluator, known: Option<&[Amap]>, part: &[PartEdge]) -> Vec<Solution> {
+    grouped_candidates(prefix, fillet, feats, ev, known, false, part)
 }
 
 /// Where `candidates` finds none: the edge sets with one of the edges SolidWorks names left out
@@ -597,13 +718,19 @@ pub fn candidates_less_one(prefix: &Value, fillet: &Feature, feats: &[Feature], 
     if fillet.edges.len() < 3 {
         return vec![];
     }
-    grouped_candidates(prefix, fillet, feats, ev, known, true)
+    grouped_candidates(prefix, fillet, feats, ev, known, true, &[])
 }
 
-fn grouped_candidates(prefix: &Value, fillet: &Feature, feats: &[Feature], ev: &mut dyn Evaluator, known: Option<&[Amap]>, less_one: bool) -> Vec<Solution> {
-    let mut out = candidates_with(prefix, fillet, feats, ev, known, less_one);
-    if !fillet.edge_alternatives.is_empty() {
-        out.truncate(crate::verify::MAX_FILLET_CHOICES);
+fn grouped_candidates(prefix: &Value, fillet: &Feature, feats: &[Feature], ev: &mut dyn Evaluator, known: Option<&[Amap]>, less_one: bool, part: &[PartEdge]) -> Vec<Solution> {
+    if fillet.edge_alternatives.is_empty() {
+        return candidates_with(prefix, fillet, feats, ev, known, less_one, part);
+    }
+    // the original selection first, unless it names one edge, with the same faces at its ends,
+    // twice: it holds more than a selection then
+    let last = repeats_an_edge(fillet);
+    let mut out = vec![];
+    if !last {
+        append_alternatives(&mut out, candidates_with(prefix, fillet, feats, ev, known, less_one, part));
     }
     for (edges, ends) in &fillet.edge_alternatives {
         let mut alt = fillet.clone();
@@ -612,10 +739,19 @@ fn grouped_candidates(prefix: &Value, fillet: &Feature, feats: &[Feature], ev: &
         alt.edge_lines.clear();
         alt.edge_alternatives.clear();
         if !less_one || alt.edges.len() >= 3 {
-            append_alternatives(&mut out, candidates_with(prefix, &alt, feats, ev, known, less_one));
+            append_alternatives(&mut out, candidates_with(prefix, &alt, feats, ev, known, less_one, part));
         }
     }
+    if last {
+        append_alternatives(&mut out, candidates_with(prefix, fillet, feats, ev, known, less_one, part));
+    }
     out
+}
+
+fn repeats_an_edge(fillet: &Feature) -> bool {
+    let sorted = |&(a, b): &(FaceRef, FaceRef)| if a <= b { (a, b) } else { (b, a) };
+    let mut seen = std::collections::BTreeSet::new();
+    fillet.edges.iter().zip(&fillet.edge_ends).any(|(e, ends)| !seen.insert((sorted(e), sorted(ends))))
 }
 
 fn append_alternatives(out: &mut Vec<Solution>, alternatives: Vec<Solution>) {
@@ -626,30 +762,56 @@ fn append_alternatives(out: &mut Vec<Solution>, alternatives: Vec<Solution>) {
     }
 }
 
-/// Edge sets the part no longer has, first: an edge the fillet or chamfer took away isn't an edge
-/// of the finished part, so a set with edges that are still there (same middle, mm) is likely
-/// another place the names fit too. This only orders the sets. `middles`: of each edge of the
-/// part's own solid.
-pub fn rounded_first(solutions: &mut [Solution], middles: &[[f64; 3]]) {
+/// Start, end and middle (mm) of an edge of the part's own solid.
+pub type PartEdge = ([f64; 3], [f64; 3], [f64; 3]);
+
+/// Whether an edge with this middle is an edge of the finished part. A whole circle may start
+/// anywhere on it, so its middle is any point as far from its centre; and a straight edge may have
+/// been shortened since, so its middle is any point of a straight edge.
+fn still_there(edges: &[PartEdge]) -> impl Fn(&Value) -> bool {
     const TOL: f64 = 1e-3;
-    if solutions.len() < 2 || middles.is_empty() {
-        return;
-    }
     let cell = |p: &[f64; 3]| p.map(|x| (x / TOL).floor() as i64);
+    let dist = |a: &[f64; 3], b: &[f64; 3]| (0..3).map(|k| (a[k] - b[k]).powi(2)).sum::<f64>().sqrt();
     let mut cells: HashMap<[i64; 3], Vec<[f64; 3]>> = HashMap::new();
-    for m in middles {
+    let mut circles: Vec<([f64; 3], f64)> = Vec::new();
+    let mut lines: Vec<([f64; 3], [f64; 3], f64)> = Vec::new();
+    for (start, end, m) in edges {
+        let length = dist(start, end);
+        if length > 1e-6 && dist(&[0, 1, 2].map(|k| (start[k] + end[k]) / 2.0), m) < 1e-6 {
+            lines.push((*start, *end, length));
+        }
         cells.entry(cell(m)).or_default().push(*m);
+        if dist(start, end) < 1e-6 && dist(start, m) > 1e-6 {
+            circles.push(([0, 1, 2].map(|k| (start[k] + m[k]) / 2.0), dist(start, m) / 2.0));
+        }
     }
-    let there = |mid: &Value| {
+    move |mid| {
         let p = [0, 1, 2].map(|k| mid[k].as_f64().unwrap_or(f64::NAN));
         let c = cell(&p);
         (0..27).any(|n| {
             let key = [c[0] + n % 3 - 1, c[1] + n / 3 % 3 - 1, c[2] + n / 9 - 1];
-            cells.get(&key).is_some_and(|v| v.iter().any(|m| (0..3).map(|k| (m[k] - p[k]).powi(2)).sum::<f64>().sqrt() <= TOL))
-        })
+            cells.get(&key).is_some_and(|v| v.iter().any(|m| dist(m, &p) <= TOL))
+        }) || circles.iter().any(|(centre, r)| (dist(centre, &p) - r).abs() <= TOL)
+            || lines.iter().any(|(a, b, length)| dist(a, &p) + dist(b, &p) - length <= 1e-7)
+    }
+}
+
+/// Edge sets the part no longer has, first: an edge the fillet or chamfer took away isn't an edge
+/// of the finished part, so a set with edges that are still there is likely another place the names
+/// fit too. This only orders the sets. `edges`: of the part's own solid.
+pub fn rounded_first(solutions: &mut [Solution], edges: &[PartEdge]) {
+    if solutions.len() < 2 || edges.is_empty() {
+        return;
+    }
+    let there = still_there(edges);
+    // (a reading can name an edge several times)
+    let once = |s: &Solution| s.0.iter().map(|e| &e.1).collect::<HashSet<_>>().len();
+    let left = |s: &Solution| {
+        let mut seen = HashSet::new();
+        s.0.iter().filter(|e| seen.insert(e.1.clone()) && there(&e.0)).count()
     };
-    let most = solutions.iter().map(|s| s.0.len()).max().unwrap_or(0);
-    solutions.sort_by_cached_key(|s| most - s.0.len() + s.0.iter().filter(|e| there(&e.0)).count()); // stable
+    let most = solutions.iter().map(once).max().unwrap_or(0);
+    solutions.sort_by_cached_key(|s| most - once(s) + left(s)); // stable
 }
 
 /// Keep the original search allowance and give a grouped reading a bounded fallback.
@@ -936,12 +1098,10 @@ fn merged_face_edges(prefix: &Value, feats: &[Feature], sc: &[ScEdge], faces: &[
             if let Some(sn) = unit(cross(line, n)) { sweeps.push((id, curve.into(), a, line, n, sn, lo, hi)); }
         }
         // A cap can retain an earlier body's name after two joined pads. Only
-        // a single convex straight loop with no offset has a bounded cap here.
+        // convex straight loops, each beside the others, with no offset have bounded caps here.
         if records.is_empty() || start != 0.0 || !matches!(e["direction"].as_str(), Some("positive" | "negative")) { continue; }
-        let polygon = (|| -> Option<Vec<V>> {
-            let loops = g["profiles"]["loops"].as_array()?;
-            if loops.len() != 1 { return None; }
-            let ids = loops[0].as_array()?;
+        let polygon = |ids: &Value| -> Option<Vec<V>> {
+            let ids = ids.as_array()?;
             if ids.len() < 3 || ids.len() > 1024 { return None; }
             let curves = sk["sketch"]["curves"].as_array()?;
             let mut pairs = Vec::new();
@@ -972,8 +1132,17 @@ fn merged_face_edges(prefix: &Value, feats: &[Feature], sc: &[ScEdge], faces: &[
                 if turns.iter().all(|t| *t > 1e-8) || turns.iter().all(|t| *t < -1e-8) { return Some(poly); }
             }
             None
-        })();
-        if let (Some(poly), Some(id)) = (polygon, g["id"].as_i64()) {
+        };
+        let polygons: Vec<Vec<V>> = g["profiles"]["loops"].as_array().filter(|l| l.len() <= 64)
+            .and_then(|l| l.iter().map(polygon).collect()).unwrap_or_default();
+        let middle = |p: &[V]| [0, 1, 2].map(|k| p.iter().map(|v| v[k]).sum::<f64>() / p.len() as f64);
+        // (one within another is a hole's outline)
+        let within = |p: V, poly: &[V]| {
+            let turns: Vec<f64> = (0..poly.len()).map(|i| dot(cross(sub(poly[(i+1)%poly.len()], poly[i]), sub(p, poly[i])), n)).collect();
+            turns.iter().all(|t| *t > 0.0) || turns.iter().all(|t| *t < 0.0)
+        };
+        if polygons.iter().enumerate().any(|(i, a)| polygons.iter().enumerate().any(|(j, b)| i != j && b.iter().copied().chain([middle(b)]).any(|p| within(p, a)))) { continue; }
+        for (poly, id) in polygons.iter().filter_map(|p| Some((p, g["id"].as_i64()?))) {
             for (which, h) in [("start", 0.0), ("top", if e["direction"] == "positive" { depth } else { -depth })] {
                 caps.push((id, which.into(), poly.clone(), n, [0, 1, 2].map(|k| o[k] + h*n[k])));
             }
@@ -1028,7 +1197,22 @@ fn merged_face_edges(prefix: &Value, feats: &[Feature], sc: &[ScEdge], faces: &[
     out
 }
 
-fn candidates_with(prefix: &Value, fillet: &Feature, feats: &[Feature], ev: &mut dyn Evaluator, known: Option<&[Amap]>, less_one: bool) -> Vec<Solution> {
+/// The side faces a round names, by the number SolidWorks gives a face: that of the sketch curve it
+/// is made from (`Sketch::numbered`).
+fn numbered_faces(fillet: &Feature, feats: &[Feature], design_id: &HashMap<u32, Vec<i64>>) -> Amap {
+    let mut out = Amap::new();
+    for r in fillet.edges.iter().chain(&fillet.edge_ends).flat_map(|e| [e.0, e.1]).filter(|r| r.side) {
+        let curve = feats.iter().find(|f| f.fid == r.fid).and_then(|f| f.profile.as_ref())
+            .and_then(|p| feats.iter().rev().find(|x| &x.name == p && x.kind == "sketch" && x.sketch.is_some())).and_then(|x| x.sketch.as_ref())
+            .and_then(|sk| sk.numbered.get(&(r.v as u32)));
+        if let (Some(curve), Some([d])) = (curve, design_id.get(&r.fid).map(Vec::as_slice)) {
+            out.insert(r, ("side", *d, curve.clone()));
+        }
+    }
+    out
+}
+
+fn candidates_with(prefix: &Value, fillet: &Feature, feats: &[Feature], ev: &mut dyn Evaluator, known: Option<&[Amap]>, less_one: bool, part: &[PartEdge]) -> Vec<Solution> {
     // (a solid's bends: each SolidWorks edge a SolidCraft edge of its own)
     let distinct = fillet.kind == "sheetconvert";
     let Some((every, raw, records)) = body_edges_records(prefix, ev) else { return vec![] };
@@ -1037,7 +1221,7 @@ fn candidates_with(prefix: &Value, fillet: &Feature, feats: &[Feature], ev: &mut
     }
     let smooth = smooth_pairs(prefix);
     let imports: HashSet<i64> = prefix["features"].as_array().into_iter().flatten().filter(|f| f["type"] == "import").filter_map(|f| f["id"].as_i64()).collect();
-    let sc: Vec<ScEdge> = every
+    let mut not_seams: Vec<ScEdge> = every
         .iter()
         .filter(|e| {
             let (a, b) = &e.0;
@@ -1045,10 +1229,19 @@ fn candidates_with(prefix: &Value, fillet: &Feature, feats: &[Feature], ev: &mut
             // of one curve's face, the same; an imported body's faces are all numbered: two of them
             // are two faces)
             let seam = a.0 == "side" && b.0 == "side" && a.1 == b.1 && ((!imports.contains(&a.1) && a.2.starts_with("face:") && b.2.starts_with("face:")) || a.2 == b.2);
-            !seam && !(a.0 == "side" && b.0 == "side" && smooth.contains(&(a.1, key2(&a.2, &b.2))))
+            !seam
         })
         .cloned()
         .collect();
+    // the search keeps so many answers: those on edges the part no longer has first
+    if !part.is_empty() {
+        let there = still_there(part);
+        not_seams.sort_by_cached_key(|e| there(&e.1)); // stable
+    }
+    let sc: Vec<ScEdge> = not_seams.iter().filter(|e| {
+        let (a, b) = &e.0;
+        !(a.0 == "side" && b.0 == "side" && smooth.contains(&(a.1, key2(&a.2, &b.2))))
+    }).cloned().collect();
     let feats_json = prefix["features"].as_array().cloned().unwrap_or_default();
     let by_name: HashMap<&str, &Value> = feats_json.iter().map(|f| (f["name"].as_str().unwrap_or(""), f)).collect();
     // (a feature the design builds as several, `Name (2)` on: a tab with an outline on each of two
@@ -1072,13 +1265,13 @@ fn candidates_with(prefix: &Value, fillet: &Feature, feats: &[Feature], ev: &mut
         }
     }
     // a sheet metal plate's numbered faces stand for curves of its sketch too, and an imported
-    // body's for the curves it has none of
-    for f in feats_json.iter().filter(|f| f["type"].as_str().is_some_and(|t| t.starts_with("sheet_") || t == "import")) {
+    // body's, and a mirror's or pattern's copies, for the curves they have none of
+    for f in feats_json.iter().filter(|f| f["type"].as_str().is_some_and(|t| t.starts_with("sheet_") || matches!(t, "import" | "mirror" | "pattern"))) {
         let id = f["id"].as_i64().unwrap_or(0);
         let mut extra: Vec<String> = Vec::new();
         for e in &sc {
             for fc in [&e.0 .0, &e.0 .1] {
-                let own = fc.2.starts_with("face:") || (matches!(f["type"].as_str(), Some("sheet_flange" | "sheet_tab")) && fc.0 == "side") || fc.2.starts_with("far:") || fc.2.starts_with("near:");
+                let own = fc.2.starts_with("face:") || (matches!(f["type"].as_str(), Some("sheet_flange" | "sheet_tab")) && fc.0 == "side") || fc.2.starts_with("far:") || fc.2.starts_with("near:") || fc.2.contains('@');
                 if fc.1 == id && own && !extra.contains(&fc.2) {
                     extra.push(fc.2.clone());
                 }
@@ -1092,16 +1285,30 @@ fn candidates_with(prefix: &Value, fillet: &Feature, feats: &[Feature], ev: &mut
         .map(|f| (f["id"].as_i64().unwrap_or(0), f["edge_names"].as_array().map_or(vec![], |a| a.iter().map(|x| x.as_str().unwrap_or("").to_string()).collect())))
         .collect();
     if !less_one {
-        let mut out = solve_skipping(&fillet.edges, &sc, &design_id, &curves, known, &blends, &fillet.edge_ends, &every, 0, distinct);
         let wanted: HashSet<u32> = fillet.edges.iter().flat_map(|e| [e.0, e.1]).map(|r| r.fid).collect();
         let joined = feats.iter().any(|f| wanted.contains(&f.fid) && f.kind == "boss" &&
             by_name.get(f.name.as_str()).is_some_and(|g| g["operation"] == "join"));
-        if joined {
-            let aliases = merged_face_edges(prefix, feats, &sc, &body_faces(prefix, ev), &wanted, &records);
+        // the side faces by the numbers of their curves' records, where those say; then as earlier
+        // rounds left the faces; then without them, as those may have been another set that only
+        // looks right; then with the edges the sketch draws smooth too, as a sketch with
+        // several outlines can have a pair of curves that is smooth in one place and not in another
+        let mut out: Vec<Solution> = Vec::new();
+        let numbered = vec![numbered_faces(fillet, feats, &design_id)];
+        let agree: Vec<Amap> = known.unwrap_or(&[]).iter().filter(|k| numbered[0].iter().all(|(r, face)| k.get(r).is_none_or(|x| x == face)))
+            .map(|k| k.iter().chain(&numbered[0]).map(|(r, face)| (*r, face.clone())).collect()).collect();
+        let (said, more) = (!numbered[0].is_empty(), not_seams.len() > sc.len());
+        let tries = [
+            (said && !agree.is_empty(), Some(agree.as_slice()), &sc), (said, Some(numbered.as_slice()), &sc), (said && more, Some(numbered.as_slice()), &not_seams),
+            (true, known, &sc), (known.is_some_and(|k| !k.is_empty()), None, &sc), (more, None, &not_seams),
+        ];
+        for (_, known, sc) in tries.into_iter().filter(|x| x.0) {
+            if !out.is_empty() { break; }
+            out = solve_skipping(&fillet.edges, sc, &design_id, &curves, known, &blends, &fillet.edge_ends, &every, 0, distinct, &|| ev.out_of_time());
+            let aliases = if joined { merged_face_edges(prefix, feats, sc, &body_faces(prefix, ev), &wanted, &records) } else { vec![] };
             if !aliases.is_empty() {
                 let augmented: Vec<ScEdge> = aliases.iter().chain(sc.iter()).cloned().collect();
                 let all: Vec<ScEdge> = every.iter().chain(aliases.iter()).cloned().collect();
-                let extra = solve_skipping(&fillet.edges, &augmented, &design_id, &curves, known, &blends, &fillet.edge_ends, &all, 0, distinct);
+                let extra = solve_skipping(&fillet.edges, &augmented, &design_id, &curves, known, &blends, &fillet.edge_ends, &all, 0, distinct, &|| ev.out_of_time());
                 for s in extra {
                     let names = |x: &Solution| x.0.iter().map(|p| p.1.clone()).collect::<BTreeSet<_>>();
                     if !out.iter().any(|o| names(o) == names(&s)) { out.push(s); }
@@ -1120,7 +1327,7 @@ fn candidates_with(prefix: &Value, fillet: &Feature, feats: &[Feature], ev: &mut
         } else {
             fillet.edge_ends.clone()
         };
-        for s in solve_skipping(&edges, &sc, &design_id, &curves, known, &blends, &ends, &every, 0, distinct) {
+        for s in solve_skipping(&edges, &sc, &design_id, &curves, known, &blends, &ends, &every, 0, distinct, &|| ev.out_of_time()) {
             if more.len() < MAX_SOLUTIONS && !more.iter().any(|m| m.0 == s.0) {
                 more.push(s);
             }
@@ -1129,7 +1336,7 @@ fn candidates_with(prefix: &Value, fillet: &Feature, feats: &[Feature], ev: &mut
     // edges SolidWorks still names that a feature before the fillet took off (a fillet made before
     // a cut that was put in ahead of it later): up to half of them left out
     if more.is_empty() && fillet.edges.len() >= 4 {
-        for s in solve_skipping(&fillet.edges, &sc, &design_id, &curves, known, &blends, &fillet.edge_ends, &every, fillet.edges.len() / 2, distinct) {
+        for s in solve_skipping(&fillet.edges, &sc, &design_id, &curves, known, &blends, &fillet.edge_ends, &every, fillet.edges.len() / 2, distinct, &|| ev.out_of_time()) {
             if more.len() < MAX_SOLUTIONS && !more.iter().any(|m| m.0 == s.0) {
                 more.push(s);
             }
@@ -1145,7 +1352,7 @@ fn candidates_with(prefix: &Value, fillet: &Feature, feats: &[Feature], ev: &mut
             }
             let edges: Vec<Edge> = keep.iter().map(|&j| fillet.edges[j]).collect();
             let ends: Vec<Edge> = if fillet.edge_ends.len() == fillet.edges.len() { keep.iter().map(|&j| fillet.edge_ends[j]).collect() } else { fillet.edge_ends.clone() };
-            for s in solve_skipping(&edges, &sc, &design_id, &curves, known, &blends, &ends, &every, 0, distinct) {
+            for s in solve_skipping(&edges, &sc, &design_id, &curves, known, &blends, &ends, &every, 0, distinct, &|| ev.out_of_time()) {
                 if more.len() < MAX_SOLUTIONS && !more.iter().any(|m| m.0 == s.0) {
                     more.push(s);
                 }
@@ -1335,6 +1542,193 @@ mod tests {
         assert_eq!(round_between(&circle(20.0, 0.0), &circle(12.0, 6.0), &[]), None);
     }
 
+    #[test]
+    fn a_start_that_found_nothing_stands_for_those_that_differ_elsewhere() {
+        use super::{Amap, FaceRef, ScEdge, ScFace, Solution};
+        let side = |fid, v| FaceRef { side: true, fid, v };
+        let face = |c: &str| -> ScFace { ("side", 2, c.to_string()) };
+        let corners: Vec<ScEdge> = [("l1", "l2"), ("l2", "l3"), ("l3", "l4"), ("l4", "l1")].iter()
+            .map(|(a, b)| ((face(a), face(b)), json!([0, 0, 0]), format!("F2:side:{a}|F2:side:{b}"))).collect();
+        let curves = [(2, ["l1", "l2", "l3", "l4"].map(String::from).to_vec())].into();
+        let solve = |known: &[&Amap]| -> Vec<Solution> {
+            let known: Vec<Amap> = known.iter().map(|k| (*k).clone()).collect();
+            super::solve(&[(side(50, 7), side(50, 8))], &corners, &[(50, vec![2])].into(), &curves, Some(&known), &Default::default(), &[], &[])
+        };
+        let with = |binds: &[(FaceRef, ScFace)]| -> Amap { binds.iter().cloned().collect() };
+        let elsewhere = (side(60, 1), ("side", 9, "l1".to_string()));
+        let apart = with(&[(side(50, 7), face("l1")), (side(50, 8), face("l3"))]); // two faces that don't meet
+        let apart_too = with(&[(side(50, 7), face("l1")), (side(50, 8), face("l3")), elsewhere.clone()]);
+        assert!(solve(&[&apart, &apart_too]).is_empty());
+        // one that differs in a face the edge asks for is searched, and keeps all it had bound
+        let good = with(&[(side(50, 7), face("l1")), (side(50, 8), face("l2")), elsewhere]);
+        assert_eq!(solve(&[&apart, &apart_too, &good]), solve(&[&good]));
+        assert_eq!(solve(&[&good])[0].1, [good.clone()]);
+        // so is one where only another entity on one of the edge's faces differs
+        let held = with(&[(side(50, 7), face("l1")), (side(50, 9), face("l2")), (side(50, 10), face("l4"))]);
+        let free = with(&[(side(50, 7), face("l1")), (side(50, 9), face("l2"))]);
+        assert!(solve(&[&held]).is_empty());
+        assert_eq!(solve(&[&held, &free]), solve(&[&free]));
+        assert!(!solve(&[&free]).is_empty());
+    }
+
+    /// A round can name the faces a mirror or pattern copied, each a side of that mirror or pattern.
+    #[test]
+    fn a_round_on_copied_faces_is_offered_their_edges() {
+        use super::FaceRef;
+        let pair = |n: &str| super::faces(n).unwrap();
+        assert_eq!(pair("F4:start|F8:side:l4#[F2:top]@F9.1#[F4:top]"), (("end", 4, "start".into()), ("side", 9, "F8:side:l4#[F2:top]@1".into())));
+        assert_eq!(pair("F8:start@F9.2|F31:point:p1:bore:side:1@F8.1@F9.2~2").1, ("side", 9, "F31:point:p1:bore:side:1@F8.1@2".into()));
+        // (a face beside a copied one is its own)
+        assert_eq!(pair("F4:start#[F13:side:c2@F15.1]|F4:side:l1").0, ("end", 4, "start".into()));
+        let feat = |kind: &str, name: &str, fid| { let mut f = crate::features::Feature::new(kind, name, 0, ""); f.fid = fid; f };
+        let mut round = feat("fillet", "Fillet1", 70);
+        // (one number for every face copied)
+        let (cap, copy, own) = (FaceRef { side: false, fid: 40, v: 1 }, FaceRef { side: true, fid: 50, v: 33333 }, FaceRef { side: true, fid: 45, v: 1 });
+        round.edges = vec![(copy, copy), (own, copy), (cap, copy)];
+        round.edge_ends = vec![(cap, cap), (cap, cap), (copy, copy)];
+        let edge = |name: &str| json!({"name": name, "mid": [0, 0, 0], "start": [0, 0, 0], "end": [0, 0, 1]});
+        let mut body = Edges(vec![edge("F4:top|F4:side:l1"), edge("F4:top|F8:side:l1@F9.1"), edge("F4:top|F8:side:l2@F9.1"), edge("F8:side:l1@F9.1|F8:side:l2@F9.1"), edge("F8:side:l1@F9.1|F8:side:l3@F9.1")]);
+        let prefix = json!({"features": [{"id": 4, "name": "Boss", "type": "extrude"}, {"id": 8, "name": "Cut", "type": "extrude"}, {"id": 9, "name": "Mirror", "type": "mirror", "features": [8]}]});
+        let found = super::candidates(&prefix, &round, &[feat("boss", "Boss", 40), feat("cut", "Cut", 45), feat("mirror", "Mirror", 50)], &mut body, None, &[]);
+        let names: BTreeSet<BTreeSet<&str>> = found.iter().map(|s| s.0.iter().map(|e| e.1.as_str()).collect()).collect();
+        let with = |rim| BTreeSet::from([rim, "F8:side:l1@F9.1|F8:side:l2@F9.1", "F8:side:l1@F9.1|F8:side:l3@F9.1"]);
+        assert_eq!(names, BTreeSet::from([with("F4:top|F8:side:l1@F9.1"), with("F4:top|F8:side:l2@F9.1")]));
+    }
+
+    #[test]
+    fn a_circles_rim_in_pieces_is_picked_whole() {
+        let edge = |n: &str| (json!([0.0, 0.0, 0.0]), n.to_string());
+        let all: Vec<_> = ["F2:side:c5|F2:start~1", "F2:side:c5|F2:start~2", "F2:side:l1|F2:start~1", "F2:side:l1|F2:start~2", "F2:side:c6|F2:start~1"]
+            .iter().map(|n| edge(n)).collect();
+        let got: Vec<String> = super::with_pieces(&[all[1].clone(), all[2].clone()], &all).into_iter().map(|e| e.1).collect();
+        // the circle's other half; not a line's other piece, nor another circle's
+        assert_eq!(got, ["F2:side:c5|F2:start~2", "F2:side:l1|F2:start~1", "F2:side:c5|F2:start~1"]);
+    }
+
+    /// SolidWorks has a rim in two pieces between the same faces where SolidCraft has it whole.
+    #[test]
+    fn an_edge_in_two_pieces_can_be_one_whole_edge() {
+        use super::{FaceRef, ScEdge};
+        let (cap, side) = (FaceRef { side: false, fid: 50, v: 1 }, FaceRef { side: true, fid: 50, v: 3 });
+        let rim = |n: u8| -> ScEdge { ((("end", 2, "top".into()), ("side", 2, "l1".into())), json!([n, 0, 0]), format!("F2:side:l1|F2:top~{n}")) };
+        let curves = [(2, vec!["l1".to_string()])].into();
+        let solve = |body: &[ScEdge]| -> Vec<String> {
+            let found = super::solve(&[(cap, side), (side, cap)], body, &[(50, vec![2])].into(), &curves, None, &Default::default(), &[], &[]);
+            found[0].0.iter().map(|e| e.1.clone()).collect()
+        };
+        assert_eq!(solve(&[rim(1)]), ["F2:side:l1|F2:top~1", "F2:side:l1|F2:top~1"]);
+        assert_eq!(solve(&[rim(1), rim(2)]), ["F2:side:l1|F2:top~1", "F2:side:l1|F2:top~2"]); // both where there are two
+    }
+
+    /// What earlier rounds took the faces for, and what the sketch draws smooth, are given up where
+    /// they leave no edge for this one.
+    #[test]
+    fn a_round_is_searched_again_without_the_earlier_faces() {
+        use super::{Amap, FaceRef};
+        let feat = |kind: &str, name: &str, fid| { let mut f = crate::features::Feature::new(kind, name, 0, ""); f.fid = fid; f };
+        let side = |v| FaceRef { side: true, fid: 40, v };
+        let mut round = feat("fillet", "Fillet1", 70);
+        round.edges = vec![(side(0), side(1))];
+        let names = ["F4:side:l1|F4:side:l2", "F4:side:l2|F4:side:l3"];
+        // points along one line are smooth where the lines meet
+        let found = |points: [[f64; 2]; 4], known: Option<&[Amap]>| -> BTreeSet<String> {
+            let mut body = Edges(names.iter().map(|n| json!({"name": n, "mid": [0, 0, 0], "start": [0, 0, 0], "end": [0, 0, 1]})).collect());
+            let prefix = json!({"features": [{"id": 3, "type": "sketch", "name": "S", "sketch": {"points": points.map(|p| json!({"pos": p})),
+                "curves": [{"id": "l1", "type": "line", "a": 0, "b": 1}, {"id": "l2", "type": "line", "a": 1, "b": 2}, {"id": "l3", "type": "line", "a": 2, "b": 3}]}},
+                {"id": 4, "name": "Boss", "type": "extrude", "sketch": 3}]});
+            super::candidates(&prefix, &round, &[feat("boss", "Boss", 40)], &mut body, known, &[]).into_iter().flat_map(|s| s.0).map(|e| e.1).collect()
+        };
+        let (bent, straight) = ([[0.0, 0.0], [1.0, 0.0], [2.0, 0.0], [2.0, 1.0]], [[0.0, 0.0], [1.0, 0.0], [2.0, 0.0], [3.0, 0.0]]);
+        let wrong: Amap = [(side(0), ("side", 4, "l1".to_string())), (side(1), ("side", 4, "l3".to_string()))].into();
+        assert_eq!(found(bent, None), BTreeSet::from([names[1].to_string()]));
+        assert_eq!(found(bent, Some(&[wrong])), BTreeSet::from([names[1].to_string()]));
+        assert_eq!(found(straight, None), names.map(String::from).into());
+    }
+
+    /// A plate's outline, its slots and its holes, all rounded at once: the holes are found among the
+    /// closed curves and the slots among the outlines of four, not tried on the plate's outline first.
+    #[test]
+    fn a_plates_holes_and_slots_are_matched_with_their_like() {
+        use super::{Edge, FaceRef, ScEdge, ScFace};
+        let (cap, side) = (|v| FaceRef { side: false, fid: 50, v }, |v| FaceRef { side: true, fid: 50, v });
+        let loops: [&[u32]; 6] = [&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10], &[11, 12, 13, 14], &[15, 16, 17, 18], &[19], &[20], &[21]];
+        let (mut asked, mut ends, mut body): (Vec<Edge>, Vec<Edge>, Vec<ScEdge>) = (vec![], vec![], vec![]);
+        for (v, name) in [(0, "top"), (1, "bottom")] {
+            // (the holes come first in SolidWorks' list, and last in the body's)
+            for l in loops.iter().rev() {
+                for (i, s) in l.iter().enumerate() {
+                    asked.push((cap(v), side(*s)));
+                    ends.push((side(l[(i + l.len() - 1) % l.len()]), side(l[(i + 1) % l.len()])));
+                }
+            }
+            let end: ScFace = ("end", 2, name.to_string());
+            for s in 1..22 { body.push(((end.clone(), ("side", 2, format!("l{s}"))), json!([0, 0, 0]), format!("F2:{name}|F2:side:l{s}"))); }
+        }
+        let mut all = body.clone();
+        for l in loops.iter().filter(|l| l.len() > 1) {
+            for (i, s) in l.iter().enumerate() {
+                let n = l[(i + 1) % l.len()];
+                all.push(((("side", 2, format!("l{s}")), ("side", 2, format!("l{n}"))), json!([0, 0, 0]), format!("F2:side:l{s}|F2:side:l{n}")));
+            }
+        }
+        let curves = [(2, (1..22).map(|k| format!("l{k}")).collect())].into();
+        // (the clock is asked every so many steps: this one gives it no more than a few looks)
+        let n = std::cell::Cell::new(0);
+        let late = || { n.set(n.get() + 1); n.get() > 40 };
+        let found = super::solve_skipping(&asked, &body, &[(50, vec![2])].into(), &curves, None, &Default::default(), &ends, &all, 0, false, &late);
+        assert_eq!(found.first().map(|s| s.0.len()), Some(42));
+    }
+
+    /// A search over many edges stops as soon as the clock says the time is up.
+    #[test]
+    fn the_edge_search_stops_when_the_time_is_up() {
+        use super::{FaceRef, ScEdge, ScFace};
+        let face = |k: usize| -> ScFace { ("side", 2, format!("l{k}")) };
+        // nine faces that all meet, and twelve entities that need a face each
+        let edges: Vec<ScEdge> = (1..10).flat_map(|a| (a + 1..10).map(move |b| (a, b)))
+            .map(|(a, b)| ((face(a), face(b)), json!([0, 0, 0]), format!("F2:side:l{a}|F2:side:l{b}"))).collect();
+        let curves = [(2, (1..10).map(|k| format!("l{k}")).collect())].into();
+        let side = |v| FaceRef { side: true, fid: 50, v };
+        let asked: Vec<_> = (0..12).map(|v| (side(v), side(v + 1))).collect();
+        let looks = |after: usize| {
+            let n = std::cell::Cell::new(0);
+            let late = || { n.set(n.get() + 1); n.get() > after };
+            let found = super::solve_skipping(&asked, &edges, &[(50, vec![2])].into(), &curves, None, &Default::default(), &[], &[], 0, false, &late);
+            assert!(found.is_empty());
+            n.get()
+        };
+        assert_eq!(looks(0), 1);
+        assert_eq!(looks(5), 6); // it doesn't go on after the clock said so
+        // nor start where more edges can be none of the body's than may be left out
+        let with_one_unbuilt = [&asked[..1], &[(FaceRef { side: true, fid: 99, v: 1 }, side(0))]].concat();
+        let looked = |max_skip: usize| {
+            let n = std::cell::Cell::new(0);
+            let late = || { n.set(n.get() + 1); false };
+            let found = super::solve_skipping(&with_one_unbuilt, &edges, &[(50, vec![2])].into(), &curves, None, &Default::default(), &[], &[], max_skip, false, &late);
+            (n.get(), found.is_empty())
+        };
+        assert_eq!(looked(0), (1, true));
+        assert!(!looked(1).1);
+        // the evaluator's clock is the one it asks
+        struct Late;
+        impl crate::verify::Evaluator for Late {
+            fn evaluate(&mut self, _: &serde_json::Value) -> Option<crate::verify::Eval> { None }
+            fn edges(&mut self, _: &serde_json::Value) -> Option<serde_json::Value> {
+                Some(json!([{"name": "F1:face:0|F1:face:1", "mid": [0, 0, 0], "start": [0, 0, 0], "end": [0, 1, 0]}]))
+            }
+            fn faces(&mut self, _: &serde_json::Value) -> Option<serde_json::Value> { None }
+            fn difference_volume(&mut self, _: &serde_json::Value, _: &serde_json::Value) -> Option<f64> { None }
+            fn now(&self) -> f64 { 0.0 }
+            fn out_of_time(&self) -> bool { true }
+        }
+        let mut body = crate::features::Feature::new("import", "Body", 0, "");
+        body.fid = 24;
+        let mut chamfer = crate::features::Feature::new("chamfer", "Chamfer", 0, "");
+        chamfer.edges = vec![(FaceRef { side: true, fid: 24, v: 1 }, FaceRef { side: true, fid: 24, v: 0 })];
+        let prefix = json!({"features": [{"id": 1, "name": "Body", "type": "import"}]});
+        assert!(super::candidates(&prefix, &chamfer, &[body], &mut Late, None, &[]).is_empty());
+    }
+
     struct Edges(Vec<serde_json::Value>);
     impl crate::verify::Evaluator for Edges {
         fn evaluate(&mut self, _: &serde_json::Value) -> Option<crate::verify::Eval> { None }
@@ -1342,6 +1736,52 @@ mod tests {
         fn faces(&mut self, _: &serde_json::Value) -> Option<serde_json::Value> { None }
         fn difference_volume(&mut self, _: &serde_json::Value, _: &serde_json::Value) -> Option<f64> { None }
         fn now(&self) -> f64 { 0.0 }
+    }
+
+    /// Seven like holes: their rims on the wrong end alone are more answers than are kept.
+    #[test]
+    fn the_search_starts_from_edges_the_part_no_longer_has() {
+        use crate::features::{FaceRef, Feature};
+        let mut ev = Edges([("start", 0.0), ("top", 5.0)].iter().flat_map(|(end, z)| (1..8).map(move |k|
+            json!({"name": format!("F2:side:c{k}|F2:{end}"), "mid": [10.0 * k as f64 + 1.0, 0.0, z]}))).collect());
+        let curves: Vec<_> = (1..8).map(|k| json!({"id": format!("c{k}"), "type": "circle", "center": 0})).collect();
+        let prefix = json!({"features": [{"id": 1, "name": "Sketch", "type": "sketch", "sketch": {"points": [], "curves": curves}},
+            {"id": 2, "name": "Boss", "type": "extrude", "sketch": 1, "operation": "new_body"}]});
+        let mut boss = Feature::new("boss", "Boss", 0, "");
+        boss.fid = 40;
+        let mut round = Feature::new("fillet", "Round", 0, "");
+        round.edges = (1..4).map(|v| (FaceRef { side: true, fid: 40, v }, FaceRef { side: false, fid: 40, v: 1 })).collect();
+        let part: Vec<PartEdge> = (1..8).map(|k| 10.0 * k as f64).map(|x| ([x, 1.0, 0.0], [x, 1.0, 0.0], [x, -1.0, 0.0])).collect();
+        let mut on = |part: &[PartEdge], end: &str| {
+            let found = super::candidates(&prefix, &round, &[boss.clone()], &mut ev, None, part);
+            found[0].0.len() == 3 && found[0].0.iter().all(|e| e.1.ends_with(end))
+        };
+        assert!(on(&[], ":start") && on(&part, ":top"));
+    }
+
+    /// The four corners of a square are alike; the numbers of the lines' records say which one.
+    #[test]
+    fn a_side_face_is_the_curve_with_its_number() {
+        use crate::features::{FaceRef, Feature, Sketch};
+        let mut ev = Edges((1..5).map(|k| json!({"name": format!("F2:side:l{k}|F2:side:l{}", k % 4 + 1), "mid": [k as f64, 0.0, 5.0]})).collect());
+        let curves: Vec<_> = (1..5).map(|k| json!({"id": format!("l{k}"), "type": "line", "a": k - 1, "b": k % 4})).collect();
+        let points: Vec<_> = [[0, 0], [9, 0], [9, 9], [0, 9]].iter().map(|p| json!({"id": "p", "pos": p})).collect();
+        let prefix = json!({"features": [{"id": 1, "name": "Sketch", "type": "sketch", "sketch": {"points": points, "curves": curves}},
+            {"id": 2, "name": "Boss", "type": "extrude", "sketch": 1, "operation": "new_body"}]});
+        let mut boss = Feature::new("boss", "Boss", 0, "");
+        (boss.fid, boss.profile) = (40, Some("Sketch".into()));
+        let mut round = Feature::new("fillet", "Round", 0, "");
+        round.edges = vec![(FaceRef { side: true, fid: 40, v: 17 }, FaceRef { side: true, fid: 40, v: 4 })];
+        let mut corners = |numbered: &[(u32, &str)]| -> Vec<String> {
+            let mut sketch = Feature::new("sketch", "Sketch", 0, "");
+            let mut sk = Sketch::new("Sketch", 0);
+            sk.numbered = numbered.iter().map(|(n, c)| (*n, c.to_string())).collect();
+            sketch.sketch = Some(sk);
+            super::candidates(&prefix, &round, &[sketch, boss.clone()], &mut ev, None, &[]).into_iter().map(|s| s.0[0].1.clone()).collect()
+        };
+        assert_eq!(corners(&[]).len(), 4);
+        assert_eq!(corners(&[(17, "l3"), (4, "l2")]), ["F2:side:l2|F2:side:l3"]);
+        assert_eq!(corners(&[(17, "l3"), (4, "l1")]).len(), 4); // (they do not meet: every corner again)
     }
 
     /// A round or chamfer can name two faces of an imported body, which come from no sketch curve.
@@ -1362,7 +1802,7 @@ mod tests {
             let mut chamfer = feature("chamfer", "Chamfer", 34);
             chamfer.edges = edges;
             let mut ev = Edges(names.iter().enumerate().map(|(k, n)| json!({"name": n, "mid": [k, 0, 0], "start": [k, 0, 0], "end": [k, 1, 0]})).collect());
-            super::candidates(&prefix, &chamfer, &feats, &mut ev, None).iter().map(|s| s.0.iter().map(|e| e.1.clone()).collect()).collect()
+            super::candidates(&prefix, &chamfer, &feats, &mut ev, None, &[]).iter().map(|s| s.0.iter().map(|e| e.1.clone()).collect()).collect()
         };
         assert_eq!(offered("import", vec![cut, imported]), [["F3:side:c1|F3:top", "F1:face:0|F1:face:1"], ["F3:side:c1|F3:top", "F1:face:1|F1:face:2~1"]]);
         assert!(offered("sheet_plate", vec![imported]).is_empty());
@@ -1579,6 +2019,18 @@ mod tests {
         assert_eq!(choice_limit(&f), 20);
     }
 
+    #[test]
+    fn a_reading_names_an_edge_twice_only_with_the_same_ends() {
+        let face = |side, v| FaceRef { side, fid: 5, v };
+        let (a, c, top, bottom) = (face(true, 1), face(true, 2), face(false, 1), face(false, 0));
+        let mut f = Feature::new("fillet", "Round", 0, "");
+        f.edges = vec![(a, c), (a, top), (c, a)];
+        f.edge_ends = vec![(top, bottom), (c, c), (bottom, top)];
+        assert!(repeats_an_edge(&f));
+        f.edge_ends[2] = (bottom, bottom); // another edge between the same faces
+        assert!(!repeats_an_edge(&f));
+    }
+
     /// An edge the finished part still has was not the one rounded.
     #[test]
     fn edge_sets_the_part_no_longer_has_come_first() {
@@ -1586,11 +2038,28 @@ mod tests {
         let names = |v: &[Solution]| v.iter().map(|s| s.0[0].1.clone()).collect::<Vec<_>>();
         let all = vec![set(&[(1.0, "both"), (2.0, "x")]), set(&[(3.0, "short")]), set(&[(2.0, "one"), (4.0, "x")]), set(&[(3.0, "none"), (4.0, "x")])];
         let mut got = all.clone();
-        rounded_first(&mut got, &[[1.0, 0.0, 5.0], [2.0004, 0.0, 5.0], [3.0, 0.0, 9.0]]);
+        let edge = |m: [f64; 3]| ([m[0], 9.0, m[2]], [m[0], -9.0, m[2]], m);
+        rounded_first(&mut got, &[edge([1.0, 0.0, 5.0]), edge([2.0004, 0.0, 5.0]), edge([3.0, 0.0, 9.0])]);
         assert_eq!(names(&got), ["none", "short", "one", "both"]);
         let mut unchanged = all.clone();
         rounded_first(&mut unchanged, &[]);
         assert_eq!(names(&unchanged), names(&all));
+        // a whole circle, started a quarter turn from where the design's is
+        let mut pair = vec![set(&[(1.0, "there")]), set(&[(4.0, "gone")])];
+        let start = [0.0, 1.0, 5.0];
+        rounded_first(&mut pair, &[(start, start, [0.0, -1.0, 5.0])]);
+        assert_eq!(names(&pair), ["gone", "there"]);
+        // one of two sets names an edge three times
+        let mut pair = vec![set(&[(1.0, "there"), (3.0, "x"), (3.0, "x"), (3.0, "x")]), set(&[(3.0, "x")])];
+        rounded_first(&mut pair, &[edge([1.0, 0.0, 5.0]), edge([7.0, 0.0, 5.0])]);
+        assert_eq!(names(&pair), ["there", "x"]); // (one there, one short: as they came)
+        pair.reverse();
+        rounded_first(&mut pair, &[edge([1.0, 0.0, 5.0]), edge([7.0, 0.0, 5.0])]);
+        assert_eq!(names(&pair), ["x", "there"]);
+        // a straight edge, shortened by a round at one end
+        let mut pair = vec![set(&[(1.0, "there")]), set(&[(4.0, "gone")])];
+        rounded_first(&mut pair, &[([-2.0, 0.0, 5.0], [3.0, 0.0, 5.0], [0.5, 0.0, 5.0])]);
+        assert_eq!(names(&pair), ["gone", "there"]);
     }
 
     #[test]
@@ -1617,6 +2086,25 @@ mod tests {
         assert!(merged_face_edges(&design, &[f.clone()], &sc, &[face.clone()], &wanted, &bad).is_empty());
         design["features"][2]["profiles"]["loops"] = json!([["l1","l2","l3","l4"],["l1","l2","l3","l4"]]);
         assert!(merged_face_edges(&design, &[f], &sc, &[face], &wanted, &records).is_empty());
+    }
+
+    /// A pad of two outlines side by side has two bounded caps; one within the other is a hole.
+    #[test]
+    fn a_pad_of_two_outlines_has_a_cap_on_each() {
+        let made = |at: f64, size: f64| {
+            let points: Vec<_> = [0.0, at].iter().zip([10.0, size]).flat_map(|(x, s)| [[*x, *x / 10.0], [x + s, *x / 10.0], [x + s, x / 10.0 + s], [*x, x / 10.0 + s]]).map(|p| json!({"pos": p})).collect();
+            let curves: Vec<_> = (0..8).map(|i| json!({"id": format!("l{}", i + 1), "type": "line", "a": i, "b": i / 4 * 4 + (i + 1) % 4})).collect();
+            let design = json!({"features": [{"id": 2, "name": "First", "type": "extrude"},
+                {"id": 3, "name": "Profile", "type": "sketch", "plane": {"type": "custom", "plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}, "sketch": {"points": points, "curves": curves}},
+                {"id": 4, "name": "Pad", "type": "extrude", "operation": "join", "sketch": 3, "profiles": {"type": "curves", "loops": [["l1", "l2", "l3", "l4"], ["l5", "l6", "l7", "l8"]]},
+                 "extent": {"convention": "total_distance", "direction": "positive", "distance": "10"}}]});
+            let mut f = Feature::new("boss", "Pad", 0, ""); f.fid = 40;
+            let sc = vec![((("end", 2, "top".into()), ("side", 4, "l2".into())), json!([10, 5, 10]), "edge".into())];
+            let records = [json!({"name": "edge", "start": [10, 0, 10], "end": [10, 10, 10], "mid": [10, 5, 10], "length": 10})];
+            merged_face_edges(&design, &[f], &sc, &[json!({"name": "F2:top", "plane_normal": [0, 0, 1], "point": [5, 5, 10]})], &HashSet::from([40]), &records).len()
+        };
+        assert_eq!(made(20.0, 10.0), 1);
+        assert_eq!(made(2.0, 5.0), 0);
     }
 
     #[test]

@@ -357,10 +357,27 @@ def _correct_repeated_sketches(sw, feats: list) -> None:
 def _shared_sketches(out: list) -> None:
     """A sketch used by a second feature is written again as `SketchN<k>`: no points and no plane
     reference of its own, only which of SketchN's contours it takes (moContourChooser_c, not
-    read). It is given SketchN's geometry and planes; the rebuild check says if that holds."""
+    read). It is given SketchN's geometry and planes; the rebuild check says if that holds.
+    SolidWorks makes it as the feature is made, so its id is the feature's and one, and its record
+    comes after the feature's: the sketch before that one in the records is another feature's."""
     import copy
+    solid = ("boss", "cut", "revolve", "revcut")
+    copies = {f.name for f in out if f.kind == "sketch" and re.match(r"^.*<\d+>$", f.name)}
+    by_id = {f.fid: f for f in out if f.fid and f.kind != "sketch"}
+    owner = {f.name: by_id.get(f.fid - 1) for f in out if f.kind == "sketch" and f.name in copies and f.fid}
+    real = None
+    for f in out:
+        if f.kind == "sketch" and f.name not in copies:
+            real = f.name
+        elif f.kind in solid and real and owner.get(f.profile) not in (None, f):
+            f.profile = real
     base = {f.name: f.sketch for f in out if f.sketch and f.sketch.points}
     moves = []
+    for f in out:
+        made = owner.get(f.name) if f.kind == "sketch" else None
+        if made is not None and made.kind in solid and f.name.rsplit("<", 1)[0] in base:
+            made.profile = f.name
+            moves.append((f, made))
     for f in out:
         s = f.sketch
         m = re.match(r"^(.*)<\d+>$", f.name)
@@ -371,6 +388,8 @@ def _shared_sketches(out: list) -> None:
         new.name, new.offset, new.end, new.used = s.name, s.offset, s.end, False
         new.planes = [(x, t, f"shared sketch: {src.name}'s {how}") for x, t, how in src.planes]
         f.sketch = new
+        if owner.get(f.name) is not None:
+            continue
         index = out.index(f)
         for previous in reversed(out[:index]):
             if previous.kind in ("boss", "cut") and previous.profile == m.group(1):

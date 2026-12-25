@@ -305,6 +305,21 @@ impl Evaluator for CliEvaluator {
     }
 
     fn difference_volume(&mut self, target: &Value, tool: &Value) -> Option<f64> {
+        self.difference(target, tool)?["total"]["volume_mm3"].as_f64()
+    }
+
+    fn difference_pieces(&mut self, target: &Value, tool: &Value) -> Option<Vec<crate::left_out::Piece>> {
+        crate::verify::pieces_from(&self.difference(target, tool)?["bodies"])
+    }
+
+    fn now(&self) -> f64 {
+        self.start.elapsed().as_secs_f64()
+    }
+}
+
+impl CliEvaluator {
+    /// Target minus tool, as SolidCraft measures it.
+    fn difference(&mut self, target: &Value, tool: &Value) -> Option<Value> {
         let target_path = self.write(target);
         let tool_path = self.write(tool);
         let target_eval = self.eval_raw(&target_path, None)?;
@@ -357,13 +372,9 @@ impl Evaluator for CliEvaluator {
             if !eval_from(&evaluated).errors.is_empty() {
                 return None;
             }
-            evaluated["total"]["volume_mm3"].as_f64()
+            Some(evaluated)
         })();
         let _ = std::fs::remove_dir_all(&tmp);
         result
-    }
-
-    fn now(&self) -> f64 {
-        self.start.elapsed().as_secs_f64()
     }
 }

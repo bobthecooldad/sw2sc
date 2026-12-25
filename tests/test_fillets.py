@@ -1,7 +1,9 @@
+import pytest
 import struct
 import unittest
+from unittest import mock
 
-from sw2sc import features, fillets
+from sw2sc import features, fillets, verify
 
 
 def box_edges():
@@ -264,6 +266,53 @@ class SolverTests(unittest.TestCase):
         corner = [s for s in sols if s[0][0][1] == "F2:side:l1|F2:side:l2"][0]
         self.assertEqual(len(corner[1]), 2)
 
+    def test_a_start_that_found_nothing_stands_for_those_that_differ_elsewhere(self):
+        side = lambda fid, n: ("side", fid, n)
+        face = lambda c: ("side", 2, c)
+        solve = lambda known: fillets.solve([(side(50, 7), side(50, 8))], box_edges(), {50: 2},
+                                            {2: ["l1", "l2", "l3", "l4"]}, known)
+        apart = {side(50, 7): face("l1"), side(50, 8): face("l3")}      # two faces that don't meet
+        elsewhere = {side(60, 1): ("side", 9, "l1")}
+        self.assertEqual(solve([apart, {**apart, **elsewhere}]), [])
+        # one that differs in a face the edge asks for is searched, and keeps all it had bound
+        good = {side(50, 7): face("l1"), side(50, 8): face("l2"), **elsewhere}
+        self.assertEqual(solve([apart, {**apart, **elsewhere}, good]), solve([good]))
+        self.assertEqual(solve([good])[0][1], [good])
+        # so is one where only another entity on one of the edge's faces differs
+        held = {side(50, 7): face("l1"), side(50, 9): face("l2"), side(50, 10): face("l4")}
+        free = {side(50, 7): face("l1"), side(50, 9): face("l2")}
+        self.assertEqual(solve([held]), [])
+        self.assertEqual(solve([held, free]), solve([free]))
+        self.assertTrue(solve([free]))
+
+    def test_the_edge_search_stops_when_the_time_is_up(self):
+        side = lambda fid, n: ("side", fid, n)
+        faces = [f"l{i}" for i in range(1, 10)]     # nine faces that all meet but for one pair short
+        edges = [((side(2, a), side(2, b)), [0, 0, 0], f"F2:side:{a}|F2:side:{b}")
+                 for i, a in enumerate(faces) for b in faces[i + 1:]]
+        asked = [(side(50, i), side(50, i + 1)) for i in range(12)]     # twelve entities, nine faces
+        looks = []
+
+        def past(after):
+            looks.append(1)
+            return len(looks) > after
+        solve = lambda: fillets.solve(asked, edges, {50: 2}, {2: faces})
+        with mock.patch.object(verify, "past_deadline", lambda: past(0)):
+            self.assertEqual(solve(), [])
+        self.assertEqual(len(looks), 1)
+        looks.clear()
+        with mock.patch.object(verify, "past_deadline", lambda: past(5)):
+            self.assertEqual(solve(), [])
+        self.assertEqual(len(looks), 6)     # it doesn't go on after the clock said so
+
+    def test_an_edge_that_can_be_none_ends_the_search_at_once(self):
+        side = lambda fid, n: ("side", fid, n)
+        sw = [(side(50, 7), side(50, 8)), (side(99, 1), side(50, 7))]       # feature 99 isn't built
+        args = (sw, box_edges(), {50: 2}, {2: ["l1", "l2", "l3", "l4"]})
+        with mock.patch.object(fillets.re, "finditer", side_effect=AssertionError("it went on")):
+            self.assertEqual(fillets.solve(*args), [])
+        self.assertTrue(fillets.solve(*args, max_skip=1))
+
     def test_impossible_selection_finds_nothing(self):
         # three side faces can't all meet the same entity's face on a 4-sided box... twice over
         sw = [(("side", 50, 7), ("side", 50, 8)), (("side", 50, 8), ("side", 50, 9)),
@@ -344,3 +393,105 @@ class RecordTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_a_plates_holes_and_slots_are_matched_with_their_like(monkeypatch):
+    """A plate's outline, its slots and its holes, all rounded at once: the holes are found among
+    the closed curves and the slots among the outlines of four, not tried on the plate's outline first."""
+    from sw2sc import fillets, verify
+    loops = [list(range(1, 11)), [11, 12, 13, 14], [15, 16, 17, 18], [19], [20], [21]]
+    asked, ends, body = [], [], []
+    side = lambda v: ("side", 50, v)  # noqa: E731
+    for v, name in ((0, "top"), (1, "bottom")):
+        for ring in reversed(loops):   # (the holes come first in SolidWorks' list, last in the body's)
+            for i, s in enumerate(ring):
+                asked.append((("end", 50, v), side(s)))
+                ends.append((side(ring[i - 1]), side(ring[(i + 1) % len(ring)])))
+        body += [((("end", 2, name), ("side", 2, f"l{s}")), [0, 0, 0], f"F2:{name}|F2:side:l{s}") for s in range(1, 22)]
+    both = body + [((("side", 2, f"l{s}"), ("side", 2, f"l{ring[(i + 1) % len(ring)]}")), [0, 0, 0], f"F2:side:l{s}|F2:side:l{i}+")
+                   for ring in loops if len(ring) > 1 for i, s in enumerate(ring)]
+    looks = []
+    monkeypatch.setattr(verify, "past_deadline", lambda: looks.append(1) or len(looks) > 40)
+    found = fillets.solve(asked, body, {50: 2}, {2: [f"l{k}" for k in range(1, 22)]}, ends=ends, all_edges=both)
+    assert found and len(found[0][0]) == 42
+
+
+def test_a_round_on_copied_faces_is_offered_their_edges(monkeypatch):
+    """A round can name the faces a mirror or pattern copied, each a side of that mirror or pattern."""
+    from sw2sc import fillets
+    from sw2sc.features import Feature
+    pair = fillets._faces
+    assert pair("F4:start|F8:side:l4#[F2:top]@F9.1#[F4:top]") == (("end", 4, "start"), ("side", 9, "F8:side:l4#[F2:top]@1"))
+    assert pair("F8:start@F9.2|F31:point:p1:bore:side:1@F8.1@F9.2~2")[1] == ("side", 9, "F31:point:p1:bore:side:1@F8.1@2")
+    # (a face beside a copied one is its own)
+    assert pair("F4:start#[F13:side:c2@F15.1]|F4:side:l1")[0] == ("end", 4, "start")
+    names = ["F4:top|F4:side:l1", "F4:top|F8:side:l1@F9.1", "F4:top|F8:side:l2@F9.1", "F8:side:l1@F9.1|F8:side:l2@F9.1", "F8:side:l1@F9.1|F8:side:l3@F9.1"]
+    edges = [(pair(n), [0, 0, 0], n) for n in names]
+    monkeypatch.setattr(fillets, "body_edges", lambda _p, _c, _t, raw, _r: raw.extend((e[1], e[2]) for e in edges) or edges)
+    monkeypatch.setattr(fillets, "body_faces", lambda *_a: [])
+    monkeypatch.setattr(fillets, "_smooth_pairs", lambda _p: set())
+    def feat(kind, name, fid):
+        f = Feature(kind, name, 0, "")
+        f.fid = fid
+        return f
+    round_, cap = feat("fillet", "Fillet1", 70), ("end", 40, 1)
+    copy, own = ("side", 50, 33333), ("side", 45, 1)     # (one number for every face copied)
+    round_.edges = [(copy, copy), (own, copy), (cap, copy)]
+    round_.edge_ends = [(cap, cap), (cap, cap), (copy, copy)]
+    prefix = {"features": [{"id": 4, "name": "Boss", "type": "extrude"}, {"id": 8, "name": "Cut", "type": "extrude"},
+                           {"id": 9, "name": "Mirror", "type": "mirror", "features": [8]}]}
+    found = fillets.candidates(prefix, round_, [feat("boss", "Boss", 40), feat("cut", "Cut", 45), feat("mirror", "Mirror", 50)], None, None)
+    assert sorted(sorted(n for _m, n in s[0]) for s in found) == [[names[1], *names[3:]], [names[2], *names[3:]]]
+
+
+def test_an_edge_in_two_pieces_can_be_one_whole_edge():
+    """SolidWorks has a rim in two pieces between the same faces where SolidCraft has it whole."""
+    from sw2sc import fillets
+    cap, side = ("end", 50, 1), ("side", 50, 3)
+    rim = lambda n: ((("end", 2, "top"), ("side", 2, "l1")), [n, 0, 0], f"F2:side:l1|F2:top~{n}")  # noqa: E731
+    solve = lambda body: [[n for _m, n in s[0]] for s in fillets.solve([(cap, side), (side, cap)], body, {50: 2}, {2: ["l1"]})]  # noqa: E731
+    assert solve([rim(1)]) == [["F2:side:l1|F2:top~1"] * 2]
+    assert solve([rim(1), rim(2)])[0] == ["F2:side:l1|F2:top~1", "F2:side:l1|F2:top~2"]     # both where there are two
+
+
+def test_a_round_is_searched_again_without_the_earlier_faces(monkeypatch):
+    """What earlier rounds took the faces for, and what the sketch draws smooth, are given up where
+    they leave no edge for this one."""
+    from sw2sc import fillets
+    from sw2sc.features import Feature
+    names = ["F4:side:l1|F4:side:l2", "F4:side:l2|F4:side:l3"]
+    edges = [(fillets._faces(n), [0, 0, 0], n) for n in names]
+    monkeypatch.setattr(fillets, "body_edges", lambda _p, _c, _t, raw, _r: raw.extend((e[1], e[2]) for e in edges) or edges)
+    boss, round_ = Feature("boss", "Boss", 0, ""), Feature("fillet", "Fillet1", 1, "")
+    boss.fid, round_.fid = 40, 70
+    sides = [("side", 40, v) for v in range(3)]
+    round_.edges = [(sides[0], sides[1])]
+    prefix = {"features": [{"id": 3, "type": "sketch", "name": "S", "sketch": {"curves": [{"id": f"l{k}"} for k in (1, 2, 3)]}},
+                           {"id": 4, "name": "Boss", "type": "extrude", "sketch": 3}]}
+    wrong = [{sides[0]: ("side", 4, "l1"), sides[1]: ("side", 4, "l3")}]
+    found = lambda known=None: {n for s in fillets.candidates(prefix, round_, [boss], None, None, known) for _m, n in s[0]}  # noqa: E731
+    monkeypatch.setattr(fillets, "_smooth_pairs", lambda _p: {(4, frozenset(("l1", "l2")))})
+    assert found() == {names[1]}
+    assert found(wrong) == {names[1]}
+    monkeypatch.setattr(fillets, "_smooth_pairs", lambda _p: {(4, frozenset(p)) for p in (("l1", "l2"), ("l2", "l3"))})
+    assert found() == set(names)
+
+
+@pytest.mark.parametrize("at, size, caps", [(20, 10, 1), (2, 5, 0)])
+def test_a_pad_of_two_outlines_has_a_cap_on_each(at, size, caps):
+    """A pad of two outlines side by side has two bounded caps; one within the other is a hole."""
+    from types import SimpleNamespace
+    from sw2sc import fillets
+    points = [{"pos": p} for x, s in ((0, 10), (at, size)) for p in ([x, x / 10], [x + s, x / 10], [x + s, x / 10 + s], [x, x / 10 + s])]
+    curves = [{"id": f"l{i + 1}", "type": "line", "a": i, "b": i // 4 * 4 + (i + 1) % 4} for i in range(8)]
+    design = {"features": [
+        {"id": 2, "name": "First", "type": "extrude"},
+        {"id": 3, "name": "Profile", "type": "sketch", "sketch": {"points": points, "curves": curves},
+         "plane": {"type": "custom", "plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}},
+        {"id": 4, "name": "Pad", "type": "extrude", "operation": "join", "sketch": 3,
+         "profiles": {"type": "curves", "loops": [["l1", "l2", "l3", "l4"], ["l5", "l6", "l7", "l8"]]},
+         "extent": {"convention": "total_distance", "direction": "positive", "distance": "10"}}]}
+    sc = [((("end", 2, "top"), ("side", 4, "l2")), [10, 5, 10], "edge")]
+    records = [{"name": "edge", "start": [10, 0, 10], "end": [10, 10, 10], "mid": [10, 5, 10], "length": 10}]
+    face = {"name": "F2:top", "plane_normal": [0, 0, 1], "point": [5, 5, 10]}
+    assert len(fillets._merged_face_edges(design, [SimpleNamespace(fid=40, name="Pad", kind="boss")], sc, [face], {40}, records)) == caps

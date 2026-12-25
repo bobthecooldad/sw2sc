@@ -19,7 +19,7 @@ import struct
 from dataclasses import dataclass, field, replace
 from itertools import takewhile
 
-from . import archive, combines, ribs, sheetread
+from . import archive, combines, ribs, sheetread, written_faces
 
 STREAM = "Contents/Config-0-ResolvedFeatures"
 _CONFIG_STREAM = re.compile(r"^Contents/Config-(\d+)-ResolvedFeatures$")
@@ -114,9 +114,10 @@ def _unread_ids(edge_tags, feats) -> set:
 
 def _apply_end_faces(edge_tags, blends, extrudes=frozenset(), unread=frozenset()) -> None:
     """Tell end faces from sides in every fillet and chamfer by the whole file's class tags."""
-    from .sketchread import resolve_end_faces
+    from .sketchread import region_end_tags, resolve_end_faces
     parts = [refs for _f, tagged, alt in edge_tags for refs in (tagged, alt)]
-    named = resolve_end_faces(parts, blends, extrudes, unread)
+    regional = region_end_tags([r for refs in parts for r in refs])
+    named = [ends | regional for ends in resolve_end_faces(parts, blends, extrudes, unread)]
     for n, (f, tagged, alt) in enumerate(edge_tags):
         def groups(refs, ends):
             faces = [("end" if t in ends and v < 2 and fd not in blends else "side", fd, v) for t, fd, v, _n in refs]
@@ -164,12 +165,13 @@ def _variable_edge_refs(b, recs, start, end, own, fids, count):
         return []
     refs = [r for _n, pair in groups for r in pair]
     tags = _class_tags(recs)
-    from .sketchread import _end_face_tags
+    from .sketchread import _end_face_tags, region_end_tags
     named = _end_face_tags(refs, tags)
     if not named:
         small = {t for t, *_ in refs} - {t for t, _fd, v, _nxt in refs if v > 1}
         named = small if len(small) == 1 else {t for t, _fd, v, nxt in refs if v <= 1 and nxt < 16}
-    face = lambda r: ("end" if r[0] in named else "side", r[1], r[2])  # noqa: E731
+    regional = region_end_tags(refs, tags)
+    face = lambda r: ("end" if r[0] in named or r[0] in regional and r[2] < 2 else "side", r[1], r[2])  # noqa: E731
     return [(n, face(pair[0]), face(pair[1])) for n, pair in groups]
 
 
@@ -384,6 +386,7 @@ class Sketch:
     name: str
     offset: int
     end: int = 0                                     # one past the sketch's records (its feature boundary)
+    short_handles: bool = False                      # references of 8 bytes, not 12 (see sketchread._short_handles)
     points: dict = field(default_factory=dict)       # id -> (x, y) in metres, sketch plane
     point_order: list = field(default_factory=list)   # original record order, kept when contours remove points
     lines: list = field(default_factory=list)         # (point id, point id)
@@ -403,10 +406,14 @@ class Sketch:
     centre_of: dict = field(default_factory=dict)     # point id -> recorded count of curves centred there
     region: list = field(default_factory=list)        # (kind, curve id) the file's region names
     chain: list = field(default_factory=list)         # the segment numbers of the curves a chain record names, in order
+    numbered: dict = field(default_factory=dict)      # segment number -> curve id, a profile's (see regions.numbered_curves)
     chain_curves: list = field(default_factory=list)  # those curves, for a sweep's path (see regions.chain_curves)
     arcs: list = field(default_factory=list)          # (start id, end id, centre id)
     splines: list = field(default_factory=list)       # ordered interpolating point ids
+    spline_curves: list = field(default_factory=list)  # each spline's (degree, knots, poles) as stored, or None
+    construction_splines: set = field(default_factory=set)  # indices into splines
     circles: list = field(default_factory=list)       # (centre id, radius m)
+    twice_circles: set = field(default_factory=set)   # indices into circles stored twice with no face (see regions)
     circle_markers: set = field(default_factory=set)  # point records used to describe whole-circle radii
     ellipses: list = field(default_factory=list)      # (centre id, major-axis endpoint id, minor radius m)
     conics: list = field(default_factory=list)        # (start id, end id, apex id, rho)
@@ -427,9 +434,12 @@ class Sketch:
     counts: dict = field(default_factory=dict)         # name -> whole number its parameter record holds (copies in a pattern)
     patterns: list = field(default_factory=list)       # SolidCraft sketch patterns written
     outside_points: set = field(default_factory=set)   # ends of model edges its dimensions measure from
+    unattached: set = field(default_factory=set)       # points whose record refers to nothing outside the sketch
     srec_of: dict = field(default_factory=dict)        # (kind, curve-record id) -> emitted curve id
     origin_external: bool = False                   # an external Point1@Origin declaration is present
     diameter_names: set = field(default_factory=set)  # dimension names shown with MOD-DIAM
+    shown: dict = field(default_factory=dict)          # what SolidWorks shows for each dimension (KeyWords)
+    shown_unit: float | None = None                    # the unit it shows lengths in, as mm
     params: list = field(default_factory=list)        # model parameters its dimensions drive
     offsets: list = field(default_factory=list)       # offset loops: {loop, sources, param, value} (SolidCraft ids)
     used: bool = False                                # a later feature has taken its plane reference
@@ -474,6 +484,7 @@ class Feature:
     profile: str | None = None   # name of the sketch an extrude uses
     selected_loops: list | None = None  # contours this feature uses, confirmed by its saved faces
     regions: list | None = None  # the parts of its sketch the record says it takes (see regions.read)
+    edge_regions: tuple | None = None   # (sketch, regions) where some curves (`?n`) are edges of the body (`edge_regions`)
     regions_unread: str = ""     # why a choice of regions in its record could not be used
     split_chain: bool = False  # an explicitly referenced open sketch chain is the split tool
     reason: str = ""
@@ -487,6 +498,7 @@ class Feature:
     end_face: tuple | None = None  # face kind, feature id and entity number
     both_ways: bool = False      # opposing depth echoes with no end spec or a blind end spec
     depth_sides_mm: list = field(default_factory=list)  # a both-ways extrude's sides: [(name, sign, mm)]
+    draft_deg_sides: tuple = ()  # an extrude's draft angles: its first direction's, then its second's (None: straight)
     angle_deg: float = 360.0     # a revolve's angle
     fid: int = 0                 # SolidWorks' id of the feature (what face references name)
     hidden: bool = False         # hidden in every display state SolidWorks saved
@@ -498,6 +510,7 @@ class Feature:
     variable_edge_controls: list = field(default_factory=list)  # face id and ordered radius/center pairs
     chamfer_deg: float | None = None  # a chamfer's angle (None: its second distance is chamfer_mm2)
     chamfer_mm2: float | None = None
+    chamfer_dim2: str = "D3"        # the second distance's dimension
     hole: dict = field(default_factory=dict)  # a hole's sizes (mm, degrees) by SolidCraft's names
     points3d: list = field(default_factory=list)  # a hole's placement points (metres) where they aren't on one plane
     rib_walls: list = field(default_factory=list)  # a rib drawn as separate lines, one wall each: their ids
@@ -506,6 +519,7 @@ class Feature:
     placed3d: object = None                          # a hole's 3D placement sketch where the plane of its points isn't read
     hole_axes: list = field(default_factory=list)  # for each placement point, its hole's axis in the solid, oriented into the material
     alt_kind: str | None = None  # an extrude whose name says the other kind (boss / cut): tried too
+    own_body: bool = False       # a boss that doesn't join the bodies it touches
     from_face: bool = False      # an extrude of a sketch with no curves of its own: a face of the body's outline
     mirror_face: tuple | None = None  # a mirror's face: (side|end, feature id, entity|0/1)
     mirror_planes: list = field(default_factory=list)  # planes its record names: frames
@@ -758,6 +772,18 @@ def _triads(b: bytes, start: int, end: int):
 
 
 # --- the tree ---------------------------------------------------------------------------------
+def _extrude_drafts(dims: dict, b: bytes, lo: int, hi: int) -> tuple:
+    """The draft angles KeyWords lists for an extrude, in degrees: D3 its first direction's, D4 its
+    second's (None for a straight side); () where it has none. Which way the walls lean is not
+    read: the rebuild check tries both."""
+    out = []
+    for k in ("D3", "D4"):
+        t = html.unescape(dims.get(k) or "")
+        v = _kw_angle(t, b, lo, hi) if "\u00b0" in t else None
+        out.append(v if v is not None and 0 < v < 89 else None)
+    return tuple(out) if any(out) else ()
+
+
 def _depth_sides(b: bytes, recs: list, k: int, end: int) -> list:
     """The sides of a two-direction extrude, read from its length parameters: each record of
     feature-depth size keeps its depth twice - unsigned where _param_value reads it, and signed in
@@ -820,6 +846,22 @@ def _draft_faces(b: bytes, recs: list, k: int | None, end: int, tags: dict, fids
         if fid in fids and fid != own:
             faces.append(("end" if tags.get(tag) == "moEndFaceSurfIdRep_c" else "side", fid, value))
     return faces
+
+
+def _chamfer_second(b: bytes, recs: list, start: int, end: int) -> tuple:
+    """A chamfer's size beside its distance D1: (its angle D2, None, "D3") or (None, its second
+    distance, that one's dimension: D3, or D2). 45 degrees where it has neither."""
+    def value(dim):
+        j = b.find(b"\xff\xfe\xff\x02D\x00" + dim + b"\x00", start, end)
+        return (j, _param_value(b, j)) if j >= 0 else (j, None)
+    at, second = value(b"2")
+    owner = [x for x in recs if x.offset <= at][-1:] if at >= 0 else []
+    if second is not None and ((owner and owner[0].cls == "moAngleParameter_c") or 0.1 < second < math.pi):
+        return round(math.degrees(second), 6), None, "D3"
+    for distance, dim in ((second, "D2"), (value(b"3")[1], "D3")):
+        if distance is not None and 1e-7 < distance < 10:
+            return None, distance * 1000, dim
+    return 45.0, None, "D3"
 
 
 def _finish_round(f, rad, sheet, dim_named):
@@ -936,6 +978,7 @@ def read(sw) -> list[Feature] | None:
     kw_feature_types = {name: kind for _element, name, kind in _kw_features(kw) if kind}
     kw_feature_names = {html.unescape(m.group(1)) for m in re.finditer(r'<Feature id="\d+" Name="([^"]*)"', kw)}
     kw_listed = {name for _element, name, _kind in _kw_features(kw)}   # extrudes and holes too
+    walled = walled_extrudes(kw)
     kw_dims = {name: {nm for nm, _text in dims} for name, dims in kw_shown.items()}
     kw_sketches = {html.unescape(m.group(1)) for m in re.finditer(r'<Sketch id="\d+" Name="([^"]*)"', kw)}
     tags = _class_tags(recs)
@@ -974,6 +1017,12 @@ def read(sw) -> list[Feature] | None:
     unit: list = [None]  # the unit KeyWords shows lengths in (as mm), once a value has shown it
     fids = {_fid(b, r) for _k, r, _nm in named}
     rec_offsets = [x.offset for x in recs]
+    # the rounds of an old file, which names a face by number once it has been written
+    starts = [r.offset for _k, r, _nm in named] + [len(b)]
+    old_edges = written_faces.edges(b, [(r.offset, starts[n + 1]) for n, (_k, r, nm) in enumerate(named)
+                                        if r.cls == CHAMFER or r.cls != "VarFillet_c"
+                                        and _is_fillet_class(r.cls, kw_feature_types.get(nm))], fids, tags)
+    shown_unit = _shown_unit(b, [(r.offset, starts[n + 1], kw_shown.get(nm, [])) for n, (_k, r, nm) in enumerate(named) if r.cls == SKETCH])
     for n, (k, r, nm) in enumerate(named):
         # LOOP PREVENTION: stop after MAX_FEATURE_ITERATIONS if no features are being added
         _feature_iteration += 1
@@ -998,6 +1047,7 @@ def read(sw) -> list[Feature] | None:
         elif r.cls == SKETCH and not found_3d:
             sk = Sketch(nm, r.offset, end)
             sk.diameter_names = {name for name, text in kw_shown.get(nm, []) if "MOD-DIAM" in text.upper()}
+            sk.shown, sk.shown_unit = dict(kw_shown.get(nm, [])), shown_unit
             _read_sketch(b, tags, sk, r.offset, end, learned, old=old_file)
             if nm in kw_sketches:
                 keep = kw_dims.get(nm, set())
@@ -1057,6 +1107,7 @@ def read(sw) -> list[Feature] | None:
             dims = dict(re.findall(r'<Dimension Name="(D\d+)">([^<]*)</Dimension>', m.group(2))) if m else {}
             f.depth_mm = _kw_length(dims.get("D1"), b, r.offset, end, unit)
             f.thin_mm = _kw_length(dims.get("D5"), b, r.offset, end, unit)
+            f.draft_deg_sides = _extrude_drafts(dims, b, r.offset, end)
             if not f.depth_mm or not f.thin_mm:
                 f.kind, f.reason = "tbd", "thin extrude's depth or thickness not read"
         elif r.cls in (BOSS, CUT, "moCut_c", "moBoss_c"):   # moCut_c: KeyWords lists it as <Cut>
@@ -1068,7 +1119,10 @@ def read(sw) -> list[Feature] | None:
             f.mid_plane = f.end_type == 6
             # where the stream's numbering drifts, a boss can read as a cut: a default name that
             # says the other kind is tried too (names can be changed, so it doesn't decide)
-            if f.kind == "cut" and re.match(r"(Boss|Бобышка)", nm):
+            # unless its record says which it is
+            if extrude_kind(b, r, nm in walled):
+                pass
+            elif f.kind == "cut" and re.match(r"(Boss|Бобышка)", nm):
                 f.alt_kind = "boss"
             elif f.kind == "boss" and re.match(r"(Cut|Вырез|Enl)", nm):
                 f.alt_kind = "cut"
@@ -1108,6 +1162,8 @@ def read(sw) -> list[Feature] | None:
             # a thin extrude kept under the plain class (older files): KeyWords gives its wall as D5
             m = re.search(r'<Extrusion ([^>]*Name="%s"[^>/]*)>(.*?)</Extrusion>' % re.escape(html.escape(nm)), kw, re.S)
             d5 = re.search(r'<Dimension Name="D5">([^<]*)</Dimension>', m.group(2)) if m else None
+            f.draft_deg_sides = _extrude_drafts(dict(re.findall(r'<Dimension Name="(D\d+)">([^<]*)</Dimension>', m.group(2))) if m else {},
+                                                b, r.offset, end)
             thin_record = _has_thin_extrude_record(recs, k, end, out)
             if d5 and ("Thin" in nm or "Thin" in m.group(1) or thin_record):
                 f.thin_mm = _kw_length(d5.group(1), b, r.offset, end, unit)
@@ -1164,6 +1220,8 @@ def read(sw) -> list[Feature] | None:
                 d1 = next((v for n, v in sheetread.own_dims(kw, nm) if n == "D1"), None)
                 mm = _kw_length(d1.strip().lstrip("R"), b, r.offset, end, unit) if d1 is not None else None
                 rad = mm / 1000 if mm is not None else None
+            if rad is None and r.cls != CHAMFER:
+                rad = written_faces.shown_radius(b, r.offset, end)
             tagged, alt_tagged = [], []
             groups = _edge_refs(b, recs, k, end, fids, _fid(b, r), r.offset, tagged=tagged, own_faces_first=f.kind == "fillet")
             f.edges = [g[:2] for g in groups]
@@ -1184,21 +1242,21 @@ def read(sw) -> list[Feature] | None:
                 if groups:
                     f.full_round, f.edge_alternatives, tagged, alt_tagged = True, [], round_tagged, []
                     f.edges, f.edge_ends = [g[:2] for g in groups], [g[2:] for g in groups]
+            if r.offset in old_edges and not f.full_round:
+                f.edges = [q[:2] for q in old_edges[r.offset]]
+                f.edge_ends = [q[2:] for q in old_edges[r.offset]]
+                f.edge_alternatives, tagged, alt_tagged = [], [], []
             edge_tags.append((f, tagged, alt_tagged))
             if f.kind == "chamfer":
-                # a chamfer: D1 its distance; D2 its angle (an angle parameter, radians) or a
-                # second distance
+                # a chamfer: D1 its distance; D2 its angle (an angle parameter, radians), or D3 (once
+                # D2) a second distance
                 j = b.find(b"\xff\xfe\xff\x02D\x001\x00", r.offset, end)
                 rad = _param_value(b, j) if j >= 0 else None
-                j2 = b.find(b"\xff\xfe\xff\x02D\x002\x00", r.offset, end)
-                d2 = _param_value(b, j2) if j2 >= 0 else None
-                owner = [x for x in recs if x.offset <= j2][-1:] if j2 >= 0 and recs else []
-                if d2 is not None and ((owner and owner[0].cls == "moAngleParameter_c") or 0.1 < d2 < math.pi):
-                    f.chamfer_deg = round(math.degrees(d2), 6)
-                elif d2 is not None and 1e-7 < d2 < 10:
-                    f.chamfer_mm2 = d2 * 1000
-                else:
-                    f.chamfer_deg = 45.0
+                if rad is None:
+                    d1 = next((v for n, v in sheetread.own_dims(kw, nm) if n == "D1"), None)
+                    if d1 and re.search(r"\d", d1) and "/" not in d1:
+                        rad = written_faces.shown_distance(b, r.offset, end, lambda mm: _shown_as(d1, mm))
+                f.chamfer_deg, f.chamfer_mm2, f.chamfer_dim2 = _chamfer_second(b, recs or [], r.offset, end)
             listed = any(m[1] != "Dimension" for m in re.finditer(
                 r'<(\w+) [^>]*Name="%s"' % re.escape(html.escape(nm)), kw))
             dim_named = bool(re.fullmatch(r"D\d+", nm)) and not listed
@@ -2170,7 +2228,7 @@ from .solidevidence import (_absorb_surface_inputs, _cut_sheet, _face_points, _h
 
 # the sketch readers live in sketchread.py; imported here, after this module is defined, so
 # sketchread.py can import the classes and helpers above without a cycle
-from .sketchread import (_BOSS_TYPES, _CUT_TYPES, _DIM_CLASSES, _FACE_REF, _GROUP_HEAD, _HANDLE, _KW_TYPES, _ORIGIN_NAMES, _REL_HEAD, _RESULT, _SEGMENT, _UNITS, _alternative_centres, _attachment_lines, _centres_from_relations, _chain_points, _class_tags, _curves_from_records, _depth, _dimension_handles, _dimensioned_circles, _edge_groups, _edge_refs, _end_type, _entities, _fid, _handle_tags_file, _kw_angle, _kw_features, _kw_length, _kw_sketch_dimensions, _param_value, _parameter_records, _read_dimensions, _read_relations, _read_segments, _read_sketch, _read_sketch_once, _recover, _recover_attachment_lines, _recover_axis_operands, _recover_dimension_circles, _recover_dimension_lines, _recover_radius_dimensions, _recover_relation_lines, _region_curves, _settle_axes, _sketch_unit, _tangent_centres, select_sketch_loops, with_centres, profile_loops, revolve_axes, revolve_axis_options, _loops, _arc_ends, _inside)  # noqa: E402,F401
+from .sketchread import (_BOSS_TYPES, _CUT_TYPES, _DIM_CLASSES, _FACE_REF, _GROUP_HEAD, _HANDLE, _KW_TYPES, _ORIGIN_NAMES, _REL_HEAD, _RESULT, _SEGMENT, _UNITS, _alternative_centres, _attachment_lines, _centres_from_relations, _chain_points, _class_tags, _curves_from_records, _depth, _dimension_handles, _dimensioned_circles, _edge_groups, _edge_refs, _end_type, _entities, _fid, _handle_tags_file, _kw_angle, _kw_features, _kw_length, _kw_sketch_dimensions, _param_value, _parameter_records, _read_dimensions, _read_relations, _read_segments, _read_sketch, _read_sketch_once, _recover, _recover_attachment_lines, _recover_axis_operands, _recover_dimension_circles, _recover_dimension_lines, _recover_radius_dimensions, _recover_relation_lines, _region_curves, _settle_axes, _shown_unit, _sketch_unit, _tangent_centres, select_sketch_loops, with_centres, profile_loops, revolve_axes, revolve_axis_options, _loops, _arc_ends, _inside, extrude_kind, walled_extrudes)  # noqa: E402,F401
 
 
 # the design writer lives in design.py; imported last, after the reader modules it

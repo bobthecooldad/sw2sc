@@ -20,6 +20,7 @@ pub mod sketch;
 pub mod splines;
 mod sources;
 pub mod spatial;
+pub mod written_faces;
 
 
 use indexmap::IndexMap;
@@ -213,6 +214,8 @@ pub struct Sketch {
     pub offset: usize,
     /// One past the sketch's records (its feature boundary).
     pub end: usize,
+    /// References of 8 bytes, not 12 (see `sketch::short_handles`).
+    pub short_handles: bool,
     /// id -> (x, y) in metres, sketch plane, in the order read.
     pub points: IndexMap<u32, (f64, f64)>,
     /// Original record order, kept when contours remove points.
@@ -233,6 +236,8 @@ pub struct Sketch {
     pub construction_arcs: BTreeSet<usize>,
     /// Indices into circles retained as dimension references.
     pub construction_circles: BTreeSet<usize>,
+    /// Indices into circles stored twice with no face (see `regions::twice_circles`).
+    pub twice_circles: BTreeSet<usize>,
     /// Indices into arcs of construction arcs.
     pub arc_construction: BTreeSet<usize>,
     /// Arc index -> the other centre it may have (x, y).
@@ -249,12 +254,18 @@ pub struct Sketch {
     pub region: Vec<(String, u16)>,
     /// The segment numbers of the curves a chain record names, in order.
     pub chain: Vec<u32>,
+    /// A profile's curves by segment number (see `regions::numbered_curves`).
+    pub numbered: std::collections::BTreeMap<u32, String>,
     /// Those curves, for a sweep's path (see `regions::chain_curves`).
     pub chain_curves: Vec<String>,
     /// (start id, end id, centre id)
     pub arcs: Vec<(u32, u32, u32)>,
     /// Ordered point ids of interpolating cubic spline handles.
     pub splines: Vec<Vec<u32>>,
+    /// Each spline's curve as stored.
+    pub spline_curves: Vec<Option<splines::Curve>>,
+    /// Indices into splines of construction splines.
+    pub construction_splines: BTreeSet<usize>,
     /// (centre id, radius m)
     pub circles: Vec<(u32, f64)>,
     /// Point records used to describe the radius of a whole circle.
@@ -294,11 +305,17 @@ pub struct Sketch {
     pub measured: Vec<Dim>,
     /// Ends of model edges its dimensions measure from.
     pub outside_points: HashSet<u32>,
+    /// Points whose record refers to nothing outside the sketch.
+    pub unattached: HashSet<u32>,
     pub srec_of: HashMap<(String, u16), String>,
     /// An external Point1@Origin declaration is present.
     pub origin_external: bool,
     /// Dimension names shown with MOD-DIAM.
     pub diameter_names: BTreeSet<String>,
+    /// What SolidWorks shows for each dimension (KeyWords).
+    pub shown: IndexMap<String, String>,
+    /// The unit it shows lengths in, as mm.
+    pub shown_unit: Option<f64>,
     /// Model parameters its dimensions drive (filled by the design writer).
     pub params: Vec<serde_json::Value>,
     /// Offset loops: {loop, sources, param, value} (SolidCraft ids).
@@ -426,6 +443,9 @@ pub struct Feature {
     pub selected_loops: Option<Vec<Vec<String>>>,
     /// The parts of its sketch the record says it takes (see `regions`).
     pub regions: Option<Vec<regions::Region>>,
+    /// The same where some of their curves (`?n`) are edges of the body the sketch lies on, with
+    /// the sketch they are of (see `edge_regions`).
+    pub edge_regions: Option<Box<(Sketch, Vec<regions::Region>)>>,
     /// Why a choice of regions in its record could not be used.
     pub regions_unread: String,
     /// The split uses a complete, explicitly referenced open chain of sketch lines.
@@ -455,6 +475,9 @@ pub struct Feature {
     /// A both-ways extrude's decoded sides: [(name, sign, mm)], the file's own per-direction
     /// depths. Empty unless `both_ways` is set. Mirrors sw2sc Feature.depth_sides_mm.
     pub depth_sides_mm: Vec<(String, i32, f64)>,
+    /// An extrude's draft angles: its first direction's, then its second's (None: straight).
+    /// Mirrors sw2sc Feature.draft_deg_sides.
+    pub draft_deg_sides: Option<[Option<f64>; 2]>,
     /// A revolve's angle.
     pub angle_deg: f64,
     /// SolidWorks' id of the feature (what face references name).
@@ -477,6 +500,8 @@ pub struct Feature {
     /// A chamfer's angle (None: its second distance is chamfer_mm2).
     pub chamfer_deg: Option<f64>,
     pub chamfer_mm2: Option<f64>,
+    /// The second distance's dimension: D3, or D2.
+    pub chamfer_dim2: &'static str,
     /// A hole's sizes (mm, degrees) by SolidCraft's names.
     pub hole: IndexMap<String, serde_json::Value>,
     /// A hole's placement points (metres) where they aren't on one plane.
@@ -489,6 +514,8 @@ pub struct Feature {
     pub sheets: Vec<(String, [f64; 3])>,
     /// An extrude whose name says the other kind (boss / cut): tried too.
     pub alt_kind: Option<String>,
+    /// A boss that doesn't join the bodies it touches.
+    pub own_body: bool,
     /// An extrude of a sketch with no curves of its own: a face of the body's outline (chosen in the rebuild).
     pub from_face: bool,
     /// A mirror's (or shell's) face.
@@ -590,7 +617,7 @@ pub struct SheetRuleData {
 
 impl Feature {
     pub fn new(kind: &str, name: &str, offset: usize, cls: &str) -> Self {
-        Feature { kind: kind.into(), name: name.into(), offset, cls: cls.into(), angle_deg: 360.0, ..Default::default() }
+        Feature { kind: kind.into(), name: name.into(), offset, cls: cls.into(), angle_deg: 360.0, chamfer_dim2: "D3", ..Default::default() }
     }
 }
 

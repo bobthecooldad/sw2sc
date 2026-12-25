@@ -780,8 +780,7 @@ pub fn sketch_feature(sk: &mut Sketch, fid: i64, constraints: bool) -> Value {
     }
     let mut spline_samples = Vec::new();
     for (n, fit) in sk.splines.iter().enumerate() {
-        let Some(q) = fit.iter().map(|id| points.get(id).copied()).collect::<Option<Vec<_>>>() else { continue };
-        let Some((controls, knots)) = crate::features::splines::cubic(&q) else { continue };
+        let Some((degree, knots, controls)) = crate::features::splines::curve(sk, n) else { continue };
         spline_samples.extend(fit.iter().skip(1).take(fit.len()-2).copied());
         let mut ids = vec![pt(fit[0], &mut pts, &mut index)];
         for (k, &(x, y)) in controls.iter().enumerate().skip(1).take(controls.len()-2) {
@@ -789,8 +788,12 @@ pub fn sketch_feature(sk: &mut Sketch, fid: i64, constraints: bool) -> Value {
             pts.push(json!({"id": format!("sp{}_{}", n+1, k), "pos": [x*1000.0, y*1000.0], "fixed": true}));
         }
         ids.push(pt(*fit.last().unwrap(), &mut pts, &mut index));
-        curves.push(json!({"id": format!("s{}", n+1), "type": "spline", "pts": ids, "degree": 3,
-                           "control": true, "nurbs": {"knots": knots}}));
+        let mut curve = json!({"id": format!("s{}", n+1), "type": "spline", "pts": ids, "degree": degree,
+                               "control": true, "nurbs": {"knots": knots}});
+        if sk.construction_splines.contains(&n) {
+            curve["construction"] = json!(true);
+        }
+        curves.push(curve);
     }
     let mut ids: Vec<u32> = sk.points.keys().copied().collect();
     ids.sort();
@@ -803,6 +806,16 @@ pub fn sketch_feature(sk: &mut Sketch, fid: i64, constraints: bool) -> Value {
         .filter(|id| sk.point_flags.get(*id) == Some(&0))
         .filter_map(|id| index.get(id).copied()).collect();
     markers.extend(spline_samples.iter().filter_map(|id| index.get(id).copied()));
+    // where two curves meet (a virtual sharp) moves with them, unless its record refers to a vertex
+    let met: HashSet<u64> = cons.iter_mut().filter_map(|c| {
+        let own = c.as_object_mut()?.remove("meet").is_some();
+        c["p"].as_u64().filter(|p| own && *p > 0)
+    }).collect();
+    for pid in sk.unattached.difference(&sk.fixed_points.iter().copied().collect()) {
+        if let Some(i) = index.get(pid).filter(|i| met.contains(&(**i as u64))) {
+            pts[*i]["fixed"] = json!(false);
+        }
+    }
     for pid in &sk.outside_points {     // the sketch cannot move another feature's edge
         pts[index[pid]]["fixed"] = json!(true);
     }
@@ -1288,23 +1301,75 @@ fn record_line_reading(sk: &Sketch, p: &IndexMap<u32, (f64, f64)>, d: &crate::fe
     Some(Some(((points, lines, diameter), needed)))
 }
 
+/// The place of a line read by its record; one on a model edge is drawn as construction.
+fn record_line(sk: &mut Sketch, (a, b, edge, _): (u32, u32, bool, bool), index: &IndexMap<u32, usize>, curves: &mut Vec<Value>) -> usize {
+    let drawn = drawn_points(sk);
+    let own = if edge { None } else { sk.lines.iter().position(|&l| l == (a, b) || l == (b, a)) };
+    let cid = match own {
+        Some(n) => format!("l{}", n + 1),
+        None => recovered_line(sk, curves, (a, b), (index[&a], index[&b])),
+    };
+    if edge { sk.outside_points.extend([a, b].into_iter().filter(|q| !drawn.contains(q))); }
+    curves.iter().position(|c| c["id"] == cid.as_str()).unwrap()
+}
+
+/// How an angle (rad) is the turn between two lines, each its two ends: (the second first, to the
+/// reversed line). Line records may run in either direction; SolidCraft's angle can reverse the
+/// order and can measure to the reversed line.
+fn angle_fit(one: [(f64, f64); 2], two: [(f64, f64); 2], val: f64) -> Option<(bool, bool)> {
+    if dist(one[0], one[1]).min(dist(two[0], two[1])) <= 1e-9 { return None; }
+    let way = |[a, b]: [(f64, f64); 2]| (b.1 - a.1).atan2(b.0 - a.0);
+    let turn = way(two) - way(one);
+    [(false, false), (true, false), (false, true), (true, true)].into_iter().find(|&(swap, flip)| {
+        let delta = if swap { -turn } else { turn } - val - if flip { std::f64::consts::PI } else { 0.0 };
+        delta.sin().atan2(delta.cos()).abs() < 1e-9
+    })
+}
+
+/// An angle between two lines read by their records.
+#[allow(clippy::too_many_arguments)]
+fn write_turn(sk: &mut Sketch, name: &str, val: f64, lines: &[(u32, u32, bool, bool); 2], p: &IndexMap<u32, (f64, f64)>,
+              index: &IndexMap<u32, usize>, curves: &mut Vec<Value>, cons: &mut Vec<Value>, params: &mut Vec<Value>) -> bool {
+    // two edges: nothing here the sketch could move
+    if lines.iter().all(|l| l.2) || lines.iter().any(|l| !index.contains_key(&l.0) || !index.contains_key(&l.1)) { return false; }
+    let at = lines.map(|line| record_line(sk, line, index, curves));
+    let ends = at.map(|n| {
+        let (a, b) = sk.lines[curves[n]["id"].as_str().unwrap()[1..].parse::<usize>().unwrap() - 1];
+        [p[&a], p[&b]]
+    });
+    let Some((swap, flip)) = (at[0] != at[1]).then(|| angle_fit(ends[0], ends[1], val)).flatten() else { return false };
+    let pname = param_name(&sk.name, name);
+    cons.push(json!({"type": "angle", "a": at[swap as usize], "b": at[!swap as usize], "flip": flip,
+                     "id": format!("k{}", cons.len() + 1), "param": pname, "value": val}));
+    params.push(json!({"name": pname, "expr": format!("{} deg", repr(round(val.to_degrees(), 9))), "model": true, "unit": "deg"}));
+    true
+}
+
+/// Radius and diameter dimensions that name their circle or arc by its place among the records of
+/// those: name -> (radius or diameter, curve id). Only where every one of the sketch fits so.
+fn record_rounds(sk: &Sketch, p: &IndexMap<u32, (f64, f64)>) -> HashMap<String, (&'static str, String)> {
+    let mut out = HashMap::new();
+    for d in sk.dims.iter().filter(|d| d.cls == "sgCircleDim" && d.handles.len() == 1 && d.handles[0].cls == "sgArcHandle") {
+        let Some((centre, q, edge)) = sk.record_circles.get(d.handles[0].id as usize).copied().flatten() else { return HashMap::new() };
+        let r = dist(p[&centre], p[&q]);
+        let Some((kind, _)) = [("radius", 1.0), ("diameter", 2.0)].into_iter().find(|(_, times)| (times * r - d.value.abs()).abs() < 1e-9)
+            else { return HashMap::new() };
+        if edge { continue; }   // nothing here the sketch could move
+        let near = |c: u32, radius: f64| dist(p[&c], p[&centre]) < 1e-9 && (radius - r).abs() < 1e-9;
+        let arc = sk.arcs.iter().position(|&(a, c, ctr)| (q == a || q == c) && near(ctr, dist(p[&ctr], p[&a]))).map(|n| format!("a{}", n + 1));
+        let cid = arc.or_else(|| sk.circles.iter().position(|&(c, radius)| near(c, radius)).map(|n| format!("c{}", n + 1)));
+        if let Some(cid) = cid { out.insert(d.name.clone(), (kind, cid)); }
+    }
+    out
+}
+
 /// One distance to or between lines read by record positions, measured from sketch point `from`,
 /// as constraints and parameters.
 #[allow(clippy::too_many_arguments)]
 fn write_record_line(sk: &mut Sketch, name: &str, mm: f64, (_, lines, diameter): &LineReading, from: Option<usize>,
                      index: &IndexMap<u32, usize>, curves: &mut Vec<Value>, cons: &mut Vec<Value>, params: &mut Vec<Value>) -> bool {
     let Some(from) = from else { return false };
-    let drawn = drawn_points(sk);
-    let mut at = Vec::new();
-    for &(a, b, edge, _) in lines {
-        let own = if edge { None } else { sk.lines.iter().position(|&l| l == (a, b) || l == (b, a)) };
-        let cid = match own {
-            Some(n) => format!("l{}", n + 1),
-            None => recovered_line(sk, curves, (a, b), (index[&a], index[&b])),
-        };
-        at.push(curves.iter().position(|c| c["id"] == cid.as_str()).unwrap());
-        if edge { sk.outside_points.extend([a, b].into_iter().filter(|q| !drawn.contains(q))); }
-    }
+    let at: Vec<usize> = lines.iter().map(|line| record_line(sk, *line, index, curves)).collect();
     if at.len() == 2 {
         cons.push(json!({"type": "parallel", "a": at[0], "b": at[1], "id": format!("k{}", cons.len() + 1)}));
     }
@@ -1672,6 +1737,8 @@ fn run_dims(sk: &mut Sketch, dims: &[crate::features::Dim], index: &IndexMap<u32
     // what the reader found a dimension's last record to measure exactly comes before any search
     let mut between: HashMap<String, (String, u32, u32)> = HashMap::new();
     let mut gaps: HashMap<String, [(u32, u32, bool); 2]> = HashMap::new();
+    let mut turns: HashMap<String, [(u32, u32, bool, bool); 2]> = HashMap::new();
+    let rounds = if phase2 { HashMap::new() } else { record_rounds(sk, &p) };
     for m in sk.measured.iter().filter(|m| !phase2 && dims.iter().any(|d| d.name == m.name)) {
         if m.handles[0].cls == "sgArcHandle" {
             let ring = |h: &Handle| sk.record_circles.get(h.id as usize).copied().flatten();
@@ -1681,6 +1748,9 @@ fn run_dims(sk: &mut Sketch, dims: &[crate::features::Dim], index: &IndexMap<u32
             if let [Some(a), Some(b)] = [at(&m.handles[0]), at(&m.handles[1])] {
                 between.insert(m.name.clone(), (m.cls.clone(), a, b));
             }
+        } else if m.cls == "sgAnglDim" {
+            let line = |h: &Handle| sk.record_lines.get(h.id as usize).copied().flatten();
+            if let [Some(a), Some(b)] = [line(&m.handles[0]), line(&m.handles[1])] { turns.insert(m.name.clone(), [a, b]); }
         } else if let Some(Some((reading, _))) = record_line_reading(sk, &p, m) {
             by_record.insert(m.name.clone(), reading);
         }
@@ -1711,6 +1781,12 @@ fn run_dims(sk: &mut Sketch, dims: &[crate::features::Dim], index: &IndexMap<u32
         }
         let mm = val * 1000.0;
         let mut con: Option<Map<String, Value>> = None;
+        if let Some((kind, c)) = rounds.get(&d.name).and_then(|(kind, cid)| Some((kind, *cindex.get(cid)?))) {
+            let pname = param_name(&sk.name, &d.name);
+            cons.push(json!({"type": kind, "c": c, "id": format!("k{}", cons.len() + 1), "param": pname, "value": round(mm, 9)}));
+            params.push(json!({"name": pname, "expr": repr(round(mm, 9)), "model": true, "unit": "mm"}));
+            continue;
+        }
         if let Some(pid) = vertical.get(&d.name).copied() {
             if let Some(pi) = pidx(pid) {
                 let (first, second) = if p[&pid].0 >= 0.0 { (0, pi) } else { (pi, 0) };
@@ -1728,6 +1804,7 @@ fn run_dims(sk: &mut Sketch, dims: &[crate::features::Dim], index: &IndexMap<u32
             if write_record_line(sk, &d.name, mm, reading, from, index, curves, cons, params) { continue; }
         }
         if gaps.get(&d.name).is_some_and(|rings| write_gap(sk, &d.name, mm.abs(), rings, &p, index, curves, cons, params)) { continue; }
+        if turns.get(&d.name).is_some_and(|lines| write_turn(sk, &d.name, val, lines, &p, index, curves, cons, params)) { continue; }
         if let Some((kind, a, b)) = between.get(&d.name) {
             // along one axis two classes fit: the one it is stored under stands
             let stored = if DISTANCES[..3].contains(&cls) { point_distance(cls, val, *a, *b, &p, pidx) } else { None };
@@ -2013,23 +2090,8 @@ fn run_dims(sk: &mut Sketch, dims: &[crate::features::Dim], index: &IndexMap<u32
                 && cids[0] != cids[1] && cids.iter().all(|cid| cid.starts_with('l') && cindex.contains_key(cid)) {
                 let lines = cids.clone().map(|cid| cid[1..].parse::<usize>().ok().and_then(|n| sk.lines.get(n.saturating_sub(1)).copied()));
                 if let [Some((a0, b0)), Some((a1, b1))] = lines {
-                    if dist(p[&a0], p[&b0]) > 1e-9 && dist(p[&a1], p[&b1]) > 1e-9 {
-                        let directions = [(a0, b0), (a1, b1)].map(|(a, b)| {
-                            let (pa, pb) = (p[&a], p[&b]);
-                            (pb.1 - pa.1).atan2(pb.0 - pa.0)
-                        });
-                        let turn = directions[1] - directions[0];
-                        // Line records can run in either direction. Match the saved
-                        // angle to the line order and SolidCraft's reversed ray.
-                        for (swap, flip) in [(false, false), (true, false), (false, true), (true, true)] {
-                            let actual = if swap { -turn } else { turn };
-                            let delta = actual - val - if flip { std::f64::consts::PI } else { 0.0 };
-                            if delta.sin().atan2(delta.cos()).abs() < 1e-9 {
-                                let (a, b) = if swap { (&cids[1], &cids[0]) } else { (&cids[0], &cids[1]) };
-                                con = Some(obj(json!({"type": "angle", "a": cindex[a], "b": cindex[b], "flip": flip})));
-                                break;
-                            }
-                        }
+                    if let Some((swap, flip)) = angle_fit([p[&a0], p[&b0]], [p[&a1], p[&b1]], val) {
+                        con = Some(obj(json!({"type": "angle", "a": cindex[&cids[swap as usize]], "b": cindex[&cids[!swap as usize]], "flip": flip})));
                     }
                 }
             }
@@ -2747,8 +2809,8 @@ fn relation_constraints_mode(sk: &mut Sketch, index: &IndexMap<u32, usize>, curv
                 && as_.iter().all(|a| ((ps[0].1 .0 - a.1 .0 .0).hypot(ps[0].1 .1 - a.1 .0 .1) - a.1 .1).abs() < T)
             {
                 // a point at two curves' intersection: on both lines and/or arcs
-                con = Some(ls.iter().map(|l| json!({"type": "point_on_curve", "p": ps[0].0, "c": l.0}))
-                    .chain(as_.iter().map(|a| json!({"type": "point_on_curve", "p": ps[0].0, "c": a.0})))
+                con = Some(ls.iter().map(|l| json!({"type": "point_on_curve", "p": ps[0].0, "c": l.0, "meet": true}))
+                    .chain(as_.iter().map(|a| json!({"type": "point_on_curve", "p": ps[0].0, "c": a.0, "meet": true})))
                     .collect());
             } else if t == 11 && ps.len() == 2 && ls.len() == 1 {
                 let (a, b) = (ps[0].1, ps[1].1);
@@ -2906,15 +2968,108 @@ fn retry_relation_shifts(sk: &Sketch, index: &IndexMap<u32, usize>, curves: &[Va
     }).collect()
 }
 
+const POINT_MODES: [&str; 5] = ["offset", "direct", "position", "position1", "rawpos"];
+
+/// The numberings a relation's points are tried in, the sketch's own first. Its dimensions say
+/// which that is, or else the relations: the one in which at least two more of them hold exactly
+/// than in the usual one. A point on the line it ends holds whatever was meant, so it is no vote.
+fn relation_point_modes(sk: &Sketch, index: &IndexMap<u32, usize>, curves: &[Value]) -> [&'static str; 5] {
+    let first = |lead: usize| {
+        let mut modes = POINT_MODES;
+        modes[..=lead].rotate_right(1);
+        modes
+    };
+    if points_by_position(sk, &sk.points) { return first(4); }
+    let mut votes = [0; 5];
+    let mut trial = sk.clone();
+    for rel in &sk.relations {
+        for g in rel.groups.iter().filter(|g| g.iter().any(|h| h.cls == "point")) {
+            trial.relations = vec![crate::features::Relation { kind: rel.kind, groups: vec![g.clone()] }];
+            for (n, mode) in POINT_MODES.into_iter().enumerate() {
+                let got = relation_constraints_mode(&mut trial, index, curves, mode, 1e-9, 0, false, None);
+                votes[n] += got.iter().any(|c| c["type"] != "point_on_curve" || {
+                    let curve = &curves[c["c"].as_u64().unwrap() as usize];
+                    curve.get("a") != Some(&c["p"]) && curve.get("b") != Some(&c["p"])
+                }) as usize;
+            }
+        }
+    }
+    let best = *votes.iter().max().unwrap();
+    if best < votes[0] + 2 { return POINT_MODES; }
+    first(votes.iter().position(|v| *v == best).unwrap())
+}
+
+/// Curves by (kind, handle), as `Sketch::curve_of` holds them.
+type CurveTable = IndexMap<(String, u16), String>;
+
+/// The curves the relations name, a handle taken as the curve's place among the sketch's curve
+/// records. A line only its record holds is drawn as construction.
+fn curves_by_place(sk: &mut Sketch, index: &IndexMap<u32, usize>, curves: &mut Vec<Value>) -> CurveTable {
+    let named: std::collections::BTreeSet<(String, u32)> = sk.relations.iter().flat_map(|r| r.groups.iter().flatten())
+        .filter(|h| h.cls != "point").map(|h| (h.cls.clone(), h.id)).collect();
+    let mut out = CurveTable::new();
+    for (kind, h) in named {
+        let key = (kind, h as u16);
+        if key.0 == "line" {
+            let Some(line) = sk.record_lines.get(h as usize).copied().flatten() else { continue };
+            if !index.contains_key(&line.0) || !index.contains_key(&line.1) { continue; }
+            let at = record_line(sk, line, index, curves);
+            out.insert(key, curves[at]["id"].as_str().unwrap().to_string());
+        } else if key.0 == "arc" {
+            let Some((centre, q, _)) = sk.record_circles.get(h as usize).copied().flatten() else { continue };
+            if !index.contains_key(&centre) || !index.contains_key(&q) { continue; }
+            let r = dist(sk.points[&centre], sk.points[&q]);
+            let arc = sk.arcs.iter().position(|a| a.2 == centre && (a.0 == q || a.1 == q)).map(|n| format!("a{}", n + 1));
+            let round = || sk.circles.iter().position(|c| c.0 == centre && (c.1 - r).abs() < 1e-9).map(|n| format!("c{}", n + 1));
+            if let Some(cid) = arc.or_else(round) { out.insert(key, cid); }
+        }
+    }
+    out
+}
+
+/// Whether reading the relations' points in this mode takes each by its place among the point records.
+fn points_by_place(sk: &Sketch, mode: &str) -> bool {
+    let own = |h: &crate::features::Handle| sk.raw_point_ids.get(h.id as usize).copied().flatten() == Some(h.id + 1 + sk.handle_shift);
+    matches!(mode, "position" | "rawpos")
+        || mode == "offset" && sk.relations.iter().flat_map(|r| r.groups.iter().flatten()).filter(|h| h.cls == "point").all(own)
+}
+
+/// `curves_by_place` where the sketch's relations number curves that way: at least two more of
+/// those that name a curve hold exactly than with the usual numbers. `mode`: how they number points.
+fn placed_curves(sk: &mut Sketch, index: &IndexMap<u32, usize>, curves: &mut Vec<Value>, mode: &str) -> Option<CurveTable> {
+    let count = |sk: &Sketch, drawn: &[Value], table: CurveTable| {
+        let mut trial = sk.clone();
+        trial.curve_of = table;
+        let mut n = 0;
+        for rel in &sk.relations {
+            for g in rel.groups.iter().filter(|g| g.iter().any(|h| h.cls != "point")) {
+                trial.relations = vec![crate::features::Relation { kind: rel.kind, groups: vec![g.clone()] }];
+                let got = relation_constraints_mode(&mut trial, index, drawn, mode, 1e-9, 0, false, None);
+                n += got.iter().any(|c| c["type"] != "point_on_curve" || {
+                    let curve = &drawn[c["c"].as_u64().unwrap() as usize];
+                    curve.get("a") != Some(&c["p"]) && curve.get("b") != Some(&c["p"])
+                }) as usize;
+            }
+        }
+        n
+    };
+    let (mut trial, mut drawn) = (sk.clone(), curves.clone());
+    let table = curves_by_place(&mut trial, index, &mut drawn);
+    if table.is_empty() || count(&trial, &drawn, table) < count(sk, curves, sk.curve_of.clone()) + 2 { return None; }
+    Some(curves_by_place(sk, index, curves))
+}
+
 fn relation_constraints(sk: &mut Sketch, index: &IndexMap<u32, usize>, curves: &mut Vec<Value>) -> Vec<Map<String, Value>> {
     // (constraints, the shift their curve handles were read at, whether they name a curve)
     let mut found: Vec<(Vec<Map<String, Value>>, i64, bool)> = Vec::new();
     let mut skipped = 0;
     sk.relations_written = 0;
+    let modes = relation_point_modes(sk, index, curves);
+    let placed = if points_by_place(sk, modes[0]) { placed_curves(sk, index, curves, modes[0]) } else { None };
     // curve records a relation references, materialized as construction lines from the file's
     // own endpoints (after the dimensions are written, so they cannot disturb them); the
     // relation's own geometry check then decides whether its handle means such a record
-    {
+    if placed.is_none() {
         let mut want: std::collections::BTreeSet<(String, u16)> = std::collections::BTreeSet::new();
         for rel in &sk.relations {
             for g in &rel.groups {
@@ -2948,9 +3103,6 @@ fn relation_constraints(sk: &mut Sketch, index: &IndexMap<u32, usize>, curves: &
         }
     }
     let shifts = curve_shifts(sk);
-    // a relation numbers its points as the sketch's dimensions do, where those say
-    let modes: &[&str] = if points_by_position(sk, &sk.points) { &["rawpos", "offset", "direct", "position", "position1"] }
-        else { &["offset", "direct", "position", "position1", "rawpos"] };
     let mut retry = Vec::new();
     for rel in sk.relations.clone() {
         // Horizontal and vertical groups can name several independent lines.
@@ -2967,7 +3119,18 @@ fn relation_constraints(sk: &mut Sketch, index: &IndexMap<u32, usize>, curves: &
             let mut written: Option<Vec<Map<String, Value>>> = None;
             let mut shift = 0;
             let mut ambiguous = false;
+            if let Some(table) = &placed {
+                let mut trial = sk.clone();
+                trial.relations = vec![crate::features::Relation { kind: rel.kind, groups: vec![grp.clone()] }];
+                trial.curve_of = table.clone();
+                written = [1e-9, 5e-5].into_iter()
+                    .map(|tol| relation_constraints_mode(&mut trial, index, curves, modes[0], tol, 0, false, None))
+                    .find(|cons| !cons.is_empty());
+            }
             'tables: for stable in [false, true] {
+                if placed.is_some() {
+                    break;
+                }
                 // the point handles' curve ids first; the curve records' own ids only when
                 // nothing validates (a relation's handle can use either numbering)
                 if stable && sk.srec_of.is_empty() {
@@ -2982,7 +3145,7 @@ fn relation_constraints(sk: &mut Sketch, index: &IndexMap<u32, usize>, curves: &
                     for tol in [1e-9, 5e-5] {
                         // exact first; the 0.05 mm pass only when no reading holds exactly (see the Python)
                         let mut matches: IndexMap<String, Vec<Map<String, Value>>> = IndexMap::new();
-                        for &mode in modes {
+                        for mode in modes {
                             let mut trial = sk.clone();
                             trial.relations = vec![crate::features::Relation { kind: rel.kind, groups: vec![grp.clone()] }];
                             let cons = relation_constraints_mode(&mut trial, index, curves, mode, tol, cdelta, stable, None);
@@ -3014,7 +3177,7 @@ fn relation_constraints(sk: &mut Sketch, index: &IndexMap<u32, usize>, curves: &
             // a relation can number one curve by the point handles and another by the curve
             // records (measured on the samples): every mixed assignment is tried, and only one
             // may validate across all of them
-            if written.is_none() && !ambiguous {
+            if written.is_none() && !ambiguous && placed.is_none() {
                 let cvs: Vec<(String, u16)> = grp.iter().filter(|h| h.cls == "line" || h.cls == "arc").map(|h| (h.cls.clone(), h.id as u16)).collect();
                 if cvs.len() >= 2 {
                     let avail: Vec<Vec<bool>> = cvs.iter().map(|kh| {
@@ -3033,7 +3196,7 @@ fn relation_constraints(sk: &mut Sketch, index: &IndexMap<u32, usize>, curves: &
                             let smap: HashMap<(String, u16), bool> = cvs.iter().cloned().zip(combo.iter().copied()).collect();
                             for tol in [1e-9, 5e-5] {
                                 let mut mm: IndexMap<String, Vec<Map<String, Value>>> = IndexMap::new();
-                                for &mode in modes {
+                                for mode in modes.iter().copied() {
                                     let mut trial = sk.clone();
                                     trial.relations = vec![crate::features::Relation { kind: rel.kind, groups: vec![grp.clone()] }];
                                     let got = relation_constraints_mode(&mut trial, index, curves, mode, tol, 0, false, Some(&smap));
@@ -3059,7 +3222,7 @@ fn relation_constraints(sk: &mut Sketch, index: &IndexMap<u32, usize>, curves: &
             if let Some(cons) = written {
                 found.push((cons, shift, grp.iter().any(|h| h.cls != "point")));
                 sk.relations_written += 1;
-            } else if !ambiguous && matches!(kind, 4 | 5 | 6 | 7 | 8 | 9 | 11 | 12 | 13 | 14 | 25 | 26 | 27 | 28 | 56 | 57)
+            } else if !ambiguous && placed.is_none() && matches!(kind, 4 | 5 | 6 | 7 | 8 | 9 | 11 | 12 | 13 | 14 | 25 | 26 | 27 | 28 | 56 | 57)
                 && grp.iter().all(|h| relation_operand_resolves(sk, h, &shifts)) {
                 retry.push((kind, grp));
             } else {
@@ -3067,7 +3230,7 @@ fn relation_constraints(sk: &mut Sketch, index: &IndexMap<u32, usize>, curves: &
             }
         }
     }
-    for (got, (_, grp)) in retry_relation_shifts(sk, index, curves, &retry, modes).into_iter().zip(&retry) {
+    for (got, (_, grp)) in retry_relation_shifts(sk, index, curves, &retry, &modes).into_iter().zip(&retry) {
         if let Some((cons, shift)) = got {
             found.push((cons, shift, grp.iter().any(|h| h.cls != "point")));
             sk.relations_written += 1;
@@ -3389,12 +3552,20 @@ pub fn loops(sk: &Sketch) -> Vec<(Vec<String>, Poly)> {
         });
         edges.push((format!("n{}", n + 1), a, b, poly.collect()));
     }
+    let mut out: Vec<(Vec<String>, Poly)> = Vec::new();
     for (n, fit) in sk.splines.iter().enumerate() {
-        if fit.len() >= 4 && fit.iter().all(|id| p.contains_key(id)) {
-            edges.push((format!("s{}", n+1), fit[0], *fit.last().unwrap(), fit.iter().map(|id| p[id]).collect()));
+        let mut poly = if sk.construction_splines.contains(&n) { Vec::new() } else { crate::features::splines::outline(sk, n) };
+        if poly.is_empty() {
+            continue;
+        }
+        let (a, c) = (fit[0], *fit.last().unwrap());
+        if (p[&a].0 - p[&c].0).hypot(p[&a].1 - p[&c].1) < crate::features::TOL {      // (closed)
+            poly.pop();
+            out.push((vec![format!("s{}", n + 1)], poly));
+        } else {
+            edges.push((format!("s{}", n + 1), a, c, poly));
         }
     }
-    let mut out: Vec<(Vec<String>, Poly)> = Vec::new();
     for (n, &(ctr, r)) in sk.circles.iter().enumerate() {
         if sk.construction_circles.contains(&n) {
             continue; // construction circles bound no profile either
@@ -3758,7 +3929,7 @@ fn sweep_path_curves(sk: &Sketch) -> Vec<String> {
     }
     let mut curves: Vec<String> = (0..sk.lines.len()).filter(|n| !sk.construction.contains(n)).map(|n| format!("l{}", n + 1)).collect();
     curves.extend((0..sk.arcs.len()).filter(|n| !construction_arc(sk, *n)).map(|n| format!("a{}", n + 1)));
-    curves.extend((0..sk.splines.len()).map(|n| format!("s{}", n + 1)));
+    curves.extend((0..sk.splines.len()).filter(|n| !sk.construction_splines.contains(n)).map(|n| format!("s{}", n + 1)));
     curves.extend(sk.spatial_lines.iter().map(|(id, _, _)| format!("w{}", *id as u32 + 1)));
     let circles: Vec<_> = sk.circles.iter().enumerate().filter(|(n, _)| !sk.construction_circles.contains(n)).collect();
     if curves.is_empty() && circles.len() == 1 {
@@ -4058,10 +4229,19 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                 let long: BTreeSet<usize> = pick(&format!("long:{}", f.name)).and_then(Value::as_array).map_or(BTreeSet::new(), |a| a.iter().filter_map(|x| x.as_u64().map(|v| v as usize)).collect());
                 // moved in its plane (see below)
                 let shift = pick(&format!("shift:{}", f.name)).and_then(Value::as_array).cloned();
+                let with_edges = pick(&format!("edges:{}", f.name)).and_then(|way| {
+                    let (sk, regions) = &**feats.iter().find_map(|g| g.edge_regions.as_ref().filter(|_| g.profile.as_ref() == Some(&f.name)))?;
+                    crate::edge_regions::apply(sk, regions, way)
+                });
                 let fm = &mut feats[fi];
                 let skm = fm.sketch.as_mut().unwrap();
                 skm.choice = choice;
                 let mut sk = with_centres(skm, &flips);
+                if let Some((e, _)) = with_edges {
+                    (sk.points, sk.lines, sk.arcs, sk.circles, sk.arc_starts) = (e.points, e.lines, e.arcs, e.circles, e.arc_starts);
+                    (sk.construction, sk.construction_arcs, sk.arc_construction, sk.construction_circles) =
+                        (e.construction, e.construction_arcs, e.arc_construction, e.construction_circles);
+                }
                 sk.long_arcs = long;
                 if let Some(loops) = selected.get(&fm.name) {
                     sk = select_sketch_loops(&sk, loops);
@@ -4128,7 +4308,7 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                     Some(a) => (a[0].as_str().unwrap_or("positive").to_string(), a.get(1).and_then(Value::as_str).map(String::from)),
                     None => ("positive".to_string(), None),
                 };
-                let op = op.unwrap_or_else(|| if first { "new_body".into() } else if f.kind == "cut" { "cut".into() } else { "join".into() });
+                let op = op.unwrap_or_else(|| if first || f.own_body && f.kind == "boss" { "new_body".into() } else if f.kind == "cut" { "cut".into() } else { "join".into() });
                 if matches!(f.end_type, Some(2..=5)) && pick(&format!("to:{}", f.name)).is_none() && pick(&format!("span:{}", f.name)).is_none() {
                     return pending(name, feats, planes, choices, constraints, &selected, &face_of, loose_curves(out, &ids, &sk_of), nid, &f.name.clone());
                 }
@@ -4154,7 +4334,12 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                 let all = to.is_some_and(|t| t.as_str() == Some("all"));
                 let mut g = extrude_feature(f, nid, ids[&prof], &d, &op, &profiles, to.filter(|_| !all));
                 if let Some(regions) = &f.regions {     // the record says which parts of the sketch
-                    g["profiles"] = crate::features::regions::profiles(sk, regions);
+                    g["profiles"] = crate::features::regions::profiles(sk, regions, pick(&format!("curves:{}", f.name)).is_some());
+                }
+                if let (Some(way), Some(e)) = (pick(&format!("edges:{prof}")), &f.edge_regions) {
+                    if let Some((drawn, regions)) = crate::edge_regions::apply(&e.0, &e.1, way) {
+                        g["profiles"] = crate::features::regions::profiles(&drawn, &regions, true);
+                    }
                 }
                 if all {
                     g["extent"] = json!({"convention": "total_distance", "direction": d, "distance": "0", "through_all": true});
@@ -4209,6 +4394,15 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                         g["extent"]["distance2"] = json!(repr(round(d2, 9)));
                     }
                 }
+                if let Some([one, two]) = f.draft_deg_sides {
+                    // walls that lean: inwards unless the search found them leaning out
+                    let sign = if pick(&format!("draftout:{}", f.name)).and_then(Value::as_bool).unwrap_or(false) { "" } else { "-" };
+                    let lean = |v: Option<f64>, k: &str| v.map_or("0 deg".to_string(), |_| format!("{sign}{}", param_name(&f.name, k)));
+                    g["extent"]["taper"] = json!(lean(one, "D3"));
+                    if g["extent"].get("distance2").is_some() {
+                        g["extent"]["taper2"] = json!(lean(two, "D4"));
+                    }
+                }
                 if let Some(th) = f.thin_mm.filter(|v| *v != 0.0) {
                     let mut cur: Vec<String> = (0..sk.lines.len()).filter(|n| !sk.construction.contains(n)).map(|n| format!("l{}", n + 1)).collect();
                     cur.extend((0..sk.arcs.len()).filter(|n| !construction_arc(sk, *n)).map(|n| format!("a{}", n + 1)));
@@ -4254,25 +4448,32 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                 }
                 // (no edges: one whose edges a round before it took, kept suppressed, as it does
                 // nothing in SolidWorks either)
-                let mut g = json!({"id": nid, "name": f.name, "type": f.kind, "suppressed": picked.is_empty(),
+                // (or one SolidCraft can't build: `left_out`)
+                let left_out = pick(&format!("leave:{}", f.name)).and_then(Value::as_bool).unwrap_or(false);
+                let mut g = json!({"id": nid, "name": f.name, "type": f.kind, "suppressed": picked.is_empty() || left_out,
                                    "edges": once.values().cloned().collect::<Vec<_>>(), "edge_names": once.keys().cloned().collect::<Vec<_>>()});
                 if f.kind == "fillet" {
                     g["tangent_chain"] = json!(false);
                     // (a full round has no dimension: half the distance between its edges, as built)
                     g["radius"] = if f.full_round {
                         json!(repr(pick(&format!("round:{}", f.name)).and_then(Value::as_f64).unwrap_or(0.0)))
+                    } else if pick(&format!("ease:{}", f.name)).and_then(Value::as_bool).unwrap_or(false) {
+                        json!(format!("{} - {}", param_name(&f.name, "D1"), crate::left_out::EASE_MM))
                     } else {
                         json!(param_name(&f.name, "D1"))
                     };
                 } else {
                     g["distance"] = json!(param_name(&f.name, "D1"));
                     if f.chamfer_mm2.is_some() {
-                        g["distance2"] = json!(param_name(&f.name, "D2"));
+                        g["distance2"] = json!(param_name(&f.name, f.chamfer_dim2));
                     } else if let Some(a) = f.chamfer_deg.filter(|a| (a - 45.0).abs() > 1e-9) {
                         g["angle"] = json!(format!("{} deg", repr(round(a, 9))));
                     }
                     if pick(&format!("flip:{}", f.name)).and_then(Value::as_bool).unwrap_or(false) {
                         g["flip"] = json!(true);
+                    }
+                    if pick(&format!("nochain:{}", f.name)).and_then(Value::as_bool).unwrap_or(false) {
+                        g["tangent_chain"] = json!(false);
                     }
                 }
                 out.push(g);
@@ -5555,7 +5756,7 @@ pub fn design_tail(name: &str, feats: &[Feature], mut out: Vec<Value>, nid: i64)
     }
     for f in feats.iter().filter(|f| f.kind == "chamfer" && written.contains(&f.name)) {
         if let Some(d2) = f.chamfer_mm2 {
-            params.push(json!({"name": param_name(&f.name, "D2"), "expr": repr(round(d2, 9)), "model": true, "unit": "mm"}));
+            params.push(json!({"name": param_name(&f.name, f.chamfer_dim2), "expr": repr(round(d2, 9)), "model": true, "unit": "mm"}));
         }
     }
     for f in feats.iter().filter(|f| f.kind == "hole" && written.contains(&f.name)) {
@@ -5585,6 +5786,16 @@ pub fn design_tail(name: &str, feats: &[Feature], mut out: Vec<Value>, nid: i64)
                 let pname2 = param_name(g["name"].as_str().unwrap_or(""), "D2");
                 params.push(json!({"name": pname2, "expr": depth2, "model": true, "unit": "mm"}));
                 g["extent"]["distance2"] = json!(pname2);
+            }
+        }
+    }
+    for g in &out {     // each extrude's draft angles, D3 and D4
+        let name = g["name"].as_str().unwrap_or("");
+        let Some(sides) = feats.iter().find(|f| f.name == name && (f.kind == "boss" || f.kind == "cut")).and_then(|f| f.draft_deg_sides) else { continue };
+        for (field, k, v) in [("taper", "D3", sides[0]), ("taper2", "D4", sides[1])] {
+            let pname = param_name(name, k);
+            if let Some(v) = v.filter(|_| g["extent"][field].as_str().is_some_and(|t| t.trim_start_matches('-') == pname)) {
+                params.push(json!({"name": pname, "expr": format!("{} deg", repr(round(v, 9))), "model": true, "unit": "deg"}));
             }
         }
     }
@@ -5625,6 +5836,103 @@ fn both_ways_depth2(f: &Feature) -> Option<f64> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sizes_and_angles_read_by_record_positions() {
+        let mut sk = Sketch::new("S", 0);
+        sk.points.extend([(1, (0.0, 0.0)), (2, (0.01, 0.0)), (3, (0.03, 0.0)), (5, (0.0, 0.03)), (6, (0.01, -0.02)), (7, (0.02, -0.01))]);
+        sk.lines = vec![(1, 3)];
+        sk.circles = vec![(1, 0.01)];
+        sk.arcs = vec![(3, 5, 1)];
+        sk.record_circles = vec![Some((1, 2, false)), Some((1, 3, false))];
+        sk.record_lines = vec![Some((1, 3, false, false)), Some((6, 7, true, true))];
+        let dim = |name: &str, cls: &str, value: f64, handles: &[(&str, u32)]| crate::features::Dim {
+            name: name.into(), cls: cls.into(), value,
+            handles: handles.iter().map(|(cls, id)| crate::features::Handle { cls: (*cls).into(), id: *id }).collect() };
+        let angle = dim("D3", "sgAnglDim", std::f64::consts::FRAC_PI_4, &[("sgLineHandle", 0), ("sgLineHandle", 1)]);
+        sk.dims = vec![dim("D1", "sgCircleDim", 0.02, &[("sgArcHandle", 0)]), dim("D2", "sgCircleDim", 0.03, &[("sgArcHandle", 1)]), angle.clone()];
+        sk.measured = vec![angle];
+        let p = sk.points.clone();
+        let rounds = record_rounds(&sk, &p);
+        assert_eq!((&rounds["D1"], &rounds["D2"]), (&("diameter", "c1".to_string()), &("radius", "a1".to_string())));
+        let index: IndexMap<u32, usize> = p.keys().enumerate().map(|(n, id)| (*id, n)).collect();
+        let mut curves = vec![json!({"id": "l1", "type": "line", "a": 0, "b": 2})];
+        let (mut cons, mut params) = (Vec::new(), Vec::new());
+        let lines = [sk.record_lines[0].unwrap(), sk.record_lines[1].unwrap()];
+        assert!(write_turn(&mut sk, "D3", std::f64::consts::FRAC_PI_4, &lines, &p, &index, &mut curves, &mut cons, &mut params));
+        assert_eq!((cons[0]["type"].as_str(), curves[1]["id"].as_str(), params[0]["expr"].as_str()), (Some("angle"), Some("l2"), Some("45.0 deg")));
+        assert!(sk.outside_points.contains(&6) && sk.outside_points.contains(&7) && sk.construction.contains(&1));
+        // two edges have nothing the sketch could move
+        assert!(!write_turn(&mut sk, "D3", 1.0, &[lines[1], lines[1]], &p, &index, &mut curves, &mut cons, &mut params));
+        // a size that doesn't fit the circle at its place: the sketch numbers them some other way
+        sk.dims[0].value = 0.05;
+        assert!(record_rounds(&sk, &p).is_empty());
+    }
+
+    #[test]
+    fn relations_say_how_their_points_are_numbered() {
+        let mut sk = Sketch::new("S", 0);
+        sk.points.extend([(1, (0.0, 0.0)), (2, (0.01, 0.007)), (3, (0.05, 0.0)), (4, (0.03, 0.02)), (5, (0.06, 0.007))]);
+        sk.raw_point_ids = vec![Some(1), Some(3), Some(2), Some(5), Some(4)];
+        let index: IndexMap<u32, usize> = sk.points.keys().enumerate().map(|(n, id)| (*id, n)).collect();
+        let point = |id| crate::features::Handle { cls: "point".into(), id };
+        let level = |a, b| crate::features::Relation { kind: 25, groups: vec![vec![point(a), point(b)]] };
+        sk.relations = vec![level(0, 1), level(2, 3)];
+        assert_eq!(relation_point_modes(&sk, &index, &[]), ["rawpos", "offset", "direct", "position", "position1"]);
+        // one that holds can be chance
+        sk.relations.pop();
+        assert_eq!(relation_point_modes(&sk, &index, &[]), POINT_MODES);
+    }
+
+    #[test]
+    fn relations_can_number_curves_by_their_place_among_the_records() {
+        let mut sk = Sketch::new("S", 0);
+        sk.points.extend([(1, (0.0, 0.0)), (2, (0.01, 0.007)), (3, (0.05, 0.0)), (4, (0.03, 0.02)), (5, (0.06, 0.007)), (6, (0.0, 0.02))]);
+        sk.raw_point_ids = vec![Some(1), Some(3), Some(2), Some(5), Some(4), Some(6)];
+        sk.lines = vec![(1, 3), (1, 6)];
+        sk.curve_of.extend([(("line".to_string(), 0), "l1".to_string()), (("line".to_string(), 1), "l2".to_string())]);
+        sk.record_lines = vec![Some((6, 1, false, false)), Some((1, 3, false, false)), Some((4, 5, false, false))];
+        let relation = |kind, of: &[(&str, u32)]| crate::features::Relation {
+            kind, groups: vec![of.iter().map(|&(cls, id)| crate::features::Handle { cls: cls.into(), id }).collect()] };
+        sk.relations = vec![relation(25, &[("point", 0), ("point", 1)]), relation(25, &[("point", 2), ("point", 3)]),
+            relation(5, &[("line", 0)]), relation(4, &[("line", 1)]), relation(9, &[("point", 4), ("line", 2)])];
+        let index: IndexMap<u32, usize> = sk.points.keys().enumerate().map(|(n, id)| (*id, n)).collect();
+        let mut curves = vec![json!({"id": "l1", "type": "line", "a": 0, "b": 2}), json!({"id": "l2", "type": "line", "a": 0, "b": 5})];
+        let cons = json!(relation_constraints(&mut sk, &index, &mut curves));
+        for want in [json!({"type": "vertical", "l": 1}), json!({"type": "horizontal", "l": 0}), json!({"type": "point_on_curve", "p": 3, "c": 2})] {
+            assert!(cons.as_array().unwrap().contains(&want), "{want} in {cons}");
+        }
+        // a line only its record holds is drawn as construction
+        assert!(sk.lines[2] == (4, 5) && sk.construction.iter().eq([&2]) && sk.relations_skipped == 0);
+        // points whose ids run in order say nothing of the numbering: the curves decide
+        sk.raw_point_ids = vec![Some(1), Some(2), Some(3)];
+        sk.relations = vec![relation(9, &[("point", 0), ("line", 0)])];
+        assert!(points_by_place(&sk, "offset") && !points_by_place(&sk, "direct"));
+        sk.raw_point_ids = vec![Some(2), Some(1), Some(3)];
+        assert!(!points_by_place(&sk, "offset"));
+    }
+
+    #[test]
+    fn the_place_two_curves_meet_moves_with_them() {
+        let fixed = |unattached: &[u32], related: bool| {
+            let mut sk = Sketch::new("S", 0);
+            sk.planes.push((([[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]], [0., 0., 0.]), "synthetic".into()));
+            sk.points.extend([(1, (0.001, 0.0)), (2, (0.01, 0.0)), (3, (0.02, 0.01)), (4, (0.02, 0.03)), (5, (0.02, 0.0))]);
+            sk.raw_point_ids = (1..6).map(Some).collect();
+            sk.point_flags.extend((1..5).map(|id| (id, 0)));
+            sk.unattached = unattached.iter().copied().collect();
+            sk.lines = vec![(1, 2), (3, 4)];
+            sk.curve_of.extend([(("line".to_string(), 0), "l1".to_string()), (("line".to_string(), 1), "l2".to_string())]);
+            let of = [("line", 0), ("line", 1), ("point", 4)].map(|(cls, id)| crate::features::Handle { cls: cls.into(), id }).to_vec();
+            if related { sk.relations = vec![crate::features::Relation { kind: 13, groups: vec![of] }]; }
+            let made = sketch_feature(&mut sk, 1, true);
+            assert!(made["sketch"]["constraints"].as_array().unwrap().iter().all(|c| c.get("meet").is_none()));
+            made["sketch"]["points"].as_array().unwrap().iter().find(|p| p["id"] == "p5").unwrap()["fixed"] == true
+        };
+        assert!(!fixed(&[1, 2, 3, 4, 5], true));
+        assert!(fixed(&[1, 2, 3, 4], true));        // its record refers to a vertex
+        assert!(fixed(&[1, 2, 3, 4, 5], false));
+    }
+
     #[test]
     fn helical_sweep_uses_the_path_center_and_section() {
         use super::{design, Choices, Picks};
@@ -5904,6 +6212,30 @@ mod tests {
         }
     }
 
+    /// A boss whose record says it doesn't merge stays a body of its own; a cut always cuts.
+    #[test]
+    fn a_boss_that_does_not_merge_is_a_body_of_its_own() {
+        let made = |kind: &str, own_body: bool| {
+            let mut feats = Vec::new();
+            for (i, r) in [0.006, 0.002].into_iter().enumerate() {
+                let mut round = Sketch::new(&format!("S{i}"), 0);
+                round.points.insert(2, (0.0, 0.0));
+                round.circles.push((2, r));
+                round.add_plane(&(crate::features::FRONT, [0.0; 3]), "test", false);
+                let mut sketch = Feature::new("sketch", &round.name, i, crate::features::SKETCH);
+                (sketch.fid, sketch.sketch) = (2 * i as u32 + 1, Some(round));
+                let mut f = Feature::new(if i == 0 { "boss" } else { kind }, &format!("E{i}"), i, crate::features::BOSS);
+                (f.fid, f.profile, f.depth_mm, f.own_body) = (2 * i as u32 + 2, Some(format!("S{i}")), Some(10.0), i == 1 && own_body);
+                feats.extend([sketch, f]);
+            }
+            let d = design("case", &mut feats, &Choices::new(), &HashMap::new(), true, &Picks::new(), None);
+            (d["features"][3]["operation"].clone(), d["features"][3]["body_names"].clone())
+        };
+        assert_eq!(made("boss", true), (json!("new_body"), json!(["E1"])));
+        assert_eq!(made("boss", false).0, "join");
+        assert_eq!(made("cut", true).0, "cut");
+    }
+
     #[test]
     fn unequal_both_ways_keep_the_second_distance() {
         let mut f = Feature::new("boss", "Boss1", 0, crate::features::BOSS);
@@ -5915,6 +6247,36 @@ mod tests {
             assert_eq!(extent["distance2"], "4.0");
         }
         assert!(extrude_feature(&f, 2, 1, "symmetric", "new_body", &[], None)["extent"].get("distance2").is_none());
+    }
+
+    /// An extrude's draft angles become driven tapers, leaning in unless the search chose out.
+    #[test]
+    fn a_drafted_extrude_leans_by_its_own_dimension() {
+        let made = |drafts: Option<[Option<f64>; 2]>, two: bool, out: bool| {
+            let mut sk = Sketch::new("S", 0);
+            sk.points.insert(2, (0.0, 0.0));
+            sk.circles.push((2, 0.02));
+            sk.add_plane(&(crate::features::FRONT, [0.0; 3]), "test", false);
+            let mut profile = Feature::new("sketch", "S", 0, crate::features::SKETCH);
+            profile.sketch = Some(sk);
+            let mut boss = Feature::new("boss", "Boss", 1, crate::features::BOSS);
+            (boss.profile, boss.depth_mm, boss.draft_deg_sides) = (Some("S".into()), Some(8.0), drafts);
+            if two {
+                boss.both_ways = true;
+                boss.depth_sides_mm = vec![("D1".into(), 1, 8.0), ("D2".into(), -1, 4.0)];
+            }
+            let picks = if out { Picks::new().with("draftout:Boss", json!(true)) } else { Picks::new() };
+            let d = design("case", &mut [profile, boss], &Choices::new(), &HashMap::new(), true, &picks, None);
+            let params: Vec<String> = d["params"].as_array().unwrap().iter()
+                .filter(|p| p["unit"] == "deg").map(|p| format!("{}={}", p["name"].as_str().unwrap(), p["expr"].as_str().unwrap())).collect();
+            (d["features"][1]["extent"]["taper"].clone(), d["features"][1]["extent"]["taper2"].clone(), params)
+        };
+        assert_eq!(made(None, false, false), (Value::Null, Value::Null, vec![]));
+        assert_eq!(made(Some([Some(20.0), None]), false, false), (json!("-Boss_D3"), Value::Null, vec!["Boss_D3=20.0 deg".to_string()]));
+        assert_eq!(made(Some([Some(20.0), None]), false, true).0, "Boss_D3");
+        assert_eq!(made(Some([Some(20.0), None]), true, false).1, "0 deg");
+        assert_eq!(made(Some([Some(20.0), Some(5.0)]), true, false),
+                   (json!("-Boss_D3"), json!("-Boss_D4"), vec!["Boss_D3=20.0 deg".to_string(), "Boss_D4=5.0 deg".to_string()]));
     }
 
     #[test]

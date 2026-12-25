@@ -20,13 +20,16 @@ import subprocess
 
 MAX_SOLUTIONS = 40    # assignments kept per fillet
 BUDGET = 200_000      # matches tried per start before giving it up (no start: the part keeps its solid)
+STEPS_PER_LOOK = 32   # steps of the edge search before it asks the clock again
 # a face split in pieces carries `#[its neighbours]`; SolidWorks names every piece by its entity too
 _FACE = re.compile(r"F(\d+):(?:side:([A-Za-z]+\d+)|(start|top|bottom|end)|blend\((.*)\))(?:#\[.*\])?$")
 _NUMBERED_FACE = re.compile(r"F(\d+):face:(\d+)(?:#\[[^\]]*\])?(?:#\d+)?$")
 _PAST_FACE = re.compile(r"F(\d+):(past\d+)(?::[^#|]*)?(?:#\[[^\]]*\])?(?:#\d+)?$")
 _SHEET_FACE = re.compile(r"F(\d+):(top|bottom|end0|end1|far|near|bend\.[a-z0-9]+)(?::([A-Za-z]+\d+|F\d+:[^#|]+))?(?:#\[[^\]]*\])?(?:#\d+)?$")
+_COPIED_FACE = re.compile(r"(F\d+:.+)@F(\d+)\.(\d+)(?:#\[.*\])?(?:#\d+)?")
 _CUT_FACE = re.compile(r"#\[F(\d+):side:([A-Za-z]+\d+)\]")
 _PIECE_NUMBER = re.compile(r"~\d+$")
+_CIRCLE_FACE = re.compile(r":side:c\d+(?:[#|)~]|$)")
 _TAB_FACE = re.compile(r"#\[F(\d+):past\d+:[^\],]*\]$")
 
 
@@ -91,6 +94,12 @@ def _faces(name: str, design: dict | None = None):
                 face = ("bend", fid, what + ":" + curve)
             out.append(face)
             continue
+        # a face a mirror or pattern copied (`F8:side:l4@F9.1`): SolidWorks names it as a side of the
+        # mirror or pattern, whichever kind of face it copies
+        m = _COPIED_FACE.fullmatch(part)
+        if m and m[1].count("[") == m[1].count("]"):
+            out.append(("side", int(m[2]), f"{m[1]}@{m[3]}"))
+            continue
         m = _FACE.match(part)
         if not m:
             return None
@@ -141,15 +150,59 @@ def body_faces(design: dict, cli: str, tmp: str) -> list | None:
     return [face for r in (res if isinstance(res, list) else []) for face in r.get("faces", [])]
 
 
+def _with_pieces(edges: list, all_edges: list) -> list:
+    """`edges` and the other pieces of each circle's rim among them, out of `all_edges` (every
+    edge as (mid point, name)): SolidWorks names a rim once where SolidCraft may have it in
+    pieces (`F2:side:c5|F2:start~2`), each of them to pick where the tangent chain is off."""
+    picked = {_PIECE_NUMBER.sub("", n) for _m, n in edges}
+    out, have = list(edges), {n for _m, n in edges}
+    for mid, name in all_edges:
+        pair = _PIECE_NUMBER.sub("", name or "")
+        if pair != name and pair in picked and name not in have and _CIRCLE_FACE.search(pair):
+            out.append((mid, name))
+            have.add(name)
+    return out
+
+
+def whole_circles(design: dict, edges: list, cli: str, tmp: str) -> list:
+    """`edges` with every piece of each circle's rim among them, in the design so far."""
+    raw: list = []
+    return _with_pieces(edges, raw) if body_edges(design, cli, tmp, raw=raw) is not None else list(edges)
+
+
 def body_edges(design: dict, cli: str, tmp: str, raw: list | None = None, records: list | None = None) -> list | None:
     """Every edge of the design's bodies: (faces, mid point, name). `raw` gets every edge as
     (mid point, name), those whose faces aren't read too (a hole's bore, `F4:bore:side:2`)."""
+    res = _edge_answers(design, cli, tmp)
+    if res is None:
+        return None
+    edges = []
+    for r in res if isinstance(res, list) else []:
+        for e in r.get("edges", []):
+            if records is not None:
+                records.append(e)
+            if raw is not None and e.get("mid") is not None:
+                raw.append((e["mid"], e.get("name")))
+            fc = _faces(e.get("name"), design)
+            if fc:
+                edges.append((fc, e["mid"], e["name"]))
+    return edges
+
+
+_LAST_EDGES: list = []   # the design `_edge_answers` had last, and its answer
+
+
+def _edge_answers(design: dict, cli: str, tmp: str) -> list | None:
+    """What SolidCraft lists of each body's edges (the last design's is kept)."""
     from .verify import past_deadline
     if past_deadline():
         return None
+    text = json.dumps(design)
+    if _LAST_EDGES and _LAST_EDGES[0] == (cli, text):
+        return _LAST_EDGES[1]
     src, out, script = (os.path.join(tmp, n) for n in ("pre.solidcraft", "pre.json", "edges.json"))
     with open(src, "w", encoding="utf-8") as fh:
-        json.dump(design, fh)
+        fh.write(text)
     try:
         ev = json.loads(subprocess.run([cli, "eval", src], capture_output=True, timeout=300).stdout)
     except (OSError, ValueError, subprocess.TimeoutExpired):
@@ -167,17 +220,8 @@ def body_edges(design: dict, cli: str, tmp: str, raw: list | None = None, record
             res = json.load(fh)
     except (OSError, ValueError, subprocess.TimeoutExpired):
         return None
-    edges = []
-    for r in res if isinstance(res, list) else []:
-        for e in r.get("edges", []):
-            if records is not None:
-                records.append(e)
-            if raw is not None and e.get("mid") is not None:
-                raw.append((e["mid"], e.get("name")))
-            fc = _faces(e.get("name"), design)
-            if fc:
-                edges.append((fc, e["mid"], e["name"]))
-    return edges
+    _LAST_EDGES[:] = [(cli, text), res]
+    return res
 
 
 def _inherited_edge_sets(fillet, design_id, sc, records, selected):
@@ -247,8 +291,43 @@ def solve(sw_edges: list, sc_edges: list, design_id: dict, sketch_curves: dict, 
     A constraint search: the edge with the fewest consistent matches goes next, and a branch
     stops as soon as some edge has none. `ends`: for each edge the two faces at its ends; each
     borders a face of the edge, so their SolidCraft faces must share an edge too (`all_edges`:
-    every edge of the body, smooth ones included)."""
+    every edge of the body, smooth ones included). It stops when the rebuild's time is up, with
+    what it has: a search over many edges can take minutes, and nothing is built after that."""
+    from .verify import past_deadline
+    if past_deadline():
+        return []
+    steps, stopped = [0], [False]
     blends = blends or {}
+    def kinds_fit(ref, face):
+        d = design_id.get(ref[1])
+        if d is None or face[1] != d:
+            return False
+        if ref[0] == "end":
+            return face[0] == "end"
+        return face[0] == ("blend" if d in blends else "side")
+
+    # SolidWorks gives the faces a mirror or pattern copied one number for all of them or several, so
+    # such a reference can be any of its copies and is bound to none. Beside one, a face can be a
+    # copy of its own (`F8:side:l1@1` for a side of F8)
+    copiers = {f[1] for e in sc_edges for f in e[0] if "@" in f[2]}
+    copied = {r for e in sw_edges for r in e if r[0] == "side" and design_id.get(r[1]) in copiers}
+
+    def copy_of(ref, face, beside):
+        d = design_id.get(ref[1])
+        return (ref[0] == "side" and "@" in face[2] and d is not None and
+                (face[1] == d or beside in copied and face[2].startswith(f"F{d}:side:")))
+
+    def pair_fits(a, f1, b, f2):
+        return (kinds_fit(a, f1) or copy_of(a, f1, b)) and (kinds_fit(b, f2) or copy_of(b, f2, a))
+
+    # each SolidWorks edge's possible SolidCraft edges, by kind and feature alone
+    # (an edge SolidWorks gives as one face twice, a cylinder's rim: any edge of that face)
+    pool = [[e for e in sc_edges if pair_fits(a, e[0][0], b, e[0][1]) or pair_fits(a, e[0][1], b, e[0][0]) or
+             (a == b and a not in copied and (kinds_fit(a, e[0][0]) or kinds_fit(a, e[0][1])))] for a, b in sw_edges]
+    # (more edges that no edge of the body can be than may be left out end it here:
+    # `_partial_solutions` asks once for each edge and face, hundreds of times)
+    if sum(not p for p in pool) > max_skip:
+        return []
     solutions = []
     plain = lambda f: f if f[0] != "side" else ("side", f[1], f[2])  # noqa: E731
     touching = {frozenset(map(plain, fc)) for fc, _m, _n in (all_edges or sc_edges)}
@@ -260,6 +339,28 @@ def solve(sw_edges: list, sc_edges: list, design_id: dict, sketch_curves: dict, 
                 if x != y and x[0] == y[0] == "side":
                     borders.setdefault(x, set()).add(y)
                     borders.setdefault(y, set()).add(x)
+    # the outline a side is of, as the number of the feature's sides that meet one after another (1:
+    # a closed curve's, a hole's or a disc's), and in SolidWorks whether its edges name all of it
+    meets: dict = {}
+    for pair in touching:
+        if len(pair) == 2 and all(f[0] == "side" for f in pair) and len({f[1] for f in pair}) == 1:
+            for f in pair:
+                meets.setdefault(f, set()).update(pair - {f})
+    own = {r: {b for b in bs if b[1] == r[1]} for r, bs in borders.items()}
+
+    def reached(start, graph):
+        everything, left = {start}, [start]
+        while left:
+            new = graph.get(left.pop(), set()) - everything
+            everything |= new
+            left += new
+        return everything
+
+    outline = {}
+    for r in {r for e in sw_edges for r in e if r[0] == "side"} if ends else ():
+        group = reached(r, own)
+        outline[r] = len(group), (r not in borders if len(group) == 1 else all(len(own[x]) > 1 for x in group))
+    outline_of = {plain(f): len(reached(plain(f), meets)) for es in pool for e in es for f in e[0]}
     # a curve whose face comes in pieces (SolidCraft's `#[...]` names) can be several SolidWorks
     # entities: SolidWorks drew collinear lines where the sketch as read has one
     pieces: dict = {}
@@ -268,8 +369,10 @@ def solve(sw_edges: list, sc_edges: list, design_id: dict, sketch_curves: dict, 
             pieces.setdefault((int(m.group(1)), m.group(2)), set()).add(m.group(3))
     split = {k: len(v) for k, v in pieces.items()}   # a curve in n pieces hosts up to n entities
 
-    def fits(ref, face, amap):
+    def fits(ref, face, amap, beside):
         """The bindings `ref -> face` adds to `amap`, or None if it can't."""
+        if copy_of(ref, face, beside):
+            return {}
         kind, fid, v = ref
         d = design_id.get(fid)
         if d is None or face[1] != d:
@@ -298,52 +401,58 @@ def solve(sw_edges: list, sc_edges: list, design_id: dict, sketch_curves: dict, 
             return None       # start and end are two faces
         return {ref: face}
 
-    def kinds_fit(ref, face):
-        d = design_id.get(ref[1])
-        if d is None or face[1] != d:
-            return False
-        if ref[0] == "end":
-            return face[0] == "end"
-        return face[0] == ("blend" if d in blends else "side")
-
-    # each SolidWorks edge's possible SolidCraft edges, by kind and feature alone
-    # (an edge SolidWorks gives as one face twice, a cylinder's rim: any edge of that face)
-    pool = [[e for e in sc_edges if (kinds_fit(a, e[0][0]) and kinds_fit(b, e[0][1])) or
-             (kinds_fit(a, e[0][1]) and kinds_fit(b, e[0][0])) or
-             (a == b and (kinds_fit(a, e[0][0]) or kinds_fit(a, e[0][1])))] for a, b in sw_edges]
     work = [0]
+    place = {name: k for k, name in enumerate(dict.fromkeys(e[2] for e in sc_edges))}
+    alike = [frozenset(e) if copied.intersection(e) else None for e in sw_edges]
 
     def matches(i, amap, used):
         a, b = sw_edges[i]
-        out = []
+        out, twins = [], set()
         for fc, mid, name in pool[i]:
             work[0] += 1
             for f1, f2 in ((fc[0], fc[1]), (fc[1], fc[0])):
-                b1 = fits(a, f1, amap)
+                b1 = fits(a, f1, amap, b)
                 if b1 is None:
                     continue
-                if a == b:
+                if a == b and a not in copied:
                     # SolidWorks gives one face for it (a cylinder's rim between its end and its
                     # side): an edge of that face, the other face left open
                     b2 = {}
                 else:
-                    b2 = fits(b, f2, {**amap, **b1})
+                    b2 = fits(b, f2, {**amap, **b1}, a)
                     if b2 is None:
                         continue
-                if name in used:
+                if any(name == n for _pair, n in used):
                     # an edge already taken: only by an entity sharing its curve with a neighbour
                     # (two collinear SolidWorks faces, one SolidCraft face, one edge along both)
                     shared = any(r[0] == "side" and any(r2 != r and amap.get(r2) == fb_ for r2 in amap)
                                  for r, fb_ in ((a, f1), (b, f2)))
                     if not shared:
-                        continue
+                        # or by its twin, last: an edge SolidWorks has in pieces, each with the same
+                        # two faces, can be whole here
+                        if a in copied or b in copied or (frozenset((a, b)), name) not in used:
+                            continue
+                        twins.add(len(out))
                 out.append(((mid, name), {**b1, **b2}))
-        # faces no other entity has first: sharing a split curve is the exception
-        out.sort(key=lambda o: sum(1 for r, fc in o[1].items() if fc in amap.values()))
+        # faces no other entity has first: sharing a split curve is the exception. Then those of an
+        # outline with as many sides: a hole's rim or a slot's on a plate's outline is found wrong
+        # only once the outline runs out of edges, after thousands of steps
+        def unlike(binds):
+            count = 0
+            for r, fc in binds.items():
+                if r in outline:
+                    n, whole = outline[r]
+                    count += outline_of[plain(fc)] != n if whole else outline_of[plain(fc)] < n
+            return count
+        order = {id(o): (k in twins, sum(1 for r, fc in o[1].items() if fc in amap.values()), unlike(o[1])) for k, o in enumerate(out)}
+        out.sort(key=lambda o: order[id(o)])
         return out
 
     def walk(left, amap, used, picked):
-        if len(solutions) >= MAX_SOLUTIONS or work[0] > BUDGET:
+        steps[0] += 1
+        if steps[0] % STEPS_PER_LOOK == 0:
+            stopped[0] = stopped[0] or past_deadline()
+        if stopped[0] or len(solutions) >= MAX_SOLUTIONS or work[0] > BUDGET:
             return
         if not left:
             solutions.append(([picked[i] for i in sorted(picked)], amap))
@@ -356,14 +465,31 @@ def solve(sw_edges: list, sc_edges: list, design_id: dict, sketch_curves: dict, 
             if best is None or len(opts) < len(best[1]):
                 best = (i, opts)
         i, opts = best
+        # edges SolidWorks names alike, on copied faces: in the body's order, not in every order
+        last = max((place[e[1]] for j, e in picked.items() if alike[i] and alike[j] == alike[i]), default=-1)
+        opts = [o for o in opts if place[o[0][1]] > last]
         rest = [j for j in left if j != i]
         for e, binds in opts:
-            walk(rest, {**amap, **binds}, used | {e[1]}, {**picked, i: e})
+            walk(rest, {**amap, **binds}, used | {(frozenset(sw_edges[i]), e[1])}, {**picked, i: e})
 
     # restarts: each way of placing the most constrained edge is searched on its own budget,
     # so a wrong start that runs long can't starve the right one
     every_edge = list(range(len(sw_edges)))
+    # all the search asks of a start: the faces of these edges' references, of those beside them and
+    # of their features' other ends, and what else is on a face an edge could take. Starts that
+    # differ in other faces only (an earlier fillet's, elsewhere) are one search: where that found
+    # nothing it isn't run again
+    asked = {x for e in sw_edges for r in e for x in (r, ("end", r[1], 1 - r[2]), *borders.get(r, ()))}
+    taken_faces = {f for es in pool for e in es for f in e[0]}
+    nothing = set()
     for k in known or [{}]:
+        stopped[0] = stopped[0] or past_deadline()
+        if stopped[0]:
+            break
+        same = frozenset((r, f) for r, f in k.items() if r in asked or f in taken_faces)
+        if same in nothing:
+            continue
+        had = len(solutions)
         firsts = [(i, matches(i, dict(k), frozenset())) for i in every_edge]
         dead = sum(not o for _i, o in firsts)
         if dead > max_skip or dead == len(firsts):
@@ -372,9 +498,11 @@ def solve(sw_edges: list, sc_edges: list, design_id: dict, sketch_curves: dict, 
         i0, opts = min((x for x in firsts if x[1]), key=lambda x: len(x[1]))
         for e, binds in opts:
             work[0] = 0
-            walk([j for j in live if j != i0], {**k, **binds}, frozenset({e[1]}), {i0: e})
-            if len(solutions) >= MAX_SOLUTIONS:
+            walk([j for j in live if j != i0], {**k, **binds}, frozenset({(frozenset(sw_edges[i0]), e[1])}), {i0: e})
+            if stopped[0] or len(solutions) >= MAX_SOLUTIONS:
                 break
+        if len(solutions) == had:
+            nothing.add(same)
     # the same edges reached by different assignments are one answer, keeping the assignments
     groups: dict = {}
     for s, amap in solutions:
@@ -676,18 +804,19 @@ def _merged_face_edges(prefix, feats, sc, faces, wanted, records=None):
                 continue
 
         # A joined pad can inherit the earlier body's coplanar cap name as well
-        # as a side name. Restrict this to a single, strictly convex line loop.
+        # as a side name. Restrict this to strictly convex line loops, each beside the others.
         loops = g["profiles"].get("loops", [])
         curves = {c.get("id"): c for c in sk.get("sketch", {}).get("curves", [])}
-        if (not records or direction not in ("positive", "negative") or start != 0 or len(loops) != 1
-                or not 3 <= len(loops[0]) <= 1024 or len(set(loops[0])) != len(loops[0])):
+        if not records or direction not in ("positive", "negative") or start != 0 or not 1 <= len(loops) <= 64:
             continue
-        try:
-            lines = [curves[c] for c in loops[0]]
+
+        def convex(loop):
+            if not 3 <= len(loop) <= 1024 or len(set(loop)) != len(loop):
+                return None
+            lines = [curves[c] for c in loop]
             if any(c.get("type") != "line" or c.get("construction") for c in lines):
-                continue
+                return None
             pairs = [(c["a"], c["b"]) for c in lines]
-            polygon = None
             for first in (pairs[0], pairs[0][::-1]):
                 ids = list(first)
                 for a, b in pairs[1:]:
@@ -698,18 +827,31 @@ def _merged_face_edges(prefix, feats, sc, faces, wanted, records=None):
                     else:
                         break
                 if len(ids) == len(pairs) + 1 and ids[-1] == ids[0] and len(set(ids[:-1])) == len(pairs):
-                    polygon = [at(i) for i in ids[:-1]]
                     break
-            if polygon is None:
-                continue
+            else:
+                return None
+            polygon = [at(i) for i in ids[:-1]]
             turns = [dot(cross(sub(polygon[(i+1) % len(polygon)], a), sub(b, a)), normal)
                      for i, a in enumerate(polygon) for j, b in enumerate(polygon)
                      if j not in (i, (i+1) % len(polygon))]
-            if not turns or not (all(t > 1e-8 for t in turns) or all(t < -1e-8 for t in turns)):
+            return polygon if turns and (all(t > 1e-8 for t in turns) or all(t < -1e-8 for t in turns)) else None
+
+        def within(p, polygon):
+            turns = [dot(cross(sub(polygon[(i+1) % len(polygon)], a), sub(p, a)), normal) for i, a in enumerate(polygon)]
+            return all(t > 0 for t in turns) or all(t < 0 for t in turns)
+
+        try:
+            polygons = [convex(loop) for loop in loops]
+            if None in polygons:
+                continue
+            # (one within another is a hole's outline)
+            if any(within(p, a) for i, a in enumerate(polygons) for j, b in enumerate(polygons) if i != j
+                   for p in b + [[sum(v[k] for v in b) / len(b) for k in range(3)]]):
                 continue
             height = depth if direction == "positive" else -depth
-            for which, h in (("start", 0.), ("top", height)):
-                caps.append((g["id"], which, polygon, normal, [origin[k] + h * normal[k] for k in range(3)]))
+            for polygon in polygons:
+                for which, h in (("start", 0.), ("top", height)):
+                    caps.append((g["id"], which, polygon, normal, [origin[k] + h * normal[k] for k in range(3)]))
         except (KeyError, IndexError, TypeError, ValueError):
             continue
 
@@ -758,7 +900,24 @@ def _merged_face_edges(prefix, feats, sc, faces, wanted, records=None):
     return out
 
 
-def _candidates(prefix: dict, fillet, feats: list, cli: str, tmp: str, known: list | None = None) -> list:
+def _numbered_faces(fillet, feats: list, design_id: dict) -> dict:
+    """The side faces a round names, by the number SolidWorks gives a face: that of the sketch curve
+    it is made from (`Sketch.numbered`)."""
+    by_fid = {f.fid: f for f in feats}
+    sketches = {f.name: f.sketch for f in feats if f.kind == "sketch" and f.sketch}
+    out = {}
+    for ref in {r for e in [*fillet.edges, *(fillet.edge_ends or ())] for r in e}:
+        kind, fid, number = ref
+        source = by_fid.get(fid)
+        sk = sketches.get(source.profile) if kind == "side" and source is not None and fid in design_id else None
+        curve = sk.numbered.get(number) if sk is not None else None
+        if curve is not None:
+            out[ref] = ("side", design_id[fid], curve)
+    return out
+
+
+def _candidates(prefix: dict, fillet, feats: list, cli: str, tmp: str, known: list | None = None,
+                part_edges: list | None = None) -> list:
     """The edge sets the fillet `fillet` could round in the design `prefix` (everything before
     it), each with the assignments of SolidWorks faces that reach it. Smooth edges (an arc running on
     from a line) are no fillet's: they are left out."""
@@ -778,8 +937,17 @@ def _candidates(prefix: dict, fillet, feats: list, cli: str, tmp: str, known: li
             # of them are two faces.)
             if a[2] == b[2] or a[1] not in imports and a[2].startswith("face:") and b[2].startswith("face:"):
                 return False
-        return not (a[0] == b[0] == "side" and (a[1], frozenset((a[2], b[2]))) in smooth)
-    sc = [e for e in sc if sharp(e)]
+        return True
+
+    def drawn_smooth(edge):
+        a, b = edge[0]
+        return a[0] == b[0] == "side" and (a[1], frozenset((a[2], b[2]))) in smooth
+    not_seams = [e for e in sc if sharp(e)]
+    if part_edges:
+        # the search keeps so many answers: those on edges the part no longer has first
+        there = _still_there(part_edges)
+        not_seams.sort(key=lambda e: there(e[1]))
+    sc = [e for e in not_seams if not drawn_smooth(e)]
     by_name = {f["name"]: f for f in prefix["features"]}
     design_id = {f.fid: by_name[f.name]["id"] for f in feats if f.name in by_name}
     sketches = {f["id"]: f for f in prefix["features"] if f.get("type") == "sketch"}
@@ -788,22 +956,36 @@ def _candidates(prefix: dict, fillet, feats: list, cli: str, tmp: str, known: li
         sk = sketches.get(f.get("sketch")) if isinstance(f.get("sketch"), int) else None
         if sk:
             curves[f["id"]] = [c["id"] for c in sk["sketch"]["curves"] if not c.get("construction")]
-    # an imported body's faces come from no sketch curve: its numbered faces stand for them
+    # an imported body's faces come from no sketch curve, nor do a mirror's or pattern's copies: its
+    # numbered faces, and the copies, stand for them
+    copies = {f["id"] for f in prefix["features"] if f.get("type") in ("mirror", "pattern")}
     for fc, _mid, _name in sc:
         for kind, fid, which in fc:
-            if fid in imports and kind == "side" and which not in curves.setdefault(fid, []):
+            if (fid in imports or fid in copies) and kind == "side" and which not in curves.setdefault(fid, []):
                 curves[fid].append(which)
     blends = {f["id"]: f.get("edge_names", []) for f in prefix["features"] if f.get("type") in ("fillet", "chamfer")}
-    out = solve(fillet.edges, sc, design_id, curves, known, blends, fillet.edge_ends, every)
     # A coplanar face can be absent from the ordinary solutions even when
     # other, ambiguous assignments exist. Keep both sets for verification.
     wanted = {r[1] for edge in fillet.edges for r in edge if r[0] in ("side", "end")}
-    if any(f.fid in wanted and f.kind == "boss" and
-           any(g.get("name") == f.name and g.get("operation") == "join" for g in prefix.get("features", []))
-           for f in feats):
-        aliases = _merged_face_edges(prefix, feats, sc, body_faces(prefix, cli, tmp) or [], wanted, records)
+    joined = any(f.fid in wanted and f.kind == "boss" and
+                 any(g.get("name") == f.name and g.get("operation") == "join" for g in prefix.get("features", []))
+                 for f in feats)
+    # the side faces by the numbers of their curves' records, where those say; then as earlier rounds
+    # left the faces; then without them, as those may have been another set that only looks right; then with the edges the sketch draws smooth too, as a sketch with several
+    # outlines can have a pair of curves that is smooth in one place and not in another
+    out = []
+    tries = [(known, sc)] + [(None, sc)] * bool(known) + [(None, not_seams)] * (len(not_seams) > len(sc))
+    numbered = _numbered_faces(fillet, feats, design_id)
+    if numbered:
+        agree = [{**k, **numbered} for k in known or () if all(k.get(r, face) == face for r, face in numbered.items())]
+        tries = [(agree, sc)] * bool(agree) + [([numbered], sc)] + [([numbered], not_seams)] * (len(not_seams) > len(sc)) + tries
+    for bound, offered in tries:
+        if out:
+            break
+        out = solve(fillet.edges, offered, design_id, curves, bound, blends, fillet.edge_ends, every)
+        aliases = _merged_face_edges(prefix, feats, offered, body_faces(prefix, cli, tmp) or [], wanted, records) if joined else []
         if aliases:
-            extra = solve(fillet.edges, aliases + sc, design_id, curves, known, blends, fillet.edge_ends, every + aliases)
+            extra = solve(fillet.edges, aliases + offered, design_id, curves, bound, blends, fillet.edge_ends, every + aliases)
             seen = {frozenset(n for _m, n in edges) for edges, _maps in out}
             out.extend((edges, maps) for edges, maps in extra if frozenset(n for _m, n in edges) not in seen)
     extra = list(itertools.islice((candidate for edges, _maps in out
@@ -947,17 +1129,21 @@ def _smooth_pairs(design: dict) -> set:
     return out
 
 
-def candidates(prefix: dict, fillet, feats: list, cli: str, tmp: str, known: list | None = None) -> list:
-    """Try the original selection and any explicitly grouped alternatives."""
+def candidates(prefix: dict, fillet, feats: list, cli: str, tmp: str, known: list | None = None,
+               part_edges: list | None = None) -> list:
+    """Try the original selection and any explicitly grouped alternatives, those first where the
+    original names one edge, with the same faces at its ends, twice: it holds more than a selection."""
     from dataclasses import replace
     from .verify import MAX_FILLET_CHOICES
-    result = _candidates(prefix, fillet, feats, cli, tmp, known)
-    if getattr(fillet, "edge_alternatives", ()):
-        result = result[:MAX_FILLET_CHOICES]
-    for edges, ends in getattr(fillet, "edge_alternatives", ()):
-        alt = replace(fillet, edges=edges, edge_ends=ends, edge_lines=[], edge_alternatives=[])
+    if not getattr(fillet, "edge_alternatives", ()):
+        return _candidates(prefix, fillet, feats, cli, tmp, known, part_edges)
+    readings = [replace(fillet, edges=edges, edge_ends=ends, edge_lines=[], edge_alternatives=[])
+                for edges, ends in fillet.edge_alternatives]
+    readings.insert(len(readings) if _repeats_an_edge(fillet) else 0, fillet)
+    result: list = []
+    for reading in readings:
         limit = len(result) + MAX_FILLET_CHOICES
-        for choice in _candidates(prefix, alt, feats, cli, tmp, known):
+        for choice in _candidates(prefix, reading, feats, cli, tmp, known, part_edges):
             if len(result) >= limit:
                 break
             if not any(choice[0] == old[0] for old in result):
@@ -965,25 +1151,45 @@ def candidates(prefix: dict, fillet, feats: list, cli: str, tmp: str, known: lis
     return result
 
 
-def rounded_first(solutions: list, part_edges: list) -> list:
-    """Edge sets the part no longer has, first. An edge the fillet or chamfer took away isn't an
-    edge of the finished part, so a set with edges that are still there (same middle, mm) is
-    likely another place the names fit too. This only orders the sets. `part_edges`: (start,
-    end, middle, ...) of each edge of the part's own solid."""
-    if len(solutions) < 2 or not part_edges:
-        return solutions
+def _repeats_an_edge(fillet) -> bool:
+    named = [(frozenset(e), frozenset(ends)) for e, ends in zip(fillet.edges, getattr(fillet, "edge_ends", None) or [])]
+    return len(set(named)) < len(named)
+
+
+def _still_there(part_edges: list):
+    """Whether an edge with a middle (mm) is an edge of the finished part. A whole circle may start
+    anywhere on it, so its middle is any point as far from its centre; and a straight edge may have
+    been shortened since, so its middle is any point of a straight edge. `part_edges`: (start, end,
+    middle, ...) of each edge of the part's own solid."""
     tol = 1e-3
     cells: dict = {}
     for e in part_edges:
         cells.setdefault(tuple(math.floor(x / tol) for x in e[2]), []).append(e[2])
+    circles = {(tuple((a + b) / 2 for a, b in zip(e[0], e[2])), math.dist(e[0], e[2]) / 2) for e in part_edges
+               if e[0] and e[1] and math.dist(e[0], e[1]) < 1e-6 < math.dist(e[0], e[2])}
+    lines = [(e[0], e[1], math.dist(e[0], e[1])) for e in part_edges if e[0] and e[1] and math.dist(e[0], e[1]) > 1e-6
+             and math.dist([(a + b) / 2 for a, b in zip(e[0], e[1])], e[2]) < 1e-6]
 
     def there(mid):
         key = [math.floor(x / tol) for x in mid]
-        return any(math.dist(mid, m) <= tol for off in itertools.product((-1, 0, 1), repeat=3)
-                   for m in cells.get(tuple(k + o for k, o in zip(key, off)), ()))
+        return (any(math.dist(mid, m) <= tol for off in itertools.product((-1, 0, 1), repeat=3)
+                    for m in cells.get(tuple(k + o for k, o in zip(key, off)), ()))
+                or any(abs(math.dist(mid, c) - r) <= tol for c, r in circles)
+                or any(math.dist(mid, a) + math.dist(mid, c) - length <= 1e-7 for a, c, length in lines))
+    return there
 
-    most = max(len(edges) for edges, _maps in solutions)
-    return sorted(solutions, key=lambda s: most - len(s[0]) + sum(there(mid) for mid, _name in s[0]))
+
+def rounded_first(solutions: list, part_edges: list) -> list:
+    """Edge sets the part no longer has, first. An edge the fillet or chamfer took away isn't an
+    edge of the finished part, so a set with edges that are still there is likely another place
+    the names fit too. This only orders the sets."""
+    if len(solutions) < 2 or not part_edges:
+        return solutions
+    there = _still_there(part_edges)
+    once = [{name: mid for mid, name in edges} for edges, _maps in solutions]   # (a reading can name an edge several times)
+    most = max(map(len, once))
+    order = sorted(range(len(once)), key=lambda n: most - len(once[n]) + sum(map(there, once[n].values())))
+    return [solutions[n] for n in order]
 
 
 def choice_limit(fillet) -> int:

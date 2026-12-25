@@ -59,6 +59,19 @@ class PlacedPoints(unittest.TestCase):
         self.assertEqual(sorted(sk.points), [1, 2, 3, 4])
         self.assertEqual(sk.placed_points, [1, 4])
 
+    def test_a_point_with_another_mark_keeps_its_place_in_the_list(self):
+        def record(own, body):
+            return (struct.pack("<I", own) + b"\xff\xff\x1f\x00\x03" + b"\xff" * 8 + b"\x00\x00\x80\xbf" + bytes(16) + b"\x80\xbf" +
+                    bytes(22) + b"\xf0\x3f" + bytes(8) + body + bytes(48))
+        marks = (0x1E, 0x12, 0x0E, 0x1A, 0x16, 0x0A)
+        b = b"".join(record(n + 1, struct.pack("<Hdd", mark, 0.01 * n, 0.02)) for n, mark in enumerate(marks))
+        # curves from the 19th and the 15th point stay curves; so does an end that no point mark is
+        for own, a, way in ((1, 0x12, 1.0), (2, 0x0E, -1.0), (3, 0x11, 1.0)):
+            b += record(own, struct.pack("<4Hd", a, 3, 1, 0, way))
+        ents = _entities(b, 0, len(b))
+        self.assertEqual([x[1:] for x in ents if x[0] == "P"], [(n + 1, 0.01 * n, 0.02, True) for n in range(6)])
+        self.assertEqual([x[2:4] for x in ents if x[0] == "S"], [(0x12, 3), (0x0E, 3), (0x11, 3)])
+
     def test_a_curve_from_the_31st_point_is_no_second_record_of_the_point_with_its_number(self):
         def record(id_, body):
             return (struct.pack("<I", id_) + b"\xff\xff\x1f\x00\x01" + b"\xff" * 8 + b"\x00\x00\x80\xbf" + bytes(16)

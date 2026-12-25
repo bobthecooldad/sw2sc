@@ -22,3 +22,10 @@ def test_a_class_sharing_a_side_s_number_names_the_end():
     refs = [(10, 3, 1, 500), (20, 3, 1, 600), (20, 3, 4, 700), (10, 9, 5, 0)]
     assert sketchread.resolve_end_faces([refs], {9}, {3}) == [{10}]
     assert sketchread.resolve_end_faces([refs[:1] + refs[2:]], {9}, {3}) == [set()]   # nothing shared
+
+
+def test_a_region_number_after_a_face_makes_it_an_end():
+    refs = [(10, 5, 1, 100000), (20, 5, 1, 77), (30, 5, 0, 100001), (40, 5, 2, 100000), (50, 5, 1, 0)]
+    assert sketchread.region_end_tags(refs) == {10, 30}
+    tags = {50: "moEndFace3IntSurfIdRep_c", 20: "moFromSktEnt3IntSurfIdRep_c"}
+    assert sketchread.region_end_tags(refs, tags) == {10, 30, 50}

@@ -114,7 +114,7 @@ def chain_ends(sk) -> list[tuple] | None:
         return None
     curves = [(f"l{n + 1}", a, c) for n, (a, c) in enumerate(sk.lines) if n not in sk.construction]
     curves += [(f"a{n + 1}", a[0], a[1]) for n, a in enumerate(sk.arcs) if not _construction_arc(sk, n)]
-    curves += [(f"s{n + 1}", s[0], s[-1]) for n, s in enumerate(sk.splines) if s]
+    curves += [(f"s{n + 1}", s[0], s[-1]) for n, s in enumerate(sk.splines) if s and n not in sk.construction_splines]
     if not curves or any(p not in sk.points for _id, a, c in curves for p in (a, c)):
         return None
     at = {p: tuple(round(v * 1e7) for v in sk.points[p]) for _id, a, c in curves for p in (a, c)}

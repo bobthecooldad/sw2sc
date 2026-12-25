@@ -7,12 +7,13 @@ Each must exist as a parameter with the source value, and a small change to it m
 without errors and move the solid. Outcomes per dimension:
 
     responds         the solid changed and rebuilt cleanly
+    hidden           the body changed at the feature the dimension belongs to, and a later one hides it
     missing          decoded from the source, but not a parameter of the delivery
     unlinked         a parameter that no sketch or feature uses
     wrong_value      the parameter does not hold the source value
     breaks           every change tried makes a feature or sketch fail
     no_effect        the change rebuilds but the solid stays as it was
-    reference_only   no effect, and the source's own records tie it to no profile geometry either
+    reference_only   no effect, and the source's own records settle every profile curve without it
     unread           SolidWorks lists it for a sketch, but it was not decoded from the source
     outdated         decoded with another value than SolidWorks lists
 
@@ -20,21 +21,26 @@ The last two do not trust the reader: the part file lists each sketch's dimensio
 SolidWorks shows (its KeyWords stream), and every one must be read and agree as far as it is
 rounded there. Depths, radii and holes in that list are not compared.
 
-A part is verified when every dimension responds or is reference_only and the delivery holds no
+A part is verified when every dimension responds, or is hidden or reference_only, and the delivery holds no
 import the source lacks. Agreement here says nothing about the shape: use check_shape.py for that.
 """
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+import copy
 import html
 import math
+from pathlib import Path
 import re
+import subprocess
 import sys
+import tempfile
 
 import delivery_common as common
+import source_freedom
 from sw2sc.design import param_name
 from sw2sc.swfile import SwFile
 
-ACCEPTED = {"responds", "reference_only"}
+ACCEPTED = {"responds", "hidden", "reference_only"}
 UNITS_MM = (1, 25.4, 10, 1000, 304.8)
 HOLE_SIZES = ("diameter", "depth", "cs_diameter", "cb_diameter", "cb_depth")
 
@@ -83,7 +89,7 @@ def source_dimensions(source):
         elif kind in ("fillet", "chamfer") and f.get("radius_mm") is not None:
             out.append((param_name(name, "D1"), f["radius_mm"], "mm", None, None))
             if kind == "chamfer" and f.get("chamfer_mm2") is not None:
-                out.append((param_name(name, "D2"), f["chamfer_mm2"], "mm", None, None))
+                out.append((param_name(name, f.get("chamfer_dim2") or "D3"), f["chamfer_mm2"], "mm", None, None))
         elif kind == "moveface" and f.get("move_mm") is not None:
             out.append((param_name(name, "D1"), f["move_mm"], "mm", None, None))
         elif kind == "hole":
@@ -141,6 +147,9 @@ def users(design):
                 used.add(value)
             elif value.lstrip("-") in names:
                 used.add(value.lstrip("-"))
+            elif re.fullmatch(r"[\w.\s+*/()-]+", value):
+                # worked out from it in the field itself ("Fillet1_D1 - 0.0001")
+                used.update(n for n in names if _mentions(value, n))
     walk([f for f in design.get("features", []) if not f.get("suppressed") and f.get("type") != "import"])
     # a parameter also counts when a used one is worked out from it (a radius from a diameter)
     while True:
@@ -177,6 +186,101 @@ def moved(before, after):
     return False
 
 
+def corners(step):
+    """What of a solid's outline a symmetrical change moves though its volume, area and middle stay:
+    its corners, and the middle and radius of its round edges, from the text of a STEP file. A
+    corner where a round edge only meets itself is left out: where a circle starts is no shape."""
+    rows = dict(re.findall(r"#(\d+)\s*=\s*([A-Z_0-9]+\s*\(.*?\))\s*;", step, re.S))
+    refs = lambda n: re.findall(r"#(\d+)", rows.get(n, ""))  # noqa: E731
+    kind = lambda n: rows.get(n, "").split("(")[0].strip()  # noqa: E731
+
+    def point(n):
+        return tuple(float(x) for x in re.search(r"\(\s*([-+.\dEe]+(?:\s*,\s*[-+.\dEe]+)*)\s*\)", rows[n]).group(1).split(","))
+    at, rings = {}, set()
+    for n in rows:
+        if kind(n) != "EDGE_CURVE":
+            continue
+        first, last, curve = refs(n)[:3]
+        while kind(curve) in ("SURFACE_CURVE", "SEAM_CURVE"):
+            curve = refs(curve)[0]
+        key = curve
+        if kind(curve) == "CIRCLE":
+            key = (*point(refs(refs(curve)[0])[0]), float(re.search(r"([-+.\dEe]+)\s*\)$", rows[curve]).group(1)))
+            rings.add(key)
+        for v in (first, last):
+            at.setdefault(v, []).append(key)
+    return [(*point(refs(v)[0]), 0.0) for v, on in at.items() if len(set(on)) == len(on)] + sorted(rings)
+
+
+def outline_moved(before, after):
+    """Whether two lists of corners differ by more than arithmetic noise."""
+    def apart(one, two):
+        near = {}
+        for q in two:
+            near.setdefault(tuple(round(x, 3) for x in q[:3]), []).append(q)
+        steps = [(i, j, k) for i in (-0.001, 0, 0.001) for j in (-0.001, 0, 0.001) for k in (-0.001, 0, 0.001)]
+        return any(not any(all(abs(x - y) < 1e-5 for x, y in zip(p, q)) for d in steps
+                           for q in near.get(tuple(round(round(x, 3) + s, 3) for x, s in zip(p, d)), ())) for p in one)
+    return apart(before, after) or apart(after, before)
+
+
+def outline(cli, path, changes=None):
+    """`corners` of the design with parameters changed, or None where it can't be written."""
+    with tempfile.TemporaryDirectory() as folder:
+        out = Path(folder) / "outline.step"
+        args = [cli, "run", "--in", str(path), "--out", str(out), "--quiet"]
+        for name, expr in (changes or {}).items():
+            args += ["--param", f"{name}={expr}"]
+        done = subprocess.run(args, capture_output=True, timeout=180)
+        return corners(out.read_text("utf-8", "replace")) if done.returncode == 0 and out.exists() else None
+
+
+def own_body(design, name):
+    """(the design up to the first feature that uses the parameter's sketch, or the feature that has
+    the parameter itself; that feature's name), None where that is the last one anyway."""
+    features = design.get("features", [])
+    holder = next((n for n, f in enumerate(features) if f.get("type") != "import" and not f.get("suppressed")
+                   and name in users({"params": design.get("params", []), "features": [f]})), None)
+    if holder is None:
+        return None
+    if features[holder].get("type") == "sketch":
+        fid = features[holder].get("id")
+
+        def names(value):
+            return any(v == fid and k == "sketch" or names(v) for k, v in value.items()) if isinstance(value, dict) \
+                else any(names(v) for v in value) if isinstance(value, list) else False
+        holder = next((n for n in range(holder + 1, len(features)) if names(features[n]) and not features[n].get("suppressed")), None)
+    if holder is None or holder == len(features) - 1:
+        return None
+    cut = copy.deepcopy(design)
+    cut["features"] = cut["features"][:holder + 1]
+    return cut, features[holder].get("name")
+
+
+def look_closer(cli, folder, path, design, name, value, unit):
+    """(outcome, note) for a change the finished solid's measures don't show: a symmetrical one, or
+    one a later feature hides. The body has to move, and every feature up to there to hold."""
+    step = 1 if unit == "count" else 1.0 if unit == "deg" else max(abs(value) * 0.01, 0.05)
+    change = {name: f"{value + step!r}" + (" deg" if unit == "deg" else "")}
+    before, after = outline(cli, path), outline(cli, path, change)
+    if before and after and outline_moved(before, after):
+        return "responds", "its corners moved, its volume and middle did not"
+    found = own_body(design, name)
+    if found is None:
+        return None
+    cut = common.write_design(folder / f"until_{name}.solidcraft", found[0])
+    try:
+        base, changed = common.evaluate(cli, cut), common.evaluate(cli, cut, change)
+    except common.CheckError:
+        return None
+    if common.problems(base) or common.problems(changed) or not base.get("bodies"):
+        return None
+    before, after = outline(cli, cut), outline(cli, cut, change)
+    if moved(fingerprint(base), fingerprint(changed)) or before and after and outline_moved(before, after):
+        return "hidden", f"it moves the body {found[1]} makes; a later feature hides it"
+    return None
+
+
 def try_change(cli, path, name, value, unit, before, depth=False):
     """(outcome, note) of moving one parameter a little up, then down. A depth may run past the
     material without showing, so it is also tried much smaller before it counts as no effect."""
@@ -203,51 +307,6 @@ def try_change(cli, path, name, value, unit, before, depth=False):
     return "breaks", "; ".join(errors)
 
 
-def reference_only(sketch, dim):
-    """Whether the source's own records tie this dimension to nothing that shapes a solid. Follows
-    points, curves and relations out from the dimension; any name that does not resolve means no."""
-    if not sketch or sketch.get("problems") or not isinstance(sketch.get("points"), list):
-        return False
-    points = {p[0] for p in sketch["points"]}
-    shift = 1 + (sketch.get("handle_shift") or 0)
-    curves = {}
-    for i, ends in enumerate(sketch.get("lines", [])):
-        curves[f"l{i + 1}"] = (ends, i in sketch.get("construction", []))
-    for i, ends in enumerate(sketch.get("arcs", [])):
-        curves[f"a{i + 1}"] = (ends, i in sketch.get("arc_construction", []))
-    for i, circle in enumerate(sketch.get("circles", [])):
-        curves[f"c{i + 1}"] = ([circle[0]], i in sketch.get("construction_circles", []))
-    if any(sketch.get(k) for k in ("ellipses", "conics", "splines", "spatial_lines")):
-        return False
-    if sketch.get("circles") and "construction_circles" not in sketch:
-        return False  # the dump does not say which circles are references
-    curve_of = {(kind, h): cid for kind, h, cid in sketch.get("curve_of", [])}
-
-    def node(kind, h):
-        if kind in ("sgPointHandle", "point"):
-            return h + shift if h + shift in points else None
-        kind = {"sgLineHandle": "line", "sgArcHandle": "arc"}.get(kind, kind)
-        cid = curve_of.get((kind, h))
-        return cid if cid in curves else None
-
-    links = [[cid, *ends] for cid, (ends, _c) in curves.items()]
-    for _type, groups in sketch.get("relations", []):
-        links.append([node(kind, h) for g in groups for kind, h in g])
-    reached = {node(kind, h) for kind, h in dim[3]} if len(dim) > 3 and dim[3] else {None}
-    if None in reached or any(None in link for link in links):
-        return False
-    grown = True
-    while grown:
-        grown = False
-        for link in links:
-            if reached & set(link) and not reached >= set(link):
-                reached |= set(link)
-                grown = True
-    # with no profile curves the sketch only places points, and any of them may be a hole
-    return any(not c for _e, c in curves.values()) and not any(
-        n in curves and not curves[n][1] for n in reached)
-
-
 def extra_imports(source, design):
     """Imported solids the source does not have. The delivery's own summary is not consulted."""
     if any(f.get("kind") == "import" for f in source):
@@ -265,8 +324,10 @@ def check(cli, folder, source, design, jobs=3, listed=None):
     details = common.problems(base) + extra_imports(source, design)
     if not base.get("bodies"):
         details.append("the delivery has no body")
-    # the report gives an angle in radians whatever unit its parameter has
-    values = {p["name"]: math.degrees(p["value"]) if p.get("unit") == "deg" and p.get("value") is not None
+    # SolidCraft 0.71 reports each value in its parameter's unit too, as `display_value`; before it,
+    # `value` alone, an angle's in radians
+    values = {p["name"]: p["display_value"] if p.get("display_value") is not None
+              else math.degrees(p["value"]) if p.get("unit") == "deg" and p.get("value") is not None
               else p.get("value") for p in base.get("params", [])}
     units = {p["name"]: p.get("unit") for p in base.get("params", [])}
     if values and any(v is None for v in values.values()):
@@ -291,7 +352,9 @@ def check(cli, folder, source, design, jobs=3, listed=None):
         if value is not None and abs(abs(now) - abs(value)) > 1e-6 * max(abs(value), 1.0):
             return name, "wrong_value", f"source {value:g}, delivered {now:g} {unit}"
         outcome, note = try_change(cli, path, name, now, unit, before, depth=sketch is None)
-        if outcome == "no_effect" and dim and reference_only(sketches.get(sketch), dim):
+        if outcome == "no_effect":
+            outcome, note = look_closer(cli, folder, path, design, name, now, unit) or (outcome, note)
+        if outcome == "no_effect" and dim and source_freedom.shapes_nothing(sketches.get(sketch) or {}, dim[0]):
             outcome = "reference_only"
         return name, outcome, note
 

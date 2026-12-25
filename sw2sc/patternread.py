@@ -45,16 +45,21 @@ def listed(b, start, end):
     return []
 
 
+_DIMENSION_HEADS = (b"\xff\xff\xff\xff\0\0\0\0\xff\xfe\xff\0\0\0", b"\xff\xff\xff\xff\0\0\0\0\0\0")
+
+
 def _dimension(b, name, start, end):
     """(value's place, end of its record) of this feature's own dimension `name` (`D1` ...): a node
-    tag, the name, 8 flag bytes, `FF FF FF FF`, 4 zero bytes, an empty text and 2 zero bytes."""
+    tag, the name, 8 flag bytes, `FF FF FF FF`, 4 zero bytes, an empty text (older files have
+    none) and 2 zero bytes."""
     key = b"\xff\xfe\xff" + bytes([len(name)]) + name.encode("utf-16le")
     at = b.find(key, start + 2, end)
     while at >= 0:
         p = at + len(key) + 8
-        if b[at - 1] & 0x80 and b[p:p + 14] == b"\xff\xff\xff\xff\0\0\0\0\xff\xfe\xff\0\0\0" and p + 22 <= end:
+        size = next((len(h) for h in _DIMENSION_HEADS if b[p:p + len(h)] == h), None)
+        if b[at - 1] & 0x80 and size and p + size + 8 <= end:
             nexts = [n for n in (b.find(b"\xff\xfe\xff\x02D\0" + bytes([d, 0]), p, end) for d in range(0x31, 0x3a)) if n >= 0]
-            return p + 14, min(nexts, default=end)
+            return p + size, min(nexts, default=end)
         at = b.find(key, at + 1, end)
     return None
 
@@ -99,15 +104,17 @@ def _dimension_frame(b, start, end):
     return None
 
 
-def _reference_lines(b, start, end):
+def _reference_lines(b, start, end, older=False):
     """The directions of the edges or axes the pattern's record names, in order: after `C7 CF FF
-    FF` twice, 4 zero bytes, the code 7000 and 16 bytes, the length, a point and the direction."""
+    FF` twice, 4 zero bytes, the code 7000 and 16 bytes (8 in older files, whose dimensions have no
+    text), the length, a point and the direction."""
     mark = b"\xc7\xcf\xff\xff" * 2 + b"\0\0\0\0\x58\x1b\0\0"
     out = []
+    to = 56 if older else 64
     at = b.find(mark, start, end)
     while at >= 0:
-        if at + 88 <= end:
-            d = struct.unpack_from("<3d", b, at + 64)
+        if at + to + 24 <= end:
+            d = struct.unpack_from("<3d", b, at + to)
             if all(math.isfinite(v) and abs(v) < 2 for v in d) and abs(math.hypot(*d) - 1) < 1e-9:
                 out.append(d)
         at = b.find(mark, at + 1, end)
@@ -125,7 +132,8 @@ def placement(b, start, end, kind, second=False):
 
     def along(v, lines):
         return not lines or any(abs(abs(sum(x * y for x, y in zip(v, d))) - 1) < 1e-6 for d in lines)
-    lines = _reference_lines(b, start, end)
+    first = _dimension(b, "D1", start, end)
+    lines = _reference_lines(b, start, end, bool(first) and b[first[0] - 6:first[0] - 3] != b"\xff\xfe\xff")
     if kind == "circular":
         got = frame("D2")
         return {"origin": got[1], "axis": list(got[0][2])} if got and along(got[0][2], lines) else {}

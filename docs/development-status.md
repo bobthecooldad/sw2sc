@@ -5,6 +5,184 @@ lists open work and [clean-room notes](clean-room.md) describe the format eviden
 Keep detailed local diagnostics in the ignored working log. Describe inputs by their
 record structure and behavior. Avoid file-specific tests, identifiers and expectations.
 
+## 2026-12-24: a circle stored twice
+
+- A cut over a whole sketch made one hole more than its solid has. That circle alone had two whole-circle
+  records at one place, both with segment number 0 (no face). The rebuild now tries the profile without such a
+  circle first. The part arrives as a tree with the right volume; a sliver of one face still differs, so its
+  shape check fails.
+
+## 2026-12-23 — Dimensions that don't drive the rebuilt part
+
+- The local parts that arrive as trees were checked by changing each dimension: 27 fail, with 84 dimensions.
+  About 43 are the converter's (34 a wrong value or kind, or not read; 5 tied to a curve not read; 4 conflicts),
+  3 come from lost relations, 4 are refusals of SolidCraft's, and about 34 the check can't see change: a
+  symmetrical move, one a later feature hides, or one that seems to drive reference geometry only. Those still
+  count as failures.
+- Fixed generically in both converters: relations no longer in force, the record in force of a dimension, and
+  the numbering of the points relations name. Also construction circles only a record holds, sizes by the circle's
+  place, and angles to model edges: in every fifth local part 1115 of 1175 dimensions read are written, 1082 before.
+- That build's plugin run on SolidCraft 0.69.1 gave 21 trees from 28 such parts, 20 with the right shape. With the
+  check below, 34 dimensions still fail in 18 of the 21, against 84 in 27 trees before. Two trees pass on every
+  dimension; a third passes but has none.
+- Since then relations also name curves by record place, and virtual sharps are not pinned. In the next plugin run
+  23 of the 28 parts arrive as trees, 21 with the right shape; one of the two new ones is up to 0.0025 mm off. Only
+  one more tree passes the dimension check. The relations gained are right, but don't settle the other dimensions.
+- Of those that still fail, in 6 near-copies the source's own relations leave half the outline loose: those that tied
+  it are marked as not in force. When the size changes, SolidCraft's solver refuses, or folds the outline and the
+  fillet on it fails. In 3 more no relation read ties the cut's inner outline to the dimensions; the four not in
+  force there only put a line's own end on it. No constraints are made up for either.
+- That relations marked so are dead was tested on every sixth local part: 1499 of 1677 marked in force hold exactly
+  in the saved sketch, 346 of 1521 marked not in force, and 479 of 3198 made up by swapping operands. 705 of the
+  1521 name a curve that can't be found and 105 repeat one in force. In the 6 near-copies the 16 that mirrored
+  the left half to the right name a centre line that no record holds any more; its number is now another line's.
+- The check now looks closer before it says a dimension does nothing. It compares the solid's corners and round
+  edges, which show a symmetrical move, and the body right after the dimension's own feature, which a later feature
+  may hide (outcome `hidden`). Two right and three wrong control models were added; all wrong ones are rejected.
+- A dimension now counts as reference only when the source's other relations and dimensions settle every profile
+  curve without it (`plugin/tools/source_freedom.py`). The old rule followed links, called two dimensions that do
+  change the solid references, and could not judge a sketch with circles. A right and a wrong control were added.
+  On the earlier run's trees the new rule accepts 2 of 36 silent sketch dimensions and none of 158 that respond.
+- Open: sketches whose profile hangs on relations marked as not in force, where the check rightly stays unsure;
+  offsets, now most of what stays unwritten; and relations whose handle tag has no class in the table (about 4 of 92
+  local parts), where a tag means one kind throughout a part.
+
+## 2026-12-23 — Fully read parts that stayed solids
+
+- Each fully read local part that stays a solid was rebuilt for 60 s and sorted by where the search ends. Four
+  faults were found that way and fixed: a boss's Merge result setting was not read, a sweep's path kept its old
+  number in the delivered design, the edge search tried holes and slots on a plate's outline first, and faces
+  were compared by the line that cuts a round one open.
+- Merge result is a number just before the object that holds the end of a boss: 8 bytes before its tag up to
+  file version 9000, 12 from version 10000. 1 merges, 0 stays a body of its own. 41 of 457 local parts have
+  such a boss; none of them was a tree before. Only bosses are read, not revolves or sweeps.
+- A mirror's or pattern's copied faces all carry one number from 32768 up, or a few. What tells the few apart
+  is not known, so they are not told apart.
+- Of 12 parts with a round whose edges could be named one by one but not together, five get past it with the
+  fallbacks in the changelog and stop at a later feature. None is a tree yet.
+- Open: a part that ends in one refused chamfer or fillet, and a boss or cut that builds but never as the part.
+
+## 2026-12-23 — Which sketch curve made a side face
+
+- A side face's number in a round's or chamfer's record is the number before the id in the record of the sketch
+  curve it was made from. On 26 parts whose trees were already right, all 11 rounds between side faces that have
+  such records were named exactly. It names every side face for 516 of 791 local rounds and chamfers.
+- Not named: files whose sketches have no such records (mostly older ones), curves no longer in the sketch, and
+  faces of imported bodies, mirrors and patterns. Those are still searched for.
+- 72 parts stuck at a round or chamfer were rebuilt outside the plugin: nine give a tree of the right shape. Not
+  yet checked in the plugin.
+- A two-distance chamfer has its second distance as D3, not D2: 15 of 278 local chamfers. Three more parts then
+  give a tree, also outside the plugin.
+- 1739 local profile sketches were compared with their curves' own records. A line's flag 0 there means
+  construction: 520 such lines were read as part of the outline, and are not now. Five arcs read as full circles
+  are now arcs. The records also keep curves deleted since, in parts that already work too, so a curve only they
+  have is not added.
+- A picked region can end at an edge of the body the sketch lies on (80 bosses and cuts in 47 local parts name a curve
+  the sketch has no record of). The rebuild looks for it among the body's edges in the sketch's plane that meet the
+  curves beside it, and draws it in the sketch, without a constraint to the edge: it does not follow the body when that
+  is changed.
+- Some such numbers are curves deleted and drawn again since. The rebuild tries the sketch's own curves that no region
+  names first. In a count over the 457 local parts, by the sketch alone and without a rebuild, 29 bosses and cuts have
+  a way to close their regions so, and 40 do not: those need an edge of the body, or are still not read.
+- Sketch splines are read with the curve their record stores. In 22 of the 457 local parts what is read changes.
+- The copy of a sketch used again goes to the feature with the id before its own. In 81 copies of 44 local parts that
+  could be checked, 40 went to another feature before; now 2 do, both of features not yet read.
+- An extrude's end over one picked region is no longer taken for a side by fillets and chamfers. In the 457 local
+  parts (8 of them not checked: too large, or not read) 17 fillets and chamfers of 12 parts are read differently.
+- None of these reading changes turned another local part into an editable tree yet. The 23 usual and 28 hard local
+  parts give the same results with them as before.
+- Extrudes with a draft angle are now written with it. 17 local parts list one; five of them are read as far as their
+  extrudes. Open: which way the walls lean is not read but tried, inwards first.
+- The list of outlines a boss or cut picks has a kind before it. In 105 local features it is 1, the outlines
+  named; in 17 it is 2, and the outline named is no choice: regions picked with it stand (checked on one part by
+  volume), else the whole sketch is used. One is 3, not understood.
+- Open: rounds SolidCraft calls larger than the faces beside them although their edges are now named.
+
+## 2026-12-23 — Sketches that follow their face
+
+- Every sketch was written on a fixed plane. Of 196 sketches in 51 delivered local parts, 117 lie away from the
+  origin. On copies of the 32 trees where a sketch lies in the plane of exactly one flat face, putting it on that
+  face kept volume, area and position in 30; in two a face reference was lost. The converter tries such sketches one
+  by one then, and leaves the fixed plane where the solid does not hold.
+- A plate with a round on both edges, each half its thickness, refused any thicker size, because its cut stayed
+  below the new top. With the cut's sketch on the face, the three thicker sizes tried build on 0.69.1.
+- Not done: sketches on a plane feature, planes where several faces lie, and faces that aren't flat.
+
+## 2026-12-23 — Fillets SolidCraft refuses, and fillets of old files
+
+- A tester's part stopped at a fillet SolidCraft refuses because it is as wide as a round face beside its edge.
+  Generated cases show the same on 0.68.0 and 0.69.1 for an open edge, at radii from 0.2 to 400 mm. One
+  0.0001 mm smaller builds, so such a fillet is now written that much smaller. Others that never build are
+  kept suppressed, within the limits in the changelog. A part delivered so is reported as not the original shape.
+- Not verified: the tester's own part, which is not here. No local part has this refusal, so this rests on
+  generated parts, among them wrong ones that must be refused, and on test copies of a real part in the plugin
+  on 0.68.0 and 0.69.1: with the radius of its fillet made too large it keeps its tree with that fillet
+  suppressed, and with a cut 0.05 mm deeper as well it stays the imported solid.
+- Of 22 local parts that stop at another refused fillet or chamfer, none has gained a tree with one suppressed.
+  In the one traced to its end a later sketch stops the tree too.
+- Old files name faces by number (layout in clean-room.md). Of 48 unread fillets and chamfers in 13 parts, 36
+  are now read, and 2 more give their radius only. Three of them are chamfers whose distance has no name in the
+  record: it is the value their dimension shows, taken where KeyWords lists the same one. No part becomes fully read by it: each has other unread features.
+- Not read: fillets between two faces, and numbers of faces first written
+  outside a fillet or chamfer.
+
+## 2026-12-23 — Pattern dimensions in older files, and a volume check that never ran
+
+- An older file of the public part with 49 features built a solid of the right volume with patterned holes in
+  wrong places: a direction was not read and a spacing of 2 inches was read as 1.9. Older files store a
+  pattern's dimension without the empty text before its value, and a named line 8 bytes nearer its name.
+- Result: 9 of 457 parts are read differently, and that part now gets its whole tree, shape verified, in
+  `convert_one` (277 s with five other parts running). The plugin delivers the tree in 143 s. The separate
+  checks of the delivered model still fail: 10 problems in the shape and picture check, with surfaces up to
+  0.0025 mm apart, and 13 in the check of its 86 dimensions.
+- The check that the features left can still add what a build is short of was switched off for every part
+  without a scale feature. It now runs, and allows for rounds that fill inside corners. In the first of the
+  two passes of the search, an estimate of what rounds and holes of known size are likely to add or take also
+  turns it back. The second pass leaves the estimate out.
+- Result: all 347 fully read parts were rebuilt with and without this check at a 60 s limit: 177 trees both
+  times, none lost and none gained. One part that ran past the limit now ends in time, as a plain solid.
+- Not solved: five other parts still use the whole time and come back as plain solids. Each has a step
+  before its last ones whose volume is wrong.
+
+## 2026-12-22 — Boss or cut from the record, and outlines completed again
+
+- An extrude's record says boss or cut (layout in clean-room.md). A thin cut has the mark of a boss: a first
+  version without that exception lost the tree of one part. 254 extrudes in 126 of 457 parts are now read as
+  the other kind. In most of these the search tried both kinds already, so of 60 parts opened in the plugin
+  none gained a tree and none of the 23 that had one lost it.
+- A tester reported sketches whose curves read in 0.19.0 and not since. No sketch here lost all its curves
+  except placement sketches of holes that now lie right. But outlines had lost single curves without a
+  note since the change that completes a line with one end from the free points: the sketch's curve
+  records, which gave them, were no longer read there. They are now, where every record reads and they
+  hold each curve read and one more for each such line.
+- Result: more curves in 76 sketches of 54 parts, no dimension lost. These 54 were rebuilt with both versions
+  and a 60 s limit: 6 trees instead of 5, none lost.
+- Not shown: that the tester's own part is among those this helps. Its message was not reproduced here.
+
+## 2026-12-22 — More room inside the plugin's 300 s
+
+- Problem: the two public parts of 43 and 49 features needed most of the plugin's 300 s, up to 273 s.
+- The shape was compared twice, once in the search's own form and once as delivered. Now only the
+  delivered form is compared. If anything in it changes after that, the whole comparison runs again.
+- The search for a fillet's edges ran once for each of up to 40 ways earlier fillets left open, though
+  these mostly differ in faces this fillet never asks about. Where such a way found nothing, the ones
+  that differ elsewhere only are left out. On the part with 49 features this took 23.6 s in
+  `convert_one` and takes 1.8 s. Answers are the same on 40,000 random cases in Rust and 12,000 in Python.
+- Different ways to make a cut often come to the same solid. The search now goes on from such a solid
+  once. It has to be the same edge by edge, with the same sketches, bosses and choices left, and the
+  first search must have run to its end. A tree with a mirror, pattern or sheet metal still to come is
+  searched as before.
+- A build is given up where only holes are left and they cannot take away what is too much.
+- Result from the plugin with SolidCraft 0.69.1, with and without these changes within the same hour:
+  185 s instead of 211 s and 191 s instead of 265 s, shape and pictures verified for both. The computer
+  was in use for other work as well, so the times vary from run to run. These two and 17 more parts have
+  the same design as without these changes, apart from the metadata.
+- Check that a wrong model is still refused: in a test copy of the plugin the last sketch was moved by
+  0.3 mm after the search had accepted the design. 15 of 16 parts came back as plain solids. In the
+  16th that cut reaches past the part, so its solid stays the same, and it was rightly accepted.
+- Not solved: a part whose tree cannot be rebuilt may still use the whole time. Where fillets follow
+  the last hole, nothing certain says how much they can take away.
+
 ## 2026-12-22 — Where the plugin's 300 s go
 
 - Problem: two public parts of 43 and 49 features have their whole tree from `convert_one` and came
@@ -52,6 +230,19 @@ record structure and behavior. Avoid file-specific tests, identifiers and expect
 - Of 457 parts, 344 are read fully (325 on the release branch) and none is lost. 62 fillets and
   chamfers read better and 19 score lower: 14 full rounds, which this cannot judge, one that is right
   by its geometry, and 4 chamfers along a split that isn't read.
+## 2026-12-22 — Points with another mark
+
+- Problem: curves name their ends by place in the sketch's list of points. Some point records have
+  another mark before x and y and were taken for curves, so every later place was off by one or more.
+- Change: a point is told from a curve by the layout of the record (clean-room notes), in both
+  converters.
+- Measured on 457 parts with the Python reader: 1,087 such records in 385 flat sketches of 80 parts,
+  sketches absorbed by other features included. In those sketches, arcs whose two ends lie equally far
+  from their centre go from 148 to 279, arcs where they do not from 94 to 9, and arcs with an end that
+  is not read from 55 to 9. No sketch gets worse. The 9 arcs left are not explained.
+- The readings of these 80 parts change. No part that was fully read is lost and none gains a problem.
+  In one part 45 features that were unknown are now named.
+
 ## 2026-12-22 — Sweep path from the sketch's chain
 
 - Problem: a sweep was given every curve of its path sketch, so one more line in it broke the path.
@@ -180,9 +371,9 @@ record structure and behavior. Avoid file-specific tests, identifiers and expect
   no effect or stop the rebuild when changed.
 - Open: this conversion takes 726 s. The matching design is built after 106 s, comparing it with the
   saved solid takes until 396 s, and what the rest goes to has not been measured.
-- Open: an older file of the same part builds a solid with the right volume, but its centre of mass
-  is 0.07 mm off and it is refused. Three of its linear patterns are read with another direction or
-  spacing than in the newer file.
+- An older file of the same part built a solid with the right volume, but its centre of mass was
+  0.07 mm off and it was refused. Three of its linear patterns were read with another direction or
+  spacing than in the newer file. Solved on 2026-12-23, see above.
 - Open: one of 119 files was not compared. Finding ellipse handles took over 70 s in one of its
   sketches, also without this change, because every pair of points is tried as an axis.
 
@@ -1014,3 +1205,12 @@ record structure and behavior. Avoid file-specific tests, identifiers and expect
 - All 11 open as closed solids from both writers. SolidCraft's check still lists failed tests on
   two: edges up to 0.0009 mm off a fillet whose supports change curvature abruptly, and four
   surfaces whose control points double back, which were there before.
+
+## 2026-12-23: the 300 s limit and quicker comparison
+
+- Four parts ran 345 to 386 s in the plugin on SolidCraft 0.69.1. In one, comparing a right rebuild with the
+  part took SolidCraft over 200 s, and it gave no answer. That part now arrives as a tree after 136 s. In the
+  other three the search went on writing designs after its time was up; they now end at 304 to 307 s, measured
+  before the last seconds were trimmed as well.
+- The comparison by faces and edges was checked on generated right and wrong solids and on that one part. A
+  boolean comparison that starts late can still run past the limit, where faces or edges don't pair up.

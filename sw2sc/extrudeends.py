@@ -33,6 +33,16 @@ Files saved by 2016 or earlier (version 6000 to 9000) lack two empty texts there
 The first point lies on the sketch's plane and the second on the end face, so together they give
 the plane and the signed direction. The second can sit a little to one side: only its distance
 along the plane's normal equals the depth.
+
+Whether a boss joins the bodies it touches ("Merge result") is a u32 just before its record's
+`moFromEndSpec_c` object, 1 where it does:
+
+    -12  u32 the setting, then eight zero bytes (files saved by 2017 or later, version 10000)
+    -8   u32 the setting, then four zero bytes (older ones)
+    +0   the class declaration, or its class tag, then twenty zero bytes
+
+That object is the extrusion's last. All of a file's later ones carry the same tag, which is
+told from other tags by what follows such a record: the start of another named object.
 """
 from __future__ import annotations
 
@@ -201,6 +211,52 @@ def _second_side(b: bytes, f, end: int) -> float | None:
     return None
 
 
+_FROM_END = b"\xff\xff\x01\x00\x0f\x00moFromEndSpec_c"
+_WEIGHT = bytes.fromhex("f168e388b5f8e43e")     # 1e-5, or eight zero bytes, near the object's end
+
+
+def _named_object_at(b: bytes, p: int) -> bool:
+    """Whether a class declaration, or the tags and the name of an object, start at p."""
+    if b[p:p + 2] == b"\xff\xff":
+        return p + 6 < len(b) and b[p + 3] == 0 and b[p + 5] == 0 and bytes(b[p + 6:p + 7]).isalpha()
+    return p + 7 <= len(b) and b[p + 1] >= 0x80 and b[p + 3] >= 0x80 and b[p + 4:p + 7] == b"\xff\xfe\xff"
+
+
+def _from_ends(b: bytes, start: int, end: int):
+    """Each place in the range that has the layout before and after a `moFromEndSpec_c` object:
+    (its tag, None at a declaration; whether another object follows it; the setting)."""
+    out = []
+    p = b.find(bytes(20), start + 14, min(len(b), end + 41))
+    while p >= 0:
+        # (the zero bytes may go on, never start earlier: the tag's second byte isn't zero)
+        at = p - len(_FROM_END) if b[p - len(_FROM_END):p] == _FROM_END else p - 2
+        tag = None if at < p - 2 else struct.unpack_from("<H", b, at)[0]
+        if start + 12 <= at < end and (tag is None or 0x8000 < tag < 0xffff):
+            head = b[at - 12:at]
+            merged = head[4:] == b"\x01" + bytes(7) or head == b"\x01" + bytes(11)
+            if merged or head == bytes(12):
+                follows = any((q == p + 20 or b[p + 20:p + 24] in (bytes(4), b"\x01\x00\x00\x00"))
+                              and b[q:q + 8] in (_WEIGHT, bytes(8))
+                              and b[q + 8:q + 12] in (bytes(4), b"\x01\x00\x00\x00", b"\xff" * 4)
+                              and _named_object_at(b, q + 12) for q in (p + 20, p + 24))
+                out.append((tag, follows, merged))
+        while p < len(b) and b[p] == 0:
+            p += 1
+        p = b.find(bytes(20), p, min(len(b), end + 41))
+    return out
+
+
+def _annotate_merges(b: bytes, feats: list, offsets: list) -> None:
+    """Mark the bosses that don't join the bodies they touch."""
+    found = [(f, _from_ends(b, f.offset, next((o for o in offsets if o > f.offset), len(b))))
+             for f in feats if f.kind in ("boss", "cut")]
+    counts = Counter(tag for _f, ends in found for tag, follows, _m in ends if follows and tag is not None)
+    usual = min(counts, key=lambda t: (-counts[t], t)) if counts else None
+    for f, ends in found:
+        said = [merged for tag, _follows, merged in ends if tag is None or tag == usual]
+        f.own_body = f.kind == "boss" and bool(said) and not said[-1]
+
+
 def annotate(sw, feats: list | None) -> list | None:
     """Give each extrusion the direction flag its file records, its end type where the record
     list didn't give one, and the ends of its depth. A feature with no spec of the checked layout,
@@ -228,6 +284,7 @@ def annotate(sw, feats: list | None) -> list | None:
         if f.end_type == kind:
             f.reverse_direction = reverse
     _annotate_depths(b, feats, offsets)
+    _annotate_merges(b, feats, offsets)
     return feats
 
 
