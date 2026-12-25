@@ -4,6 +4,7 @@ Versions follow [semantic versioning](https://semver.org). The version is in `VE
 Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
+- Plugin: diameters measured across a horizontal centreline that reads no curve are kept.
 - Plugin: a dimension from a line to the edge of an arc or circle is kept.
 - Plugin: a sweep that only touches the part is tried as a body of its own.
 - Plugin: a contour picked by its outline is filled, loops inside it included.
