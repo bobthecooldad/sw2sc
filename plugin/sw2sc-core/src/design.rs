@@ -493,16 +493,68 @@ mod record_position_tests {
             assert_eq!(sk.params, [json!({"name": "S_D2", "expr": "6", "model": true, "unit": ""})]);
             assert_eq!((&pattern["count_expression"], &doc["counters"]["pat"]), (&json!("S_D2"), &json!(1)));
         }
-        // nothing the records do not bear out: uneven steps, another number, one of two, another size, no centre
-        let mut cases = vec![around(6, 0.9), around(6, turn), around(6, turn), around(6, turn), around(6, turn)];
+        // nothing the records do not bear out: uneven steps, another number, another size, no centre
+        let mut cases = vec![around(6, 0.9), around(6, turn), around(6, turn), around(6, turn)];
         cases[1].counts.insert("D2".into(), 7);
-        cases[2].counts.insert("D3".into(), 6);
-        cases[3].circles[5].1 = 0.003;
-        cases[4].points.shift_remove(&1);
+        cases[2].circles[5].1 = 0.003;
+        cases[3].points.shift_remove(&1);
         for sk in &mut cases {
             let doc = written(sk).0;
             assert!(doc.get("patterns").is_none() && sk.params.is_empty());
         }
+    }
+
+    /// Two curves that share no point, each with a number of its own, make two patterns.
+    #[test]
+    fn patterns_with_the_same_number_are_told_apart_by_their_curves() {
+        let mut sk = around(6, std::f64::consts::PI / 3.0);
+        sk.counts.insert("D3".into(), 6);
+        let doc = written(&mut sk).0;
+        let got: Vec<_> = doc["patterns"].as_array().unwrap().iter().map(|p| (p["entities"].clone(), p["count_expression"].clone())).collect();
+        assert_eq!(got, [(json!(["c1"]), json!("S_D2")), (json!(["c2"]), json!("S_D3"))]);
+        for p in doc["patterns"].as_array().unwrap() {
+            for i in p["instances"].as_array().unwrap() {
+                for k in i["constraints"].as_array().unwrap() {
+                    let c = doc["constraints"].as_array().unwrap().iter().find(|c| c["id"] == *k).unwrap();
+                    assert!(c["type"].as_str().unwrap().starts_with("pattern_"));
+                }
+            }
+        }
+    }
+
+    /// Two rows of circles 10 mm apart, each with a number and a spacing dimension.
+    #[test]
+    fn a_straight_sketch_pattern_keeps_its_number_and_spacing() {
+        let mut points = Vec::new();
+        for (row, x) in [(0u32, 0.02f64), (1, 0.05)] {
+            for i in 0..4u32 {
+                points.push((4 * row + i + 1, (x, if row == 0 { 0.01 } else { -0.01 } * (i + 1) as f64)));
+            }
+        }
+        let ids: Vec<u32> = points.iter().map(|p| p.0).collect();
+        let raw: Vec<Option<u32>> = ids.iter().copied().map(Some).collect();
+        let mut sk = sketch(&points, &raw, &ids);
+        sk.circles = ids.iter().map(|&i| (i, 0.002)).collect();
+        for n in 0..8 { sk.curve_of.insert(("arc".into(), n as u16), format!("c{}", n + 1)); }
+        // the copies listed out of order
+        for k in [0, 4] { for i in [2, 1, 3] { sk.relations.push(relation(57, &[("arc", k), ("arc", k + i)])); } }
+        sk.counts.extend([("D1".into(), 4), ("D3".into(), 4)]);
+        sk.dims = vec![dim("D2", "sgPntPntDist", 0.01, &[("sgPointHandle", 0), ("sgPointHandle", 1)]),
+                       dim("D4", "sgPntPntDist", 0.01, &[("sgPointHandle", 4), ("sgPointHandle", 5)])];
+        sk.measured = sk.dims.clone();
+        let doc = written(&mut sk).0;
+        let patterns = doc["patterns"].as_array().unwrap();
+        assert_eq!(patterns.len(), 2);
+        for (p, (seed, name, dir)) in patterns.iter().zip([("c1", "S_D1", 1.0), ("c5", "S_D3", -1.0)]) {
+            assert_eq!((&p["entities"], &p["expressions"]["count"]), (&json!([seed]), &json!(name)));
+            assert_eq!((&p["kind"]["type"], &p["kind"]["count"], &p["kind"]["spacing"], &p["kind"]["dir"]),
+                       (&json!("rectangular"), &json!(4), &json!(10.0), &json!([0.0, dir])));
+        }
+        let cons = doc["constraints"].as_array().unwrap();
+        let spacing: Vec<_> = cons.iter().filter(|c| c["type"] == "pattern_spacing").map(|c| (c["pattern"].clone(), c["param"].clone())).collect();
+        assert_eq!(spacing, [(json!("pat1"), json!("S_D2")), (json!("pat2"), json!("S_D4"))]);
+        assert!(cons.iter().all(|c| c["type"] != "distance"));
+        assert_eq!(cons.iter().filter(|c| c["type"] == "pattern_point").count(), 6);
     }
 
     #[test]
@@ -1471,29 +1523,156 @@ fn full_turn(p: &IndexMap<u32, (f64, f64)>, rows: &[Vec<Vec<u32>>], count: usize
     None
 }
 
-/// A circular sketch pattern with its number of copies as a parameter. The file links each curve
-/// of the pattern to each of its copies in turn, and the last copy to the first (relation 57).
-/// Written only where every such curve has one copy fewer than the number the parameter holds, and
-/// all are the first ones turned by equal steps of a full circle about one point of the sketch.
-#[allow(clippy::too_many_arguments)]
-fn write_pattern(sk: &mut Sketch, p: &IndexMap<u32, (f64, f64)>, index: &IndexMap<u32, usize>, curves: &[Value],
-                 name: &str, count: u32, cons: &mut Vec<Value>, params: &mut Vec<Value>) {
-    let n = count as usize;
+/// As `full_turn`, for copies in a straight line at equal spacing: (step, (copy, point of the
+/// first, point of the copy)). Each row's copies are in order of distance.
+#[allow(clippy::type_complexity)]
+fn straight(p: &IndexMap<u32, (f64, f64)>, rows: &[Vec<Vec<u32>>]) -> Option<((f64, f64), Vec<(usize, u32, u32)>)> {
+    let (ax, ay) = p[&rows[0][0][0]];
+    'step: for q in &rows[0][1] {
+        let (dx, dy) = (p[q].0 - ax, p[q].1 - ay);
+        if dx.hypot(dy) < 1e-7 { continue; }
+        let mut pairs = Vec::new();
+        for row in rows {
+            for (i, ids) in row.iter().enumerate().skip(1) {
+                let mut left = ids.clone();
+                for a in &row[0] {
+                    let at = (p[a].0 + i as f64 * dx, p[a].1 + i as f64 * dy);
+                    let Some(n) = left.iter().position(|b| (p[b].0 - at.0).hypot(p[b].1 - at.1) < 1e-8) else { continue 'step };
+                    let pair = (i, *a, left.remove(n));
+                    if !pairs.contains(&pair) { pairs.push(pair); }
+                }
+            }
+        }
+        return Some(((dx, dy), pairs));
+    }
+    None
+}
+
+/// One sketch pattern found in the records.
+struct Copies {
+    /// Each curve with its copies, in order.
+    rows: Vec<Vec<String>>,
+    pairs: Vec<(usize, u32, u32)>,
+    /// Step angle and the index and id of the centre point, or the straight step.
+    turn: Option<(f64, (usize, u32))>,
+    shift: (f64, f64),
+    /// The dimension that sets the spacing: its constraint and its number.
+    spacing: Option<(usize, u32)>,
+    name: String,
+}
+
+/// Sketch patterns with their numbers of copies as parameters, circular full turns and straight
+/// rows. The file links each curve of a pattern to each of its copies in turn (relation 57; a
+/// circle's last copy also to the first). Written only where the rows of one number of copies make
+/// as many patterns as there are parameters holding that number.
+fn write_patterns(sk: &mut Sketch, p: &IndexMap<u32, (f64, f64)>, index: &IndexMap<u32, usize>, curves: &[Value],
+                  cons: &mut Vec<Value>, params: &mut Vec<Value>) {
     let mut copies: IndexMap<Handle, Vec<Handle>> = IndexMap::new();
     for g in sk.relations.iter().filter(|r| r.kind == 57).flat_map(|r| &r.groups) {
         let [a, b] = &g[..] else { continue };
         if !copies.contains_key(a) && copies.values().all(|v| !v.contains(a)) { copies.insert(a.clone(), Vec::new()); }
         if let Some(v) = copies.get_mut(a).filter(|v| !v.contains(b)) { v.push(b.clone()); }
     }
-    copies.retain(|_, v| v.len() == n - 1);
-    let named = sk.counts.iter().filter(|(nm, k)| **k == count && sk.dims.iter().all(|d| d.name != **nm)).count();
-    if copies.is_empty() || named != 1 { return; }
+    let mut counts: IndexMap<u32, Vec<(u32, String)>> = IndexMap::new();
+    for (name, &count) in &sk.counts {
+        if sk.dims.iter().all(|d| d.name != *name) {
+            counts.entry(count).or_default().push((number(name), name.clone()));
+        }
+    }
+    let mut found: Vec<Copies> = Vec::new();
+    for (count, mut names) in counts {
+        names.sort();
+        let mine = patterns_of(sk, p, index, curves, &copies, count as usize, names.len(), cons, &found);
+        if mine.len() != names.len() { continue; }
+        let mut mine = mine;
+        // a spacing's dimension is numbered right after its count
+        for pat in &mut mine {
+            if let Some(at) = pat.spacing.and_then(|(_, m)| names.iter().position(|n| n.0 + 1 == m)) {
+                pat.name = names.remove(at).1;
+            }
+        }
+        for pat in mine.iter_mut().filter(|pat| pat.name.is_empty()) { pat.name = names.remove(0).1; }
+        found.extend(mine);
+    }
+    let at = |cid: &str| curves.iter().position(|c| c["id"] == cid).unwrap() as u64;
+    for (n, pat) in found.iter().enumerate() {
+        let orbit: HashMap<u64, usize> = pat.rows.iter().enumerate().flat_map(|(r, row)| row.iter().map(move |c| (c, r)))
+            .map(|(c, r)| (at(c), r)).collect();
+        if let Some((k, _)) = pat.spacing {
+            cons[k] = json!({"type": "pattern_spacing", "pattern": format!("pat{}", n + 1), "param": cons[k]["param"],
+                             "value": round(pat.shift.0.hypot(pat.shift.1) * 1000.0, 9)});
+        }
+        for c in cons.iter_mut() {
+            let of = |k: &str| c[k].as_u64().and_then(|i| orbit.get(&i));
+            if c["type"] == "equal" && of("a").is_some() && of("a") == of("b") { *c = Value::Null; }
+        }
+    }
+    if found.is_empty() { return; }
+    cons.retain(|c| !c.is_null());
+    for (k, c) in cons.iter_mut().enumerate() { c["id"] = json!(format!("k{}", k + 1)); }
+    for pat in found {
+        let n = pat.rows[0].len();
+        let pname = param_name(&sk.name, &pat.name);
+        let mut instances = Vec::new();
+        for i in 1..n {
+            let start = cons.len();
+            for (_, a, b) in pat.pairs.iter().filter(|x| x.0 == i) {
+                let (centre, angle, offset) = match pat.turn {
+                    Some((step, middle)) => (json!(middle.0), i as f64 * step, [0.0, 0.0]),
+                    None => (Value::Null, 0.0, [pat.shift.0, pat.shift.1].map(|v| round(i as f64 * v * 1000.0, 9))),
+                };
+                cons.push(json!({"type": "pattern_point", "p": index[a], "q": index[b], "center": centre,
+                                 "angle": angle, "offset": offset, "directions": [null, null]}));
+            }
+            for row in pat.rows.iter().filter(|row| row[0].starts_with('c')) {
+                cons.push(json!({"type": "pattern_radius", "a": at(&row[0]), "b": at(&row[i])}));
+            }
+            let ids: Vec<String> = (start + 1..=cons.len()).map(|k| format!("k{k}")).collect();
+            for (c, id) in cons[start..].iter_mut().zip(&ids) { c["id"] = json!(id); }
+            let own = |pid: &u32| if index[pid] == 0 { "origin".to_string() } else { format!("p{pid}") };
+            instances.push(json!({"constraints": ids, "curves": pat.rows.iter().map(|row| &row[i]).collect::<Vec<_>>(), "index": [i, 0],
+                                  "points": pat.pairs.iter().filter(|x| x.0 == i).map(|(_, a, b)| [own(a), own(b)]).collect::<Vec<_>>()}));
+        }
+        let mut out = json!({"id": format!("pat{}", sk.patterns.len() + 1), "entities": pat.rows.iter().map(|row| &row[0]).collect::<Vec<_>>(),
+            "instances": instances});
+        match pat.turn {
+            Some((step, middle)) => {
+                out["count_expression"] = json!(pname);
+                out["kind"] = json!({"type": "circular", "center": if middle.0 == 0 { 0 } else { middle.1 }, "count": n,
+                                     "angle": 360.0, "alignment": "right", "reversed": step < 0.0});
+            }
+            None => {
+                let length = pat.shift.0.hypot(pat.shift.1);
+                let spacing = round(length * 1000.0, 9);
+                out["expressions"] = json!({"count": pname});
+                out["kind"] = json!({"type": "rectangular", "dir": [round(pat.shift.0 / length, 12) + 0.0, round(pat.shift.1 / length, 12) + 0.0],
+                    "dir2": null, "direction": null, "direction2": null, "count": n, "spacing": spacing, "count2": 1,
+                    "spacing2": spacing, "alignment": "right", "alignment2": "right", "reversed": false, "reversed2": false});
+            }
+        }
+        sk.patterns.push(out);
+        params.push(json!({"name": pname, "expr": n.to_string(), "model": true, "unit": ""}));
+    }
+}
+
+/// The number in a dimension's name ("D12").
+fn number(name: &str) -> u32 {
+    name.trim_start_matches(|c: char| !c.is_ascii_digit()).parse().unwrap_or(0)
+}
+
+/// The patterns made by the rows of `count` curves; empty where any row is neither turned nor
+/// shifted by equal steps, or shares curves or corners.
+#[allow(clippy::too_many_arguments)]
+fn patterns_of(sk: &Sketch, p: &IndexMap<u32, (f64, f64)>, index: &IndexMap<u32, usize>, curves: &[Value],
+               copies: &IndexMap<Handle, Vec<Handle>>, count: usize, names: usize, cons: &[Value], others: &[Copies]) -> Vec<Copies> {
     let id = |h: &Handle| sk.curve_of.get(&curve_key(&h.cls, h.id)).cloned();
-    let Some(rows) = copies.iter().map(|(a, v)| std::iter::once(a).chain(v).map(id).collect::<Option<Vec<String>>>())
-        .collect::<Option<Vec<_>>>() else { return };
-    let at = |cid: &str| curves.iter().position(|c| c["id"] == cid);
+    let Some(mut rows) = copies.iter().filter(|(_, v)| v.len() == count - 1)
+        .map(|(a, v)| std::iter::once(a).chain(v).map(id).collect::<Option<Vec<String>>>())
+        .collect::<Option<Vec<_>>>() else { return Vec::new() };
     let flat: HashSet<&String> = rows.iter().flatten().collect();
-    if flat.len() != rows.iter().map(Vec::len).sum::<usize>() || flat.iter().any(|c| at(c).is_none()) { return; }
+    if rows.is_empty() || flat.len() != rows.iter().map(Vec::len).sum::<usize>()
+        || flat.iter().any(|c| curves.iter().all(|x| x["id"] != c.as_str()))
+        || flat.iter().any(|c| others.iter().any(|o| o.rows.iter().flatten().any(|x| x == *c))) { return Vec::new(); }
     let of = |cid: &str| cid[1..].parse::<usize>().unwrap() - 1;
     let points = |cid: &String| match &cid[..1] {
         "c" => vec![sk.circles[of(cid)].0],
@@ -1501,43 +1680,83 @@ fn write_pattern(sk: &mut Sketch, p: &IndexMap<u32, (f64, f64)>, index: &IndexMa
         _ => { let l = sk.lines[of(cid)]; vec![l.0, l.1] }
     };
     if rows.iter().any(|row| row.iter().any(|c| c[..1] != row[0][..1]
-        || c.starts_with('c') && (sk.circles[of(c)].1 - sk.circles[of(&row[0])].1).abs() > 1e-9)) { return; }
-    let Some((step, centre, pairs)) = full_turn(p, &rows.iter().map(|row| row.iter().map(points).collect()).collect::<Vec<_>>(), n) else { return };
-    let Some(middle) = p.iter().filter(|(_, at)| (at.0 - centre.0).hypot(at.1 - centre.1) < 1e-8)
-        .filter_map(|(pid, _)| index.get(pid).map(|&i| (i, *pid))).min() else { return };
-    let ends: HashSet<usize> = pairs.iter().map(|x| index[&x.2]).collect();
-    if ends.len() != pairs.len() || ends.contains(&0) || pairs.iter().any(|x| ends.contains(&index[&x.1])) {
-        return;     // copies that share a corner
-    }
-    let pname = param_name(&sk.name, name);
-    let orbit: HashMap<u64, usize> = rows.iter().enumerate().flat_map(|(r, row)| row.iter().map(move |c| (c, r)))
-        .map(|(c, r)| (at(c).unwrap() as u64, r)).collect();
-    cons.retain(|c| {
-        let of = |k: &str| c[k].as_u64().and_then(|i| orbit.get(&i));
-        !(c["type"] == "equal" && of("a").is_some() && of("a") == of("b"))
-    });
-    for (k, c) in cons.iter_mut().enumerate() { c["id"] = json!(format!("k{}", k + 1)); }
-    let mut instances = Vec::new();
-    for i in 1..n {
-        let start = cons.len();
-        for (_, a, b) in pairs.iter().filter(|x| x.0 == i) {
-            cons.push(json!({"type": "pattern_point", "p": index[a], "q": index[b], "center": middle.0,
-                             "angle": i as f64 * step, "offset": [0.0, 0.0], "directions": [null, null]}));
+        || c.starts_with('c') && (sk.circles[of(c)].1 - sk.circles[of(&row[0])].1).abs() > 1e-9)) { return Vec::new(); }
+    let drawn = |row: &Vec<String>| row.iter().map(points).collect::<Vec<_>>();
+    let middle = |centre: (f64, f64)| p.iter().filter(|(_, at)| (at.0 - centre.0).hypot(at.1 - centre.1) < 1e-8)
+        .filter_map(|(pid, _)| index.get(pid).map(|&i| (i, *pid))).min();
+    let (mut turning, mut shifted) = (Vec::new(), Vec::new());
+    for (r, row) in rows.iter_mut().enumerate() {
+        if full_turn(p, &[drawn(row)], count).is_some_and(|t| middle(t.1).is_some()) {
+            turning.push(r);
+        } else {
+            let first = p[&points(&row[0])[0]];
+            let far = |c: &String| { let q = p[&points(c)[0]]; (q.0 - first.0).hypot(q.1 - first.1) };
+            row[1..].sort_by(|a, b| far(a).total_cmp(&far(b)));
+            if straight(p, &[drawn(row)]).is_none() { return Vec::new(); }
+            shifted.push(r);
         }
-        for row in rows.iter().filter(|row| row[0].starts_with('c')) {
-            cons.push(json!({"type": "pattern_radius", "a": at(&row[0]), "b": at(&row[i])}));
-        }
-        let ids: Vec<String> = (start + 1..=cons.len()).map(|k| format!("k{k}")).collect();
-        for (c, id) in cons[start..].iter_mut().zip(&ids) { c["id"] = json!(id); }
-        let own = |pid: &u32| if index[pid] == 0 { "origin".to_string() } else { format!("p{pid}") };
-        instances.push(json!({"constraints": ids, "curves": rows.iter().map(|row| &row[i]).collect::<Vec<_>>(), "index": [i, 0],
-                              "points": pairs.iter().filter(|x| x.0 == i).map(|(_, a, b)| [own(a), own(b)]).collect::<Vec<_>>()}));
     }
-    sk.patterns.push(json!({"id": format!("pat{}", sk.patterns.len() + 1), "entities": rows.iter().map(|row| &row[0]).collect::<Vec<_>>(),
-        "instances": instances, "count_expression": pname,
-        "kind": {"type": "circular", "center": if middle.0 == 0 { 0 } else { middle.1 }, "count": count, "angle": 360.0,
-                 "alignment": "right", "reversed": step < 0.0}}));
-    params.push(json!({"name": pname, "expr": count.to_string(), "model": true, "unit": ""}));
+    // turned curves: one pattern, or with several numbers one for each set of joined curves
+    let mut sets: Vec<Vec<usize>> = Vec::new();
+    for &r in &turning {
+        let joined = |set: &Vec<usize>| names == 1
+            || set.iter().any(|&s| points(&rows[s][0]).iter().any(|a| points(&rows[r][0]).contains(a)));
+        let (mut with, apart): (Vec<_>, Vec<_>) = sets.into_iter().partition(joined);
+        let mut set: Vec<usize> = with.drain(..).flatten().collect();
+        set.push(r);
+        sets = apart;
+        sets.push(set);
+    }
+    sets.sort_by_key(|set| set.iter().min().copied());
+    // shifted curves: a pattern for each spacing dimension; the rest go with an equal step
+    let steps: HashMap<usize, ((f64, f64), Vec<(usize, u32, u32)>)> =
+        shifted.iter().map(|&r| (r, straight(p, &[drawn(&rows[r])]).unwrap())).collect();
+    let spacing = |r: usize| {
+        let ((dx, dy), pairs) = &steps[&r];
+        let length = dx.hypot(*dy) * 1000.0;
+        cons.iter().enumerate().find_map(|(k, c)| {
+            // by position: the dimension may sit on points of its own over the centres
+            let at = |k: &str| c[k].as_u64().and_then(|i| index.iter().find(|x| *x.1 as u64 == i)).map(|x| p[x.0]);
+            let (a, b) = (at("p")?, at("q")?);
+            let near = |x: &u32, y: (f64, f64)| (p[x].0 - y.0).hypot(p[x].1 - y.1) < 1e-8;
+            let next = pairs.iter().any(|&(i, x, y)| i == 1 && (near(&x, a) && near(&y, b) || near(&x, b) && near(&y, a)));
+            if !next || !c["type"].as_str()?.starts_with("distance") || (c["value"].as_f64()? - length).abs() > 1e-6 { return None; }
+            let dim = sk.dims.iter().find(|d| c["param"] == param_name(&sk.name, &d.name).as_str())?;
+            Some((k, number(&dim.name)))
+        })
+    };
+    let equal = |a: usize, b: usize| (steps[&a].0 .0 - steps[&b].0 .0).hypot(steps[&a].0 .1 - steps[&b].0 .1) < 1e-8;
+    let mut lines: Vec<(Vec<usize>, Option<(usize, u32)>)> = Vec::new();
+    for &r in &shifted {
+        if let Some(dim) = spacing(r) { lines.push((vec![r], Some(dim))); }
+    }
+    for &r in &shifted {
+        if lines.iter().any(|l| l.0.contains(&r)) { continue; }
+        match lines.iter_mut().find(|l| equal(l.0[0], r)) {
+            Some(l) => l.0.push(r),
+            None => lines.push((vec![r], None)),
+        }
+    }
+    lines.sort_by_key(|l| l.0.iter().min().copied());
+    let mut out = Vec::new();
+    for (set, turned, spacing) in sets.into_iter().map(|s| (s, true, None)).chain(lines.into_iter().map(|l| (l.0, false, l.1))) {
+        let own: Vec<Vec<String>> = set.iter().map(|&r| rows[r].clone()).collect();
+        let all: Vec<_> = own.iter().map(drawn).collect();
+        let (turn, shift, pairs) = if turned {
+            let Some((step, centre, pairs)) = full_turn(p, &all, count) else { return Vec::new() };
+            let Some(middle) = middle(centre) else { return Vec::new() };
+            (Some((step, middle)), (0.0, 0.0), pairs)
+        } else {
+            let Some((shift, pairs)) = straight(p, &all) else { return Vec::new() };
+            (None, shift, pairs)
+        };
+        let ends: HashSet<usize> = pairs.iter().map(|x| index[&x.2]).collect();
+        if ends.len() != pairs.len() || ends.contains(&0) || pairs.iter().any(|x| ends.contains(&index[&x.1])) {
+            return Vec::new();     // copies that share a corner
+        }
+        out.push(Copies { rows: own, pairs, turn, shift, spacing, name: String::new() });
+    }
+    out
 }
 
 /// Points the sketch's own curves are drawn through.
@@ -2458,9 +2677,7 @@ fn sketch_constraints(sk: &mut Sketch, index: &IndexMap<u32, usize>, curves: &mu
         cons.push(Value::Object(c));
     }
     sk.patterns.clear();
-    for (name, count) in sk.counts.clone() {
-        if sk.dims.iter().all(|d| d.name != name) { write_pattern(sk, &p, index, curves, &name, count, &mut cons, &mut params); }
-    }
+    write_patterns(sk, &p, index, curves, &mut cons, &mut params);
     (cons, params)
 }
 
