@@ -63,7 +63,7 @@ def run(args, timeout: int, memory_mb: int = 8192) -> subprocess.CompletedProces
         stdout, stderr = process.communicate()
         if limited:
             stderr = (stderr or "") + f"\nmemory limit {memory_mb} MiB exceeded"
-        return subprocess.CompletedProcess(args, process.returncode, stdout, stderr)
+        return subprocess.CompletedProcess(args, -9 if limited else process.returncode, stdout, stderr)
     finally:
         if process.poll() is None:
             kill_tree(process)

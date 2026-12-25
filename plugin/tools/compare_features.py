@@ -1,4 +1,7 @@
-"""Compare the Rust port's feature reading with the Python reader's on every sample part."""
+"""Compare reader output. Agreement does not verify editable delivery or geometry.
+
+Use compare_delivered.py to check the actual converted timeline and reference solid.
+"""
 import json
 import math
 import os
@@ -44,34 +47,40 @@ def py_feature(f):
     sk = None if s is None else {
         "name": s.name, "offset": s.offset, "end": s.end,
         "points": [[k, v[0], v[1]] for k, v in s.points.items()],
-        "lines": [list(x) for x in s.lines], "spatial_lines": s.spatial_lines, "construction": sorted(s.construction),
+        "lines": [list(x) for x in s.lines], "spatial_lines": s.spatial_lines,
+        "spatial_points": s.spatial_points, "spatial_dims": s.spatial_dims, "fixed_points": sorted(s.fixed_points),
+        "construction": sorted(s.construction),
         "arc_construction": sorted(s.arc_construction),
         "alt_centres": [[k, v[0], v[1]] for k, v in s.alt_centres.items()],
         "dropped": list(s.dropped), "point_flags": [[k, v] for k, v in s.point_flags.items()],
+        "placed_points": list(s.placed_points),
         "region": [list(x) for x in s.region], "chain": list(s.chain), "arcs": [list(a) for a in s.arcs],
         "circles": [list(c) for c in s.circles],
         "ellipses": [list(e) for e in s.ellipses], "conics": [list(c) for c in s.conics],
-        "handle_shift": s.handle_shift,
+        "handle_shift": s.handle_shift, "construction_circles": sorted(s.construction_circles),
+        "raw_points": list(s.raw_point_ids), "record_lines": [list(x) if x else None for x in s.record_lines],
+        "record_rounds": [list(x) if x else None for x in s.record_circles], "splines": len(s.splines),
         "planes": [[frame((p[0], p[1])), p[2]] for p in s.planes], "problems": list(s.problems),
         "curve_of": [[k[0], k[1], v] for k, v in s.curve_of.items()],
         "dims": [[d[0], d[1], d[2], [list(h) for h in d[3]]] for d in s.dims],
         "relations": [[r[0], [[list(h) for h in g] for g in r[1]]] for r in s.relations],
-        "used": s.used,
+        "counts": dict(s.counts), "used": s.used,
     }
     out = {
         "kind": f.kind, "name": f.name, "offset": f.offset, "cls": f.cls, "sketch": sk,
-        "depth_mm": f.depth_mm, "profile": f.profile, "selected_loops": f.selected_loops,
+        "depth_mm": f.depth_mm, "profile": f.profile, "selected_loops": f.selected_loops, "regions": [[list(c) for c in r] for r in f.regions] if f.regions else None, "regions_unread": f.regions_unread, "edge_regions": [[list(c) for c in r] for r in f.edge_regions[1]] if f.edge_regions else None, "split_chain": f.split_chain,
         "reason": f.reason, "frame": frame(f.frame) if f.frame else None,
         "end_type": f.end_type, "end_plane": frame(f.end_plane) if f.end_plane else None, "end_point": f.end_point,
-        "through_all": f.through_all, "mid_plane": f.mid_plane, "both_ways": f.both_ways, "depth_sides_mm": f.depth_sides_mm, "angle_deg": f.angle_deg, "fid": f.fid, "radius_mm": f.radius_mm,
-        "chamfer_deg": f.chamfer_deg, "chamfer_mm2": f.chamfer_mm2, "hole": dict(f.hole), "alt_kind": f.alt_kind, "from_face": f.from_face,
+        "through_all": f.through_all, "mid_plane": f.mid_plane, "both_ways": f.both_ways, "depth_sides_mm": f.depth_sides_mm, "draft_deg_sides": f.draft_deg_sides or None, "angle_deg": f.angle_deg, "fid": f.fid, "radius_mm": f.radius_mm, "full_round": f.full_round,
+        "chamfer_deg": f.chamfer_deg, "chamfer_mm2": f.chamfer_mm2, "chamfer_dim2": f.chamfer_dim2, "hole": dict(f.hole), "alt_kind": f.alt_kind, "own_body": f.own_body, "from_face": f.from_face,
         "edge_lines": f.edge_lines, "round_axes": f.round_axes,
         "mirror_face": face(f.mirror_face), "mirror_planes": [frame(p) for p in f.mirror_planes],
-        "thread": dict(f.thread), "pattern": dict(f.pattern), "thin_mm": f.thin_mm, "alt_thin_mm": f.alt_thin_mm, "dome_mm": f.dome_mm, "path": f.path, "translate": f.translate, "rib": [f.rib["origin"], f.rib["x"], f.rib["y"], f.rib["chain"]] if f.rib else None,
+        "thread": dict(f.thread), "pattern": dict(f.pattern), "thin_mm": f.thin_mm, "alt_thin_mm": f.alt_thin_mm, "dome_mm": f.dome_mm, "path": f.path, "translate": f.translate, "rib": f.rib["sides"] if f.rib else None,
         "scale": list(f.scale) if f.scale else None,
         "draft_deg": f.draft_deg, "draft_selection": f.draft_selection, "move_selection": [list(x) for x in f.move_selection], "move_mm": f.move_mm, "move_translation": f.move_translation,
         "variable_radii_mm": f.variable_radii_mm, "variable_edge_ids": f.variable_edge_ids,
         "variable_radius_points": f.variable_radius_points,
+        "variable_edge_controls": f.variable_edge_controls,
         "edges": [[face(a), face(b)] for a, b in f.edges], "edge_ends": [[face(a), face(b)] for a, b in f.edge_ends],
     }
     if f.rips:
@@ -80,6 +89,8 @@ def py_feature(f):
         out["sources"] = f.sources
     if f.draft_faces:
         out["draft_faces"] = [face(x) for x in f.draft_faces]
+    if f.draft_record:
+        out["draft_record"] = list(f.draft_record)
     return out
 
 
@@ -150,7 +161,8 @@ def main():
             bad += 1
             if bad <= 12:
                 print("DIFF", os.path.basename(p), d[:500])
-    print("files", len(files), "differ", bad, "both unreadable", unreadable)
+    print("files", len(files), "differ", bad, "both unreadable", unreadable,
+          "(reader parity only, geometry unverified)")
     return int(bad != 0)
 
 

@@ -19,29 +19,34 @@ fn feature(f: &Feature) -> Value {
         json!({
             "name": s.name, "offset": s.offset, "end": s.end,
             "points": s.points.iter().map(|(k, v)| json!([k, v.0, v.1])).collect::<Vec<_>>(),
-            "lines": s.lines, "spatial_lines": s.spatial_lines, "construction": s.construction.iter().collect::<Vec<_>>(), "arc_construction": s.arc_construction.iter().collect::<Vec<_>>(),
+            "lines": s.lines, "spatial_lines": s.spatial_lines, "spatial_points": s.spatial_points, 
+            "spatial_dims": s.spatial_dims.iter().map(|(n, v, ops)| json!([n, v, ops.iter().map(|(h, i)| json!([format!("{h:?}").to_lowercase(), i])).collect::<Vec<_>>()])).collect::<Vec<_>>(),
+            "fixed_points": s.fixed_points, "construction": s.construction.iter().collect::<Vec<_>>(), "arc_construction": s.arc_construction.iter().collect::<Vec<_>>(),
 
             "alt_centres": s.alt_centres.iter().map(|(k, v)| json!([k, v.0, v.1])).collect::<Vec<_>>(),
             "dropped": s.dropped, "point_flags": s.point_flags.iter().map(|(k, v)| json!([k, v])).collect::<Vec<_>>(),
+            "placed_points": s.placed_points,
             "region": s.region, "chain": s.chain, "arcs": s.arcs, "circles": s.circles,
             "planes": s.planes.iter().map(|(f, h)| json!([frame(f), h])).collect::<Vec<_>>(),
             "problems": s.problems,
             "curve_of": s.curve_of.iter().map(|(k, v)| json!([k.0, k.1, v])).collect::<Vec<_>>(),
             "dims": s.dims.iter().map(|d| json!([d.name, d.cls, d.value, d.handles.iter().map(|h| json!([h.cls, h.id])).collect::<Vec<_>>()])).collect::<Vec<_>>(),
             "relations": s.relations.iter().map(|r| json!([r.kind, r.groups.iter().map(|g| g.iter().map(|h| json!([h.cls, h.id])).collect::<Vec<_>>()).collect::<Vec<_>>()])).collect::<Vec<_>>(),
-            "used": s.used, "handle_shift": s.handle_shift, "ellipses": s.ellipses, "conics": s.conics,
+            "counts": s.counts, "used": s.used, "handle_shift": s.handle_shift,
+            "construction_circles": s.construction_circles.iter().collect::<std::collections::BTreeSet<_>>(), "raw_points": s.raw_point_ids,
+            "record_lines": s.record_lines, "record_rounds": s.record_circles, "splines": s.splines.len(), "ellipses": s.ellipses, "conics": s.conics,
         })
     });
     let mut j = json!({
         "kind": f.kind, "name": f.name, "offset": f.offset, "cls": f.cls, "sketch": sk,
-        "depth_mm": f.depth_mm, "profile": f.profile, "selected_loops": f.selected_loops, "reason": f.reason, "frame": f.frame.as_ref().map(frame),
+        "depth_mm": f.depth_mm, "profile": f.profile, "selected_loops": f.selected_loops, "regions": f.regions, "regions_unread": f.regions_unread, "edge_regions": f.edge_regions.as_ref().map(|e| &e.1), "split_chain": f.split_chain, "reason": f.reason, "frame": f.frame.as_ref().map(frame),
         "end_type": f.end_type, "end_plane": f.end_plane.as_ref().map(frame), "end_point": f.end_point,
-        "through_all": f.through_all, "mid_plane": f.mid_plane, "both_ways": f.both_ways, "depth_sides_mm": f.depth_sides_mm, "angle_deg": f.angle_deg, "fid": f.fid, "radius_mm": f.radius_mm,
-        "chamfer_deg": f.chamfer_deg, "chamfer_mm2": f.chamfer_mm2, "hole": f.hole, "alt_kind": f.alt_kind, "from_face": f.from_face,
+        "through_all": f.through_all, "mid_plane": f.mid_plane, "both_ways": f.both_ways, "depth_sides_mm": f.depth_sides_mm, "draft_deg_sides": f.draft_deg_sides, "angle_deg": f.angle_deg, "fid": f.fid, "radius_mm": f.radius_mm, "full_round": f.full_round,
+        "chamfer_deg": f.chamfer_deg, "chamfer_mm2": f.chamfer_mm2, "chamfer_dim2": f.chamfer_dim2, "hole": f.hole, "alt_kind": f.alt_kind, "own_body": f.own_body, "from_face": f.from_face,
         "edge_lines": f.edge_lines, "round_axes": f.round_axes.iter().map(|(p, a, r)| json!([p, a, r])).collect::<Vec<_>>(),
         "mirror_face": f.mirror_face.as_ref().map(face), "mirror_planes": f.mirror_planes.iter().map(frame).collect::<Vec<_>>(),
-        "thread": f.thread, "pattern": f.pattern, "thin_mm": f.thin_mm, "alt_thin_mm": f.alt_thin_mm, "dome_mm": f.dome_mm, "path": f.path, "translate": f.translate, "rib": f.rib.as_ref().map(|(o, x, y, c)| json!([o, x, y, c])), "scale": f.scale,
-        "draft_deg": f.draft_deg, "draft_selection": f.draft_selection, "move_selection": f.move_selection, "move_mm": f.move_mm, "move_translation": f.move_translation, "variable_radii_mm": f.variable_radii_mm, "variable_edge_ids": f.variable_edge_ids, "variable_radius_points": f.variable_radius_points,
+        "thread": f.thread, "pattern": f.pattern, "thin_mm": f.thin_mm, "alt_thin_mm": f.alt_thin_mm, "dome_mm": f.dome_mm, "path": f.path, "translate": f.translate, "rib": f.rib, "scale": f.scale,
+        "draft_deg": f.draft_deg, "draft_selection": f.draft_selection, "move_selection": f.move_selection, "move_mm": f.move_mm, "move_translation": f.move_translation, "variable_radii_mm": f.variable_radii_mm, "variable_edge_ids": f.variable_edge_ids, "variable_radius_points": f.variable_radius_points, "variable_edge_controls": f.variable_edge_controls,
 
         "edges": f.edges.iter().map(edge).collect::<Vec<_>>(), "edge_ends": f.edge_ends.iter().map(edge).collect::<Vec<_>>(),
     });
@@ -54,6 +59,9 @@ fn feature(f: &Feature) -> Value {
     }
     if !f.draft_faces.is_empty() {
         j["draft_faces"] = json!(f.draft_faces.iter().map(face).collect::<Vec<_>>());
+    }
+    if let Some(d) = &f.draft_record {
+        j["draft_record"] = json!([d.points, d.origin, d.pull, d.sources]);
     }
     j
 }

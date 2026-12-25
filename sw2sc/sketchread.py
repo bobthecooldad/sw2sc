@@ -3,13 +3,15 @@ and circles, the dimensions and relations that drive them, and the curve, segmen
 records behind them. Split out of features.py."""
 from __future__ import annotations
 
+import bisect
 import copy
 import html
 import math
 import re
 import struct
+from collections import Counter
 
-from . import archive
+from . import archive, splines
 from .features import BOSS, CUT, FILLET, HOLE, SKETCH, Sketch, TOL, _data_start, is_feature_class
 
 
@@ -43,8 +45,8 @@ def _region_curves(b: bytes, s: int, e: int, tags: dict) -> list:
 
 
 def _chain_points(b: bytes, s: int, e: int) -> list:
-    """The points a sketch's `moSketchChain_c` record names, in order: a `u16` count, then that
-    many `u32` point ids. Its ids are the sketch's own point numbers. It does not specify curve directions or distinguish a one-point curve from a circle."""
+    """The curves a sketch's `moSketchChain_c` record names, in order: a `u16` count, then that
+    many `u32` segment numbers, the number before a curve record's id (`_entities`)."""
     out: list = []
     i = b.find(b"moSketchChain_c", s, e)
     if i < 0:
@@ -61,23 +63,46 @@ def _chain_points(b: bytes, s: int, e: int) -> list:
     return out
 
 
-def _fit_ellipse(points: dict, on: list):
-    """Fit an ellipse using recorded opposite axis endpoints and points naming its handle."""
-    if not 1 <= len(on) <= 2 or any(q not in points for q in on):
-        return None
+def _half_axes(points: dict):
+    """A function giving a centre's possible half-axes, (end, length, direction): the points that
+    have another opposite them. Points are looked up by place, and each centre is worked out once."""
     near = lambda a, b: math.dist(a, b) < TOL
-    for centre, cp in points.items():
-        halves = []
+    cells, known = {}, {}
+    for q, (x, y) in points.items():
+        if math.isfinite(x) and math.isfinite(y):
+            cells.setdefault((math.floor(x / TOL), math.floor(y / TOL)), []).append(q)
+
+    def of(centre):
+        if centre in known:
+            return known[centre]
+        cp, halves = points[centre], []
         for a, ap in points.items():
+            opposite = (2 * cp[0] - ap[0], 2 * cp[1] - ap[1])
+            if not (math.isfinite(opposite[0]) and math.isfinite(opposite[1])):
+                continue
+            i, j = math.floor(opposite[0] / TOL), math.floor(opposite[1] / TOL)
+            if not any(o != a and near(points[o], opposite) for di in (0, -1, 1) for dj in (0, -1, 1)
+                       for o in cells.get((i + di, j + dj), ())):
+                continue
             radius = math.dist(ap, cp)
             if a == centre or radius < 1000 * TOL:
                 continue
             if any(abs(r - radius) < TOL and near((cp[0] + u[0] * radius, cp[1] + u[1] * radius), ap)
                    for _id, r, u in halves):
                 continue
-            opposite = (2 * cp[0] - ap[0], 2 * cp[1] - ap[1])
-            if any(o != a and near(op, opposite) for o, op in points.items()):
-                halves.append((a, radius, ((ap[0] - cp[0]) / radius, (ap[1] - cp[1]) / radius)))
+            halves.append((a, radius, ((ap[0] - cp[0]) / radius, (ap[1] - cp[1]) / radius)))
+        known[centre] = halves
+        return halves
+    return of
+
+
+def _fit_ellipse(points: dict, on: list, half_axes=None):
+    """Fit an ellipse using recorded opposite axis endpoints and points naming its handle."""
+    if not 1 <= len(on) <= 2 or any(q not in points for q in on):
+        return None
+    half_axes = half_axes or _half_axes(points)
+    for centre, cp in points.items():
+        halves = half_axes(centre)
         for i, h1 in enumerate(halves):
             for h2 in halves[i + 1:]:
                 dot = sum(a * b for a, b in zip(h1[2], h2[2]))
@@ -97,9 +122,10 @@ def _fit_ellipse(points: dict, on: list):
 def _read_ellipses(sk: Sketch, on: dict) -> None:
     """Read whole ellipses or split trimmed ellipses into rational conic pieces."""
     points = dict(sk.points)
+    half_axes = _half_axes(points) if on else None
     for cid, ids in on.items():
         ids = list(dict.fromkeys(ids))
-        fitted = _fit_ellipse(points, ids)
+        fitted = _fit_ellipse(points, ids, half_axes)
         if fitted is None:
             sk.problems.append(f"ellipse {cid}: not read ({len(ids)} points on it; its centre and axes not found)")
             continue
@@ -223,11 +249,12 @@ def _counted_centres(sk: Sketch, curves: dict) -> None:
 
 def _recover_ellipse_tags(points: dict, by_tag: dict, tags: dict) -> None:
     """Identify a handle from fitted ellipses, excluding their recorded axes."""
+    half_axes = _half_axes(points)
     for tag, items in list(by_tag.items()):
         fits = []
         for _cid, ps in items:
             ends = list(dict.fromkeys(ps))
-            fit = _fit_ellipse(points, ends)
+            fit = _fit_ellipse(points, ends, half_axes)
             if fit is None:
                 break
             centre = points[fit[0]]
@@ -299,6 +326,7 @@ def _read_sketch(b: bytes, tags: dict, sk: Sketch, s: int, e: int, learned: dict
             if tags2.get(t) != "sgArcHandle" or not fails & set(cids) or                     any(len(set(ps)) != 2 for ps in cids.values()):
                 continue
             sk2 = Sketch(sk.name, sk.offset, sk.end)
+            sk2.diameter_names, sk2.shown, sk2.shown_unit = sk.diameter_names, sk.shown, sk.shown_unit
             trial2 = dict(learned or {})
             _read_sketch_once(b, tags, sk2, s, e, trial2, {t: "sgLineHandle"}, old=old)
             n2 = sum("no centre found" in pr for pr in sk2.problems)
@@ -307,8 +335,18 @@ def _read_sketch(b: bytes, tags: dict, sk: Sketch, s: int, e: int, learned: dict
                 sk.__dict__.update(sk2.__dict__)
                 trial = trial2
             break
+    splines.read(b, tags, sk, s, e)
     if learned is not None:
         learned.update(trial)
+
+
+def _curve_starts_at_30(b: bytes, k: int) -> bool:
+    """Whether the `1E 00` at `k` is a curve record's first end, the 31st point of the sketch's
+    list, and not the mark a point's coordinates follow. A curve record goes on with its last end
+    (u16), its flag (u16, 0 construction or 1), two zero bytes and its direction as a double, 1 or
+    -1. In a point record those bytes are the end of x and the start of y."""
+    return (k + 16 <= len(b) and b[k + 4:k + 8] in (bytes(4), b"\x01\0\0\0")
+            and struct.unpack_from("<d", b, k + 8)[0] in (1.0, -1.0))
 
 
 def _read_sketch_once(b: bytes, tags: dict, sk: Sketch, s: int, e: int, learned: dict | None = None,
@@ -316,6 +354,7 @@ def _read_sketch_once(b: bytes, tags: dict, sk: Sketch, s: int, e: int, learned:
     """One reading of a sketch (see `_read_sketch`); `force` gives tags a class whatever the
     numbering says. Returns the tags used and each tag's curves (tag -> curve id -> points)."""
     base = tags
+    sk.short_handles = _short_handles(b, s, e)
     tags = dict(tags)
     tags.update(learned or {})   # (learned where the numbering gave a tag the wrong class too)
     tags.update(force or {})
@@ -333,6 +372,8 @@ def _read_sketch_once(b: bytes, tags: dict, sk: Sketch, s: int, e: int, learned:
         # the point's x, y follow `F0 3F 1E 00`; newer files put 8 zero bytes before the `1E 00`
         if j < 0 or j + 22 > len(b) or not (b[j - 2:j] == b"\xf0\x3f" or b[j - 10:j] == b"\xf0\x3f" + bytes(8)):
             continue
+        if _curve_starts_at_30(b, j):
+            continue  # (its number can be a point's too: it is no second record of that point)
         pid = struct.unpack_from("<I", b, i - 4)[0]
         if pid == 0xFFFFFFFF:
             continue  # positions of dimension text, not points
@@ -342,6 +383,10 @@ def _read_sketch_once(b: bytes, tags: dict, sk: Sketch, s: int, e: int, learned:
         sk.points[pid] = (x, y)
         if i + 18 <= len(b):
             sk.point_flags[pid] = b[i + 17]     # 0 a point SolidWorks made, 1 / 2 one the user placed (so far)
+        # a point the user placed: kind 1 after its coordinates and state 4 in its header (curve
+        # ends have kind 0; no hole was found at a free point only of another kind or state)
+        if b[j + 18:j + 20] == b"\x01\x00" and b[i + 37] == 4 and pid not in sk.placed_points:
+            sk.placed_points.append(pid)
         k = j + 18 + 4
         n_on = 0
         pts_order.append(pid)
@@ -368,7 +413,7 @@ def _read_sketch_once(b: bytes, tags: dict, sk: Sketch, s: int, e: int, learned:
                 n_on += 1
             elif tag is not None and cname not in ("sgLineHandle", "sgArcHandle"):
                 unknown.setdefault((tag, cid), []).append(pid)   # a handle whose class isn't known
-            k += 10
+            k += 6 if sk.short_handles else 10
         # A point's handle list ends with FE FF FF FF; the preceding u16 is
         # the count of arcs and circles that name the point as their centre.
         marker = next((m for m in range(k + 2, k + 8) if b[m:m + 4] == b"\xfe\xff\xff\xff"), None)
@@ -441,7 +486,7 @@ def _read_sketch_once(b: bytes, tags: dict, sk: Sketch, s: int, e: int, learned:
     P = sk.points
     d = lambda a, c: math.hypot(P[a][0] - P[c][0], P[a][1] - P[c][1])
     sk.region = _region_curves(b, s, e, tags)   # what the file's own region is made of
-    sk.chain = _chain_points(b, s, e)           # the points its chain runs through, in order
+    sk.chain = _chain_points(b, s, e)           # the curves its chain runs along, in order
     # An arc's centre: SolidWorks numbers an arc's points as it makes them (start, end, centre),
     # so the centre is the first point on no curve numbered after the arc's own points, among
     # those at the same distance from both ends. A full circle has one point, then its centre.
@@ -477,33 +522,8 @@ def _read_sketch_once(b: bytes, tags: dict, sk: Sketch, s: int, e: int, learned:
                     sorted((c for c in plain if d(c, ends[0]) > TOL), key=lambda c: d(c, ends[0]))   # a ring's shared centre
                 return near[0] if near else None
             return cands[0]
-        # an arc: a point on no curve at the same distance from both ends. Several can be (the
-        # far corner of a slot, the next fillet's centre); prefer the one that makes the arc
-        # tangent to the lines it meets (fillets, slots, rounded outlines), then SolidWorks' id
-        # order (start, end, centre), then the nearest.
-        cands = [c for c in plain if c not in used and abs(d(c, ends[0]) - d(c, ends[1])) < TOL
-                 and d(c, ends[0]) > TOL]
-        if not cands:
-            # concentric arcs share their centre: a point another arc already has will do
-            cands = [c for c in plain if abs(d(c, ends[0]) - d(c, ends[1])) < TOL and d(c, ends[0]) > TOL]
-        if not cands:
-            # a centre a line is drawn from (a slot's axis, a radius line): a point on a curve
-            cands = [c for c in P if c not in ends and abs(d(c, ends[0]) - d(c, ends[1])) < TOL and d(c, ends[0]) > TOL]
-        if not cands:
-            return None
+        return _arc_centre(ends, P, plain, used, line_ends, curves)
 
-        def tangent_joins(c: int) -> int:
-            n = 0
-            for e in ends:
-                for a2, b2 in line_ends:
-                    if e in (a2, b2):
-                        o = b2 if e == a2 else a2
-                        ux, uy = P[o][0] - P[e][0], P[o][1] - P[e][1]
-                        rx, ry = P[e][0] - P[c][0], P[e][1] - P[c][1]
-                        if abs(ux * rx + uy * ry) <= 1e-6 * math.hypot(ux, uy) * math.hypot(rx, ry):
-                            n += 1
-            return n
-        return min(cands, key=lambda c: (-tangent_joins(c), c <= top, d(c, ends[0]), c))
 
     for (cname, cid), ps in sorted(curves.items(), key=lambda kv: max(kv[1])):
         ps = list(dict.fromkeys(ps))
@@ -524,6 +544,7 @@ def _read_sketch_once(b: bytes, tags: dict, sk: Sketch, s: int, e: int, learned:
                 sk.arcs.append((ps[0], ps[1], c))
                 sk.curve_of[("arc", cid)] = f"a{len(sk.arcs)}"
             else:
+                sk.circle_markers.add(ps[0])
                 sk.circles.append((c, d(c, ps[0])))
                 sk.curve_of[("arc", cid)] = f"c{len(sk.circles)}"
         else:
@@ -549,6 +570,7 @@ def _read_sketch_once(b: bytes, tags: dict, sk: Sketch, s: int, e: int, learned:
             sk.points[x[1]] = (x[2], x[3])
             raw_added.add(x[1])
     sk.raw_point_ids = raw_ids
+    sk.unattached = _unattached_points(b, s, e)
     # the curve records' own id space: relation handles sometimes number curves by these cids
     # rather than by the point handles' curve ids (measured on the samples)
     srec_geom = {}
@@ -570,6 +592,9 @@ def _read_sketch_once(b: bytes, tags: dict, sk: Sketch, s: int, e: int, learned:
         elif pa != pc:
             srec_geom[("line", x[1])] = (pa, pc)
     sk.srec_geom = srec_geom
+    on_edges = _entities(b, s, e, edges=True)
+    sk.record_lines = _record_lines(on_edges, raw_ids, sk.points)
+    sk.record_circles = _record_circles(on_edges, raw_ids, sk.points)
     segs, segment_shift = _read_segments(b, sk, s, e, partial, old)
     on_ellipse = {}
     for tag, inline_class, cid, pid in entries:
@@ -577,7 +602,7 @@ def _read_sketch_once(b: bytes, tags: dict, sk: Sketch, s: int, e: int, learned:
         if cls == "sgEllipseHandle":
             on_ellipse.setdefault(cid, []).append(pid)
     _read_ellipses(sk, on_ellipse)
-    _curves_from_records(b, sk, s, e)
+    _curves_from_records(b, sk, s, e, partial)
     raw_points = [x for x in _entities(b, s, e) if x[0] == "P" and x[4] and x[1] != 0xFFFFFFFF]
     for _t, pid, x, y, _located in raw_points:
         if not defer_raw and pid not in sk.points:
@@ -612,17 +637,126 @@ def _read_sketch_once(b: bytes, tags: dict, sk: Sketch, s: int, e: int, learned:
             if pid not in sk.points:
                 sk.points[pid] = (x, y)
                 raw_added.add(pid)
+    sk.counts = _whole_numbers(b, s, e)
+    # a size under the name of a number of copies is what the name stood for earlier
+    sk.dims = [d for d in sk.dims if d[0] not in sk.counts]
+    _current_dimensions(b, tags, sk, s, e)
+    _shown_dimensions(b, tags, sk, s, e)
     sk.origin_external = b.find("Point1@Origin".encode("utf-16le"), s, e) >= 0
     _recover_dimension_lines(sk)
     _recover_dimension_circles(sk)
     _recover_attachment_lines(b, sk, s, e)
     _recover_symmetric_dimension_lines(sk)
     _recover_relation_lines(b, sk, s, e)
+    if (any(t == 9 for t, _groups in sk.relations) and
+            any(t in (7, 8) and any(kind == "line" and (kind, h) not in sk.curve_of
+                for g in groups for kind, h in g) for t, groups in sk.relations)):
+        flags = {}
+        for x in _entities(b, s, e):
+            if x[0] == "S":
+                flags[x[1]] = x[4] if x[1] not in flags else None
+        _recover_relation_record_lines(sk, flags)
     _recover_axis_operands(b, sk, s, e)
     _centres_from_relations(sk)
     _symmetric_points(sk)
+    _equal_circles(sk)
+    _recover_pattern_circles(sk, curves)
+    _recorded_arc_centres(sk)
+    _construction_rounds(sk, on_edges, raw_ids)
     sk.ensure_implicit_origin()
     return tags, listed
+
+
+def _arc_centre(ends, points, plain, used, line_ends, curves):
+    """Rank possible centres using radius lines and tangencies to adjacent arcs.
+
+    This follows the same evidence and tie breaking as the native reader.
+    """
+    def distance(a, b):
+        return math.hypot(points[a][0] - points[b][0], points[a][1] - points[b][1])
+
+    def tangent_joins(c):
+        n = 0
+        for e in ends:
+            for a, b in line_ends:
+                if e in (a, b):
+                    o = b if e == a else a
+                    ux, uy = points[o][0] - points[e][0], points[o][1] - points[e][1]
+                    rx, ry = points[e][0] - points[c][0], points[e][1] - points[c][1]
+                    if abs(ux * rx + uy * ry) <= 1e-6 * math.hypot(ux, uy) * math.hypot(rx, ry):
+                        n += 1
+        return n
+
+    # Each neighbouring arc can supply a radius direction through a possible
+    # centre equidistant from that arc's ends. Compute those witnesses once.
+    neighbours = []
+    for e in ends:
+        for (kind, _cid), ps in curves.items():
+            v = list(dict.fromkeys(ps))
+            if kind != "sgArcHandle" or len(v) != 2 or e not in v or all(x in v for x in ends):
+                continue
+            o = v[1] if v[0] == e else v[0]
+            witnesses = [(xy[0] - points[e][0], xy[1] - points[e][1]) for q, xy in points.items()
+                         if q not in (e, o) and abs(distance(q, e) - distance(q, o)) < TOL
+                         and distance(q, e) > TOL]
+            neighbours.append((e, witnesses))
+
+    def more_joins(c):
+        n = 0
+        for e in ends:
+            for a, b in line_ends:
+                for x, o in ((a, b), (b, a)):
+                    if distance(x, e) < TOL and distance(o, c) < TOL:
+                        n += 1
+        for e, witnesses in neighbours:
+            cx, cy = points[c][0] - points[e][0], points[c][1] - points[e][1]
+            if any(abs(cx * qy - cy * qx) <= 1e-6 * math.hypot(cx, cy) * math.hypot(qx, qy)
+                   for qx, qy in witnesses):
+                n += 1
+        return n
+
+    plain = set(plain)
+    def pool(c):
+        return 0 if c in plain and c not in used else 1 if c in plain else 2
+
+    candidates = [c for c in points if c not in ends and
+                  abs(distance(c, ends[0]) - distance(c, ends[1])) < TOL and distance(c, ends[0]) > TOL]
+    if not candidates:
+        return None
+    joins = {c: more_joins(c) for c in candidates}
+    best = max(joins.values())
+    if best > 0:
+        candidates = [c for c in candidates if joins[c] == best]
+    else:
+        lowest = min(map(pool, candidates))
+        candidates = [c for c in candidates if pool(c) == lowest]
+    top = max(ends)
+    return min(candidates, key=lambda c: (-tangent_joins(c), pool(c), c <= top, distance(c, ends[0]), c))
+
+
+def _exchanged_centres(sk: Sketch, radii: list[float], ids: list[int]) -> None:
+    """Resolve a complete permutation of circle centres at recorded radii.
+
+    Every undimensioned circle must have one independent centre/radius match.
+    Reusing a centre or leaving any circle ambiguous preserves the original reading.
+    """
+    p = sk.points
+    off = [i for i, (c, r) in enumerate(sk.circles) if c in p and
+           not any(abs(r - value) <= 1e-9 for value in radii)]
+    if len(off) < 2:
+        return
+    changes = []
+    for i in off:
+        c, r = sk.circles[i]
+        through = [q for q in ids if q != c and abs(math.dist(p[q], p[c]) - r) <= 1e-9]
+        hits = [(sk.circles[k][0], value) for k in off for value in radii
+                if any(sk.circles[k][0] != t and
+                       abs(math.dist(p[sk.circles[k][0]], p[t]) - value) <= 1e-9 for t in through)]
+        if len(hits) != 1 or any(old[0] == hits[0][0] for _index, old in changes):
+            return
+        changes.append((i, hits[0]))
+    for i, circle in changes:
+        sk.circles[i] = circle
 
 
 def _dimensioned_circles(sk: Sketch) -> None:
@@ -635,6 +769,7 @@ def _dimensioned_circles(sk: Sketch) -> None:
         return
     P = sk.points
     d = lambda a, c: math.hypot(P[a][0] - P[c][0], P[a][1] - P[c][1])  # noqa: E731
+    _exchanged_centres(sk, radii, sorted(P))
     for n, (c, r) in enumerate(sk.circles):
         if any(abs(r - R) <= 1e-9 for R in radii):
             continue
@@ -735,6 +870,219 @@ def _centres_from_relations(sk: Sketch) -> None:
         sk.curve_of[("arc", cid)] = f"c{len(sk.circles)}"
 
 
+def _equal_circles(sk: Sketch) -> None:
+    """Resolve an unequal reading of two circles tied by a recorded equality.
+
+    Exactly one circle must have a unique alternative centre at the other radius.
+    Coincident point records at the same position count as one candidate.
+    """
+    eps = 1e-9
+    p = dict(sk.points)
+    pairs = []
+    for kind, groups in sk.relations:
+        if kind != 14:
+            continue
+        arcs = [sk.curve_of.get(("arc", h), "") for g in groups for k, h in g if k == "arc"]
+        arcs = [int(cid[1:]) - 1 for cid in arcs if cid.startswith("c") and cid[1:].isdigit()]
+        if len(arcs) == 2 and arcs[0] != arcs[1]:
+            pairs.append(arcs)
+    on_line = {q for line in sk.lines for q in line}
+    for a, b in pairs:
+        (ca, ra), (cb, rb) = sk.circles[a], sk.circles[b]
+        if abs(ra - rb) < eps or ca not in p or cb not in p:
+            continue
+        centres = {c for c, _r in sk.circles} | {c for _a, _b, c in sk.arcs}
+
+        def moved(c, radius, target):
+            through = [q for q in p if q != c and abs(math.dist(p[q], p[c]) - radius) < eps]
+            hits = {q for t in through for q in p if q != t and q not in centres
+                    and abs(math.dist(p[q], p[t]) - target) < eps}
+            hits = sorted(hits, key=lambda q: (q in on_line, q))
+            return hits[0] if hits and all(math.dist(p[q], p[hits[0]]) < eps for q in hits) else None
+
+        na, nb = moved(ca, ra, rb), moved(cb, rb, ra)
+        if na is not None and nb is None:
+            sk.circles[a] = (na, rb)
+        elif na is None and nb is not None:
+            sk.circles[b] = (nb, ra)
+
+
+def _recover_pattern_circles(sk: Sketch, curves: dict) -> None:
+    """Recover a circle's misplaced centre from independently recorded rigid copies.
+
+    Relation 57 links corresponding curves in a pattern. Two other linked circles must
+    establish the same rigid motion from their recorded circumference points and centres.
+    The moved source must also pass through the target's own recorded point. Ambiguous or
+    incomplete evidence leaves the original reading unchanged.
+    """
+    eps = 1e-9
+    circles = {}
+    for (kind, hid), cid in sk.curve_of.items():
+        if kind != 'arc' or not cid.startswith('c') or not cid[1:].isdigit():
+            continue
+        i = int(cid[1:]) - 1
+        markers = list(dict.fromkeys(curves.get(('sgArcHandle', hid), ())))
+        if (not 0 <= i < len(sk.circles) or len(markers) != 1 or markers[0] not in sk.points
+                or sk.circles[i][0] not in sk.points):
+            continue
+        centre, radius = sk.circles[i]
+        p, m = sk.points[centre], sk.points[markers[0]]
+        if (not all(math.isfinite(v) for v in (*p, *m, radius)) or radius <= eps
+                or abs(math.dist(p, m) - radius) > eps):
+            continue
+        circles[hid] = (i, p, m, radius)
+    links = set()
+    for kind, groups in sk.relations:
+        if kind != 57:
+            continue
+        for group in groups:
+            arcs = [h for k, h in group if k == 'arc']
+            if len(arcs) == 2 and arcs[0] != arcs[1] and all(h in circles for h in arcs):
+                a, b = arcs
+                links.update(((a, b), (b, a)))
+    if not 3 <= len(links) <= 192:
+        return
+    links = sorted(links)
+    proposals = {}
+    for src, dst in links:
+        si, sp, sm, sr = circles[src]
+        di, _dp, dm, dr = circles[dst]
+        if abs(sr - dr) <= eps:
+            continue
+        witnesses = [(a, b) for a, b in links if len({src, dst, a, b}) == 4
+                     and abs(circles[a][3] - sr) <= eps and abs(circles[b][3] - sr) <= eps]
+        for n, (a, b) in enumerate(witnesses):
+            for c, d in witnesses[n + 1:]:
+                if len({src, dst, a, b, c, d}) != 6:
+                    continue
+                am, bm, cm, dm2 = (circles[h][2] for h in (a, b, c, d))
+                length = math.dist(am, cm)
+                if length <= eps or abs(length - math.dist(bm, dm2)) > eps:
+                    continue
+                ux, uy = cm[0] - am[0], cm[1] - am[1]
+                vx, vy = dm2[0] - bm[0], dm2[1] - bm[1]
+                co, sn = (ux*vx + uy*vy) / length**2, (ux*vy - uy*vx) / length**2
+
+                def move(p):
+                    x, y = p[0] - am[0], p[1] - am[1]
+                    return bm[0] + co*x - sn*y, bm[1] + sn*x + co*y
+
+                if (math.dist(move(circles[a][1]), circles[b][1]) > eps
+                        or math.dist(move(circles[c][1]), circles[d][1]) > eps
+                        or math.dist(move(sm), dm) > eps):
+                    continue
+                centre = move(sp)
+                if abs(math.dist(centre, dm) - sr) <= eps:
+                    proposals.setdefault(di, []).append((centre, sr))
+    for i, options in sorted(proposals.items()):
+        centre, radius = options[0]
+        if any(math.dist(centre, p) > eps or abs(radius - r) > eps for p, r in options[1:]):
+            continue
+        pid = max(20_000_000, max(sk.points, default=0) + 1)
+        sk.points[pid] = centre
+        sk.circles[i] = (pid, radius)
+
+
+def _recorded_arc_centres(sk: Sketch) -> None:
+    """Use an unambiguous segment centre when the chosen centre exceeds its count.
+
+    Segment and handle identifiers can be in different numbering spaces. Match the
+    endpoints themselves and require the segment's centre to be a counted point.
+    """
+    P = sk.points
+    for n, (a, b, centre) in enumerate(sk.arcs):
+        if centre not in P or sk.centre_of.get(centre) != 0:
+            continue
+        if any(count > 0 and q in P and math.dist(P[q], P[centre]) < TOL
+               for q, count in sk.centre_of.items()):
+            continue
+        candidates = set()
+        for (kind, _handle), geom in sk.srec_geom.items():
+            if kind != "arc" or len(geom) != 3:
+                continue
+            x, y, q = geom
+            if {x, y} != {a, b} or q not in P or not 0 < sk.centre_of.get(q, 0) < 1000:
+                continue
+            radius = math.dist(P[q], P[a])
+            if radius > TOL and abs(radius - math.dist(P[q], P[b])) <= 1e-6 * radius:
+                candidates.add(q)
+        if len(candidates) == 1:
+            sk.arcs[n] = (a, b, candidates.pop())
+            sk.alt_centres.pop(n, None)
+
+    # A point can be a valid centre for another curve yet be selected for too
+    # many curves. Require a unique arc and segment for the endpoint pair, and
+    # enough unused recorded capacity for every proposed reassignment.
+    # The point count's treatment of ellipse-derived curves is not established.
+    if sk.ellipses or sk.conics:
+        return
+    uses = Counter(c for _a, _b, c in sk.arcs)
+    uses.update(c for c, _r in sk.circles)
+    pairs = Counter(frozenset((a, b)) for a, b, _c in sk.arcs)
+    records = {}
+    for (kind, _handle), geom in sk.srec_geom.items():
+        if kind == "arc" and len(geom) == 3:
+            a, b, c = geom
+            records.setdefault(frozenset((a, b)), []).append(c)
+    proposals = []
+    for n, (a, b, centre) in enumerate(sk.arcs):
+        count = sk.centre_of.get(centre, 0)
+        pair = frozenset((a, b))
+        qs = records.get(pair, [])
+        if not 0 < count < 1000 or uses[centre] <= count or pairs[pair] != 1 or len(qs) != 1:
+            continue
+        q = qs[0]
+        capacity = sk.centre_of.get(q, 0)
+        if q == centre or not 0 < capacity < 1000 or any(p not in P for p in (a, b, centre, q)):
+            continue
+        radius = math.dist(P[q], P[a])
+        if (math.dist(P[centre], P[q]) <= TOL or radius <= TOL
+                or abs(radius - math.dist(P[q], P[b])) > 1e-6 * radius):
+            continue
+        proposals.append((n, centre, q))
+    outgoing = Counter(c for _n, c, _q in proposals)
+    incoming = Counter(q for _n, _c, q in proposals)
+    for n, centre, q in proposals:
+        if (outgoing[centre] > uses[centre] - sk.centre_of[centre]
+                or incoming[q] > sk.centre_of[q] - uses[q]):
+            continue
+        a, b, _c = sk.arcs[n]
+        sk.arcs[n] = (a, b, q)
+        sk.alt_centres.pop(n, None)
+
+    # Reciprocal swaps preserve centre counts. Require unique endpoint records
+    # for both arcs and require each record to name the other's current centre.
+    exchanges = {}
+    for n, (a, b, centre) in enumerate(sk.arcs):
+        key = frozenset((a, b))
+        qs = records.get(key, [])
+        if pairs[key] != 1 or len(qs) != 1:
+            continue
+        q = qs[0]
+        if (q == centre or not 0 < sk.centre_of.get(centre, 0) < 1000
+                or not 0 < sk.centre_of.get(q, 0) < 1000
+                or any(i not in P for i in (a, b, centre, q))):
+            continue
+        radius, old_radius = math.dist(P[q], P[a]), math.dist(P[centre], P[a])
+        if (not math.isfinite(radius) or not math.isfinite(old_radius)
+                or radius <= TOL or old_radius <= TOL
+                or abs(radius - math.dist(P[q], P[b])) > 1e-6 * radius
+                or abs(old_radius - math.dist(P[centre], P[b])) > 1e-6 * old_radius):
+            continue
+        exchanges.setdefault((centre, q), []).append(n)
+    for (centre, q), indexes in exchanges.items():
+        reverse = exchanges.get((q, centre), [])
+        if len(indexes) != 1 or len(reverse) != 1 or indexes[0] >= reverse[0]:
+            continue
+        a, b = indexes[0], reverse[0]
+        x, y, _ = sk.arcs[a]
+        sk.arcs[a] = (x, y, q)
+        x, y, _ = sk.arcs[b]
+        sk.arcs[b] = (x, y, centre)
+        sk.alt_centres.pop(a, None)
+        sk.alt_centres.pop(b, None)
+
+
 def _tangent_centres(sk: Sketch) -> None:
     """An arc whose centre, as read, leaves every line meeting it at a corner, where another point
     of the sketch is as far from both its ends and makes every one of those lines tangent: that
@@ -809,6 +1157,8 @@ def select_sketch_loops(sk: Sketch, loops: list | None) -> Sketch:
             contour_points.update(sk.lines[index])
         elif cid.startswith("a") and 0 <= index < len(sk.arcs):
             contour_points.update(sk.arcs[index])
+        elif cid.startswith("s") and 0 <= index < len(sk.splines):
+            contour_points.update(sk.splines[index])
         elif cid.startswith("c") and 0 <= index < len(sk.circles):
             contour_points.add(sk.circles[index][0])
     for _name, cls, value, handles in sk.dims:
@@ -881,12 +1231,18 @@ def select_sketch_loops(sk: Sketch, loops: list | None) -> Sketch:
     arc_old = [n for n in range(len(sk.arcs)) if f"a{n + 1}" in keep]
     circle_old = [n for n in range(len(sk.circles)) if f"c{n + 1}" in keep]
     out.arcs = [sk.arcs[n] for n in arc_old]
+    out._sweep_flips = {new for new, old in enumerate(arc_old) if old in getattr(sk, "_sweep_flips", ())}
     out.circles = [sk.circles[n] for n in circle_old]
+    spline_old = [n for n in range(len(sk.splines)) if f"s{n + 1}" in keep]
+    out.splines = [sk.splines[n] for n in spline_old]
+    out.spline_curves = [sk.spline_curves[n] for n in spline_old if n < len(sk.spline_curves)]
+    out.construction_splines = {new for new, old in enumerate(spline_old) if old in sk.construction_splines}
     out.construction_arcs = {new for new, old in enumerate(arc_old) if f"a{old + 1}" in added_curve_references}
     out.construction_circles = {new for new, old in enumerate(circle_old) if f"c{old + 1}" in added_curve_references}
     renumbered = {f"l{old + 1}": f"l{new + 1}" for old, new in new_lines.items()}
     renumbered.update({f"a{old + 1}": f"a{new + 1}" for new, old in enumerate(arc_old)})
     renumbered.update({f"c{old + 1}": f"c{new + 1}" for new, old in enumerate(circle_old)})
+    renumbered.update({f"s{old + 1}": f"s{new + 1}" for new, old in enumerate(spline_old)})
     out.curve_of = {key: renumbered[value] for key, value in sk.curve_of.items() if value in keep and value in renumbered}
     allowed = set(out.curve_of)
 
@@ -907,6 +1263,7 @@ def select_sketch_loops(sk: Sketch, loops: list | None) -> Sketch:
     for a, b, centre in out.arcs:
         used.update((a, b, centre))
     used.update(centre for centre, _r in out.circles)
+    used.update(pid for spline in out.splines for pid in spline)
     for _name, _cls, _value, handles in out.dims:
         for kind, hid in handles:
             if kind == "sgPointHandle":
@@ -1107,11 +1464,15 @@ def _recover_dimension_lines(sk: Sketch) -> None:
         if len(pair) == 2:
             unresolved_pairs.append((d, pair))
     for d, pair in unresolved_pairs:
+        # Validate this pair against its own dimensions. Unrelated pairs have
+        # independent references and cannot be evaluated by this proposal.
+        related = [dim for dim in sk.dims if dim[1] == "sgLLDist" and any(
+            kind == "sgLineHandle" and h in pair for kind, h in dim[3])]
         valid_pairs = []
         for a in candidates[pair[0]]:
             for b in candidates[pair[1]]:
                 proposed = {pair[0]: a, pair[1]: b}
-                if all(valid_distance(x, proposed) for x, _pair in unresolved_pairs):
+                if all(valid_distance(dim, proposed) for dim in related):
                     valid_pairs.append(proposed)
         if len(valid_pairs) == 1:
             accepted.update(valid_pairs[0])
@@ -1334,24 +1695,165 @@ def with_centres(sk: Sketch, flips) -> Sketch:
     return s2
 
 
-def _entities(b: bytes, s: int, e: int) -> list:
+def with_sweeps(sk: Sketch, flips) -> Sketch:
+    """Select complementary sweeps for the indicated arcs during rebuild search."""
+    if not flips:
+        return sk
+    s2 = copy.copy(sk)
+    s2._sweep_flips = {n for n in flips if 0 <= n < len(sk.arcs)}
+    return s2
+
+
+def unsettled_arcs(sk: Sketch) -> list[int]:
+    """Arcs whose sweep is not settled by a tangent line at an endpoint."""
+    P = sk.points
+    key = lambda pid: (round(P[pid][0], 9), round(P[pid][1], 9))  # noqa: E731
+    out = []
+    for n, (a, c, ctr) in enumerate(sk.arcs):
+        if n in sk.construction_arcs or n in sk.arc_construction or key(a) == key(c) or n in sk.arc_starts:
+            continue
+        cx, cy = P[ctr]
+        tangent = False
+        for e in (a, c):
+            for l1, l2 in sk.lines:
+                if key(e) not in (key(l1), key(l2)):
+                    continue
+                o = l2 if key(e) == key(l1) else l1
+                dx, dy = P[e][0] - P[o][0], P[e][1] - P[o][1]
+                rx, ry = P[e][0] - cx, P[e][1] - cy
+                length = math.hypot(dx, dy) * math.hypot(rx, ry)
+                if length and abs(dx * rx + dy * ry) <= 1e-6 * length:
+                    tangent = True
+        if not tangent:
+            out.append(n)
+    return out
+
+
+def _record_lines(ents: list, raw_ids: list, points: dict) -> list:
+    """The line at each position of the sketch's list of curve records, by which newer files name
+    lines in dimensions: (first end, last end, whether it lies on a model edge, whether it is
+    construction), None for a curve that is no line read."""
+    out = []
+    for tag, _cid, a, c, flag, tail in (x for x in ents if x[0] in "SE"):
+        pa, pc = (raw_ids[k] if k < len(raw_ids) else None for k in (a, c))
+        read = tail[1] != 0xFFFE and None not in (pa, pc) and pa != pc and pa in points and pc in points
+        out.append((pa, pc, tag == "E", flag == 0) if read else None)
+    return out
+
+
+def _record_circles(ents: list, raw_ids: list, points: dict) -> list:
+    """The circles and arcs of the same list, which dimensions number by themselves: (centre, first
+    end, whether it lies on a model edge), None where one is not read or its ends are not as far
+    from its centre."""
+    out = []
+    for tag, _cid, a, c, _flag, tail in (x for x in ents if x[0] in "SE" and x[5][1] == 0xFFFE):
+        ids = [raw_ids[k] if k < len(raw_ids) else None for k in (tail[0], a, c)]
+        read = all(q in points for q in ids)
+        if read:
+            r, r2 = (math.dist(points[ids[0]], points[q]) for q in ids[1:])
+            read = r > 1e-9 and abs(r - r2) < 1e-9
+        out.append((ids[0], ids[1], tag == "E") if read else None)
+    return out
+
+
+def _construction_rounds(sk: Sketch, ents: list, raw_ids: list) -> None:
+    """Add the construction circles and arcs only a curve record holds: the points' own list of
+    curves leaves some out. They bound no profile, but dimensions and relations name them. Each
+    gets the number that list would give it, where the other curves' numbers say how it counts."""
+    P = sk.points
+    near = lambda p, q: math.dist(P[p], P[q]) < 1e-9  # noqa: E731
+    same = lambda one, two: all(any(near(p, q) for q in two) for p in one) and all(any(near(p, q) for p in one) for q in two)  # noqa: E731
+
+    def drawn(ends, pk):
+        if pk is None:
+            return next((f"l{n + 1}" for n, ln in enumerate(sk.lines) if set(ln) == set(ends)), None)
+        if ends[0] == ends[1]:
+            r = math.dist(P[pk], P[ends[0]])
+            return next((f"c{n + 1}" for n, (c, radius) in enumerate(sk.circles) if near(c, pk) and abs(radius - r) < 1e-9), None)
+        return next((f"a{n + 1}" for n, (a, c, ctr) in enumerate(sk.arcs) if near(ctr, pk) and same((a, c), ends)), None)
+    number = {}
+    for (kind, h), cid in sk.curve_of.items():
+        number.setdefault((kind, cid), h)
+    steps, new = Counter(), []
+    for tag, rid, a, c, flag, tail in (x for x in ents if x[0] == "S"):
+        rounded = tail[1] == 0xFFFE
+        ids = [raw_ids[k] if k < len(raw_ids) else None for k in ((a, c, tail[0]) if rounded else (a, c))]
+        if any(q not in P for q in ids) or not rounded and ids[0] == ids[1]:
+            continue
+        ends, pk = tuple(ids[:2]), ids[2] if rounded else None
+        if rounded:
+            r, r2 = (math.dist(P[pk], P[q]) for q in ends)
+            if r < TOL or abs(r - r2) >= 1e-9:
+                continue
+        cid, kind = drawn(ends, pk), "arc" if rounded else "line"
+        if cid:
+            if (kind, cid) in number:
+                steps[number[kind, cid] - rid] += 1
+        elif rounded and flag == 0:
+            if ends[0] == ends[1]:
+                sk.circles.append((pk, r))
+                sk.construction_circles.add(len(sk.circles) - 1)
+                cid = f"c{len(sk.circles)}"
+            else:
+                sk.arcs.append((*ends, pk))
+                sk.construction_arcs.add(len(sk.arcs) - 1)
+                cid = f"a{len(sk.arcs)}"
+            new.append((rid, cid))
+    if steps:
+        step = max(steps, key=lambda d: (steps[d], -abs(d), d))
+        for rid, cid in new:
+            if 0 <= rid + step <= 0xFFFF:
+                sk.curve_of.setdefault(("arc", rid + step), cid)
+
+
+def _segment(b: bytes, h: int, k: int) -> tuple:
+    """(segment number, whether it runs anticlockwise) of the curve record with its head at h."""
+    return struct.unpack_from("<I", b, h - 8)[0] if h >= 8 else 0, struct.unpack_from("<i", b, k + 16)[0] != -1
+
+
+def _point_mark(b: bytes, k: int) -> bool:
+    """Whether a point's x and y follow the u16 at `k`. It is mostly `1E 00`; in others some of the
+    three bits above the lowest two are clear (`0E`, `12`, `1A`, `16`). A curve record has its
+    first end there."""
+    if k + 18 > len(b) or b[k] & 0xE3 != 2 or b[k + 1] or _curve_starts_at_30(b, k):
+        return False
+    return b[k] == 0x1E or all(v == 0 or 1e-30 < abs(v) < 1000 for v in struct.unpack_from("<dd", b, k + 2))
+
+
+def _unattached_points(b: bytes, s: int, e: int) -> set:
+    """Ids whose first record, one of those `_entities` reads, refers to no other object: it has `00 00`
+    where the record of a model vertex or of the origin has the object's class."""
+    first = {}
+    for m in re.finditer(rb"(.{4})\xff\xff[\x00-\x40]\x00[\x01-\x08]\xff{8}\x00\x00\x80\xbf.{16}\x80\xbf(..)", b[max(s - 4, 0):e], re.S):
+        first.setdefault(int.from_bytes(m[1], "little"), m[2] == b"\x00\x00")
+    return {pid for pid, plain in first.items() if plain}
+
+
+def _entities(b: bytes, s: int, e: int, edges: bool = False, numbers: list | None = None) -> list:
     """A sketch's point and curve records in order. Ported from cadkit-kernel
     crates/ck-sldprt/src/sketch.rs `entities` (MIT OR Apache-2.0). Each record is a u32 id, then
     `FF FF <schema u8 <= 40> 00 <version 1..8> FF*8`, `00 00 80 BF` and, 20 bytes on, `80 BF`; then
-    after the first `F0 3F` (and 8 zero bytes in newer streams) either a point (`1E 00`, x, y) or
+    after the first `F0 3F` (and 8 zero bytes in newer streams) either a point (`_point_mark`, x, y) or
     a curve (u16 first end, u16 last end, u16 flag, 0 = construction; then i32 sense at +16 and six
     u16 at +20, the first an arc's or circle's centre where the second is `FFFE`). A point whose
     record refers to another object (a class tag or declaration where plain records have
     `00 00`) has its coordinates further on. The ends and the centre are positions in the
     sketch's list of point records, not point ids.
-    Returns ("P", id, x, y, located) and ("S", id, a, c, flag, tail) tuples."""
+    A curve on a model edge refers to that edge in the same way, with its ends further on: past an
+    `F0 3F` (and 8 zero bytes in newer streams), a zero flag and a -1.0 eight bytes on, as in a
+    plain construction curve. Such a record counts as a point not located, unless `edges` asks for it as "E".
+    Returns ("P", id, x, y, located) and ("S" or "E", id, a, c, flag, tail) tuples. `numbers` is given
+    each such curve's segment number, the u32 before its id, which the region records name it by, and
+    whether an arc or circle runs anticlockwise (the i32 sense is 1, else -1); a record drawn in a line
+    style of its own (`FF*4 <u16> FF FF` for the FF*8) is read with either."""
     heads = []
     i = max(s, 4)
     while True:
         i = b.find(b"\xff\xff", i, e)
         if i < 0 or i + 13 > e:
             break
-        if b[i + 2] <= 0x40 and b[i + 3] == 0 and 1 <= b[i + 4] <= 8 and b[i + 5:i + 13] == b"\xff" * 8:
+        if b[i + 2] <= 0x40 and b[i + 3] == 0 and 1 <= b[i + 4] <= 8 and b[i + 5:i + 9] == b[i + 11:i + 13] * 2 == b"\xff" * 4 \
+                and (b[i + 9:i + 11] == b"\xff\xff" or (edges or numbers is not None) and b[i + 10] == 0):
             heads.append(i)
             i += 13
         else:
@@ -1384,7 +1886,17 @@ def _entities(b: bytes, s: int, e: int) -> list:
                     if math.isfinite(x) and math.isfinite(y):
                         found = (x, y)
                 o += 1
-            out.append(("P", pid, *(found or (0.0, 0.0)), found is not None))
+            r = h + 35 if edges and found is None else -1
+            while r >= 0 and (r := b.find(b"\xf0?" + bytes(8 if zeros else 0), r, end)) >= 0:
+                k = r + (10 if zeros else 2)
+                if k + 32 <= len(b) and b[k + 4:k + 6] == bytes(2) and b[k + 8:k + 16] == struct.pack("<d", -1.0):
+                    out.append(("E", pid, *struct.unpack_from("<HHH", b, k), struct.unpack_from("<6H", b, k + 20)))
+                    if numbers is not None:
+                        numbers.append(_segment(b, h, k))
+                    break
+                r += 2
+            if r < 0:
+                out.append(("P", pid, *(found or (0.0, 0.0)), found is not None))
             continue
         r = b.find(b"\xf0?", h + 13, end)
         if r < 0:
@@ -1394,28 +1906,77 @@ def _entities(b: bytes, s: int, e: int) -> list:
             if b[k:k + 8] != bytes(8):
                 continue
             k += 8
-        if b[k:k + 2] == b"\x1e\x00":
-            if k + 18 > len(b):
-                continue
+        if _point_mark(b, k):
             x, y = struct.unpack_from("<dd", b, k + 2)
             if math.isfinite(x) and math.isfinite(y):
                 out.append(("P", pid, x, y, True))
         elif k + 32 <= len(b):
             a, c, flag = struct.unpack_from("<HHH", b, k)
             out.append(("S", pid, a, c, flag, struct.unpack_from("<6H", b, k + 20)))
+            if numbers is not None:
+                numbers.append(_segment(b, h, k))
     return out
 
 
-def _curves_from_records(b: bytes, sk: Sketch, s: int, e: int) -> None:
+def _holds_the_reading(sk: Sketch, lines: list, arcs: list, circles: list, one_ended: int) -> bool:
+    """Whether curves from the records join every two points that a line or arc read from the
+    points' handles joins, and are at least one more for each line that has one end there. The kind
+    may differ: a handle's class can be taken for its neighbour's, and an arc with one end named
+    looks like a circle, where a record with a centre as far from both ends is an arc."""
+    pairs = {frozenset(c[:2]) for c in (*lines, *arcs)}
+    return (all(frozenset(c[:2]) in pairs for c in (*sk.lines, *sk.arcs))
+            and len(arcs) + len(circles) >= len(sk.circles)
+            and len(lines) + len(arcs) + len(circles) >= len(sk.lines) + len(sk.arcs) + len(sk.circles) + one_ended)
+
+
+def _add_missing(sk: Sketch, points: dict, lines: list, arcs: list, circles: list, cons: set, partial: dict) -> bool:
+    """Add the curves of the records that the points' handles did not give. False, with nothing
+    added, where a curve is of another kind there."""
+    pairs = lambda curves: {frozenset(c[:2]) for c in curves}  # noqa: E731
+    near = lambda c, r, d, q: math.dist(sk.points[c], points[d]) < TOL and abs(r - q) < TOL  # noqa: E731
+    other = [n for n, (c, r) in enumerate(sk.circles) if not any(near(c, r, d, q) for d, q in circles)]
+    new = [x for x in circles if not any(near(c, r, *x) for c, r in sk.circles)]
+    if not pairs(sk.lines) <= pairs(lines) or not pairs(sk.arcs) <= pairs(arcs):
+        return False
+    if other:   # one circle round another point: the record names its centre, the handle only a point on it
+        if len(other) != 1 or len(new) != 1 or not pairs(arcs) <= pairs(sk.arcs):
+            return False
+        sk.circles[other[0]] = new.pop()
+    have, had_arcs = pairs(sk.lines), pairs(sk.arcs)
+    ends = {cid: ps[0] for cid, ps in partial.items() if len(ps) == 1 and ("line", cid) not in sk.curve_of}
+    for n, ln in enumerate(lines):
+        if frozenset(ln) in have:
+            continue
+        have.add(frozenset(ln))
+        if n in cons:
+            sk.construction.add(len(sk.lines))
+        sk.lines.append(ln)
+        own = [cid for cid, p in ends.items() if p in ln]
+        if len(own) == 1:   # (the line this end belongs to: its number stays the handle's)
+            sk.curve_of[("line", own[0])] = f"l{len(sk.lines)}"
+            del ends[own[0]]
+    sk.arcs.extend(a for a in arcs if frozenset(a[:2]) not in had_arcs)
+    sk.circles.extend(new)
+    for p, xy in points.items():
+        sk.points.setdefault(p, xy)
+    return True
+
+
+def _curves_from_records(b: bytes, sk: Sketch, s: int, e: int, partial: dict | None = None) -> None:
     """Where reading the curves from the points' handles leaves some unread (none read, an arc
     with no centre, a curve with too many points), the sketch's curve records are read instead
     (after cadkit-kernel crates/ck-sldprt/src/sketch.rs `build_sketch`, MIT OR Apache-2.0): each
     names its ends, and an arc or circle its centre, as positions in the point list. Kept only
-    where every record reads: its points located, an arc's ends as far from its centre."""
+    where every record reads: its points located, an arc's ends as far from its centre.
+    Where the only thing wrong is lines with one end, the records also have to hold every curve
+    read, and one that starts at each such end; the ends are looked for among the free points
+    otherwise (`_complete_one_ended`). What was read then stays, with its numbers, and only the
+    curves it lacks are added, unless a record has another kind for one. `partial`: the points of
+    each line that has not two ends."""
     bad = [pr for pr in sk.problems if re.fullmatch(r"arc \d+: no centre found .*|(line|arc) \d+ has \d+ (end )?points", pr)]
     one_ended = lambda pr: bool(re.fullmatch(r"line \d+ has 1 end points", pr))  # noqa: E731
-    if (((sk.lines or sk.arcs or sk.circles) and all(one_ended(pr) for pr in bad))
-            or sk.ellipses or sk.conics):
+    settled = bool(sk.lines or sk.arcs or sk.circles) and all(one_ended(pr) for pr in bad)
+    if settled and not bad or sk.ellipses or sk.conics:
         return
     ents = _entities(b, s, e)
     pts = [x for x in ents if x[0] == "P"]
@@ -1458,6 +2019,8 @@ def _curves_from_records(b: bytes, sk: Sketch, s: int, e: int) -> None:
             else:
                 arcs.append((pa, pc, pk))
                 curve_of[("arc", cid)] = f"a{len(arcs)}"
+        elif splines.is_record(tail):
+            continue        # (a spline: read by itself, `splines.read`)
         elif a == c:
             return          # an ellipse (its axis points listed): not read here
         else:
@@ -1469,6 +2032,12 @@ def _curves_from_records(b: bytes, sk: Sketch, s: int, e: int) -> None:
             curve_of[("line", cid)] = f"l{len(lines)}"
     if not (lines or arcs or circles):
         return
+    if settled:
+        if not _holds_the_reading(sk, lines, arcs, circles, len(bad)):
+            return
+        if _add_missing(sk, points, lines, arcs, circles, cons, partial or {}):
+            sk.problems = [pr for pr in sk.problems if pr not in bad]
+            return
     sk.points, sk.lines, sk.arcs, sk.circles = points, lines, arcs, circles
     sk.construction, sk.curve_of = cons, curve_of
     sk.problems = [pr for pr in sk.problems if pr not in bad]
@@ -1684,9 +2253,11 @@ def _read_segments(b: bytes, sk: Sketch, s: int, e: int, partial: dict, old: boo
         if cid > 0xFFFF:   # (curve ids and point ids are numbered apart: a curve can share a point's id)
             continue
         j = b.find(b"\xf0\x3f", i, i + 80)
-        if j < 0 or b"\x1e\x00" in (b[j + 2:j + 4], b[j + 10:j + 12]):
-            continue      # a point record: its coordinates follow `1E 00`
+        if j < 0:
+            continue
         k = j + 2 + (8 if b[j + 2:j + 10] == bytes(8) else 0)   # (older files: start, end, flag can't all be 0)
+        if b"\x1e\x00" in (b[j + 2:j + 4], b[j + 10:j + 12]) and not _curve_starts_at_30(b, k):
+            continue      # a point record: its coordinates follow `1E 00`
         if k + 6 > len(b):
             continue
         a, c, flag = struct.unpack_from("<HHH", b, k)
@@ -1965,6 +2536,186 @@ def _recover_relation_lines(b: bytes, sk: Sketch, s: int, e: int) -> None:
             return
 
 
+def _recover_relation_record_lines(sk: Sketch, flags: dict) -> None:
+    """Recover a stored construction line only when independent relations identify it.
+
+    Curve handles and segment records have separate numbering. Infer their offset from
+    already read lines with identical endpoint IDs. Require a unique offset shared by at
+    least three distinct lines, then corroborate a missing record by both a direction
+    relation and a point-on-line relation to an already read line. Ambiguity leaves the
+    original sketch unchanged.
+    """
+    known = {}
+    offsets = None
+    distinct = set()
+    records = {h: tuple(ends[:2]) for (kind, h), ends in sk.srec_geom.items()
+               if kind == "line" and len(ends) == 2}
+    by_ends = {}
+    for r, pair in records.items():
+        by_ends.setdefault(frozenset(pair), []).append(r)
+    for (kind, h), token in sk.curve_of.items():
+        if kind != "line" or not token.startswith("l"):
+            continue
+        try:
+            n = int(token[1:]) - 1
+            if not 0 <= n < len(sk.lines):
+                continue
+            ends = frozenset(sk.lines[n])
+        except ValueError:
+            continue
+        if any(p not in sk.points for p in sk.lines[n]):
+            continue
+        known[h] = sk.lines[n]
+        matches = {r - h for r in by_ends.get(ends, ())}
+        if matches:
+            offsets = matches if offsets is None else offsets & matches
+            distinct.add(ends)
+    if len(distinct) < 3 or offsets is None or len(offsets) != 1:
+        return
+    delta = next(iter(offsets))
+    order = sk.point_order or list(sk.points)
+
+    def points_for(h):
+        ids = {h, h + 1 + sk.handle_shift}
+        if h < len(order):
+            ids.add(order[h])
+        if 0 < h <= len(order):
+            ids.add(order[h - 1])
+        if h < len(sk.raw_point_ids):
+            ids.add(sk.raw_point_ids[h])
+        return [sk.points[p] for p in ids if p in sk.points]
+
+    def direction(ends):
+        a, c = (sk.points[p] for p in ends)
+        return (c[0] - a[0], c[1] - a[1])
+
+    def on_line(p, ends):
+        a = sk.points[ends[0]]
+        u = direction(ends)
+        length = math.hypot(*u)
+        return length >= 1e-12 and abs((p[0] - a[0]) * u[1] - (p[1] - a[1]) * u[0]) <= TOL * length
+
+    groups = [(t, g) for t, gs in sk.relations for g in gs]
+    targets = sorted({h for t, g in groups if t in (7, 8) for kind, h in g
+                      if kind == "line" and h not in known})
+    for h in targets:
+        if not 0 <= h <= 0xFFFF or ("line", h) in sk.curve_of:
+            continue
+        r = h + delta
+        ends = records.get(r)
+        if flags.get(r) != 0 or not ends or any(p not in sk.points for p in ends):
+            continue
+        u = direction(ends)
+        lu = math.hypot(*u)
+        if lu < 1e-12 or any(("sgLineHandle", h) in handles for _n, _c, _v, handles in sk.dims):
+            continue
+        involved = [(t, g) for t, g in groups if ("line", h) in g]
+        valid = True
+        incidence = False
+        parallel = False
+        for t, g in involved:
+            others = [(kind, hid) for kind, hid in g if (kind, hid) != ("line", h)]
+            if len(g) != 2 or len(others) != 1:
+                valid = False
+                break
+            kind, hid = others[0]
+            if t in (7, 8) and kind == "line" and hid in known:
+                v = direction(known[hid])
+                scale = lu * math.hypot(*v)
+                residual = u[0] * v[1] - u[1] * v[0] if t == 7 else u[0] * v[0] + u[1] * v[1]
+                if scale < 1e-24 or abs(residual) > TOL * scale:
+                    valid = False
+                    break
+                parallel = True
+            elif t == 9 and kind == "point":
+                anchors = [known[ln] for k, grp in groups if k == 9 and len(grp) == 2
+                           and ("point", hid) in grp for cls, ln in grp if cls == "line" and ln in known]
+                candidates = [p for p in points_for(hid) if all(on_line(p, anchor) for anchor in anchors)]
+                # Several point numberings can name the same intersection. Do not choose a
+                # point here. Every reading consistent with the existing lines must also
+                # lie on the stored line, or the new line is ambiguous.
+                if not anchors or not candidates or not all(on_line(p, ends) for p in candidates):
+                    valid = False
+                    break
+                incidence = True
+            else:
+                valid = False
+                break
+        if not (valid and incidence and parallel):
+            continue
+        n = next((i for i, pair in enumerate(sk.lines)
+                  if i in sk.construction and frozenset(pair) == frozenset(ends)), None)
+        if n is None:
+            sk.lines.append(ends)
+            n = len(sk.lines) - 1
+            sk.construction.add(n)
+        sk.curve_of[("line", h)] = f"l{n + 1}"
+
+
+def _link_attachment_line(sk, handle, line):
+    ids = []
+    for xy in line:
+        existing = next((q for q, p in sk.points.items() if math.dist(p, xy) < 1e-12), None)
+        if existing is None:
+            existing = max(sk.points, default=0) + 1
+            sk.points[existing] = xy
+        ids.append(existing)
+    # Preserve an edge's existing index and construction status.
+    existing = next((i for i, edge in enumerate(sk.lines) if set(edge) == set(ids)), None)
+    if existing is None:
+        sk.lines.append(tuple(ids))
+        existing = len(sk.lines) - 1
+        sk.construction.add(existing)
+    sk.curve_of[("line", handle)] = f"l{existing + 1}"
+
+
+def _recover_point_line_attachments(b, sk, s, e):
+    """Recover a projected line from a unique attachment and its raw point record.
+
+    Reject a second fitting line or a different plausible point numbering.
+    """
+    order = sk.point_order or list(sk.points)
+    for _name, cls, value, handles in sk.dims:
+        if cls != "sgPntLineDist" or len(handles) != 2 or not math.isfinite(value) or value <= 1e-9:
+            continue
+        points = [h for kind, h in handles if kind == "sgPointHandle"]
+        lines = [h for kind, h in handles if kind == "sgLineHandle"]
+        if len(points) != 1 or len(lines) != 1:
+            continue
+        h, lh = points[0], lines[0]
+        if not 0 <= h < len(sk.raw_point_ids) or not 0 <= lh <= 65535:
+            continue
+        if ("line", lh) in sk.curve_of or ("line", lh) in sk.srec_geom:
+            continue
+        anchor = sk.points.get(sk.raw_point_ids[h])
+        if anchor is None or not all(math.isfinite(x) for x in anchor):
+            continue
+        ids = {h, h + 1 + sk.handle_shift}
+        if h < len(order):
+            ids.add(order[h])
+        if 0 < h <= len(order):
+            ids.add(order[h - 1])
+        alternatives = [sk.points.get(q, (0., 0.) if q == 0 else None) for q in ids]
+        if h == 0:
+            alternatives.append((0., 0.))
+        candidates, ambiguous = [], False
+        for line in _attachment_lines(b, s, e, value):
+            a, c = line
+            dx, dy = c[0] - a[0], c[1] - a[1]
+            length = math.hypot(dx, dy)
+            def distance(p):
+                return abs((p[0] - a[0]) * dy - (p[1] - a[1]) * dx) / length
+            if any(p is not None and math.dist(p, anchor) >= 1e-12 and
+                   abs(distance(p) - value) < 1e-9 for p in alternatives):
+                ambiguous = True
+            if abs(distance(anchor) - value) < 1e-9 and not any(
+                    (math.dist(p, a) < 1e-12 and math.dist(q, c) < 1e-12) or
+                    (math.dist(p, c) < 1e-12 and math.dist(q, a) < 1e-12) for p, q in candidates):
+                candidates.append(line)
+        if not ambiguous and len(candidates) == 1:
+            _link_attachment_line(sk, lh, candidates[0])
+
+
 def _recover_attachment_lines(b: bytes, sk: Sketch, s: int, e: int) -> None:
     """An sgLLDist whose one line handle names no line read can reference projected model
     geometry: the sketch stores the dimension's attachment — the projected edge's endpoints and
@@ -2000,19 +2751,8 @@ def _recover_attachment_lines(b: bytes, sk: Sketch, s: int, e: int) -> None:
         cands = list(dict.fromkeys(cands))
         if len(cands) != 1:
             continue
-        (x1, y1), (x2, y2) = cands[0]
-        ids = []
-        for xy in ((x1, y1), (x2, y2)):
-            existing = [q for q, p2 in sk.points.items() if math.dist(p2, xy) < 1e-12]
-            if existing:
-                ids.append(existing[0])
-            else:
-                nid = max(sk.points) + 1 if sk.points else 1
-                sk.points[nid] = xy
-                ids.append(nid)
-        sk.lines.append((ids[0], ids[1]))
-        sk.construction.add(len(sk.lines) - 1)
-        sk.curve_of[("line", missing[0])] = f"l{len(sk.lines)}"
+        _link_attachment_line(sk, missing[0], cands[0])
+    _recover_point_line_attachments(b, sk, s, e)
 
 
 def _attachment_lines(b: bytes, s: int, e: int, v: float) -> list:
@@ -2081,7 +2821,7 @@ def _legacy_dimension_points(b, tags, j, end, raw_points, order, points, cls, va
     return [('sgPointHandle', i) for i in ids] if abs(measure - value) < 1e-9 else []
 
 
-def _legacy_dimension_lines(b, tags, j, end, raw_points, order, sk, cls, value):
+def _legacy_dimension_lines(b, tags, j, end, raw_points, order, sk, cls, value, records=False):
     """Resolve older line references only when one recorded pair fits the measure."""
     m = _LEGACY_DIM_POINTS.search(b, j, min(end, j + 110))
     if not m:
@@ -2095,7 +2835,15 @@ def _legacy_dimension_lines(b, tags, j, end, raw_points, order, sk, cls, value):
             if cid.startswith('l') and cid[1:].isdigit() and 0 < int(cid[1:]) <= len(sk.lines):
                 a, c = sk.lines[int(cid[1:]) - 1]
                 if a in sk.points and c in sk.points:
-                    yield hid, cid, sk.points[a], sk.points[c]
+                    yield hid, tuple(sorted((a, c))) if records else cid, sk.points[a], sk.points[c]
+        # The saved curve records have a separate numbering from the point handles.
+        # Keep their original id so the writer can materialise the recorded line in
+        # its dimension-only pass. The measured distance below must corroborate it.
+        geom = getattr(sk, 'srec_geom', {}).get(('line', h)) if records else None
+        if geom and len(geom) == 2:
+            a, c = geom
+            if a != c and a in sk.points and c in sk.points:
+                yield h, tuple(sorted((a, c))), sk.points[a], sk.points[c]
 
     matches = {}
     if cls == 'sgLLDist' and all(kind == 'sgLineHandle' for kind, _h in refs):
@@ -2125,10 +2873,15 @@ def _legacy_dimension_lines(b, tags, j, end, raw_points, order, sk, cls, value):
             distance = abs((p[0] - a[0])*dy - (p[1] - a[1])*dx) / length if length else -1
             if abs(distance - value) < 1e-9:
                 matches.setdefault(cid, [('sgPointHandle', pos), ('sgLineHandle', hid)])
+    if not matches and not records:
+        # Preserve the established point-handle reading whenever it validates.
+        # Only then try the independent saved-curve numbering.
+        return _legacy_dimension_lines(b, tags, j, end, raw_points, order, sk, cls, value, records=True)
     return next(iter(matches.values())) if len(matches) == 1 else []
 
 
-def _dimension_handles(b: bytes, tags: dict, j: int, end: int, parameters: list) -> list:
+def _dimension_handles(b: bytes, tags: dict, j: int, end: int, parameters: list, short: bool = False) -> list:
+    size = 8 if short else 12
     later = [at for at, _nm in parameters if at > j]
     if later:
         end = min(end, min(later))
@@ -2137,13 +2890,13 @@ def _dimension_handles(b: bytes, tags: dict, j: int, end: int, parameters: list)
         end = rel.start()
     handles = []
     k = j
-    while k <= end - 12:
-        if b[k + 1] & 0x80 and b[k + 4:k + 8] == b"\xff\xff\xff\xff" and b[k + 8:k + 12] == bytes(4):
+    while k <= end - size:
+        if b[k + 1] & 0x80 and b[k + 4:k + size] == b"\xff\xff\xff\xff" + bytes(size - 8) and (not short or b[k + 1] != 0xFF):
             cname = tags.get(struct.unpack_from("<H", b, k)[0], "")
             if cname == "moOriginProfileFeature_c":
                 cname = "sgPointHandle"
             handles.append((cname, struct.unpack_from("<H", b, k + 2)[0]))
-            k += 12
+            k += size
         else:
             if handles:
                 break
@@ -2168,7 +2921,7 @@ def _read_dimensions(b: bytes, tags: dict, sk: Sketch, s: int, e: int, declared:
             want = min(observed) - (curve_tag - point_tag)
             unknown = set()
             for rel in _REL_HEAD.finditer(b, s, e):
-                for h in _HANDLE.finditer(b, rel.end(), min(e, rel.end() + 200)):
+                for h in _handle_re(sk).finditer(b, rel.end(), min(e, rel.end() + 200)):
                     tag = struct.unpack("<H", h.group(1))[0]
                     if tags.get(tag) not in ("sgPointHandle", "sgLineHandle", "sgArcHandle"):
                         unknown.add(tag)
@@ -2204,7 +2957,7 @@ def _read_dimensions(b: bytes, tags: dict, sk: Sketch, s: int, e: int, declared:
         if not previous or previous[-1] is None:
             continue
         cls = previous[-1]
-        handles = _dimension_handles(b, tags, j, e, parameters)
+        handles = _dimension_handles(b, tags, j, e, parameters, sk.short_handles)
         kinds = [kind for kind, _hid in handles]
         compatible = (kinds.count("sgPointHandle") >= 2 if cls in ("sgPntPntDist", "sgPntPntHorDist", "sgPntPntVertDist") else
                       kinds.count("sgLineHandle") >= 2 if cls in ("sgLLDist", "sgAnglDim") else
@@ -2227,7 +2980,7 @@ def _read_dimensions(b: bytes, tags: dict, sk: Sketch, s: int, e: int, declared:
         v = _param_value(b, max(0, j - 2))
         if v is None or not nm:
             continue
-        found[nm] = (cls, v, _dimension_handles(b, tags, j, end, parameters))
+        found[nm] = (cls, v, _dimension_handles(b, tags, j, end, parameters, sk.short_handles))
     order = sk.point_order or list(sk.points)
     raw_points = [x for x in _entities(b, s, e) if x[0] == "P"]
     has_raw_points = bool(raw_points)
@@ -2236,7 +2989,7 @@ def _read_dimensions(b: bytes, tags: dict, sk: Sketch, s: int, e: int, declared:
     for j, nm in parameters:
         if nm in found:
             continue
-        handles = _dimension_handles(b, tags, j, e, parameters)
+        handles = _dimension_handles(b, tags, j, e, parameters, sk.short_handles)
         kinds = [kind for kind, _hid in handles]
         v = _param_value(b, max(0, j - 2))
         if v is None:
@@ -2397,20 +3150,255 @@ def _read_dimensions(b: bytes, tags: dict, sk: Sketch, s: int, e: int, declared:
     sk.dims = [(nm, cls, v, h) for nm, (cls, v, h) in found.items()]
 
 
-_REL_HEAD = re.compile(rb"([\x00-\xff])\x00\x00\x00\x02\x00\x00\x00(?:\x00\x00){1,2}\xfe\xff\x00\x00", re.S)
+def _two_handles(b: bytes, j: int, end: int, short: bool = False) -> list:
+    """The first run of handles from j, (class tag, number), where it is a run of two."""
+    out, k, size = [], j, 8 if short else 12
+    while k <= end - size:
+        if b[k + 1] & 0x80 and b[k + 4:k + size] == b"\xff\xff\xff\xff" + bytes(size - 8) and (not short or b[k + 1] != 0xFF):
+            out.append(struct.unpack_from("<HH", b, k))
+            k += size
+        elif out:
+            break
+        else:
+            k += 1
+    return out if len(out) == 2 else []
+
+
+def _measured_as(sk: Sketch, kinds: list, numbers: list, v: float) -> str | None:
+    """The class of distance or angle that is exactly v between the points and lines at these
+    places in the sketch's own lists of records."""
+    ends = []
+    for kind, h in zip(kinds, numbers):
+        if kind == "sgLineHandle":
+            line = sk.record_lines[h] if h < len(sk.record_lines) else None
+            if line is None or math.dist(sk.points[line[0]], sk.points[line[1]]) < 1e-9:
+                return None
+            ends.append((sk.points[line[0]], sk.points[line[1]], line[3]))
+        else:
+            pid = sk.raw_point_ids[h] if h < len(sk.raw_point_ids) else None
+            if pid not in sk.points:
+                return None
+            ends.append((sk.points[pid],))
+    v = abs(v)
+
+    def off(point, line):
+        (ax, ay), (bx, by), axis = line
+        d = abs((point[0] - ax) * (by - ay) - (point[1] - ay) * (bx - ax)) / math.hypot(bx - ax, by - ay)
+        return abs(d - v) < 1e-9 or axis and abs(2 * d - v) < 1e-9
+    if kinds == ["sgPointHandle"] * 2:
+        dx, dy = (abs(p - q) for p, q in zip(ends[0][0], ends[1][0]))
+        return next((cls for cls, d in (("sgPntPntDist", math.hypot(dx, dy)), ("sgPntPntHorDist", dx),
+                                        ("sgPntPntVertDist", dy)) if abs(d - v) < 1e-9), None)
+    if kinds == ["sgPointHandle", "sgLineHandle"]:
+        return "sgPntLineDist" if off(ends[0][0], ends[1]) else None
+    one, two = ends
+    if all(off(p, two) for p in one[:2]) or all(off(p, one) for p in two[:2]):
+        return "sgLLDist"
+    turn = math.atan2(one[1][1] - one[0][1], one[1][0] - one[0][0]) - math.atan2(two[1][1] - two[0][1], two[1][0] - two[0][0])
+    return "sgAnglDim" if any(abs(math.remainder(s * turn - v, math.pi)) < 1e-9 for s in (1, -1)) else None
+
+
+def _circles_apart(sk: Sketch, operands: list, v: float) -> list | None:
+    """A dimension's operands with each circle or arc, named by its place among their records,
+    taken by its centre; two with one centre stay, where v is the gap between them. None where it
+    names a circle not read, or two with one centre measure something else."""
+    rings = [sk.record_circles[h] if h < len(sk.record_circles) else None for c, h in operands if c == "sgArcHandle"]
+    if None in rings:
+        return None
+    if len(rings) == 2 and math.dist(*(sk.points[ring[0]] for ring in rings)) < 1e-9:
+        radii = [math.dist(sk.points[c], sk.points[q]) for c, q, _edge in rings]
+        return operands if abs(abs(radii[0] - radii[1]) - abs(v)) < 1e-9 else None
+    centres = iter(sk.raw_point_ids.index(ring[0]) for ring in rings)
+    return [("sgPointHandle", next(centres)) if c == "sgArcHandle" else (c, h) for c, h in operands]
+
+
+def _current_dimensions(b: bytes, tags: dict, sk: Sketch, s: int, e: int) -> None:
+    """Newer files keep a dimension's earlier states: a run of parameter records under one name,
+    each with the two handles it had, the last one current. The class number before a record is not
+    always known, so what the last one measures tells its class. Only for a sketch where more of
+    them measure exactly than not; there one that does not is kept, unread, over an earlier state.
+    A number of copies has the same record: read as a size it is next to nothing, and could seem to
+    measure two points in line."""
+    parameters = _parameter_records(b, s, e)
+    last = {nm: n for n, (_j, nm) in enumerate(parameters) if nm not in sk.counts}
+    read, right, measured = {}, 0, {}
+    for nm, n in last.items():
+        j = parameters[n][0]
+        end = min(parameters[n + 1][0] if n + 1 < len(parameters) else e, j + 400)
+        v = _param_value(b, max(0, j - 2))
+        handles = _two_handles(b, j, end, sk.short_handles)
+        if j < s + 10 or b[j - 8:j - 4] != bytes(4) or not handles or not v or not math.isfinite(v):
+            continue
+        kinds = [k if (k := tags.get(tag, "")) in ("sgLineHandle", "sgArcHandle") else "sgPointHandle" for tag, _h in handles]
+        operands = sorted(zip(kinds, (h for _tag, h in handles)), key=lambda x: x[0] == "sgLineHandle")
+        kinds = [k for k, _h in operands]
+        apart = _circles_apart(sk, operands, v)
+        cls = (None if apart is None else "sgPntPntDist" if apart[0][0] == "sgArcHandle" else
+               _measured_as(sk, [k for k, _h in apart], [h for _k, h in apart], v))
+        right += bool(cls)
+        if cls:
+            measured[nm] = (cls, apart)
+        guess = ("sgPntPntDist", "sgPntLineDist", "sgLLDist")[kinds.count("sgLineHandle")]
+        read[nm] = (nm, cls or guess, v, operands)
+    if right <= len(read) - right:
+        return
+    sk.measured = measured
+    known = {d[0]: n for n, d in enumerate(sk.dims)}
+    for nm, dim in read.items():
+        if nm not in known:
+            sk.dims.append(dim)
+        elif abs(abs(sk.dims[known[nm]][2]) - abs(dim[2])) > 1e-9:
+            sk.dims[known[nm]] = dim
+
+
+def _shown_as(text: str, value: float, unit: float) -> bool:
+    """Whether a value (metres or radians) is the one SolidWorks shows, as far as that is rounded: a
+    text with a degree sign is an angle, any other a length in the unit (as mm)."""
+    value = abs(math.degrees(value) if "°" in text else value * 1000 / unit)
+    for number in re.findall(r"[0-9]*[.,]?[0-9]+", re.sub(r"<[^>]*>|[0-9]+ ?[xX] ", " ", text)):
+        whole, _dot, part = number.replace(",", ".").partition(".")
+        shown = float(f"{whole or 0}.{part or 0}")
+        if shown and abs(value - shown) <= 0.5001 * 10 ** -len(part) + 1e-9:
+            return True
+    return False
+
+
+def _shown_unit(b: bytes, sketches: list) -> float | None:
+    """The unit SolidWorks shows the file's lengths in, as mm: the one in which most of the shown
+    lengths fit a parameter record of their name. sketches: (start, end, [(name, text), ...])."""
+    fit = dict.fromkeys(_UNITS, 0)
+    for s, e, shown in sketches:
+        values: dict = {}
+        for j, nm in _parameter_records(b, s, e) if shown else []:
+            v = _param_value(b, max(0, j - 2))
+            if v is not None and math.isfinite(v):
+                values.setdefault(nm, []).append(v)
+        for nm, text in shown:
+            for unit in _UNITS if "°" not in text else ():
+                fit[unit] += any(_shown_as(text, v, unit) for v in values.get(nm, []))
+    best = max(fit.values())
+    units = [unit for unit in _UNITS if fit[unit] == best]
+    return units[0] if best and len(units) == 1 else None
+
+
+def _shown_dimensions(b: bytes, tags: dict, sk: Sketch, s: int, e: int) -> None:
+    """A sketch keeps a dimension's earlier states and those of others that had its name. The one
+    in force has the value SolidWorks shows for it, and is an angle where that has a degree sign.
+    So a dimension read otherwise, or not at all, is taken from the last record that fits."""
+    if not sk.shown_unit:
+        return
+    parameters = _parameter_records(b, s, e)
+    known = {d[0]: n for n, d in enumerate(sk.dims)}
+    for nm, text in sk.shown.items():
+        if nm in sk.counts:
+            continue
+        angle, now = "°" in text, sk.dims[known[nm]] if nm in known else None
+        if now and _shown_as(text, now[2], sk.shown_unit):
+            if (now[1] == "sgAnglDim") == angle:
+                continue
+            v, handles = now[2], now[3]
+        else:
+            fits = [(j, v) for j, name in parameters if name == nm
+                    and (v := _param_value(b, max(0, j - 2))) is not None and math.isfinite(v) and _shown_as(text, v, sk.shown_unit)]
+            if not fits:
+                continue
+            j, v = fits[-1]
+            handles = _dimension_handles(b, tags, j, min(e, j + 400), parameters, sk.short_handles)
+        round_one = len(handles) == 1 and bool(re.match(r"\s*(?:R|Ø|DIA|<MOD-DIAM>)", text, re.I))
+        known_kinds = ("sgPointHandle", "sgLineHandle", "sgArcHandle")
+        handles = [(k if k in known_kinds else "sgArcHandle" if round_one else "sgPointHandle", h) for k, h in handles]
+        kinds, exact = [k for k, _h in handles], False
+        if angle:
+            cls = "sgAnglDim" if kinds == ["sgLineHandle"] * 2 else None
+            exact = cls and _measured_as(sk, kinds, [h for _k, h in handles], v) == cls
+        elif round_one:
+            cls = "sgCircleDim" if kinds == ["sgArcHandle"] else None
+        elif len(handles) == 2:
+            handles.sort(key=lambda x: x[0] == "sgLineHandle")
+            apart = _circles_apart(sk, handles, v)
+            cls = apart and ("sgPntPntDist" if apart[0][0] == "sgArcHandle" else
+                             _measured_as(sk, [k for k, _h in apart], [h for _k, h in apart], v))
+            exact = cls not in (None, "sgAnglDim")
+            if not exact:
+                cls = ("sgPntPntDist", "sgPntLineDist", "sgLLDist")[kinds.count("sgLineHandle")]
+            else:
+                handles = apart
+        else:
+            cls = None
+        if not cls:
+            continue
+        sk.measured.pop(nm, None)
+        if exact:
+            sk.measured[nm] = (cls, handles)
+        if nm in known:
+            sk.dims[known[nm]] = (nm, cls, v, handles)
+        else:
+            sk.dims.append((nm, cls, v, handles))
+
+
+def _settle_axes(b: bytes, sketches: list) -> None:
+    """A distance along an axis between two points as far apart both ways fits either axis. Its
+    record's class tells which: the class name where it is declared, else the class number, which
+    is the same all through the file, where the other distances with it all run along one axis."""
+    axes = ("sgPntPntHorDist", "sgPntPntVertDist")
+    told: dict = {}
+    open_ones = []
+    for sk in sketches:
+        last = {nm: j for j, nm in _parameter_records(b, sk.offset, sk.end)}
+        for nm, (cls, operands) in sk.measured.items():
+            j = last.get(nm, 0)
+            if cls not in axes or j < 24:
+                continue
+            (ax, ay), (bx, by) = (sk.points[sk.raw_point_ids[h]] for _k, h in operands)
+            named = next((c for c in axes if b[j - 8 - len(c):j - 8] == c.encode()), None)
+            if abs(abs(ax - bx) - abs(ay - by)) < 1e-9:
+                open_ones.append((sk, nm, named, b[j - 10:j - 8]))
+            elif not named:
+                told.setdefault(b[j - 10:j - 8], set()).add(cls)
+    for sk, nm, named, number in open_ones:
+        found = {named} if named else told.get(number, ())
+        if len(found) != 1:
+            continue
+        (cls,) = found
+        was, operands = sk.measured[nm]
+        sk.measured[nm] = (cls, operands)
+        sk.dims = [(nm, cls, *d[2:]) if d[0] == nm and d[1] == was else d for d in sk.dims]
+
+
+_REL_HEAD = re.compile(rb"([\x00-\xff])\x00\x00\x00\x02\x00[\x00\x01]\x00(?:\x00\x00){1,2}\xfe\xff\x00\x00", re.S)
 _HANDLE = re.compile(rb"([\x00-\xff][\x80-\xff])([\x00-\xff]{2})\xff\xff\xff\xff\x00\x00\x00\x00", re.S)
+_SHORT_HANDLE = re.compile(rb"([\x00-\xff][\x80-\xfe]|\xff\xff)([\x00-\xff]{2})\xff\xff\xff\xff", re.S)
+_TWO_HANDLES = re.compile(rb"(?:[\x00-\xff][\x80-\xfe][\x00-\xff]{2}\xff{4}\x00{4}){2}", re.S)
+_TWO_SHORT_HANDLES = re.compile(rb"(?:[\x00-\xff][\x80-\xfe][\x00-\xff]{2}\xff{4}){2}", re.S)
+
+
+def _short_handles(b: bytes, s: int, e: int) -> bool:
+    """Whether references in these records are 8 bytes, `<class tag> <u16 id> FF FF FF FF`, as files
+    saved by SolidWorks 2012 have them. Later ones add 4 zero bytes. Told by where two follow each
+    other, as the two operands of a dimension or the curves through a point do; a sketch without
+    such a pair (circles alone) goes by the rest of the file, as no file mixes the two."""
+    if _TWO_HANDLES.search(b, s, e):
+        return False
+    return bool(_TWO_SHORT_HANDLES.search(b, s, e)) or not _TWO_HANDLES.search(b) and bool(_TWO_SHORT_HANDLES.search(b))
+
+
+def _handle_re(sk: Sketch) -> re.Pattern:
+    return _SHORT_HANDLE if sk.short_handles else _HANDLE
 
 
 def _read_relations(b: bytes, tags: dict, sk: Sketch, s: int, e: int) -> None:
-    """The sketch's relations: u32 type, u32 2, 4 zero bytes, `FE FF 00 00`, then handles to
+    """The sketch's relations: u32 type, u16 2, u16 0 or 1, 2 or 4 zero bytes, `FE FF 00 00`, then handles to
     the entities related (`<class tag> <u16 id> FF FF FF FF 00 00 00 00`), in groups that end
     with an `FFFF FFFF` pair. Stored raw: (type, [[(kind, id), ...], ...]) with kind point /
-    line / arc and the handle's own id."""
+    line / arc and the handle's own id. A 1 marks a relation no longer in force: it only ends the
+    one before it."""
     heads = list(_REL_HEAD.finditer(b, s, e))
     for n, m in enumerate(heads):
+        if b[m.start() + 6]:
+            continue
         end = heads[n + 1].start() if n + 1 < len(heads) else min(e, m.end() + 200)
         groups, cur = [], []
-        for h in _HANDLE.finditer(b, m.end(), min(end, m.end() + 200)):
+        for h in _handle_re(sk).finditer(b, m.end(), min(end, m.end() + 200)):
             tag, hid = struct.unpack("<H", h.group(1))[0], struct.unpack("<H", h.group(2))[0]
             if tag == 0xFFFF:
                 if cur:
@@ -2450,14 +3438,56 @@ def _kw_features(kw: str) -> list:
         if not n:
             continue
         name = html.unescape(n.group(1))
-        # a sketch: the user's (Dissectable), not the origin KeyWords lists among them
-        if e == "Sketch" and (('Dissectable="true"' not in rest and 'Type="Sketch"' not in rest) or name in _ORIGIN_NAMES):
+        # a sketch: the user's (Dissectable), not the origin KeyWords lists among them. One typed
+        # `Sketch` that isn't dissectable only where it is a 3D one, `3D...`: a Hole Wizard's
+        # placement; others, found by name, are another record named alike
+        typed_3d = 'Type="Sketch"' in rest and name.startswith("3D")
+        if e == "Sketch" and (('Dissectable="true"' not in rest and not typed_3d) or name in _ORIGIN_NAMES):
             continue
         out.append((e, name, html.unescape(t.group(1)) if t else None))
     return out
 
 
+def _kw_plain_sketches(kw: str) -> list:
+    """KeyWords' 2D sketches with no dimensions of their own (`Type="Sketch"`, not dissectable),
+    which _kw_features leaves out."""
+    out = []
+    for rest in re.findall(r'<Sketch ([^>]*)>', kw):
+        n = re.search(r'Name="([^"]+)"', rest)
+        name = html.unescape(n.group(1)) if n else ""
+        if name and 'Type="Sketch"' in rest and 'Dissectable="true"' not in rest \
+                and not name.startswith("3D") and name not in _ORIGIN_NAMES:
+            out.append(name)
+    return out
+
+
 _ORIGIN_NAMES = {"Origin", "Origine", "Ursprung", "Origen", "Исходная точка"}
+
+
+def _recover_class_owners(named: list, by_name: dict) -> list:
+    """Correct a drifted tag only when two distinct class introductions establish ownership.
+
+    A saved feature type can have multiple legitimate classes. Require one introduced
+    class for the type and one type for that class, and an independently introduced
+    owner for the conflicting class. Preserve introductions and ambiguous cases.
+    """
+    by_type, by_class = {}, {}
+    for k, r, name in named:
+        element, kind = by_name.get(name, (None, None))
+        if k is not None and r.new_class and element == "Feature" and kind:
+            by_type.setdefault(kind, set()).add(r.cls)
+            by_class.setdefault(r.cls, set()).add(kind)
+    out = []
+    for k, r, name in named:
+        element, kind = by_name.get(name, (None, None))
+        choices = by_type.get(kind, set())
+        if k is not None and not r.new_class and element == "Feature" and len(choices) == 1:
+            want = next(iter(choices))
+            if (by_class.get(want) == {kind} and by_class.get(r.cls)
+                    and kind not in by_class[r.cls]):
+                r = archive.Record(r.offset, r.number, want, r.new_class)
+        out.append((k, r, name))
+    return out
 
 
 def _recover(b: bytes, named: list, kw: str) -> list:
@@ -2470,6 +3500,7 @@ def _recover(b: bytes, named: list, kw: str) -> list:
     said. Returned with the rest, in stream order."""
     listed = _kw_features(kw)
     by_name = {n: (e, t) for e, n, t in listed}
+    named = _recover_class_owners(named, by_name)
     # correct boss / cut where KeyWords says which
     fixed = []
     for k, r, nm in named:
@@ -2519,9 +3550,66 @@ def _recover(b: bytes, named: list, kw: str) -> list:
                     c = CUT if e == "Cut" or re.search(r"cut|вырез|enl|corte|cortar|schnitt|taglio|řez", nm, re.I) else BOSS if re.search(r"boss|бобышка|ressalto|saliente|aufsatz|estrusione|bossage|výstupek", nm, re.I) else None
                 if c and is_feature_class(c):
                     extra.append((None, archive.Record(i - 4, -1, c, False), nm))
+                elif c is None and e == "Extrusion" and t is None and _untyped_extrusion_id(b, i) is not None:
+                    # Keep the named boundary and ID without assigning a boss or cut class.
+                    extra.append((None, archive.Record(i - 4, -1, "", False), nm))
                 break
             i = b.find(needle, i + 1)
-    return sorted(named + extra, key=lambda x: x[1].offset)
+    out = sorted(named + extra, key=lambda x: x[1].offset)
+    # A hole's placement sketch with no dimensions is listed as a plain sketch. Its name alone
+    # can be another record's, so it is taken only where it comes right after a hole.
+    for nm in _kw_plain_sketches(kw):
+        if len(nm) > 255 or any(x[2] == nm for x in out):
+            continue
+        needle = b"\xff\xfe\xff" + bytes([len(nm)]) + nm.encode("utf-16le")
+        i = b.find(needle)
+        while i >= 0:
+            if i >= 4 and b[i - 1] & 0x80 and b[i - 3] & 0x80:
+                place = bisect.bisect_left([x[1].offset for x in out], i - 4)
+                if place and out[place - 1][1].cls == HOLE and (
+                        place == len(out) or out[place][1].offset != i - 4):
+                    out.insert(place, (None, archive.Record(i - 4, -1, SKETCH, False), nm))
+                    break
+            i = b.find(needle, i + 1)
+    # what an extrude's own record says goes before its tag, its type and its name
+    walled = walled_extrudes(kw)
+    for n, (k, r, nm) in enumerate(out):
+        kind = extrude_kind(b, r, nm in walled) if r.cls in (BOSS, CUT, "") else None
+        if kind:
+            out[n] = (k, archive.Record(r.offset, r.number, BOSS if kind == "boss" else CUT, r.new_class), nm)
+    return out
+
+
+def walled_extrudes(kw: str) -> set:
+    """The names of the thin extrudes in KeyWords: those with a D5, their wall's thickness."""
+    return {html.unescape(m.group(1)) for m in
+            re.finditer(r'<Extrusion [^>]*Name="([^"]*)"[^>/]*>(.*?)</Extrusion>', kw, re.S) if '<Dimension Name="D5">' in m.group(2)}
+
+
+def extrude_kind(b: bytes, r: archive.Record, walled: bool) -> str | None:
+    """Whether an extrude adds or removes material, from its record: 4 zero bytes after its name, a
+    u16 is 0x0140 for a boss and 0x01CA or 0x02CA for a cut, whatever the language and the name.
+    A thin extrude (`walled`) has 0x0140 for a cut as well, so that says nothing there.
+    None where it is something else (a feature made another way)."""
+    s = _data_start(b, r)
+    if b[s + 2:s + 5] != b"\xff\xfe\xff" or s + 6 > len(b):
+        return None
+    i = s + 6 + 2 * b[s + 5]
+    if b[i:i + 4] != bytes(4):
+        return None
+    kind = {b"\x40\x01": "boss", b"\xca\x01": "cut", b"\xca\x02": "cut"}.get(b[i + 4:i + 6])
+    return None if walled and kind == "boss" else kind
+
+
+def _untyped_extrusion_id(b: bytes, name_at: int) -> int | None:
+    """The ID of a complete named object record, if its fixed prefix is present."""
+    if name_at + 4 > len(b):
+        return None
+    tail = name_at + 4 + 2 * b[name_at + 3]
+    if tail + 12 > len(b) or b[tail:tail + 4] != bytes(4):
+        return None
+    fid = struct.unpack_from("<I", b, tail + 8)[0]
+    return fid if 0 < fid <= 0xffff else None
 
 
 def _fid(b: bytes, r: archive.Record) -> int:
@@ -2551,6 +3639,42 @@ def _end_face_tags(refs, tags):
     inconsistent = {t for t, _fd, v, nxt, *_ in refs if (v, nxt) not in signatures}
     named.update(unknown - inconsistent)
     return named
+
+
+def region_end_tags(refs, tags=None):
+    """The class tags whose references name the end of one region of an extrude: numbered 0 or 1, with
+    the region's number, from 100000, after it. A side has no such number. Where the file names the
+    class, an end face between three others is one too."""
+    return {r[0] for r in refs if r[2] in (0, 1) and (100000 <= r[3] < 101000 or (tags or {}).get(r[0]) == "moEndFace3IntSurfIdRep_c")}
+
+
+def resolve_end_faces(selections, blends, extrudes=frozenset(), unread=frozenset()):
+    """The end-face class tags of each selection whose stream doesn't name the class, from every
+    such selection of the file together.
+
+    A class tag stands for one kind of face throughout a file. An end face is numbered 0 or 1, so
+    a tag with a higher number in any fillet or chamfer names sketch entities in all of them, and
+    one that names a face of a fillet or chamfer (`blends`, their ids) is no extrude's end either.
+    A sketch entity is never numbered 0, so a tag that names face 0 of an extrude (`extrudes`, the
+    ids of the bosses and cuts) names ends, whatever its trailing words; only a feature that isn't
+    read (`unread`) may number other faces of that class higher.
+    Two classes that name one face number of one extrude are different kinds of face, so where one
+    has numbered an extrude's sides above 1 the other names ends, even if it also names a fillet's.
+    `selections`: per selection its references (tag, feature id, number, trailing word)."""
+    refs_all = [r for refs in selections for r in refs]
+    known = {t for t, fd, v, _n in refs_all if fd in blends or v > 1 and fd not in unread}
+    zero = {t for t, fd, v, _n in refs_all if v == 0 and fd in extrudes} - known
+    sides = (known | {t for t, _fd, v, _n in refs_all if v > 1}) - zero
+    # (an entity's trailing word is a number of its own, an end face's next to nothing)
+    wordy = {t for refs in selections for t, _fd, _v, nxt in refs if nxt >= 16}
+    numbered = {t for t, fd, v, _n in refs_all if fd in extrudes and v > 1}
+    shared = {fd for t, fd, v, _n in refs_all if t in numbered and fd in extrudes and v == 1}
+    twins = {t for t, fd, v, _n in refs_all if fd in shared and v == 1} - numbered
+    out = []
+    for refs in selections:
+        small = {t for t, *_r in refs} - sides
+        out.append((small if len(small) == 1 else small - (wordy - zero)) | twins)
+    return out
 
 
 def _trailing_edges(refs):
@@ -2594,7 +3718,8 @@ def _five_ref_edges(recs, k, end, raw, tags):
 
 
 def _edge_refs(b: bytes, recs: list, k: int | None, end: int, fids: set, own: int, s0: int | None = None,
-               grouped: bool = True) -> list:
+               grouped: bool = True, explicit: bool = False, tagged: list | None = None,
+               own_faces_first: bool = True, full_round: bool = False) -> list:
     """The edges a fillet rounds. Each edge is named by four face references: the two faces
     that meet there, then the two at its ends. A face reference: class tag, 2 zero bytes, a
     feature reference (tag, 2 bytes, u32 feature id, u32 save stamp), then for a face made from
@@ -2603,9 +3728,13 @@ def _edge_refs(b: bytes, recs: list, k: int | None, end: int, fids: set, own: in
     How many: the fillet first lists its own faces, numbered 1…N, one per edge it rounds, so
     the selection is the first 4N references to other features. (Where that list isn't found,
     the selection is the run of face-reference records after the feature.) `s0`: where the
-    feature starts, for a feature found by name rather than by its record (`k` None)."""
+    feature starts, for a feature found by name rather than by its record (`k` None). `tagged`
+    gets the references as read, for `resolve_end_faces` to tell the end faces apart by what the
+    whole file says of each class tag. `own_faces_first`: look past a list of the fillet's own
+    faces (`_selected_edges`); a chamfer has not been seen to list its faces that way. `full_round`:
+    read a full round's two edges (`_full_round_refs`) and nothing else."""
     s0 = recs[k].offset if s0 is None else s0
-    raw, own_faces, i = [], [], s0
+    raw, every, own_faces, i = [], [], [], s0
     while True:
         m = _FACE_REF.search(b, i, end)
         if not m:
@@ -2615,11 +3744,13 @@ def _edge_refs(b: bytes, recs: list, k: int | None, end: int, fids: set, own: in
             i = m.start() + 1
             continue
         v, nxt = struct.unpack("<I", m.group(4))[0], struct.unpack("<I", m.group(5))[0]
+        ref = (struct.unpack("<H", m.group(1))[0], fd, v, nxt, m.start())
+        every.append(ref)
         if fd == own:
             if not raw:
                 own_faces.append(v)
         else:
-            raw.append((struct.unpack("<H", m.group(1))[0], fd, v, nxt, m.start()))
+            raw.append(ref)
         i = m.start() + 20
     # its own faces: `<tag> <2 bytes> <tag> <2 bytes> <u32 own id> <u32 stamp> <u32 1, 2, 3 …>`
     # (read at every occurrence of its id, not by matching the whole reference: the list's header
@@ -2664,6 +3795,19 @@ def _edge_refs(b: bytes, recs: list, k: int | None, end: int, fids: set, own: in
     if grouped and (not refs or len(refs) % 4):
         # else the groups each edge is written in
         refs = _edge_groups(b, raw, s0, end)
+    borders = refs
+    if grouped and explicit:
+        groups = _edge_groups(b, raw, s0, end)
+        if groups:
+            refs = groups
+    if grouped:
+        # (never fewer edges than the reading it replaces: a list that breaks off early isn't the
+        # whole selection)
+        selected = _selected_edges(b, every, borders) if own_faces_first else []
+        if selected and (len(borders) % 4 or len(selected) >= len(borders)):
+            refs = selected
+    if full_round:
+        refs = _full_round_refs(b, every)
     if not refs or len(refs) % 4:
         return []
     # which class tag is the end face: by name where this stream defines the class, else the tag
@@ -2672,11 +3816,81 @@ def _edge_refs(b: bytes, recs: list, k: int | None, end: int, fids: set, own: in
     if not named:
         small = {t for t, *_r in refs} - {t for t, _fd, v, _n, _o in refs if v > 1}
         named = small if len(small) == 1 else {t for t, _fd, v, nxt, _o in refs if v in (0, 1) and nxt < 16}
-    faces = [("end" if t in named else "side", fd, v) for t, fd, v, _n, _o in refs]
+        if tagged is not None:
+            tagged.extend(r[:4] for r in refs)
+    regional = region_end_tags(refs, tags)
+    faces = [("end" if t in named or t in regional and v < 2 else "side", fd, v) for t, fd, v, _n, _o in refs]
     return [(faces[n], faces[n + 1], faces[n + 2], faces[n + 3]) for n in range(0, len(faces), 4)]
 
 
 _GROUP_HEAD = bytes([4, 0, 0, 0, 0, 2, 0, 0])
+
+
+# a list of faces: how many words of it follow (4 for an edge, more for a face with its borders),
+# then, at a fixed distance, its first reference
+_LIST_HEAD = re.compile(rb"([\x04-\xff])\x00\x00\x00\x00[\x02\x03]\x00\x00", re.S)
+_LIST_HEAD_AT = 30
+
+
+def _selected_edges(b: bytes, every: list, refs: list) -> list:
+    """The selected edges, where the references read as the selection (`refs`) are in truth the
+    borders of the fillet's own faces. A fillet can first list its faces, each with the faces
+    around it: one side, an end, the other side, the other end, in turn. Read as an edge, that
+    names the end and one side, an edge lying across the one selected. The edges follow, each
+    a list of exactly four: up to the first one repeated, or the next list of a face. Empty where
+    `refs` are no such borders or the edges aren't read whole. `every`: all references, the
+    fillet's own among them."""
+    lists = []                              # (is an edge, its references)
+    for r in every:
+        if not lists or r[4] - lists[-1][1][-1][4] > 40:
+            at = r[4] - _LIST_HEAD_AT
+            m = _LIST_HEAD.match(b, at) if at >= 0 else None
+            lists.append((None if m is None else m.group(1) == b"\x04", []))
+        lists[-1][1].append(r)
+    around = {r[4] for edge, g in lists if edge is False for r in g}
+    if not any(r[4] in around for r in refs):
+        return []
+    out, seen = [], set()
+    for edge, g in lists:
+        if edge is None or (edge is False and not out):
+            continue
+        key = tuple(r[:3] for r in g)
+        if edge is False or key in seen:
+            break
+        # (a number no sketch entity has: a face named another way, not read)
+        if len(g) != 4 or any(r[2] >= 0x8000 for r in g):
+            return []
+        seen.add(key)
+        out.extend(g)
+    return out
+
+
+def _full_round_refs(b: bytes, every: list) -> list:
+    """The two edges a full round takes away, each as four references like any fillet's edge. Such a
+    fillet has no size: it lists three faces, one side, the other side and the face between them
+    that it replaces. Each list is headed by how many words of it follow (`06 00 00 00 00 03 00 00`)
+    and names the face, then the faces around it in order. Empty where there are not exactly three
+    such lists, or the third does not border both others."""
+    lists = []
+    for n, r in enumerate(every):
+        m = _LIST_HEAD.match(b, r[4] - _LIST_HEAD_AT) if r[4] >= _LIST_HEAD_AT else None
+        if m is None or b[r[4] - _LIST_HEAD_AT + 5] != 3:
+            continue
+        g = every[n:n + m.group(1)[0] - 1]
+        if len(g) < 5 or len(g) != m.group(1)[0] - 1 or any(q[4] - p[4] > 72 for p, q in zip(g, g[1:])):
+            return []
+        lists.append(g)
+    if len(lists) != 3:
+        return []
+    face = lambda r: r[:3]  # noqa: E731
+    middle, around = lists[2][0], lists[2][1:]
+    out = []
+    for side, *_borders in lists[:2]:
+        at = [n for n, r in enumerate(around) if face(r) == face(side)]
+        if len(at) != 1:
+            return []
+        out += [middle, side, around[at[0] - 1], around[(at[0] + 1) % len(around)]]
+    return out if face(out[1]) != face(out[5]) else []
 
 
 def _edge_groups(b: bytes, raw: list, s0: int, end: int) -> list:
@@ -2704,21 +3918,48 @@ def _param_value(b: bytes, s: int) -> float | None:
     """The value of a dimension's parameter record starting at s: its name (`FF FE FF`, u8
     length, UTF-16, e.g. "D1"), 8 flag bytes, `FF FF FF FF` and 4 zero bytes, then (2015+) an
     empty text field, then 2 zero bytes and the value as a double, in metres or radians. Saved by
-    SolidWorks 2012, where that reading fails: `FF FF FF FF`, 2 zero bytes and the double (the older parameter layout)."""
+    SolidWorks 2012: `FF FF FF FF`, 2 zero bytes and the double (the older parameter layout). Three
+    zero bytes and the parameter's own number (u32) follow the value in both. A round value starts
+    with zero bytes, and then only the place of that number tells the layouts apart. A number of
+    copies in the newer layout has its u32 where the older one has the double's exponent."""
     i = b.find(b"\xff\xfe\xff", s, s + 16)
-    if i < 0:
+    if i < 0 or i + 3 >= len(b):
         return None
     i += 4 + 2 * b[i + 3] + 8
     if b[i:i + 4] != b"\xff\xff\xff\xff":
         return None
     j = i + 8
+    if (b[i + 4:i + 10] == bytes(6) and b[i + 14:i + 17] == bytes(3) and b[i + 17:i + 21] != bytes(4)
+            and b[i + 21:i + 25] == bytes(4) and (b[i + 13] or b[i + 10:i + 14] == bytes(4))):
+        return struct.unpack_from("<d", b, i + 6)[0]
     if b[j:j + 3] == b"\xff\xfe\xff":
+        if j + 3 >= len(b):
+            return None
         j += 4 + 2 * b[j + 3]
     if b[j:j + 2] == b"\x00\x00" and j + 10 <= len(b):
         return struct.unpack_from("<d", b, j + 2)[0]
     if b[i + 4:i + 6] == b"\x00\x00" and i + 14 <= len(b):
         return struct.unpack_from("<d", b, i + 6)[0]
     return None
+
+
+def _whole_numbers(b: bytes, s: int, e: int) -> dict:
+    """The sketch's parameters that hold a number of copies, by name: the record of `_param_value`
+    with a u32 where a size has its double, and 3 more zero bytes. The last record is current."""
+    out = {}
+    for i, nm in _parameter_records(b, s, e):
+        i += 4 + 2 * b[i + 3] + 8
+        out.pop(nm, None)
+        if b[i:i + 8] != b"\xff" * 4 + bytes(4):
+            continue
+        i += 8
+        if b[i:i + 3] == b"\xff\xfe\xff":
+            i += 4 + 2 * b[i + 3]
+        if b[i:i + 2] == bytes(2) and b[i + 6:i + 9] == bytes(3) and i + 9 <= e:
+            n = struct.unpack_from("<I", b, i + 2)[0]
+            if 2 <= n <= 500:
+                out[nm] = n
+    return out
 
 
 # the length units KeyWords can show a document's sizes in, as mm: mm, inch, cm, m, foot
@@ -2803,6 +4044,25 @@ def _depth(b: bytes, recs: list, k: int, end: int) -> float | None:
     return None
 
 
+def _raw_end_specs(b, start, end):
+    """Find the repeated-enum end-spec layout at a serialized class tag."""
+    prefix = b'\x00\x00\x01\x00' + bytes(12)
+    pos = start
+    out = []
+    while True:
+        p = b.find(prefix, pos, end)
+        if p < 0 or p + 32 > end:
+            break
+        pos = p + 1
+        if p < start + 2:
+            continue
+        tag = struct.unpack_from('<H', b, p - 2)[0]
+        value, echo, zero = struct.unpack_from('<III', b, p + 16)
+        if tag & 0x8000 and tag != 0xffff and value in (1, 2) and echo == value - 1 and zero == 0 and b[p+28:p+32] == b'\x01\x00\x00\x01':
+            out.append((tag, value))
+    return out
+
+
 def _end_type(b: bytes, recs: list, k: int, end: int) -> int | None:
     """An extrude's `moEndSpec_c` type: the u32 sixteen bytes into the object. The fixed object
     prefix and small enum reject drifted records that only carry the estimated class tag."""
@@ -2817,6 +4077,24 @@ def _end_type(b: bytes, recs: list, k: int, end: int) -> int | None:
         value = struct.unpack_from("<I", b, s + 16)[0]
         if value < 16:
             return value
+    # A shifted archive class number can hide a reused end-spec object. Accept
+    # the fixed layout only when another independently named extrusion uses the
+    # same tag and layout. Each candidate is confined to its feature record.
+    from .features import BOSS, CUT, SKETCH, _name, is_feature_class
+    extrudes = (BOSS, CUT, 'moCut_c', 'moBoss_c')
+    if recs[k].cls not in extrudes:
+        return None
+    mine = _raw_end_specs(b, recs[k].offset, end)
+    if len(mine) != 1:
+        return None
+    tag, value = mine[0]
+    for j, r in enumerate(recs):
+        if j == k or r.cls not in extrudes or not _name(b, r):
+            continue
+        stop = next((q.offset for q in recs[j+1:] if is_feature_class(q.cls) and _name(b, q)), len(b))
+        other = _raw_end_specs(b, r.offset, stop)
+        if len(other) == 1 and other[0][0] == tag:
+            return value
     return None
 
 
@@ -2827,6 +4105,7 @@ def _handle_tags_file(b: bytes, tags: dict, recs: list) -> dict:
     classes in the order the stream brings them in (a class's tag is the object count when it came
     in, so the earlier class has the smaller tag), where the counts agree."""
     curve_cls = ("sgLineHandle", "sgArcHandle")
+    size = 8 if _short_handles(b, 0, len(b)) else 12
     seen: set = set()
     for m in re.finditer(rb"\xff\xff\x1f\x00", b):
         i = m.start()
@@ -2835,13 +4114,13 @@ def _handle_tags_file(b: bytes, tags: dict, recs: list) -> dict:
             continue
         k = j + 22
         for _ in range(16):
-            if k + 12 > len(b):
+            if k + size > len(b):
                 break
             t = struct.unpack_from("<H", b, k)[0]
             if not t & 0x8000 or t == 0xFFFF or b[k + 4:k + 8] != b"\xff\xff\xff\xff":
                 break
             seen.add(t)
-            k += 12
+            k += size
     if not seen or any(tags.get(t) in curve_cls for t in seen):
         return {}
     order = list(dict.fromkeys(r.cls for r in recs if r.new_class and r.cls in curve_cls))
@@ -2897,7 +4176,7 @@ def _recover_radius_dimensions(b: bytes, tags: dict, sk: Sketch, kw: str, shown:
             value = _param_value(b, max(0, j - 2)) if name == nm else None
             if value is None or abs(abs(value) - target) > tolerance:
                 continue
-            handles = list(dict.fromkeys(_dimension_handles(b, tags, j, sk.end, parameters)))
+            handles = list(dict.fromkeys(_dimension_handles(b, tags, j, sk.end, parameters, sk.short_handles)))
             curves = list(dict.fromkeys(("arc", h) for c, h in handles if c == "sgArcHandle" and ("arc", h) in sk.curve_of))
             for curve in curves:
                 r = radius(curve)
@@ -2914,7 +4193,18 @@ def _recover_radius_dimensions(b: bytes, tags: dict, sk: Sketch, kw: str, shown:
 
 
 # --- sketch geometry (shared with the design writer) -----------------------------------------
-def _arc_ends(sk: Sketch, a: int, c: int, ctr: int) -> tuple[int, int]:
+def _arc_ends(sk: Sketch, a: int, c: int, ctr: int, index: int | None = None) -> tuple[int, int]:
+    ends = _preferred_arc_ends(sk, a, c, ctr)
+    if index is None:
+        matches = [n for n, (x, y, q) in enumerate(sk.arcs) if q == ctr and
+                   ((x == a and y == c) or (x == c and y == a))]
+        index = matches[0] if len(matches) == 1 else None
+    if index in sk.arc_starts:      # its record says which way it is drawn
+        return (a, c) if sk.arc_starts[index] == a else (c, a)
+    return ends[::-1] if index is not None and index in getattr(sk, "_sweep_flips", ()) else ends
+
+
+def _preferred_arc_ends(sk: Sketch, a: int, c: int, ctr: int) -> tuple[int, int]:
     """(start, end) so that the arc runs anticlockwise from start to end as drawn."""
     P = sk.points
     key = lambda pid: (round(P[pid][0], 9), round(P[pid][1], 9))
@@ -2933,7 +4223,35 @@ def _arc_ends(sk: Sketch, a: int, c: int, ctr: int) -> tuple[int, int]:
             return (e, other_end) if ccw_leaves else (other_end, e)
     (ax, ay), (bx, by) = P[a], P[c]
     sweep = (math.atan2(by - cy, bx - cx) - math.atan2(ay - cy, ax - cx)) % (2 * math.pi)
-    return (c, a) if sweep > math.pi + 1e-12 else (a, c)
+    short = (c, a) if sweep > math.pi + 1e-12 else (a, c)
+    # Prefer the far-side sweep when two recorded parallel sides extend away
+    # from the centre. Both sweeps can close the profile, so the rebuild
+    # search also tries the complementary sweep.
+    if not any(kind == "arc" and len(g) == 3 and g[2] == ctr and {g[0], g[1]} == {a, c}
+               for (kind, _), g in sk.srec_geom.items()):
+        return short
+    sides = []
+    for e in (a, c):
+        incident = []
+        for n, (l1, l2) in enumerate(sk.lines):
+            if n in sk.construction:
+                continue
+            if key(e) == key(l1):
+                incident.append(l2)
+            elif key(e) == key(l2):
+                incident.append(l1)
+        if len(incident) != 1:
+            return short
+        dx, dy = P[incident[0]][0] - P[e][0], P[incident[0]][1] - P[e][1]
+        length = math.hypot(dx, dy)
+        rx, ry = P[e][0] - cx, P[e][1] - cy
+        radius = math.hypot(rx, ry)
+        if length < TOL or radius < TOL or dx * rx + dy * ry <= 1e-6 * length * radius:
+            return short
+        sides.append((dx / length, dy / length))
+    if math.hypot(sides[0][0] - sides[1][0], sides[0][1] - sides[1][1]) <= 1e-6:
+        return short[1], short[0]
+    return short
 
 
 def _loops(sk: Sketch) -> list[tuple[list[str], list[tuple[float, float]]]]:
@@ -2949,7 +4267,7 @@ def _loops(sk: Sketch) -> list[tuple[list[str], list[tuple[float, float]]]]:
             continue
         cx, cy = P[ctr]
         r = math.hypot(P[a][0] - cx, P[a][1] - cy)
-        a2, c2 = _arc_ends(sk, a, c, ctr)      # anticlockwise from start to end, as the design writes it
+        a2, c2 = _arc_ends(sk, a, c, ctr, n)   # anticlockwise from start to end, as the design writes it
         t0 = math.atan2(P[a2][1] - cy, P[a2][0] - cx); t1 = math.atan2(P[c2][1] - cy, P[c2][0] - cx)
         if t1 <= t0:
             t1 += 2 * math.pi
@@ -2972,6 +4290,14 @@ def _loops(sk: Sketch) -> list[tuple[list[str], list[tuple[float, float]]]]:
                          (k0 * pa[1] + k1 * px[1] + k2 * pc[1]) / total))
         edges.append((f"n{n + 1}", a, c, poly))
     loops = []
+    for n, fit in enumerate(sk.splines):
+        if n in sk.construction_splines:
+            continue
+        poly = splines.outline(sk, n)
+        if poly and math.dist(P[fit[0]], P[fit[-1]]) < TOL:     # (closed)
+            loops.append(([f"s{n + 1}"], poly[:-1]))
+        elif poly:
+            edges.append((f"s{n + 1}", fit[0], fit[-1], poly))
     for n, (ctr, r) in enumerate(sk.circles):
         if n in sk.construction_circles:  # construction circles bound no profile either
             continue
@@ -3049,7 +4375,7 @@ def _outer_line_loops(sk: Sketch):
     exterior face of each component. The caller tries this as an alternative
     profile and checks the resulting solid.
     """
-    if sk.arcs or sk.circles or len(sk.lines) > 128:
+    if sk.arcs or sk.circles or getattr(sk, "splines", ()) or len(sk.lines) > 128:
         return None
     points, edges, adjacent = {}, {}, {}
     for i, (a, b) in enumerate(sk.lines):

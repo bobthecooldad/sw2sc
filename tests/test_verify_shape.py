@@ -52,6 +52,34 @@ class ShapeDifferenceTests(unittest.TestCase):
         with mock.patch.object(verify, "same_shape", return_value=False):
             self.assertIsNone(verify.rebuild(feats, box(), "Box", cli))
 
+    def test_the_delivered_form_is_compared_once_and_a_changed_one_again(self):
+        ref = {"volume": 1.0, "area": 1.0}
+        compared = []
+
+        def same_shape(_cli, _reference, candidate):
+            with open(candidate, encoding="utf-8") as fh:
+                compared.append(json.load(fh))
+            return not compared[-1].get("spoilt")
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(verify, "_judge", return_value=True), \
+                mock.patch.object(verify, "evaluate", return_value=ref), \
+                mock.patch.object(verify, "same", return_value=True), \
+                mock.patch.object(verify, "same_volume", return_value=True), \
+                mock.patch.object(verify, "same_shape", side_effect=same_shape), \
+                mock.patch.dict(verify._PLACED, clear=True):
+            path = os.path.join(tmp, "feat.solidcraft")
+            write(path, {"id": 1})
+            self.assertTrue(verify._whole_match("cli", {"id": 1}, path, ref, "ref"))
+            self.assertFalse(verify.checked({"id": 1}))   # as the search made it: not the delivered form
+            verify._PLACED["placing"] = lambda d: dict(d, spoilt=True)
+            self.assertFalse(verify._whole_match("cli", {"id": 1}, path, ref, "ref"))
+            self.assertFalse(verify.checked({"id": 1, "spoilt": True}))
+            verify._PLACED["placing"] = lambda d: dict(d, id=7)
+            self.assertTrue(verify._whole_match("cli", {"id": 1}, path, ref, "ref"))
+            self.assertEqual(compared, [{"id": 1}, {"id": 1, "spoilt": True}, {"id": 7}])
+            self.assertTrue(verify.checked({"id": 7}))
+            self.assertFalse(verify.checked({"id": 7, "name": "offset"}))
+
     def test_unavailable_boolean_needs_face_evidence_and_cannot_override_a_mismatch(self):
         cli = verify.find_cli()
         if not cli:
@@ -66,12 +94,30 @@ class ShapeDifferenceTests(unittest.TestCase):
             with mock.patch.object(verify, "_difference_volume", return_value=None):
                 self.assertTrue(verify.same_shape(cli, reference, same))
                 self.assertFalse(verify.same_shape(cli, reference, shifted))
-            with mock.patch.object(verify, "_difference_volume", side_effect=[2000.0, 0.0]):
+            with mock.patch.object(verify, "same_boundary", return_value=False), \
+                    mock.patch.object(verify, "_difference_volume", side_effect=[2000.0, 0.0]):
                 self.assertFalse(verify.same_shape(cli, reference, same))
+
+    def test_shape_rejects_inconsistent_volumes_when_booleans_report_zero(self):
+        reference = {"total": {"volume_mm3": 1000.0}, "bodies": []}
+        candidate = {"total": {"volume_mm3": 999.0}, "bodies": []}
+        with mock.patch.object(verify, "_raw_eval", side_effect=[reference, candidate]), \
+             mock.patch.object(verify, "_difference_volume", return_value=0.0):
+            self.assertFalse(verify.same_shape("cli", "reference", "candidate"))
+        self.assertTrue(verify.same_volume({"volume": None}, {"volume": None}))
+        self.assertFalse(verify.same_volume(None, {"volume": 1000.0}))
+        self.assertFalse(verify.same_volume({"volume": 0.000001}, {"volume": None}))
+
+    def test_face_comparison_rejects_displaced_faces(self):
+        face = {"area": 100.0, "centroid": [5.0, 5.0, 0.0], "plane_normal": [0.0, 0.0, 1.0]}
+        shifted = {**face, "centroid": [5.1, 5.0, 0.0]}
+        self.assertTrue(verify._geometry_close(face, face, "", 10.0))
+        self.assertFalse(verify._geometry_close(face, shifted, "", 10.0))
 
     def test_a_failed_difference_is_not_a_match(self):
         self.assertFalse(verify.shape_differences_within(None, None, 1.0))
-        self.assertTrue(verify.shape_differences_within(0.5, 0.5, 1000.0))
+        self.assertTrue(verify.shape_differences_within(0.005, 0.005, 1000.0))
+        self.assertFalse(verify.shape_differences_within(0.5, 0.5, 1000.0))
         self.assertFalse(verify.shape_differences_within(2.0, 0.0, 1000.0))
 
 

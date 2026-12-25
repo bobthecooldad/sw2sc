@@ -475,6 +475,12 @@ pub fn chord_params(pts: &[P]) -> Vec<f64> {
 
 /// Curve through all points (clamped, averaged knots).
 pub fn interpolate(pts: &[P], degree: usize, params: Option<&[f64]>, dedupe: bool) -> Result<Curve, NurbsError> {
+    interpolate_with(pts, degree, params, dedupe, false)
+}
+
+/// As interpolate; at_points: a cubic's knots are at its points, so that it can be cut at one
+/// without leaving a sliver of a span beside the cut.
+fn interpolate_with(pts: &[P], degree: usize, params: Option<&[f64]>, dedupe: bool, at_points: bool) -> Result<Curve, NurbsError> {
     let mut q: Vec<P> = vec![pts[0].clone()];
     for x in &pts[1..] {
         if !dedupe || dist(x, q.last().unwrap()) > 1e-12 {
@@ -492,7 +498,7 @@ pub fn interpolate(pts: &[P], degree: usize, params: Option<&[f64]>, dedupe: boo
     };
     let mut uk = vec![0.0; p + 1];
     for j in 1..(n - p) {
-        uk.push(t[j..j + p].iter().sum::<f64>() / p as f64);
+        uk.push(if at_points && p == 3 { t[j + 1] } else { t[j..j + p].iter().sum::<f64>() / p as f64 });
     }
     uk.extend(vec![1.0; p + 1]);
     if p == 1 {
@@ -511,8 +517,32 @@ pub fn interpolate(pts: &[P], degree: usize, params: Option<&[f64]>, dedupe: boo
     Curve::new(p, uk, x, None)
 }
 
-/// Surface through a rows x cols grid of points (rows -> u, cols -> v).
-pub fn interpolate_grid(grid: &[Vec<[f64; 3]>], degree: usize) -> Result<Surface, NurbsError> {
+/// Points a ring is carried on past its seam at each end before it is fitted.
+const RING_LAP: usize = 12;
+
+/// A closed run (the last item is the first) carried on past its seam at both ends, and how far.
+fn lapped<T: Clone>(q: &[T]) -> (Vec<T>, usize) {
+    let lap = RING_LAP.min(q.len() - 1);
+    let n = q.len();
+    ([&q[n - 1 - lap..n - 1], q, &q[1..1 + lap]].concat(), lap)
+}
+
+/// Curve through a smooth closed run of points (the last one is the first). It is fitted some
+/// points past the seam at both ends and cut back there, so that it runs through the seam as it
+/// does anywhere else; a curve that ends at the seam is a guess in the spans beside it.
+pub fn interpolate_ring(pts: &[P], degree: usize) -> Result<Curve, NurbsError> {
+    let (q, lap) = lapped(pts);
+    let t = chord_params(&q);
+    let mut c = interpolate_with(&q, degree, Some(&t), false, true)?.sub(t[lap], t[t.len() - 1 - lap])?;
+    *c.pts.last_mut().unwrap() = c.pts[0].clone();
+    Ok(c)
+}
+
+/// Surface through a rows x cols grid of points (rows -> u, cols -> v). ring: the last row is
+/// the first one again, and the surface runs smoothly through it (see interpolate_ring).
+pub fn interpolate_grid(grid: &[Vec<[f64; 3]>], degree: usize, ring: bool) -> Result<Surface, NurbsError> {
+    let (over, lap) = if ring { lapped(grid) } else { (vec![], 0) };
+    let grid = if ring { &over[..] } else { grid };
     let (rows, cols) = (grid.len(), grid[0].len());
     let colp: Vec<Vec<f64>> = (0..cols).map(|j| chord_params(&(0..rows).map(|i| grid[i][j].to_vec()).collect::<Vec<_>>())).collect();
     let mut tu: Vec<f64> = (0..rows).map(|i| colp.iter().map(|c| c[i]).sum::<f64>() / cols as f64).collect();
@@ -535,9 +565,15 @@ pub fn interpolate_grid(grid: &[Vec<[f64; 3]>], degree: usize) -> Result<Surface
         .collect::<Result<_, _>>()?;
     let vk = rows_c[0].u.clone();
     let ncols = vk.len() - rows_c[0].p - 1;
-    let cols_c: Vec<Curve> = (0..ncols)
-        .map(|j| interpolate(&(0..rows).map(|i| rows_c[i].pts[j].clone()).collect::<Vec<_>>(), degree, Some(&tu), false))
+    let mut cols_c: Vec<Curve> = (0..ncols)
+        .map(|j| interpolate_with(&(0..rows).map(|i| rows_c[i].pts[j].clone()).collect::<Vec<_>>(), degree, Some(&tu), false, ring))
         .collect::<Result<_, _>>()?;
+    if ring {
+        for c in &mut cols_c {
+            *c = c.sub(tu[lap], tu[tu.len() - 1 - lap])?;
+            *c.pts.last_mut().unwrap() = c.pts[0].clone();
+        }
+    }
     let uk = cols_c[0].u.clone();
     let g: Vec<Vec<[f64; 3]>> = (0..cols_c[0].pts.len()).map(|i| cols_c.iter().map(|c| [c.pts[i][0], c.pts[i][1], c.pts[i][2]]).collect()).collect();
     Surface::new(cols_c[0].p, rows_c[0].p, uk, vk, g, None)
@@ -565,6 +601,67 @@ mod tests {
                 let (uu, vv) = (u0 + (u1 - u0) * i as f64 / 10.0, v0 + (v1 - v0) * j as f64 / 10.0);
                 assert!(dist(&s.at(uu, vv), &c.at(uu, vv)) < 1e-9, "at {uu} {vv}");
             }
+        }
+    }
+
+    fn wavy(t: f64) -> [f64; 3] {
+        // a smooth closed curve whose curvature varies, also at t = 0
+        let r = 10.0 + 2.0 * (3.0 * t + 0.4).sin();
+        [r * t.cos(), r * t.sin(), (2.0 * t + 1.0).sin()]
+    }
+
+    fn off_wavy(p: &[f64], mut t: f64) -> f64 {
+        let mut step = 0.02;
+        for _ in 0..60 {
+            t = [t - step, t, t + step].into_iter().min_by(|a, b| dist(&wavy(*a), p).total_cmp(&dist(&wavy(*b), p))).unwrap();
+            step *= 0.7;
+        }
+        dist(&wavy(t), p)
+    }
+
+    #[test]
+    fn a_closed_curve_is_as_good_at_its_seam_as_elsewhere() {
+        let tau = 2.0 * std::f64::consts::PI;
+        // the largest gap in the two spans either side of t = 0, the seam at point `first`
+        let worst = |first: usize| {
+            let pts: Vec<P> = (0..=48).map(|i| wavy(tau * (first + i % 48) as f64 / 48.0).to_vec()).collect();
+            let c = interpolate_ring(&pts, 3).unwrap();
+            let (lo, hi) = c.domain();
+            assert_eq!(c.at(lo), c.at(hi));
+            (0..=960)
+                .map(|i| i as f64 / 960.0)
+                .map(|s| (first as f64 / 48.0 + s, c.at(lo + (hi - lo) * s)))
+                .filter(|(t, _)| t.rem_euclid(1.0).min((-t).rem_euclid(1.0)) < 2.0 / 48.0)
+                .map(|(t, p)| off_wavy(&p, tau * t))
+                .fold(0.0, f64::max)
+        };
+        let (seam, inner) = (worst(0), worst(24));
+        assert!(seam < 1.2 * inner, "off by {seam} beside the seam, by {inner} there with the seam elsewhere");
+    }
+
+    #[test]
+    fn cutting_a_ring_leaves_no_sliver_of_a_span() {
+        // points a hair from even put averaged knots a hair from them
+        let at = |i: usize| 2.0 * std::f64::consts::PI * i as f64 / 128.0 + 1e-8 * (5.0 * i as f64).sin();
+        let pts: Vec<P> = (0..=128).map(|i| at(i % 128)).map(|t| vec![t.cos(), t.sin(), 0.0]).collect();
+        let c = interpolate_ring(&pts, 3).unwrap();
+        let legs: Vec<f64> = c.pts.windows(2).map(|w| dist(&w[0], &w[1])).collect();
+        let (lo, hi) = legs.iter().fold((f64::INFINITY, 0.0f64), |(a, b), l| (a.min(*l), b.max(*l)));
+        assert!(lo > 0.1 * hi, "legs of {lo} to {hi}");
+    }
+
+    #[test]
+    fn a_ring_surface_is_smooth_through_its_seam() {
+        let tau = 2.0 * std::f64::consts::PI;
+        let grid: Vec<Vec<[f64; 3]>> = (0..=48).map(|i| wavy(tau * (i % 48) as f64 / 48.0)).map(|p| (0..6).map(|j| [p[0], p[1], p[2] + 0.1 * j as f64]).collect()).collect();
+        let s = interpolate_grid(&grid, 3, true).unwrap();
+        let ((u0, u1), (v0, v1)) = s.domain();
+        let h = 1e-6 * (u1 - u0);
+        for v in [v0, (v0 + v1) / 2.0, v1] {
+            let (a, b, c) = (s.at(u1 - h, v), s.at(u0, v), s.at(u0 + h, v));
+            assert!(dist(&s.at(u1, v), &b) < 1e-12);
+            let (l, r): (Vec<f64>, Vec<f64>) = ((0..3).map(|k| (b[k] - a[k]) / h).collect(), (0..3).map(|k| (c[k] - b[k]) / h).collect());
+            assert!(dist(&l, &r) < 1e-3 * dist(&l, &[0.0; 3]), "{l:?} {r:?}");
         }
     }
 }

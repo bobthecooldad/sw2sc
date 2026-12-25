@@ -214,6 +214,9 @@ impl CliEvaluator {
             command.arg("--in").arg(path);
         }
         let out = command.output().ok()?;
+        // Failed scripts may still print partial measurements. Plain evaluations
+        // retain their timeline errors for the rebuild search to diagnose.
+        if script.is_some() && !out.status.success() { return None; }
         serde_json::from_slice(&out.stdout).ok()
     }
 
@@ -280,6 +283,8 @@ impl CliEvaluator {
 }
 
 impl Evaluator for CliEvaluator {
+    fn verifies_joint_motion(&self) -> bool { true }
+
     fn evaluate(&mut self, design: &Value) -> Option<Eval> {
         if let Some(s) = self.session(design) {
             match s.measure() {
@@ -300,10 +305,30 @@ impl Evaluator for CliEvaluator {
     }
 
     fn difference_volume(&mut self, target: &Value, tool: &Value) -> Option<f64> {
+        self.difference(target, tool)?["total"]["volume_mm3"].as_f64()
+    }
+
+    fn difference_pieces(&mut self, target: &Value, tool: &Value) -> Option<Vec<crate::left_out::Piece>> {
+        crate::verify::pieces_from(&self.difference(target, tool)?["bodies"])
+    }
+
+    fn now(&self) -> f64 {
+        self.start.elapsed().as_secs_f64()
+    }
+}
+
+impl CliEvaluator {
+    /// Target minus tool, as SolidCraft measures it.
+    fn difference(&mut self, target: &Value, tool: &Value) -> Option<Value> {
         let target_path = self.write(target);
         let tool_path = self.write(tool);
         let target_eval = self.eval_raw(&target_path, None)?;
         let tool_eval = self.eval_raw(&tool_path, None)?;
+        let valid = |d: &Value| {
+            let e = eval_from(d);
+            e.errors.is_empty() && e.volume.is_some_and(|v| v.is_finite() && v > 0.0)
+        };
+        if !valid(&target_eval) || !valid(&tool_eval) { return None; }
         let names = |d: &Value| {
             d["bodies"].as_array().map_or(vec![], |bodies| bodies.iter().filter_map(|b| b["name"].as_str().filter(|n| !n.is_empty()).map(String::from)).collect::<Vec<_>>())
         };
@@ -347,13 +372,9 @@ impl Evaluator for CliEvaluator {
             if !eval_from(&evaluated).errors.is_empty() {
                 return None;
             }
-            evaluated["total"]["volume_mm3"].as_f64()
+            Some(evaluated)
         })();
         let _ = std::fs::remove_dir_all(&tmp);
         result
-    }
-
-    fn now(&self) -> f64 {
-        self.start.elapsed().as_secs_f64()
     }
 }

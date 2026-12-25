@@ -18,6 +18,18 @@ class ProcessLimitTests(unittest.TestCase):
         self.assertEqual(run.call_args.kwargs["timeout"], 3600)
         self.assertEqual(run.call_args.kwargs["memory_mb"], 8192)
 
+    @unittest.skipUnless(os.name == "nt", "Windows watchdog is required")
+    def test_limit_is_reported_even_if_child_exits_before_termination(self):
+        child = mock.Mock(returncode=0)
+        child.poll.return_value = None
+        child.communicate.return_value = ("finished", "")
+        with mock.patch.object(process_limit.subprocess, "Popen", return_value=child), \
+             mock.patch.object(process_limit, "working_set", return_value=129 * 1024 * 1024), \
+             mock.patch.object(process_limit, "kill_tree"):
+            result = process_limit.run(["synthetic"], timeout=30, memory_mb=128)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("memory limit", result.stderr)
+
     @unittest.skipUnless(os.name == "nt", "Windows Job Objects are required")
     def test_job_limit_stops_a_large_allocation(self):
         self.assertTrue(hasattr(process_limit, "run"), "memory-limited process runner is missing")

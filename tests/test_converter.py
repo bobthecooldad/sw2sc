@@ -657,3 +657,10 @@ class GrabCadTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_a_sweeps_path_is_renumbered_like_its_sketch():
+    built = {"features": [{"id": 1, "type": "sketch"}, {"id": 2, "type": "sketch"},
+                          {"id": 3, "type": "sweep", "sketch": 1, "path_sketch": 2}]}
+    sweep = solidcraft._renumbered_features(built, 4, None)[2]
+    assert (sweep["id"], sweep["sketch"], sweep["path_sketch"]) == (6, 4, 5)

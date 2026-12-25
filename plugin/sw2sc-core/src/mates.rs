@@ -12,6 +12,7 @@
 
 use crate::archive::records;
 use crate::swfile::SwFile;
+use std::collections::{HashMap, HashSet};
 
 /// What a mate names on one component.
 #[derive(Clone, Debug, PartialEq)]
@@ -44,6 +45,235 @@ pub struct Mate {
     /// Its dimension's value (a distance in mm, an angle in degrees), where it has one: the
     /// number 30 bytes past the dimension's name (`D1`).
     pub value: Option<f64>,
+    /// Face identities saved by older plane references, in side order. These need the
+    /// corresponding part's topology to recover geometry.
+    pub legacy_planes: Vec<FaceKey>,
+    /// A full circular edge (its two bordering faces) and a cylindrical face.
+    pub legacy_circle_cylinder: Option<([FaceKey; 2], FaceKey)>,
+    /// Full saved part paths proven by the external-object records for each face key.
+    pub legacy_owners: HashMap<FaceKey, String>,
+    pub legacy_owner_error: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct FaceKey {
+    pub feature: u32,
+    pub stamp: u32,
+    pub local: u32,
+}
+
+/// Read the identity of the selected face, before the optional neighboring-face records.
+/// An embedded external object contains three strings and a fixed header. A previously
+/// written external object is a two-byte archive reference.
+fn legacy_face_at(s: &[u8], offset: usize, new_class: bool) -> Option<(FaceKey, usize, usize)> {
+    let word = |i: usize| Some(u16::from_le_bytes(s.get(i..i + 2)?.try_into().ok()?));
+    let after = |i: usize| -> Option<usize> {
+        if word(i)? == 0xffff {
+            let n = word(i + 4)? as usize;
+            (n > 0 && n <= 64 && s.get(i + 6..i + 6 + n)?.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'_')).then_some(i + 6 + n)
+        } else if word(i)? & 0x8000 != 0 {
+            Some(i + 2)
+        } else {
+            None
+        }
+    };
+    let start = if new_class { after(offset)? } else { offset + 2 };
+    // The two extreme bounding-box values precede the selected surface object.
+    let sentinel = 1e100f64.to_le_bytes().repeat(2);
+    let at = s.get(start..(start + 64).min(s.len()))?.windows(16).position(|w| w == sentinel)? + start;
+    if word(at + 16)? != 0 { return None; }
+    let surface = after(at + 18)?;
+    if word(surface)? != 0 { return None; }
+    let external = after(surface + 2)?;
+    let tag = word(external)?;
+    let key_at = if tag < 0x8000 {
+        if tag == 0 { return None; }
+        external + 2
+    } else {
+        let mut i = after(external)?;
+        // The external object begins with its base object and three UTF-16 strings.
+        if word(i)? & 0x8000 == 0 { return None; }
+        i += 2;
+        let mut strings = 0;
+        for _ in 0..8 {
+            i += s.get(i..(i + 2048).min(s.len()))?.windows(3).position(|w| w == [0xff, 0xfe, 0xff])?;
+            if s.get(i..i + 3)? != [0xff, 0xfe, 0xff] { return None; }
+            let n = *s.get(i + 3)? as usize;
+            if n == 255 { return None; }
+            i = i.checked_add(4 + n * 2)?;
+            if n != 0 { strings += 1; }
+            if strings == 3 { break; }
+        }
+        if strings != 3 { return None; }
+        i + 12
+    };
+    let u32_at = |i: usize| Some(u32::from_le_bytes(s.get(i..i + 4)?.try_into().ok()?));
+    let key = FaceKey { feature: u32_at(key_at)?, stamp: u32_at(key_at + 4)?, local: u32_at(key_at + 8)? };
+    (key.feature > 0 && key.feature < 0x7fff && key.stamp > 0 && key.local < 0x1000000).then_some((key, key_at + 12, external))
+}
+
+fn legacy_face(s: &[u8], offset: usize, new_class: bool) -> Option<FaceKey> {
+    legacy_face_at(s, offset, new_class).map(|x| x.0)
+}
+
+/// Normalize the saved Windows path without resolving it on the current machine.
+pub fn saved_path(path: &str) -> Option<String> {
+    let p = path.replace('/', "\\").to_lowercase();
+    let b = p.as_bytes();
+    let (prefix, rest) = if b.len() >= 3 && b[0].is_ascii_alphabetic() && &b[1..3] == b":\\" {
+        (&p[..3], &p[3..])
+    } else if let Some(rest) = p.strip_prefix("\\\\") {
+        ("\\\\", rest)
+    } else { return None };
+    let parts: Vec<_> = rest.split('\\').filter(|x| !x.is_empty()).collect();
+    if parts.is_empty() || parts.iter().any(|x| *x == "." || *x == "..") { return None; }
+    Some(format!("{prefix}{}", parts.join("\\")))
+}
+
+/// Read explicit external paths. A reference to the first instance of the class can be
+/// resolved from the corroborated raw class tag. Later instances carry no object number
+/// in their bodies and the general archive scanner's estimated numbers can drift.
+fn legacy_external_objects(s: &[u8], recs: &[crate::archive::Record]) -> (HashMap<usize, String>, HashMap<u16, (usize, String)>) {
+    let word = |i: usize| -> Option<u16> { Some(u16::from_le_bytes(s.get(i..i + 2)?.try_into().ok()?)) };
+    let parse = |r: &crate::archive::Record| -> Option<String> {
+        let tag = word(r.offset)?;
+        let mut i = if r.new_class {
+            let n = word(r.offset + 4)? as usize;
+            if tag != 0xffff || s.get(r.offset + 6..r.offset + 6 + n)? != b"moExtObject_c" { return None; }
+            r.offset + 6 + n
+        } else {
+            if tag < 0x8000 || tag == 0xffff { return None; }
+            r.offset + 2
+        };
+        if word(i)? & 0x8000 == 0 { return None; }
+        i += 2;
+        let mut strings = Vec::new();
+        for n in 0..3 {
+            if n != 0 { i += s.get(i..(i + 256).min(s.len()))?.windows(3).position(|w| w == [0xff, 0xfe, 0xff])?; }
+            if s.get(i..i + 3)? != [0xff, 0xfe, 0xff] { return None; }
+            let len = *s.get(i + 3)? as usize;
+            if len == 255 { return None; }
+            let raw = s.get(i + 4..i + 4 + 2 * len)?;
+            let units: Vec<_> = raw.chunks_exact(2).map(|x| u16::from_le_bytes([x[0], x[1]])).collect();
+            strings.push(String::from_utf16(&units).ok()?);
+            i += 4 + 2 * len;
+        }
+        let path = saved_path(&strings[0])?;
+        path.ends_with(".sldprt").then_some(path)
+    };
+    let (mut direct, mut first, mut tags) = (HashMap::new(), Vec::new(), HashSet::new());
+    for r in recs.iter().filter(|r| r.cls == "moExtObject_c") {
+        let Some(path) = parse(r) else { continue };
+        if r.new_class { first.push((r.offset, r.number - 1, path.clone())); }
+        else if let Some(tag) = word(r.offset) { tags.insert(tag & 0x7fff); }
+        direct.insert(r.offset, path);
+    }
+    let mut by_id = HashMap::new();
+    if first.len() == 1 && tags.len() == 1 {
+        let (offset, estimated_class, _path) = &first[0];
+        let tag = *tags.iter().next().unwrap();
+        if tag == 0 || tag >= 0x7fff || i64::from(tag) != *estimated_class { return (direct, by_id); }
+        // Enumerate every raw class tag. A byte collision or an unparsed definition
+        // invalidates the reused-object map.
+        let raw_ext = (0x8000u16 | tag).to_le_bytes();
+        let positions: HashSet<_> = s.windows(2).enumerate().filter_map(|(i, b)| (b == raw_ext).then_some(i)).collect();
+        let mut definitions: Vec<_> = direct.keys().copied().collect();
+        definitions.sort_unstable();
+        let fr: Vec<_> = recs.iter().filter(|r| r.cls == "moFR_c" && r.new_class).collect();
+        if fr.len() != 1 || definitions.first() != Some(offset)
+            || positions != definitions.iter().skip(1).copied().collect()
+            || fr[0].offset + 6 + "moFR_c".len() != *offset
+            || s.get(fr[0].offset + 6..*offset) != Some(b"moFR_c")
+            || !(0 < fr[0].number - 1 && fr[0].number - 1 < 0x7fff) { return (direct, by_id); }
+        let fr_tag = (0x8000u16 | (fr[0].number - 1) as u16).to_le_bytes();
+        let mut first_use = HashMap::new();
+        for (at, _) in s.windows(2).enumerate().filter(|(_, b)| *b == fr_tag) {
+            if at < fr[0].offset { return (direct, by_id); }
+            let Some(ptr) = word(at + 2) else { return (direct, by_id) };
+            if ptr == (0x8000 | tag) {
+                if !direct.contains_key(&(at + 2)) { return (direct, by_id); }
+            } else if ptr > 0 && ptr < 0x8000 {
+                let Some(raw) = s.get(at + 4..at + 16) else { return (direct, by_id) };
+                let vals: Vec<u32> = raw.chunks_exact(4).map(|x| u32::from_le_bytes(x.try_into().unwrap())).collect();
+                if vals[0] == 0 || vals[0] >= 0x7fff || vals[1] == 0 || vals[2] >= 0x1000000 { return (direct, by_id); }
+                first_use.entry(ptr).or_insert(at + 2);
+            } else { return (direct, by_id); }
+        }
+        let mut ids: HashSet<_> = first_use.keys().copied().collect();
+        ids.insert(tag + 1);
+        let mut ids: Vec<_> = ids.into_iter().collect();
+        ids.sort_unstable();
+        if ids.len() != definitions.len() || ids.first() != Some(&(tag + 1))
+            || ids.iter().zip(&definitions).any(|(id, d)| first_use.get(id).is_some_and(|u| u <= d)) {
+            return (direct, by_id);
+        }
+        for (id, d) in ids.into_iter().zip(definitions) {
+            by_id.insert(id, (d, direct[&d].clone()));
+        }
+    }
+    (direct, by_id)
+}
+
+fn legacy_owners(s: &[u8], recs: &[crate::archive::Record], start: usize, stop: usize,
+                 keys: &HashSet<FaceKey>, circle: Option<([FaceKey; 2], FaceKey)>,
+                 ext: &(HashMap<usize, String>, HashMap<u16, (usize, String)>)) -> HashMap<FaceKey, String> {
+    let mut found: HashMap<FaceKey, Option<String>> = HashMap::new();
+    let mut add = |key, path: Option<String>| {
+        found.entry(key).and_modify(|prev| { if *prev != path { *prev = None; } }).or_insert(path);
+    };
+    for r in recs.iter().filter(|r| start <= r.offset && r.offset < stop && matches!(r.cls.as_str(), "moFaceRef_c" | "moEdgeRef_c")) {
+        let Some((key, _, at)) = legacy_face_at(s, r.offset, r.new_class) else { continue };
+        if !keys.contains(&key) { continue; }
+        let path = ext.0.get(&at).cloned().or_else(|| {
+            let tag = u16::from_le_bytes(s.get(at..at + 2)?.try_into().ok()?);
+            ext.1.get(&tag).filter(|(offset, _)| *offset < at).map(|(_, path)| path.clone())
+        });
+        add(key, path.clone());
+        if r.cls == "moEdgeRef_c" {
+            if let Some((pair, _)) = circle {
+                if key == pair[0] { add(pair[1], path); }
+            }
+        }
+    }
+    found.into_iter().filter_map(|(key, path)| Some((key, path?))).collect()
+}
+
+/// An edge reference carries the faces on either side. Require the second reference to
+/// have the same external-object number as the first and the same nested record layout.
+fn legacy_circle_cylinder(s: &[u8], recs: &[crate::archive::Record], start: usize, stop: usize) -> Option<([FaceKey; 2], FaceKey)> {
+    let wrappers: Vec<_> = recs.iter().enumerate().filter(|(_, r)| r.offset >= start && r.offset < stop
+        && matches!(r.cls.as_str(), "moPlaneRef_w" | "moCircleRef_w" | "moCylinderRef_w")).collect();
+    if wrappers.len() != 2 { return None; }
+    let (circle, cylinder) = (wrappers.iter().find(|(_, r)| r.cls == "moCircleRef_w")?.0,
+                              wrappers.iter().find(|(_, r)| r.cls == "moCylinderRef_w")?.0);
+    let face_in = |i: usize, cls: &str| -> Option<&crate::archive::Record> {
+        recs.get(i + 1..)?.iter().take_while(|r| r.offset < stop && !matches!(r.cls.as_str(), "moPlaneRef_w" | "moCircleRef_w" | "moCylinderRef_w"))
+            .find(|r| r.cls == cls)
+    };
+    let edge = face_in(circle, "moEdgeRef_c")?;
+    let (a, end, _) = legacy_face_at(s, edge.offset, edge.new_class)?;
+    let w = |i| Some(u16::from_le_bytes(s.get(i..i + 2)?.try_into().ok()?));
+    if w(end)? & 0x8000 == 0 || w(end + 2)? != 0 || w(end + 4)? & 0x8000 == 0
+        || w(end + 6)? == 0 || w(end + 6)? >= 0x8000 || w(end)? != w(end - 20)?
+        || w(end + 4)? != w(end - 16)? || w(end + 6)? != w(end - 14)? { return None; }
+    let u = |i| Some(u32::from_le_bytes(s.get(i..i + 4)?.try_into().ok()?));
+    let b = FaceKey { feature: u(end + 8)?, stamp: u(end + 12)?, local: u(end + 16)? };
+    if b.feature == 0 || b.feature >= 0x7fff || b.stamp == 0 || b.local >= 0x1000000 || a == b { return None; }
+    let face = face_in(cylinder, "moFaceRef_c")?;
+    Some(([a, b], legacy_face(s, face.offset, face.new_class)?))
+}
+
+fn legacy_planes(s: &[u8], recs: &[crate::archive::Record], start: usize, stop: usize) -> Vec<FaceKey> {
+    let mut out = Vec::new();
+    for (i, _) in recs.iter().enumerate().filter(|(_, r)| r.offset >= start && r.offset < stop && r.cls == "moPlaneRef_w") {
+        for f in recs[i + 1..].iter().take_while(|f| f.offset < stop && !matches!(f.cls.as_str(), "moPlaneRef_w" | "moCircleRef_w" | "moCylinderRef_w")) {
+            if f.cls == "moFaceRef_c" {
+                if let Some(key) = legacy_face(s, f.offset, f.new_class) { out.push(key); }
+                break;
+            }
+        }
+    }
+    out
 }
 
 /// The texts (`FF FE FF` + length + UTF-16) in `b`, with where each starts.
@@ -63,6 +293,28 @@ fn texts(b: &[u8]) -> Vec<(usize, String)> {
         i += 1;
     }
     out
+}
+
+/// Accept a saved old path only when both headers and the biography corroborate it.
+pub fn provenance_alias(sw: &SwFile, current: &str) -> Option<String> {
+    let current = saved_path(current)?;
+    let a = sw.streams.get("Contents/Config-0-ModelHeader")?;
+    let b = sw.streams.get("Header2")?;
+    let bio = sw.streams.get("_MO_VERSION_11000/Biography")?;
+    if a.is_empty() || a != b { return None; }
+    let header = texts(a);
+    let paths: Vec<_> = header.iter().enumerate().filter_map(|(i, (_, t))| {
+        saved_path(t).filter(|p| p.ends_with(".sldprt")).map(|p| (i, p))
+    }).collect();
+    if paths.len() != 1 { return None; }
+    let (i, old) = &paths[0];
+    let stem = old.rsplit('\\').next()?.strip_suffix(".sldprt")?;
+    if old == &current || header.get(i + 1)?.1.to_lowercase() != stem { return None; }
+    let history: Vec<_> = texts(bio).into_iter().filter_map(|(_, t)| {
+        saved_path(&t).filter(|p| p.ends_with(".sldprt"))
+    }).collect();
+    if history.len() < 3 || history[history.len()-3..] != [old.clone(), old.clone(), current] { return None; }
+    Some(old.clone())
 }
 
 fn f64_at(b: &[u8], i: usize) -> Option<f64> {
@@ -256,6 +508,7 @@ fn tag_classes(classes: &[(usize, i64, String)], tagged: &[(usize, i64, String)]
 /// The mates in a `MatesList` stream.
 pub fn read_stream(s: &[u8]) -> Vec<Mate> {
     let recs = records(s, None, None, true);
+    let external = legacy_external_objects(s, &recs);
     // A mate is its class's tag, then its feature part's tag and its name (`FF FE FF` …). The
     // count of objects can drift in this stream (see `archive`), so a mate's kind is not taken from
     // the count at its tag: the tags are matched to the classes brought in (`FF FF` + name) in
@@ -331,7 +584,13 @@ pub fn read_stream(s: &[u8]) -> Vec<Mate> {
             }
         }
         let value = ts.iter().find(|(_, t)| t == "D1").and_then(|(i, _)| f64_at(span, i + 30)).filter(|v| v.abs() < 100.0).map(|v| if kind.contains("Angle") { v.to_degrees() } else { v * MM });
-        out.push(Mate { kind, name, entities, classes, instances, value });
+        let legacy_planes = if entities.is_empty() && kind == "Coincident" { legacy_planes(s, &recs, *start, span_end) } else { Vec::new() };
+        let legacy_circle_cylinder = if entities.is_empty() && kind == "Coincident" { legacy_circle_cylinder(s, &recs, *start, span_end) } else { None };
+        let mut keys: HashSet<_> = legacy_planes.iter().copied().collect();
+        if let Some((pair, cylinder)) = legacy_circle_cylinder { keys.extend([pair[0], pair[1], cylinder]); }
+        let legacy_owners = if keys.is_empty() { HashMap::new() } else { legacy_owners(s, &recs, *start, span_end, &keys, legacy_circle_cylinder, &external) };
+        out.push(Mate { kind, name, entities, classes, instances, value, legacy_planes, legacy_circle_cylinder,
+            legacy_owners, legacy_owner_error: None });
     }
     out
 }
@@ -348,7 +607,146 @@ pub fn aligned(a: &Entity, b: &Entity) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{aligned, kind_by_name, offset, tag_classes, texts, Entity};
+    use super::{aligned, kind_by_name, legacy_circle_cylinder, legacy_face, offset, tag_classes, texts, Entity, FaceKey};
+
+    #[test]
+    fn external_objects_use_only_proven_archive_ids() {
+        use crate::archive::Record;
+        fn txt(s: &str) -> Vec<u8> {
+            let mut b = vec![0xff, 0xfe, 0xff, s.len() as u8];
+            b.extend(s.encode_utf16().flat_map(u16::to_le_bytes));
+            b
+        }
+        fn class(s: &str) -> Vec<u8> {
+            let mut b = vec![0xff, 0xff, 1, 0, s.len() as u8, 0];
+            b.extend(s.as_bytes()); b
+        }
+        fn reference(id: u16) -> Vec<u8> {
+            let mut b = Vec::new();
+            for x in [0x8005u16, id] { b.extend(x.to_le_bytes()); }
+            for x in [1u32, 10, 0, 0] { b.extend(x.to_le_bytes()); }
+            b
+        }
+        let mut b = class("moFR_c");
+        let first = b.len();
+        b.extend(class("moExtObject_c"));
+        b.extend(0x800eu16.to_le_bytes());
+        for s in [r"C:\source.sldprt", "source", "Default"] { b.extend(txt(s)); }
+        b.extend(reference(8));
+        let second = b.len();
+        b.extend(0x8007u16.to_le_bytes()); b.extend(0x800eu16.to_le_bytes());
+        for s in [r"C:\copy.sldprt", "copy", "Default"] { b.extend(txt(s)); }
+        b.extend(reference(9));
+        let recs = vec![Record { offset: 0, number: 6, cls: "moFR_c".into(), new_class: true },
+                        Record { offset: first, number: 8, cls: "moExtObject_c".into(), new_class: true },
+                        Record { offset: second, number: 999, cls: "moExtObject_c".into(), new_class: false }];
+        let (direct, reused) = super::legacy_external_objects(&b, &recs);
+        assert_eq!(direct.get(&first).map(String::as_str), Some(r"c:\source.sldprt"));
+        assert_eq!(direct.get(&second).map(String::as_str), Some(r"c:\copy.sldprt"));
+        assert_eq!(reused.get(&8).map(|(_, p)| p.as_str()), Some(r"c:\source.sldprt"));
+        assert_eq!(reused.get(&9).map(|(_, p)| p.as_str()), Some(r"c:\copy.sldprt"));
+        assert!(!reused.contains_key(&999));
+        assert!(super::legacy_external_objects(&b, &recs[..2]).1.is_empty());
+        let mut extra_tag = b.clone(); extra_tag.extend(0x8007u16.to_le_bytes());
+        assert!(super::legacy_external_objects(&extra_tag, &recs).1.is_empty());
+        let mut extra_id = b.clone(); extra_id.extend(reference(10));
+        assert!(super::legacy_external_objects(&extra_id, &recs).1.is_empty());
+        let mut early = b.clone();
+        early[second - 18..second - 16].copy_from_slice(&9u16.to_le_bytes());
+        assert!(super::legacy_external_objects(&early, &recs).1.is_empty());
+    }
+
+    #[test]
+    fn provenance_requires_both_headers_and_exact_biography() {
+        use crate::swfile::SwFile;
+        use std::collections::BTreeMap;
+        fn txt(s: &str) -> Vec<u8> {
+            let mut b = vec![0xff, 0xfe, 0xff, s.len() as u8];
+            b.extend(s.encode_utf16().flat_map(u16::to_le_bytes)); b
+        }
+        let old = r"C:\old.sldprt";
+        let current = r"C:\new.sldprt";
+        let header = [txt(old), txt("old")].concat();
+        let bio = [txt(old), txt(old), txt(current)].concat();
+        let mut sw = SwFile { name: String::new(), container: "test", warnings: Vec::new(), streams: BTreeMap::from([
+            ("Contents/Config-0-ModelHeader".into(), header.clone()),
+            ("Header2".into(), header),
+            ("_MO_VERSION_11000/Biography".into(), bio),
+        ]) };
+        assert_eq!(super::provenance_alias(&sw, current).as_deref(), Some(r"c:\old.sldprt"));
+        assert!(super::provenance_alias(&sw, r"C:\other.sldprt").is_none());
+        sw.streams.insert("_MO_VERSION_11000/Biography".into(), [txt(old), txt(r"C:\other.sldprt"), txt(current)].concat());
+        assert!(super::provenance_alias(&sw, current).is_none());
+        sw.streams.insert("_MO_VERSION_11000/Biography".into(), [txt(old), txt(old), txt(current)].concat());
+        sw.streams.insert("Header2".into(), txt(old));
+        assert!(super::provenance_alias(&sw, current).is_none());
+    }
+
+    #[test]
+    fn circular_edge_requires_two_faces_from_the_same_external_object() {
+        use crate::archive::Record;
+        fn reference(key: [u32; 3]) -> Vec<u8> {
+            let mut b = Vec::new();
+            b.extend(0x8001u16.to_le_bytes());
+            b.extend(1e100f64.to_le_bytes().repeat(2));
+            for w in [0u16, 0x8002, 0, 0x8003, 42] { b.extend(w.to_le_bytes()); }
+            for v in key { b.extend(v.to_le_bytes()); }
+            b
+        }
+        let mut b = vec![0, 0];
+        let edge = b.len(); b.extend(reference([17, 12345, 6]));
+        let second = b.len();
+        for w in [0x8002u16, 0, 0x8003, 42] { b.extend(w.to_le_bytes()); }
+        for v in [17u32, 12345, 7] { b.extend(v.to_le_bytes()); }
+        let cyl = b.len(); b.extend([0, 0]);
+        let face = b.len(); b.extend(reference([19, 12346, 1]));
+        let rec = |offset, cls: &str| Record { offset, number: 0, cls: cls.into(), new_class: false };
+        let recs = vec![rec(0, "moCircleRef_w"), rec(edge, "moEdgeRef_c"), rec(cyl, "moCylinderRef_w"), rec(face, "moFaceRef_c")];
+        assert_eq!(legacy_circle_cylinder(&b, &recs, 0, b.len()), Some(([
+            FaceKey { feature: 17, stamp: 12345, local: 6 }, FaceKey { feature: 17, stamp: 12345, local: 7 }],
+            FaceKey { feature: 19, stamp: 12346, local: 1 })));
+        b[second + 6] = 43;
+        assert!(legacy_circle_cylinder(&b, &recs, 0, b.len()).is_none());
+    }
+
+    #[test]
+    fn selected_face_precedes_neighbor_references() {
+        let mut b = Vec::new();
+        b.extend(0x8001u16.to_le_bytes());
+        b.extend(1e100f64.to_le_bytes().repeat(2));
+        b.extend(0u16.to_le_bytes());
+        b.extend(0x8002u16.to_le_bytes());
+        b.extend(0u16.to_le_bytes());
+        b.extend(0x8003u16.to_le_bytes());
+        b.extend(42u16.to_le_bytes());
+        for n in [17u32, 12345, 6] { b.extend(n.to_le_bytes()); }
+        b.extend([0x04, 0x80, 0, 0]);
+        for n in [18u32, 12345, 7] { b.extend(n.to_le_bytes()); }
+        assert_eq!(legacy_face(&b, 0, false), Some(FaceKey { feature: 17, stamp: 12345, local: 6 }));
+        b[2] = 0;
+        assert_eq!(legacy_face(&b, 0, false), None);
+        assert_eq!(legacy_face(&b[..8], 0, false), None);
+    }
+
+    #[test]
+    fn embedded_external_face_skips_empty_strings() {
+        let mut b = Vec::new();
+        b.extend(0x8001u16.to_le_bytes());
+        b.extend(1e100f64.to_le_bytes().repeat(2));
+        for w in [0u16, 0x8002, 0, 0x8003, 0xffff, 1, 4] { b.extend(w.to_le_bytes()); }
+        b.extend(b"test");
+        b.extend(0x8004u16.to_le_bytes());
+        for text in ["part", "", "model", "config"] {
+            b.extend([0xff, 0xfe, 0xff, text.len() as u8]);
+            b.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+            b.extend([0, 0]);
+        }
+        // The fixed fields follow the final string directly.
+        b.truncate(b.len() - 2);
+        b.extend([0u8; 12]);
+        for n in [27u32, 9876, 2] { b.extend(n.to_le_bytes()); }
+        assert_eq!(legacy_face(&b, 0, false), Some(FaceKey { feature: 27, stamp: 9876, local: 2 }));
+    }
 
     fn plane(p: [f64; 3], d: [f64; 3]) -> Entity {
         Entity { kind: "plane", component: None, face: None, point: p, dir: d, radius: None }

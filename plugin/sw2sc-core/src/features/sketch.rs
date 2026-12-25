@@ -57,8 +57,8 @@ pub fn region_curves(b: &[u8], s: usize, e: usize, tags: &Tags) -> Vec<(String, 
     out
 }
 
-/// The points a sketch's `moSketchChain_c` record names, in order: a `u16` count, then that many
-/// `u32` point ids.
+/// The curves a sketch's `moSketchChain_c` record names, in order: a `u16` count, then that many
+/// `u32` segment numbers, the number before a curve record's id.
 pub fn chain_points(b: &[u8], s: usize, e: usize) -> Vec<u32> {
     let mut out = Vec::new();
     let Some(i) = find_in(b, b"moSketchChain_c", s, e) else { return out };
@@ -98,6 +98,9 @@ pub fn read_sketch(b: &[u8], base: &Tags, sk: &mut Sketch, s: usize, e: usize, l
             }
             let mut sk2 = Sketch::new(&sk.name, sk.offset);
             sk2.end = sk.end;
+            sk2.diameter_names = sk.diameter_names.clone();
+            sk2.shown = sk.shown.clone();
+            sk2.shown_unit = sk.shown_unit;
             let mut trial2: Tags = learned.as_deref().cloned().unwrap_or_default();
             let force: Tags = [(*t, LINE.to_string())].into_iter().collect();
             read_sketch_once(b, base, &mut sk2, s, e, Some(&mut trial2), &force, old);
@@ -109,6 +112,7 @@ pub fn read_sketch(b: &[u8], base: &Tags, sk: &mut Sketch, s: usize, e: usize, l
             break;
         }
     }
+    super::splines::read(b, base, sk, s, e);
     if let Some(l) = learned {
         l.extend(trial);
     }
@@ -127,6 +131,7 @@ fn read_sketch_once(
     force: &Tags,
     old: bool,
 ) -> (Tags, IndexMap<u32, IndexMap<u16, Vec<u32>>>) {
+    sk.short_handles = short_handles(b, s, e);
     let mut tags = base.clone();
     if let Some(l) = learned.as_deref() {
         tags.extend(l.iter().map(|(k, v)| (*k, v.clone())));
@@ -151,6 +156,9 @@ fn read_sketch_once(
         if j + 22 > b.len() || !ok || i < 4 {
             continue;
         }
+        if curve_starts_at_30(b, j) {
+            continue; // (its number can be a point's too: it is no second record of that point)
+        }
         let pid = u32_at(b, i - 4);
         if pid == 0xFFFF_FFFF {
             continue; // positions of dimension text, not points
@@ -162,6 +170,11 @@ fn read_sketch_once(
         sk.points.insert(pid, (x, y));
         if i + 18 <= b.len() {
             sk.point_flags.insert(pid, b[i + 17]);
+        }
+        // a point the user placed: kind 1 after its coordinates and state 4 in its header (curve
+        // ends have kind 0; no hole was found at a free point only of another kind or state)
+        if b[j + 18..j + 20] == [1, 0] && b[i + 37] == 4 && !sk.placed_points.contains(&pid) {
+            sk.placed_points.push(pid);
         }
         let mut k = j + 18 + 4;
         let mut n_on = 0;
@@ -200,7 +213,7 @@ fn read_sketch_once(
             } else if let Some(t) = tag {
                 unknown.entry((t, cid)).or_default().push(pid); // a handle whose class isn't known
             }
-            k += 10;
+            k += if sk.short_handles { 6 } else { 10 };
         }
         if n_on == 0 {
             plain.push(pid);
@@ -411,6 +424,7 @@ fn read_sketch_once(
             }
         }
         sk.raw_point_ids = raw_ids;
+        sk.unattached = unattached_points(b, s, e);
         // the curve records' own id space: relation handles sometimes number curves by these
         // cids rather than by the point handles' curve ids (measured on the samples)
         let mut srec_geom: HashMap<(String, u16), (u32, u32, Option<u32>)> = HashMap::new();
@@ -442,8 +456,12 @@ fn read_sketch_once(
             }
         }
         sk.srec_geom = srec_geom;
+        let on_edges = entities_on(b, s, e, true, None);
+        sk.record_lines = record_lines(&on_edges, &sk.raw_point_ids, &sk.points);
+        sk.record_circles = record_circles(&on_edges, &sk.raw_point_ids, &sk.points);
     }
     let (segs, shift) = read_segments(b, sk, s, e, &partial, old);
+    let on_edges = entities_on(b, s, e, true, None);
     let mut on_ellipse: IndexMap<u16, Vec<u32>> = IndexMap::new();
     for (t, c, cid, pid) in &entries {
         let nm = c.clone().or_else(|| t.and_then(|t| tags.get(&t).cloned())).unwrap_or_default();
@@ -452,7 +470,7 @@ fn read_sketch_once(
         }
     }
     read_ellipses(sk, &on_ellipse);
-    curves_from_records(b, sk, s, e);
+    curves_from_records(b, sk, s, e, &partial);
     let raw_points: Vec<(u32, f64, f64)> = entities(b, s, e).iter().filter_map(|x| {
         if let Ent::P(pid, x, y, true) = x {
             (*pid != 0xFFFF_FFFF).then_some((*pid, *x, *y))
@@ -503,16 +521,36 @@ fn read_sketch_once(
             raw_added.insert(pid);
         }
     }
+    sk.counts = whole_numbers(b, s, e);
+    // a size under the name of a number of copies is what the name stood for earlier
+    let counts = &sk.counts;
+    sk.dims.retain(|d| !counts.contains_key(&d.name));
+    current_dimensions(b, &tags, sk, s, e);
+    shown_dimensions(b, &tags, sk, s, e);
     sk.origin_external = find_in(b, ORIGIN_NAME, s, e).is_some();
     recover_dimension_lines(sk);
     recover_dimension_circles(sk);
     recover_attachment_lines(b, sk, s, e);
     recover_symmetric_dimension_lines(sk);
     recover_relation_lines(b, sk, s, e);
+    if sk.relations.iter().any(|r| r.kind == 9) && sk.relations.iter().any(|r|
+        matches!(r.kind, 7 | 8) && r.groups.iter().flatten().any(|h|
+            h.cls == "line" && (h.id > u16::MAX as u32 || !sk.curve_of.contains_key(&("line".into(), h.id as u16))))) {
+        let mut flags = HashMap::new();
+        for ent in entities(b, s, e) {
+            if let Ent::S(id, _, _, flag, _) = ent {
+                flags.entry(id).and_modify(|v| *v = None).or_insert(Some(flag));
+            }
+        }
+        recover_relation_record_lines(sk, &flags);
+    }
     recover_axis_operands(sk);
     centres_from_relations(sk);
     symmetric_points(sk);
     equal_circles(sk);
+    recover_pattern_circles(sk, &curves);
+    recorded_arc_centres(sk);
+    construction_rounds(sk, &on_edges);
     let used: HashSet<u32> = sk
         .lines
         .iter()
@@ -711,11 +749,235 @@ fn recover_relation_lines(b: &[u8], sk: &mut Sketch, s: usize, e: usize) {
     }
 }
 
-/// An sgLLDist whose one line handle names no line read can reference projected model
-/// geometry: the sketch stores the dimension's attachment — the projected edge's endpoints and
-/// the measured value (F-038). The stored line is taken only when it is exactly parallel to the
-/// resolved line at exactly the saved distance, and only one stored line fits. It is added as a
-/// construction line from the file's own coordinates.
+/// Recover a stored construction line when independent relations corroborate its identity.
+/// Segment records and curve handles have separate numbering. Infer the offset from at least
+/// three distinct already read lines with identical endpoint IDs. Require a direction relation
+/// and a point-on-line relation to an already read line. Leave ambiguous readings untouched.
+fn recover_relation_record_lines(sk: &mut Sketch, flags: &HashMap<u32, Option<u16>>) {
+    let pair = |a: u32, b: u32| if a < b { (a, b) } else { (b, a) };
+    let records: HashMap<u16, (u32, u32)> = sk.srec_geom.iter().filter_map(|((kind, h), &(a, c, center))|
+        if kind == "line" && center.is_none() { Some((*h, (a, c))) } else { None }).collect();
+    let mut by_ends: HashMap<(u32, u32), Vec<u16>> = HashMap::new();
+    for (&id, &(a, c)) in &records { by_ends.entry(pair(a, c)).or_default().push(id); }
+    let mut known = HashMap::new();
+    let mut offsets: Option<HashSet<i64>> = None;
+    let mut distinct = HashSet::new();
+    for ((kind, h), token) in &sk.curve_of {
+        if kind != "line" || !token.starts_with('l') { continue; }
+        let Some(n) = token[1..].parse::<usize>().ok().and_then(|n| n.checked_sub(1)) else { continue; };
+        let Some(&(a, c)) = sk.lines.get(n) else { continue; };
+        if !sk.points.contains_key(&a) || !sk.points.contains_key(&c) { continue; }
+        known.insert(*h as u32, (a, c));
+        let matches: HashSet<i64> = by_ends.get(&pair(a, c)).into_iter().flatten()
+            .map(|&r| r as i64 - *h as i64).collect();
+        if !matches.is_empty() {
+            distinct.insert(pair(a, c));
+            offsets = Some(match offsets {
+                None => matches,
+                Some(old) => old.intersection(&matches).copied().collect(),
+            });
+        }
+    }
+    let Some(offsets) = offsets else { return; };
+    if distinct.len() < 3 || offsets.len() != 1 { return; }
+    let delta = *offsets.iter().next().unwrap();
+    let order: Vec<u32> = if sk.point_order.is_empty() { sk.points.keys().copied().collect() } else { sk.point_order.clone() };
+    let groups: Vec<(u32, Vec<Handle>)> = sk.relations.iter().flat_map(|r|
+        r.groups.iter().map(move |g| (r.kind, g.clone()))).collect();
+    let mut targets: Vec<u32> = groups.iter().filter(|(t, _)| matches!(t, 7 | 8))
+        .flat_map(|(_, g)| g.iter()).filter(|h| h.cls == "line" && !known.contains_key(&h.id))
+        .map(|h| h.id).collect();
+    targets.sort_unstable();
+    targets.dedup();
+    let direction = |points: &IndexMap<u32, (f64, f64)>, (a, c): (u32, u32)| {
+        let (a, c) = (points[&a], points[&c]);
+        (c.0 - a.0, c.1 - a.1)
+    };
+    let on_line = |points: &IndexMap<u32, (f64, f64)>, p: (f64, f64), ends: (u32, u32)| {
+        let a = points[&ends.0];
+        let u = direction(points, ends);
+        let len = u.0.hypot(u.1);
+        len >= 1e-12 && ((p.0 - a.0) * u.1 - (p.1 - a.1) * u.0).abs() <= TOL * len
+    };
+    for h in targets {
+        if h > u16::MAX as u32 || sk.curve_of.contains_key(&("line".into(), h as u16)) { continue; }
+        let r = h as i64 + delta;
+        if !(0..=u16::MAX as i64).contains(&r) || flags.get(&(r as u32)) != Some(&Some(0)) { continue; }
+        let Some(&ends) = records.get(&(r as u16)) else { continue; };
+        if !sk.points.contains_key(&ends.0) || !sk.points.contains_key(&ends.1) { continue; }
+        let u = direction(&sk.points, ends);
+        let lu = u.0.hypot(u.1);
+        if lu < 1e-12 || sk.dims.iter().any(|d| d.handles.iter().any(|x| x.cls == LINE && x.id == h)) { continue; }
+        let (mut valid, mut incidence, mut angular) = (true, false, false);
+        for (t, g) in groups.iter().filter(|(_, g)| g.iter().any(|x| x.cls == "line" && x.id == h)) {
+            let others: Vec<&Handle> = g.iter().filter(|x| !(x.cls == "line" && x.id == h)).collect();
+            if g.len() != 2 || others.len() != 1 { valid = false; break; }
+            let other = others[0];
+            if matches!(t, 7 | 8) && other.cls == "line" && known.contains_key(&other.id) {
+                let v = direction(&sk.points, known[&other.id]);
+                let scale = lu * v.0.hypot(v.1);
+                let residual = if *t == 7 { u.0 * v.1 - u.1 * v.0 } else { u.0 * v.0 + u.1 * v.1 };
+                if scale < 1e-24 || residual.abs() > TOL * scale { valid = false; break; }
+                angular = true;
+            } else if *t == 9 && other.cls == "point" {
+                let p = other.id;
+                let anchors: Vec<(u32, u32)> = groups.iter().filter(|(k, grp)| *k == 9 && grp.len() == 2
+                    && grp.iter().any(|x| x.cls == "point" && x.id == p))
+                    .flat_map(|(_, grp)| grp.iter()).filter(|x| x.cls == "line")
+                    .filter_map(|x| known.get(&x.id).copied()).collect();
+                let mut ids: HashSet<u32> = [p, p.saturating_add(1).saturating_add(sk.handle_shift)].into();
+                let n = p as usize;
+                if n < order.len() { ids.insert(order[n]); }
+                if n > 0 && n <= order.len() { ids.insert(order[n - 1]); }
+                if let Some(Some(id)) = sk.raw_point_ids.get(n) { ids.insert(*id); }
+                let candidates: Vec<(f64, f64)> = ids.iter().filter_map(|id| sk.points.get(id).copied())
+                    .filter(|p| anchors.iter().all(|a| on_line(&sk.points, *p, *a))).collect();
+                if anchors.is_empty() || candidates.is_empty() || !candidates.iter().all(|p| on_line(&sk.points, *p, ends)) {
+                    valid = false; break;
+                }
+                incidence = true;
+            } else { valid = false; break; }
+        }
+        if !(valid && incidence && angular) { continue; }
+        let n = sk.lines.iter().enumerate().find(|(i, &(a, c))|
+            sk.construction.contains(i) && pair(a, c) == pair(ends.0, ends.1)).map(|(i, _)| i);
+        let n = match n {
+            Some(n) => n,
+            None => {
+                sk.lines.push(ends);
+                let n = sk.lines.len() - 1;
+                sk.construction.insert(n);
+                n
+            }
+        };
+        sk.curve_of.insert(("line".into(), h as u16), format!("l{}", n + 1));
+    }
+}
+
+#[cfg(test)]
+mod relation_record_line_tests {
+    use super::*;
+
+    fn fixture() -> (Sketch, HashMap<u32, Option<u16>>) {
+        let mut sk = Sketch::new("S", 0);
+        sk.points.extend([(1, (0.004, -0.01)), (2, (0.004, 0.01)), (3, (0.002, 0.0)),
+            (4, (0.008, 0.0)), (5, (0.0, 0.005)), (6, (0.01, 0.005)),
+            (7, (0.0, 0.0)), (8, (0.0, 0.01)), (9, (0.003, 0.001)), (10, (0.004, 0.0))]);
+        sk.lines = vec![(1, 2), (5, 6), (7, 8)];
+        sk.construction.extend([0, 1, 2]);
+        sk.curve_of.extend([(("line".into(), 0), "l1".into()), (("line".into(), 5), "l2".into()),
+            (("line".into(), 7), "l3".into())]);
+        sk.srec_geom.extend([(("line".into(), 1), (1, 2, None)), (("line".into(), 3), (3, 4, None)),
+            (("line".into(), 6), (5, 6, None)), (("line".into(), 8), (7, 8, None))]);
+        let line = |id| Handle { cls: "line".into(), id };
+        let point = |id| Handle { cls: "point".into(), id };
+        sk.relations = vec![Relation { kind: 9, groups: vec![vec![line(2), point(9)]] },
+            Relation { kind: 9, groups: vec![vec![line(0), point(9)]] },
+            Relation { kind: 7, groups: vec![vec![line(2), line(5)]] }];
+        (sk, [(1, Some(0)), (3, Some(0)), (6, Some(0)), (8, Some(0))].into())
+    }
+
+    #[test]
+    fn recovers_only_corroborated_construction_record() {
+        let (mut sk, flags) = fixture();
+        recover_relation_record_lines(&mut sk, &flags);
+        assert_eq!(sk.lines, [(1, 2), (5, 6), (7, 8), (3, 4)]);
+        assert!(sk.construction.contains(&3));
+        assert_eq!(sk.curve_of.get(&("line".into(), 2)).map(String::as_str), Some("l4"));
+    }
+
+    #[test]
+    fn rejects_incomplete_or_contradictory_evidence() {
+        for change in 0..9 {
+            let (mut sk, mut flags) = fixture();
+            match change {
+                0 => { sk.srec_geom.remove(&("line".into(), 3)); },
+                1 => { flags.insert(3, Some(1)); },
+                2 => { sk.points.insert(4, (0.008, 0.002)); },
+                3 => { sk.points.insert(10, (0.004, 0.002)); },
+                4 => { sk.raw_point_ids = vec![None; 10]; sk.raw_point_ids[9] = Some(1); },
+                5 => { sk.srec_geom.insert(("line".into(), 8), (5, 6, None)); },
+                6 => { sk.relations.remove(1); },
+                7 => { sk.dims.push(Dim { name: "D".into(), cls: "sgLLDist".into(), value: 0.01,
+                    handles: vec![Handle { cls: LINE.into(), id: 2 }] }); },
+                8 => { sk.relations.push(Relation { kind: 32, groups: vec![vec![
+                    Handle { cls: "line".into(), id: 2 }, Handle { cls: "line".into(), id: 0 }]] }); },
+                _ => unreachable!(),
+            }
+            recover_relation_record_lines(&mut sk, &flags);
+            assert_eq!(sk.lines, [(1, 2), (5, 6), (7, 8)], "case {change}");
+            assert!(!sk.curve_of.contains_key(&("line".into(), 2)), "case {change}");
+        }
+    }
+}
+
+/// Link the stored endpoints, preserving an existing edge's construction status.
+fn link_attachment_line(sk: &mut Sketch, handle: u16, line: ((f64, f64), (f64, f64))) {
+    let mut ids = Vec::new();
+    for xy in [line.0, line.1] {
+        let existing = sk.points.iter().find(|(_, p)| hypot(**p, xy) < 1e-12).map(|(q, _)| *q);
+        match existing {
+            Some(q) => ids.push(q),
+            None => {
+                let nid = sk.points.keys().max().copied().unwrap_or(0) + 1;
+                sk.points.insert(nid, xy);
+                ids.push(nid);
+            }
+        }
+    }
+    let n = match sk.lines.iter().position(|l| (l.0 == ids[0] && l.1 == ids[1]) || (l.0 == ids[1] && l.1 == ids[0])) {
+        Some(n) => n,
+        None => {
+            sk.lines.push((ids[0], ids[1]));
+            let n = sk.lines.len() - 1;
+            sk.construction.insert(n);
+            n
+        }
+    };
+    sk.curve_of.insert(("line".to_string(), handle), format!("l{}", n + 1));
+}
+
+// A point-line dimension may name a projected edge absent from the sketch's
+// curve records. Accept its stored attachment only when the raw point record
+// and all other plausible point numberings identify one line and one point.
+fn recover_point_line_attachments(b: &[u8], sk: &mut Sketch, s: usize, e: usize) {
+    let order = if sk.point_order.is_empty() { sk.points.keys().copied().collect::<Vec<_>>() } else { sk.point_order.clone() };
+    for d in sk.dims.clone().iter() {
+        if d.cls != "sgPntLineDist" || d.handles.len() != 2 || !d.value.is_finite() || d.value <= 1e-9 { continue; }
+        let (Some(point), Some(line)) = (d.handles.iter().find(|h| h.cls == "sgPointHandle"),
+                                          d.handles.iter().find(|h| h.cls == LINE)) else { continue; };
+        let Ok(lh) = u16::try_from(line.id) else { continue; };
+        let key = ("line".to_string(), lh);
+        if sk.curve_of.contains_key(&key) || sk.srec_geom.contains_key(&key) { continue; }
+        let Some(anchor) = sk.raw_point_ids.get(point.id as usize).copied().flatten().and_then(|id| sk.points.get(&id).copied()) else { continue; };
+        if !anchor.0.is_finite() || !anchor.1.is_finite() { continue; }
+        let h = point.id;
+        let ids = [Some(h), h.checked_add(1).and_then(|n| n.checked_add(sk.handle_shift)),
+                   order.get(h as usize).copied(), h.checked_sub(1).and_then(|n| order.get(n as usize).copied())];
+        let mut alternatives: Vec<(f64, f64)> = ids.into_iter().flatten().filter_map(|id| {
+            sk.points.get(&id).copied().or_else(|| if id == 0 { Some((0.0, 0.0)) } else { None })
+        }).collect();
+        if h == 0 { alternatives.push((0.0, 0.0)); }
+        let mut candidates: Vec<((f64, f64), (f64, f64))> = Vec::new();
+        let mut ambiguous = false;
+        for line in attachment_lines(b, s, e, d.value) {
+            let (a, c) = line;
+            let (dx, dy) = (c.0 - a.0, c.1 - a.1);
+            let length = dx.hypot(dy);
+            let distance = |p: (f64, f64)| ((p.0 - a.0) * dy - (p.1 - a.1) * dx).abs() / length;
+            if alternatives.iter().any(|&p| hypot(p, anchor) >= 1e-12 && (distance(p) - d.value).abs() < 1e-9) {
+                ambiguous = true;
+            }
+            if (distance(anchor) - d.value).abs() < 1e-9 && !candidates.iter().any(|&(p, q)|
+                (hypot(p, a) < 1e-12 && hypot(q, c) < 1e-12) || (hypot(p, c) < 1e-12 && hypot(q, a) < 1e-12)) {
+                candidates.push(line);
+            }
+        }
+        if !ambiguous && candidates.len() == 1 { link_attachment_line(sk, lh, candidates[0]); }
+    }
+}
+
+/// Recover a missing line from a unique stored attachment at the measured distance.
 fn recover_attachment_lines(b: &[u8], sk: &mut Sketch, s: usize, e: usize) {
     let dims = sk.dims.clone();
     for d in &dims {
@@ -755,31 +1017,9 @@ fn recover_attachment_lines(b: &[u8], sk: &mut Sketch, s: usize, e: usize) {
         if cands.len() != 1 {
             continue;
         }
-        let ((x1, y1), (x2, y2)) = cands[0];
-        let mut ids = Vec::new();
-        for xy in [(x1, y1), (x2, y2)] {
-            let existing = sk.points.iter().find(|(_, p)| (p.0 - xy.0).hypot(p.1 - xy.1) < 1e-12).map(|(q, _)| *q);
-            match existing {
-                Some(q) => ids.push(q),
-                None => {
-                    let nid = sk.points.keys().max().copied().unwrap_or(0) + 1;
-                    sk.points.insert(nid, xy);
-                    ids.push(nid);
-                }
-            }
-        }
-        // (a line with these ends read already is the one meant, not a second over it)
-        let n = match sk.lines.iter().position(|l| (l.0 == ids[0] && l.1 == ids[1]) || (l.0 == ids[1] && l.1 == ids[0])) {
-            Some(n) => n,
-            None => {
-                sk.lines.push((ids[0], ids[1]));
-                let n = sk.lines.len() - 1;
-                sk.construction.insert(n);
-                n
-            }
-        };
-        sk.curve_of.insert(("line".to_string(), missing[0]), format!("l{}", n + 1));
+        link_attachment_line(sk, missing[0], cands[0]);
     }
+    recover_point_line_attachments(b, sk, s, e);
 }
 
 /// Two circles an equal relation (14) ties whose radii, as read, differ: the one whose point has
@@ -1098,6 +1338,262 @@ fn dedup(ps: &[u32]) -> Vec<u32> {
     out
 }
 
+/// Reconcile handle geometry with a uniquely matching segment record. Handle and segment
+/// identifiers need not use the same numbering, so compare the endpoint identifiers.
+fn recorded_arc_centres(sk: &mut Sketch) {
+    let p = &sk.points;
+    let d = |a: u32, b: u32| (p[&a].0 - p[&b].0).hypot(p[&a].1 - p[&b].1);
+    for (index, (a, b, centre)) in sk.arcs.iter_mut().enumerate() {
+        if !p.contains_key(centre) || sk.centre_of.get(centre) != Some(&0) ||
+            sk.centre_of.iter().any(|(q, n)| *n > 0 && p.contains_key(q) && d(*q, *centre) < TOL) {
+            continue;
+        }
+        let mut candidates = HashSet::new();
+        for ((kind, _), &(x, y, q)) in &sk.srec_geom {
+            let Some(q) = q else { continue };
+            if kind != "arc" || !((x == *a && y == *b) || (x == *b && y == *a)) ||
+                !p.contains_key(&q) || !sk.centre_of.get(&q).is_some_and(|n| *n > 0 && *n < 1000) {
+                continue;
+            }
+            let r = d(q, *a);
+            if r > TOL && (r - d(q, *b)).abs() <= 1e-6 * r {
+                candidates.insert(q);
+            }
+        }
+        if candidates.len() == 1 {
+            *centre = *candidates.iter().next().unwrap();
+            sk.alt_centres.shift_remove(&index);
+        }
+    }
+
+    // A counted centre can already belong to another curve. Reassign only
+    // uniquely paired segments when all proposals fit the recorded capacities.
+    // How ellipse-derived curves contribute to the point count is unverified.
+    if !sk.ellipses.is_empty() || !sk.conics.is_empty() {
+        return;
+    }
+    let pair = |a: u32, b: u32| (a.min(b), a.max(b));
+    let mut uses = HashMap::<u32, usize>::new();
+    let mut pairs = HashMap::<(u32, u32), usize>::new();
+    for &(a, b, c) in &sk.arcs {
+        *uses.entry(c).or_default() += 1;
+        *pairs.entry(pair(a, b)).or_default() += 1;
+    }
+    for &(c, _) in &sk.circles {
+        *uses.entry(c).or_default() += 1;
+    }
+    let mut records = HashMap::<(u32, u32), Vec<u32>>::new();
+    for ((kind, _), &(a, b, c)) in &sk.srec_geom {
+        if kind == "arc" {
+            if let Some(c) = c {
+                records.entry(pair(a, b)).or_default().push(c);
+            }
+        }
+    }
+    let mut proposals = Vec::new();
+    for (index, &(a, b, centre)) in sk.arcs.iter().enumerate() {
+        let count = sk.centre_of.get(&centre).copied().unwrap_or(0) as usize;
+        let key = pair(a, b);
+        let Some(qs) = records.get(&key) else { continue };
+        if count == 0 || count >= 1000 || uses.get(&centre).copied().unwrap_or(0) <= count ||
+            pairs.get(&key) != Some(&1) || qs.len() != 1 {
+            continue;
+        }
+        let q = qs[0];
+        let capacity = sk.centre_of.get(&q).copied().unwrap_or(0);
+        if q == centre || capacity == 0 || capacity >= 1000 ||
+            [a, b, centre, q].iter().any(|id| !p.contains_key(id)) {
+            continue;
+        }
+        let radius = d(q, a);
+        if d(centre, q) <= TOL || radius <= TOL || (radius - d(q, b)).abs() > 1e-6 * radius {
+            continue;
+        }
+        proposals.push((index, centre, q));
+    }
+    let mut outgoing = HashMap::<u32, usize>::new();
+    let mut incoming = HashMap::<u32, usize>::new();
+    for &(_, c, q) in &proposals {
+        *outgoing.entry(c).or_default() += 1;
+        *incoming.entry(q).or_default() += 1;
+    }
+    for (index, c, q) in proposals {
+        let excess = uses[&c] - sk.centre_of[&c] as usize;
+        let spare = (sk.centre_of[&q] as usize).saturating_sub(uses.get(&q).copied().unwrap_or(0));
+        if outgoing[&c] > excess || incoming[&q] > spare {
+            continue;
+        }
+        sk.arcs[index].2 = q;
+        sk.alt_centres.shift_remove(&index);
+    }
+    // A pair of valid centres can be exchanged even when neither point's
+    // capacity is exceeded. Require both unique segment records to point to
+    // the other's current centre, and preserve the number of uses.
+    let mut exchanges: HashMap<(u32, u32), Vec<usize>> = HashMap::new();
+    for (index, &(a, b, centre)) in sk.arcs.iter().enumerate() {
+        let key = pair(a, b);
+        let Some(qs) = records.get(&key).filter(|v| v.len() == 1) else { continue };
+        let q = qs[0];
+        if pairs.get(&key) != Some(&1) || q == centre
+            || !sk.centre_of.get(&centre).is_some_and(|n| *n > 0 && *n < 1000)
+            || !sk.centre_of.get(&q).is_some_and(|n| *n > 0 && *n < 1000)
+            || [a, b, centre, q].iter().any(|id| !p.contains_key(id)) {
+            continue;
+        }
+        let radius = d(q, a);
+        let old_radius = d(centre, a);
+        if !radius.is_finite() || !old_radius.is_finite() || radius <= TOL || old_radius <= TOL
+            || (radius - d(q, b)).abs() > 1e-6 * radius
+            || (old_radius - d(centre, b)).abs() > 1e-6 * old_radius {
+            continue;
+        }
+        exchanges.entry((centre, q)).or_default().push(index);
+    }
+    for (&(centre, q), indexes) in &exchanges {
+        let Some(reverse) = exchanges.get(&(q, centre)) else { continue };
+        if indexes.len() != 1 || reverse.len() != 1 || indexes[0] >= reverse[0] { continue; }
+        let (a, b) = (indexes[0], reverse[0]);
+        sk.arcs[a].2 = q;
+        sk.arcs[b].2 = centre;
+        sk.alt_centres.shift_remove(&a);
+        sk.alt_centres.shift_remove(&b);
+    }
+}
+
+#[cfg(test)]
+mod recorded_arc_tests {
+    use super::*;
+
+    fn sketch() -> Sketch {
+        let mut sk = Sketch::new("synthetic", 0);
+        sk.points.extend([(1, (3.0, -4.0)), (2, (3.0, 4.0)), (3, (3.0, 0.0)),
+            (4, (0.0, 0.0)), (5, (9.0, -4.0)), (6, (9.0, 4.0)), (7, (6.0, 0.0))]);
+        sk.arcs.push((1, 2, 3));
+        sk.lines.extend([(1, 5), (2, 6)]);
+        sk.centre_of.extend([(3, 0), (4, 1), (7, 1)]);
+        sk.srec_geom.insert(("arc".into(), 42), (2, 1, Some(4)));
+        sk
+    }
+
+    fn sweep(sk: &Sketch) -> f64 {
+        let (a, b, c) = sk.arcs[0];
+        let (x, y) = crate::design::arc_ends(sk, a, b, c);
+        let p = &sk.points;
+        let angle = |q: u32| (p[&q].1 - p[&c].1).atan2(p[&q].0 - p[&c].0);
+        (angle(y) - angle(x)).rem_euclid(2.0 * std::f64::consts::PI)
+    }
+
+    #[test]
+    fn unique_record_and_parallel_sides() {
+        let mut sk = sketch();
+        recorded_arc_centres(&mut sk);
+        assert_eq!(sk.arcs[0], (1, 2, 4));
+        assert!(sweep(&sk) > std::f64::consts::PI);
+        sk.long_arcs.insert(0);
+        assert!(sweep(&sk) < std::f64::consts::PI);
+        sk.long_arcs.clear();
+        sk.srec_geom.clear();
+        assert!(sweep(&sk) < std::f64::consts::PI);
+        sk.srec_geom.insert(("arc".into(), 42), (2, 1, Some(4)));
+        sk.construction.insert(0);
+        assert!(sweep(&sk) < std::f64::consts::PI);
+        sk.construction.clear();
+        sk.lines.push((1, 6));
+        assert!(sweep(&sk) < std::f64::consts::PI);
+    }
+
+    #[test]
+    fn ambiguous_record_centres_are_preserved() {
+        let mut sk = sketch();
+        sk.srec_geom.insert(("arc".into(), 43), (1, 2, Some(7)));
+        recorded_arc_centres(&mut sk);
+        assert_eq!(sk.arcs[0], (1, 2, 3));
+        sk.srec_geom.clear();
+        sk.srec_geom.insert(("arc".into(), 42), (1, 5, Some(4)));
+        recorded_arc_centres(&mut sk);
+        assert_eq!(sk.arcs[0], (1, 2, 3));
+    }
+
+    #[test]
+    fn overclaimed_centre_uses_unique_record_with_spare_capacity() {
+        let mut sk = sketch();
+        sk.centre_of.insert(3, 1);
+        sk.circles.push((3, 0.001));
+        sk.alt_centres.insert(0, (9.0, 0.0));
+        recorded_arc_centres(&mut sk);
+        assert_eq!(sk.arcs, [(1, 2, 4)]);
+        assert_eq!(sk.circles, [(3, 0.001)]);
+        assert!(sk.alt_centres.is_empty());
+    }
+
+    #[test]
+    fn overclaimed_centre_requires_unique_record_and_capacity() {
+        for ambiguity in 0..7 {
+            let mut sk = sketch();
+            sk.centre_of.insert(3, 1);
+            sk.circles.push((3, 0.001));
+            match ambiguity {
+                0 => { sk.srec_geom.insert(("arc".into(), 43), (1, 2, Some(7))); }
+                1 => sk.arcs.push((1, 2, 3)),
+                2 => sk.circles.push((4, 0.001)),
+                3 => { sk.srec_geom.insert(("arc".into(), 42), (1, 5, Some(4))); }
+                4 => { sk.points.insert(4, (0.0, 1.0)); }
+                5 => sk.ellipses.push((7, 5, 0.001)),
+                _ => sk.conics.push((1, 2, 5, 0.5)),
+            }
+            let before = sk.arcs.clone();
+            recorded_arc_centres(&mut sk);
+            assert_eq!(sk.arcs, before);
+        }
+    }
+
+    #[test]
+    fn reciprocal_centres_require_two_unique_segment_records() {
+        let make = || {
+            let mut sk = Sketch::new("synthetic", 0);
+            sk.points.extend([(1, (0.0, -1.0)), (2, (0.0, 1.0)),
+                (3, (0.0, -2.0)), (4, (0.0, 2.0)), (5, (-1.0, 0.0)), (6, (1.0, 0.0))]);
+            sk.arcs.extend([(1, 2, 5), (3, 4, 6)]);
+            sk.centre_of.extend([(5, 1), (6, 1)]);
+            sk.srec_geom.insert(("arc".into(), 10), (1, 2, Some(6)));
+            sk.srec_geom.insert(("arc".into(), 11), (3, 4, Some(5)));
+            sk
+        };
+        let mut sk = make();
+        recorded_arc_centres(&mut sk);
+        assert_eq!(sk.arcs, [(1, 2, 6), (3, 4, 5)]);
+        for ambiguity in 0..3 {
+            let mut sk = make();
+            match ambiguity {
+                0 => { sk.srec_geom.remove(&("arc".into(), 11)); }
+                1 => { sk.srec_geom.insert(("arc".into(), 12), (2, 1, Some(6))); }
+                _ => { sk.points.insert(6, (1.0, 0.5)); }
+            }
+            let before = sk.arcs.clone();
+            recorded_arc_centres(&mut sk);
+            assert_eq!(sk.arcs, before);
+        }
+    }
+
+    #[test]
+    fn sweep_indices_survive_profile_selection() {
+        let mut sk = sketch();
+        recorded_arc_centres(&mut sk);
+        sk.arcs.push((1, 2, 7));
+        let before = [crate::design::arc_ends_at(&sk, 0), crate::design::arc_ends_at(&sk, 1)];
+        sk.long_arcs.insert(0);
+        assert_eq!(crate::design::arc_ends_at(&sk, 0), (before[0].1, before[0].0));
+        assert_eq!(crate::design::arc_ends_at(&sk, 1), before[1]);
+        let dropped = select_sketch_loops(&sk, &[vec!["a2".into()]]);
+        assert!(dropped.long_arcs.is_empty());
+        sk.long_arcs = [1].into_iter().collect();
+        let kept = select_sketch_loops(&sk, &[vec!["a2".into()]]);
+        assert_eq!(kept.long_arcs, [0].into_iter().collect());
+        assert_eq!(crate::design::arc_ends_at(&kept, 0), (before[1].1, before[1].0));
+    }
+
+}
+
 /// A circle or arc whose centre, as chosen, the file says is no curve's centre (`centre_of` 0):
 /// the nearest point that is one and has no curve yet (an arc's as far from both its ends), where
 /// there is any. Seen: a circle's point and its centre are mostly numbered one after the other,
@@ -1302,6 +1798,7 @@ fn place_curves(sk: &mut Sketch, curves: &IndexMap<(String, u16), Vec<u32>>, pla
                 sk.arcs.push((ps[0], ps[1], c));
                 sk.curve_of.insert(("arc".into(), *cid), format!("a{}", sk.arcs.len()));
             } else {
+                sk.circle_markers.insert(ps[0]);
                 sk.circles.push((c, d(c, ps[0])));
                 sk.curve_of.insert(("arc".into(), *cid), format!("c{}", sk.circles.len()));
             }
@@ -1432,6 +1929,89 @@ fn symmetric_points(sk: &mut Sketch) {
             sk.points.insert(fix, to);
         }
     }
+}
+
+/// A circle's incorrectly selected centre can make it appear much larger than its
+/// pattern copies. Two other linked circles establish a rigid motion from their
+/// recorded circumference points and centres. The moved source must also pass
+/// through the target's own circumference point. Ambiguity leaves it unchanged.
+fn recover_pattern_circles(sk: &mut Sketch, curves: &IndexMap<(String, u16), Vec<u32>>) {
+    const EPS: f64 = 1e-9;
+    type Point = (f64, f64);
+    #[derive(Clone, Copy)]
+    struct Circle { index: usize, centre: Point, marker: Point, radius: f64 }
+    let mut circles = HashMap::<u32, Circle>::new();
+    for ((kind, hid), cid) in &sk.curve_of {
+        if kind != "arc" { continue }
+        let Some(i) = cid.strip_prefix('c').and_then(|n| n.parse::<usize>().ok()).and_then(|n| n.checked_sub(1)) else { continue };
+        let Some(&(centre, radius)) = sk.circles.get(i) else { continue };
+        let Some(markers) = curves.get(&(ARC.into(), *hid)) else { continue };
+        let markers = dedup(markers);
+        if markers.len() != 1 { continue }
+        let (Some(&p), Some(&m)) = (sk.points.get(&centre), sk.points.get(&markers[0])) else { continue };
+        if ![p.0, p.1, m.0, m.1, radius].iter().all(|v| v.is_finite())
+            || radius <= EPS || (hypot(p, m) - radius).abs() > EPS { continue }
+        circles.insert(*hid as u32, Circle { index: i, centre: p, marker: m, radius });
+    }
+    let mut links = HashSet::new();
+    for r in sk.relations.iter().filter(|r| r.kind == 57) {
+        for g in &r.groups {
+            let arcs: Vec<u32> = g.iter().filter(|h| h.cls == "arc").map(|h| h.id).collect();
+            if arcs.len() == 2 && arcs[0] != arcs[1] && arcs.iter().all(|h| circles.contains_key(h)) {
+                links.insert((arcs[0], arcs[1]));
+                links.insert((arcs[1], arcs[0]));
+            }
+        }
+    }
+    if !(3..=192).contains(&links.len()) { return }
+    let mut links: Vec<_> = links.into_iter().collect();
+    links.sort_unstable();
+    let mut proposals: HashMap<usize, Vec<(Point, f64)>> = HashMap::new();
+    for &(src, dst) in &links {
+        let (source, dest) = (circles[&src], circles[&dst]);
+        if (source.radius - dest.radius).abs() <= EPS { continue }
+        let witnesses: Vec<_> = links.iter().copied().filter(|&(a, b)| {
+            a != b && a != src && a != dst && b != src && b != dst
+                && (circles[&a].radius - source.radius).abs() <= EPS
+                && (circles[&b].radius - source.radius).abs() <= EPS
+        }).collect();
+        for (n, &(a, b)) in witnesses.iter().enumerate() {
+            for &(c, d) in &witnesses[n + 1..] {
+                if a == c || a == d || b == c || b == d { continue }
+                let (a, b, c, d) = (circles[&a], circles[&b], circles[&c], circles[&d]);
+                let length = hypot(a.marker, c.marker);
+                if length <= EPS || (length - hypot(b.marker, d.marker)).abs() > EPS { continue }
+                let (ux, uy) = (c.marker.0 - a.marker.0, c.marker.1 - a.marker.1);
+                let (vx, vy) = (d.marker.0 - b.marker.0, d.marker.1 - b.marker.1);
+                let (co, sn) = ((ux*vx + uy*vy) / length.powi(2), (ux*vy - uy*vx) / length.powi(2));
+                let move_point = |p: Point| {
+                    let (x, y) = (p.0 - a.marker.0, p.1 - a.marker.1);
+                    (b.marker.0 + co*x - sn*y, b.marker.1 + sn*x + co*y)
+                };
+                if hypot(move_point(a.centre), b.centre) > EPS || hypot(move_point(c.centre), d.centre) > EPS
+                    || hypot(move_point(source.marker), dest.marker) > EPS { continue }
+                let centre = move_point(source.centre);
+                if (hypot(centre, dest.marker) - source.radius).abs() <= EPS {
+                    proposals.entry(dest.index).or_default().push((centre, source.radius));
+                }
+            }
+        }
+    }
+    let mut proposals: Vec<_> = proposals.into_iter().collect();
+    proposals.sort_by_key(|(i, _)| *i);
+    for (i, options) in proposals {
+        let (centre, radius) = options[0];
+        if options.iter().skip(1).any(|(p, r)| hypot(centre, *p) > EPS || (radius - r).abs() > EPS) { continue }
+        let pid = sk.points.keys().copied().max().unwrap_or(0).saturating_add(1).max(20_000_000);
+        if sk.points.contains_key(&pid) { continue }
+        sk.points.insert(pid, centre);
+        sk.circles[i] = (pid, radius);
+    }
+}
+
+#[cfg(test)]
+mod pattern_circle_tests {
+    include!("pattern_circle_tests.rs");
 }
 
 fn centres_from_relations(sk: &mut Sketch) {
@@ -1786,7 +2366,12 @@ fn recover_dimension_lines(sk: &mut Sketch) {
         for &a in &candidates[&pair[0]] {
             for &b in &candidates[&pair[1]] {
                 let proposed = HashMap::from([(pair[0], a), (pair[1], b)]);
-                if unresolved_pairs.iter().all(|(dim, _)| valid_distance(sk, &p, dim, &proposed)) {
+                // Independent pairs have their own dimensions. Check every
+                // dimension involving either proposed reference, including
+                // dimensions to already resolved lines.
+                if sk.dims.iter().filter(|dim| dim.cls == "sgLLDist" && dim.handles.iter().any(|h|
+                    h.cls == "sgLineHandle" && pair.contains(&h.id)))
+                    .all(|dim| valid_distance(sk, &p, dim, &proposed)) {
                     valid_pairs.push(proposed);
                 }
             }
@@ -1900,6 +2485,10 @@ pub fn select_sketch_loops(sk: &Sketch, loops: &[Vec<String>]) -> Sketch {
         } else if cid.starts_with('a') {
             if let Some(arc) = cid[1..].parse::<usize>().ok().and_then(|n| sk.arcs.get(n.saturating_sub(1))) {
                 contour_points.extend([arc.0, arc.1, arc.2]);
+            }
+        } else if cid.starts_with('s') {
+            if let Some(spline) = cid[1..].parse::<usize>().ok().and_then(|n| sk.splines.get(n.saturating_sub(1))) {
+                contour_points.extend(spline);
             }
         } else if cid.starts_with('c') {
             if let Some(circle) = cid[1..].parse::<usize>().ok().and_then(|n| sk.circles.get(n.saturating_sub(1))) {
@@ -2019,7 +2608,13 @@ pub fn select_sketch_loops(sk: &Sketch, loops: &[Vec<String>]) -> Sketch {
     let arc_old: Vec<usize> = (0..sk.arcs.len()).filter(|n| keep.contains(&format!("a{}", n + 1))).collect();
     let circle_old: Vec<usize> = (0..sk.circles.len()).filter(|n| keep.contains(&format!("c{}", n + 1))).collect();
     out.arcs = arc_old.iter().map(|&n| sk.arcs[n]).collect();
+    out.long_arcs = arc_old.iter().enumerate().filter_map(|(new, old)|
+        sk.long_arcs.contains(old).then_some(new)).collect();
     out.circles = circle_old.iter().map(|&n| sk.circles[n]).collect();
+    let spline_old: Vec<usize> = (0..sk.splines.len()).filter(|n| keep.contains(&format!("s{}", n + 1))).collect();
+    out.splines = spline_old.iter().map(|&n| sk.splines[n].clone()).collect();
+    out.spline_curves = spline_old.iter().filter_map(|&n| sk.spline_curves.get(n).cloned()).collect();
+    out.construction_splines = spline_old.iter().enumerate().filter(|(_, n)| sk.construction_splines.contains(n)).map(|(new, _)| new).collect();
     out.construction_arcs = (0..arc_old.len()).filter(|&new| added_curve_references.contains(&format!("a{}", arc_old[new] + 1))).collect();
     out.construction_circles = (0..circle_old.len()).filter(|&new| added_curve_references.contains(&format!("c{}", circle_old[new] + 1))).collect();
     // (the arcs the segment records call construction, renumbered with the arcs kept)
@@ -2041,6 +2636,9 @@ pub fn select_sketch_loops(sk: &Sketch, loops: &[Vec<String>]) -> Sketch {
             new += 1;
             renumbered.insert(format!("c{}", old + 1), format!("c{new}"));
         }
+    }
+    for (new, old) in spline_old.iter().enumerate() {
+        renumbered.insert(format!("s{}", old + 1), format!("s{}", new + 1));
     }
     out.curve_of = sk.curve_of.iter().filter_map(|(key, value)| renumbered.get(value).map(|v| (key.clone(), v.clone()))).collect();
     let allowed: HashSet<(String, u16)> = out.curve_of.keys().cloned().collect();
@@ -2073,7 +2671,8 @@ pub fn select_sketch_loops(sk: &Sketch, loops: &[Vec<String>]) -> Sketch {
         used.extend([a, b, centre]);
     }
     used.extend(out.circles.iter().map(|c| c.0));
-    let mut keep_point = |used: &mut HashSet<u32>, hid: u32| {
+    used.extend(out.splines.iter().flatten().copied());
+    let keep_point = |used: &mut HashSet<u32>, hid: u32| {
         if hid == 0 {
             used.insert(0);
         } else {
@@ -2286,10 +2885,10 @@ fn read_segments(b: &[u8], sk: &mut Sketch, s: usize, e: usize, partial: &IndexM
             continue;
         }
         let Some(j) = find_in(b, &[0xf0, 0x3f], i, i + 80) else { continue };
-        if b.get(j + 2..j + 4) == Some(&[0x1e, 0x00][..]) || b.get(j + 10..j + 12) == Some(&[0x1e, 0x00][..]) {
+        let k = j + 2 + if b.get(j + 2..j + 10) == Some(&[0u8; 8][..]) { 8 } else { 0 };
+        if (b.get(j + 2..j + 4) == Some(&[0x1e, 0x00][..]) || b.get(j + 10..j + 12) == Some(&[0x1e, 0x00][..])) && !curve_starts_at_30(b, k) {
             continue; // a point record
         }
-        let k = j + 2 + if b.get(j + 2..j + 10) == Some(&[0u8; 8][..]) { 8 } else { 0 };
         if k + 6 > b.len() {
             continue;
         }
@@ -2440,6 +3039,16 @@ pub fn param_value(b: &[u8], s: usize) -> Option<f64> {
     if b.get(i..i + 4) != Some(&[0xff; 4][..]) {
         return None;
     }
+    // The older layout (SolidWorks 2012) has 4 zero bytes fewer. Three zero bytes and the parameter's
+    // own number follow the value in both; a round value starts with zero bytes, and then only the
+    // place of that number tells them apart. A number of copies in the newer layout has its u32 where
+    // the older one has the double's exponent.
+    if let Some(v) = b.get(i + 4..i + 25) {
+        let zero = |r: std::ops::Range<usize>| v[r].iter().all(|x| *x == 0);
+        if zero(0..6) && zero(10..13) && !zero(13..17) && zero(17..21) && (v[9] != 0 || zero(6..10)) {
+            return Some(f64_at(b, i + 6));
+        }
+    }
     let mut j = i + 8;
     if b.get(j..j + 3) == Some(&[0xff, 0xfe, 0xff][..]) {
         j += 4 + 2 * *b.get(j + 3)? as usize;
@@ -2454,14 +3063,58 @@ pub fn param_value(b: &[u8], s: usize) -> Option<f64> {
     None
 }
 
-fn rel_head() -> &'static Regex {
-    static R: OnceLock<Regex> = OnceLock::new();
-    R.get_or_init(|| Regex::new(r"(?s-u)([\x00-\xff])\x00\x00\x00\x02\x00\x00\x00(?:\x00\x00){1,2}\xfe\xff\x00\x00").unwrap())
+/// The sketch's parameters that hold a number of copies, by name: the record of `param_value` with
+/// a u32 where a size has its double, and 3 more zero bytes. The last record is current.
+fn whole_numbers(b: &[u8], s: usize, e: usize) -> IndexMap<String, u32> {
+    let e = e.min(b.len());
+    let mut out = IndexMap::new();
+    for (j, nm) in parameter_records(b, s, e) {
+        out.shift_remove(&nm);
+        let mut i = j + 4 + 2 * b[j + 3] as usize + 8;
+        if b.get(i..i + 8) != Some(&[0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0]) { continue; }
+        i += 8;
+        if b.get(i..i + 3) == Some(&[0xff, 0xfe, 0xff]) {
+            let Some(&n) = b.get(i + 3) else { continue };
+            i += 4 + 2 * n as usize;
+        }
+        if i + 9 <= e && b[i..i + 2] == [0; 2] && b[i + 6..i + 9] == [0; 3] {
+            let n = u32_at(b, i + 2);
+            if (2..=500).contains(&n) { out.insert(nm, n); }
+        }
+    }
+    out
 }
 
-fn handle_re() -> &'static Regex {
+fn rel_head() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
-    R.get_or_init(|| Regex::new(r"(?s-u)([\x00-\xff][\x80-\xff])([\x00-\xff]{2})\xff\xff\xff\xff\x00\x00\x00\x00").unwrap())
+    R.get_or_init(|| Regex::new(r"(?s-u)([\x00-\xff])\x00\x00\x00\x02\x00[\x00\x01]\x00(?:\x00\x00){1,2}\xfe\xff\x00\x00").unwrap())
+}
+
+fn handle_re(short: bool) -> &'static Regex {
+    static R: OnceLock<[Regex; 2]> = OnceLock::new();
+    &R.get_or_init(|| [
+        Regex::new(r"(?s-u)([\x00-\xff][\x80-\xff])([\x00-\xff]{2})\xff\xff\xff\xff\x00\x00\x00\x00").unwrap(),
+        Regex::new(r"(?s-u)([\x00-\xff][\x80-\xfe]|\xff\xff)([\x00-\xff]{2})\xff\xff\xff\xff").unwrap(),
+    ])[short as usize]
+}
+
+/// Whether references in these records are 8 bytes, `<class tag> <u16 id> FF FF FF FF`, as files
+/// saved by SolidWorks 2012 have them. Later ones add 4 zero bytes. Told by where two follow each
+/// other, as the two operands of a dimension or the curves through a point do; a sketch without
+/// such a pair (circles alone) goes by the rest of the file, as no file mixes the two.
+fn short_handles(b: &[u8], s: usize, e: usize) -> bool {
+    static R: OnceLock<[Regex; 2]> = OnceLock::new();
+    let [two, two_short] = R.get_or_init(|| [
+        Regex::new(r"(?s-u)(?:[\x00-\xff][\x80-\xfe][\x00-\xff]{2}\xff{4}\x00{4}){2}").unwrap(),
+        Regex::new(r"(?s-u)(?:[\x00-\xff][\x80-\xfe][\x00-\xff]{2}\xff{4}){2}").unwrap(),
+    ]);
+    let Some(r) = b.get(s..e.min(b.len())) else { return false };
+    !two.is_match(r) && (two_short.is_match(r) || !two.is_match(b) && two_short.is_match(b))
+}
+
+/// Whether a reference of the given size starts at k: a class tag, a number and its filling.
+fn handle_at(b: &[u8], k: usize, short: bool) -> bool {
+    b[k + 1] & 0x80 != 0 && b[k + 4..k + 8] == [0xff; 4] && if short { b[k + 1] != 0xff } else { b[k + 8..k + 12] == [0; 4] }
 }
 
 pub(super) fn parameter_records(b: &[u8], s: usize, e: usize) -> Vec<(usize, String)> {
@@ -2522,51 +3175,68 @@ fn legacy_dimension_lines(b: &[u8], tags: &Tags, j: usize, end: usize,
                           raw: &[(u32, f64, f64, bool)], order: &[u32],
                           sk: &Sketch, cls: &str, value: f64) -> Vec<Handle> {
     let Some(refs) = legacy_dimension_refs(b, tags, j, end) else { return Vec::new() };
-    let lines = |h: u16| {
-        [Some(h), h.checked_add(1)].into_iter().flatten().filter_map(|id| {
-            let cid = sk.curve_of.get(&("line".into(), id))?;
-            let n = cid.strip_prefix('l')?.parse::<usize>().ok()?.checked_sub(1)?;
-            let &(a, c) = sk.lines.get(n)?;
-            Some((id, cid.clone(), *sk.points.get(&a)?, *sk.points.get(&c)?))
-        }).collect::<Vec<_>>()
-    };
-    let mut matches: Vec<(String, Vec<Handle>)> = Vec::new();
-    if cls == "sgLLDist" && refs.iter().all(|(k, _)| k == "sgLineHandle") {
-        for (h1, c1, a, b1) in lines(refs[0].1) {
-            for (h2, c2, c, d) in lines(refs[1].1) {
-                let (u, v) = ((b1.0-a.0, b1.1-a.1), (d.0-c.0, d.1-c.1));
-                let (lu, lv) = (u.0.hypot(u.1), v.0.hypot(v.1));
-                if c1 == c2 || lu == 0.0 || lv == 0.0 || (u.0*v.1-u.1*v.0).abs() > 1e-9*lu*lv { continue; }
-                let distance = ((a.0-c.0)*v.1-(a.1-c.1)*v.0).abs()/lv;
-                let key = format!("{c1}:{c2}");
-                if (distance-value.abs()).abs() < 1e-9 && !matches.iter().any(|(k, _)| *k == key) {
-                    matches.push((key, vec![Handle { cls: "sgLineHandle".into(), id: h1 as u32 },
-                                          Handle { cls: "sgLineHandle".into(), id: h2 as u32 }]));
+    for records in [false, true] {
+        let lines = |h: u16| {
+            let mut found = [Some(h), h.checked_add(1)].into_iter().flatten().filter_map(|id| {
+                let cid = sk.curve_of.get(&("line".into(), id))?;
+                let n = cid.strip_prefix('l')?.parse::<usize>().ok()?.checked_sub(1)?;
+                let &(a, c) = sk.lines.get(n)?;
+                let key = if records { format!("{}:{}", a.min(c), a.max(c)) } else { cid.clone() };
+                Some((id, key, *sk.points.get(&a)?, *sk.points.get(&c)?))
+            }).collect::<Vec<_>>();
+            // Curve records have a separate id space. Keep the record id for the
+            // writer's dimension-only pass, which materialises its saved endpoints.
+            if let Some(&(a, c, None)) = if records { sk.srec_geom.get(&("line".into(), h)) } else { None } {
+                if a != c {
+                    if let (Some(&pa), Some(&pc)) = (sk.points.get(&a), sk.points.get(&c)) {
+                        found.push((h, format!("{}:{}", a.min(c), a.max(c)), pa, pc));
+                    }
+                }
+            }
+            found
+        };
+        let mut matches: Vec<(String, Vec<Handle>)> = Vec::new();
+        if cls == "sgLLDist" && refs.iter().all(|(k, _)| k == "sgLineHandle") {
+            for (h1, c1, a, b1) in lines(refs[0].1) {
+                for (h2, c2, c, d) in lines(refs[1].1) {
+                    let (u, v) = ((b1.0-a.0, b1.1-a.1), (d.0-c.0, d.1-c.1));
+                    let (lu, lv) = (u.0.hypot(u.1), v.0.hypot(v.1));
+                    if c1 == c2 || lu == 0.0 || lv == 0.0 || (u.0*v.1-u.1*v.0).abs() > 1e-9*lu*lv { continue; }
+                    let distance = ((a.0-c.0)*v.1-(a.1-c.1)*v.0).abs()/lv;
+                    let key = format!("{c1}:{c2}");
+                    if (distance-value.abs()).abs() < 1e-9 && !matches.iter().any(|(k, _)| *k == key) {
+                        matches.push((key, vec![Handle { cls: "sgLineHandle".into(), id: h1 as u32 },
+                                              Handle { cls: "sgLineHandle".into(), id: h2 as u32 }]));
+                    }
+                }
+            }
+        } else if cls == "sgPntLineDist" && matches!(refs[0].0.as_str(), "sgSketch" | "sgPointHandle") && refs[1].0 == "sgLineHandle" {
+            let Some(&(pid, x, y, true)) = raw.get(refs[0].1 as usize) else { return Vec::new() };
+            let positions: Vec<_> = order.iter().enumerate().filter(|(_, q)| {
+                **q == pid && sk.points.get(*q).is_some_and(|p| (p.0-x).hypot(p.1-y) < 1e-12)
+            }).map(|(i, _)| i).collect();
+            if positions.len() != 1 { return Vec::new(); }
+            let pos = positions[0];
+            let p = sk.points[&order[pos]];
+            for (id, cid, a, c) in lines(refs[1].1) {
+                let (dx, dy) = (c.0-a.0, c.1-a.1);
+                let length = dx.hypot(dy);
+                let distance = if length > 0.0 { ((p.0-a.0)*dy-(p.1-a.1)*dx).abs()/length } else { -1.0 };
+                if (distance-value).abs() < 1e-9 && !matches.iter().any(|(k, _)| *k == cid) {
+                    matches.push((cid, vec![Handle { cls: "sgPointHandle".into(), id: pos as u32 },
+                                            Handle { cls: "sgLineHandle".into(), id: id as u32 }]));
                 }
             }
         }
-    } else if cls == "sgPntLineDist" && matches!(refs[0].0.as_str(), "sgSketch" | "sgPointHandle") && refs[1].0 == "sgLineHandle" {
-        let Some(&(pid, x, y, true)) = raw.get(refs[0].1 as usize) else { return Vec::new() };
-        let positions: Vec<_> = order.iter().enumerate().filter(|(_, q)| {
-            **q == pid && sk.points.get(*q).is_some_and(|p| (p.0-x).hypot(p.1-y) < 1e-12)
-        }).map(|(i, _)| i).collect();
-        if positions.len() != 1 { return Vec::new(); }
-        let pos = positions[0];
-        let p = sk.points[&order[pos]];
-        for (id, cid, a, c) in lines(refs[1].1) {
-            let (dx, dy) = (c.0-a.0, c.1-a.1);
-            let length = dx.hypot(dy);
-            let distance = if length > 0.0 { ((p.0-a.0)*dy-(p.1-a.1)*dx).abs()/length } else { -1.0 };
-            if (distance-value).abs() < 1e-9 && !matches.iter().any(|(k, _)| *k == cid) {
-                matches.push((cid, vec![Handle { cls: "sgPointHandle".into(), id: pos as u32 },
-                                        Handle { cls: "sgLineHandle".into(), id: id as u32 }]));
-            }
+        if !matches.is_empty() {
+            return if matches.len() == 1 { matches.pop().unwrap().1 } else { Vec::new() };
         }
     }
-    if matches.len() == 1 { matches.pop().unwrap().1 } else { Vec::new() }
+    Vec::new()
 }
 
-pub(super) fn dimension_handles(b: &[u8], tags: &Tags, j: usize, end: usize, parameters: &[(usize, String)]) -> Vec<Handle> {
+pub(super) fn dimension_handles(b: &[u8], tags: &Tags, j: usize, end: usize, parameters: &[(usize, String)], short: bool) -> Vec<Handle> {
+    let size = if short { 8 } else { 12 };
     let mut end = parameters.iter().filter(|(at, _)| *at > j).map(|(at, _)| *at).min().unwrap_or(end).min(end).min(b.len());
     if j < end {
         if let Some(m) = rel_head().find(&b[j..end]) {
@@ -2575,14 +3245,14 @@ pub(super) fn dimension_handles(b: &[u8], tags: &Tags, j: usize, end: usize, par
     }
     let mut handles = Vec::new();
     let mut k = j;
-    while k + 12 <= end && k + 12 <= b.len() {
-        if b[k + 1] & 0x80 != 0 && b[k + 4..k + 8] == [0xff; 4] && b[k + 8..k + 12] == [0u8; 4] {
+    while k + size <= end && k + size <= b.len() {
+        if handle_at(b, k, short) {
             let mut cname = tags.get(&(u16_at(b, k) as u32)).cloned().unwrap_or_default();
             if cname == "moOriginProfileFeature_c" {
                 cname = "sgPointHandle".into();
             }
             handles.push(Handle { cls: cname, id: u16_at(b, k + 2) as u32 });
-            k += 12;
+            k += size;
         } else {
             if !handles.is_empty() {
                 break;
@@ -2591,6 +3261,251 @@ pub(super) fn dimension_handles(b: &[u8], tags: &Tags, j: usize, end: usize, par
         }
     }
     handles
+}
+
+/// The first run of handles from j, (class tag, number), where it is a run of two.
+fn two_handles(b: &[u8], j: usize, end: usize, short: bool) -> Vec<(u32, u32)> {
+    let (mut out, mut k, size) = (Vec::new(), j, if short { 8 } else { 12 });
+    while k + size <= end.min(b.len()) {
+        if handle_at(b, k, short) {
+            out.push((u16_at(b, k) as u32, u16_at(b, k + 2) as u32));
+            k += size;
+        } else if !out.is_empty() {
+            break;
+        } else {
+            k += 1;
+        }
+    }
+    if out.len() == 2 { out } else { Vec::new() }
+}
+
+/// The class of distance or angle that is exactly v between the points and lines at these places
+/// in the sketch's own lists of records.
+fn measured_as(sk: &Sketch, operands: &[Handle], v: f64) -> Option<&'static str> {
+    type P = (f64, f64);
+    let v = v.abs();
+    let (mut points, mut lines): (Vec<P>, Vec<(P, P, bool)>) = (Vec::new(), Vec::new());
+    for h in operands {
+        if h.cls == "sgLineHandle" {
+            let (a, c, _, axis) = sk.record_lines.get(h.id as usize).copied().flatten()?;
+            let (a, c) = (*sk.points.get(&a)?, *sk.points.get(&c)?);
+            if (a.0 - c.0).hypot(a.1 - c.1) < 1e-9 { return None; }
+            lines.push((a, c, axis));
+        } else {
+            points.push(*sk.points.get(&sk.raw_point_ids.get(h.id as usize).copied().flatten()?)?);
+        }
+    }
+    let off = |p: P, line: &(P, P, bool)| {
+        let &((ax, ay), (bx, by), axis) = line;
+        let d = ((p.0 - ax) * (by - ay) - (p.1 - ay) * (bx - ax)).abs() / (bx - ax).hypot(by - ay);
+        (d - v).abs() < 1e-9 || axis && (2.0 * d - v).abs() < 1e-9
+    };
+    match (&points[..], &lines[..]) {
+        ([p, q], []) => {
+            let (dx, dy) = ((p.0 - q.0).abs(), (p.1 - q.1).abs());
+            [("sgPntPntDist", dx.hypot(dy)), ("sgPntPntHorDist", dx), ("sgPntPntVertDist", dy)]
+                .into_iter().find(|(_, d)| (d - v).abs() < 1e-9).map(|(cls, _)| cls)
+        }
+        ([p], [line]) => off(*p, line).then_some("sgPntLineDist"),
+        ([], [one, two]) => {
+            if off(one.0, two) && off(one.1, two) || off(two.0, one) && off(two.1, one) { return Some("sgLLDist"); }
+            let way = |l: &(P, P, bool)| (l.1 .1 - l.0 .1).atan2(l.1 .0 - l.0 .0);
+            let turn = way(one) - way(two);
+            let pi = std::f64::consts::PI;
+            [turn - v, -turn - v].into_iter().any(|x| (x - pi * (x / pi).round()).abs() < 1e-9).then_some("sgAnglDim")
+        }
+        _ => None,
+    }
+}
+
+/// A dimension's operands with each circle or arc, named by its place among their records, taken by
+/// its centre; two with one centre stay, where v is the gap between them. None where it names a
+/// circle not read, or two with one centre measure something else.
+fn circles_apart(sk: &Sketch, operands: &[Handle], v: f64) -> Option<Vec<Handle>> {
+    let rings = operands.iter().filter(|h| h.cls == "sgArcHandle")
+        .map(|h| sk.record_circles.get(h.id as usize).copied().flatten()).collect::<Option<Vec<_>>>()?;
+    let apart = |a: u32, b: u32| (sk.points[&a].0 - sk.points[&b].0).hypot(sk.points[&a].1 - sk.points[&b].1);
+    if let [(c, q, _), (c2, q2, _)] = rings[..] {
+        if apart(c, c2) < 1e-9 {
+            return (((apart(c, q) - apart(c2, q2)).abs() - v.abs()).abs() < 1e-9).then(|| operands.to_vec());
+        }
+    }
+    let mut centres = rings.iter().map(|r| sk.raw_point_ids.iter().position(|id| *id == Some(r.0)).unwrap() as u32);
+    Some(operands.iter().map(|h| if h.cls != "sgArcHandle" { h.clone() } else {
+        Handle { cls: "sgPointHandle".into(), id: centres.next().unwrap() }
+    }).collect())
+}
+
+/// Newer files keep a dimension's earlier states: a run of parameter records under one name, each
+/// with the two handles it had, the last one current. The class number before a record is not
+/// always known, so what the last one measures tells its class. Only for a sketch where more of
+/// them measure exactly than not; there one that does not is kept, unread, over an earlier state.
+/// A number of copies has the same record: read as a size it is next to nothing, and could seem to
+/// measure two points in line.
+fn current_dimensions(b: &[u8], tags: &Tags, sk: &mut Sketch, s: usize, e: usize) {
+    let e = e.min(b.len());
+    let parameters = parameter_records(b, s, e);
+    let mut last: IndexMap<&str, usize> = IndexMap::new();
+    for (n, (_, nm)) in parameters.iter().enumerate().filter(|(_, p)| !sk.counts.contains_key(&p.1)) { last.insert(nm, n); }
+    let (mut read, mut right, mut measured) = (Vec::new(), 0, Vec::new());
+    for (nm, n) in last {
+        let j = parameters[n].0;
+        let end = parameters.get(n + 1).map_or(e, |p| p.0).min(j + 400);
+        if j < s + 10 || b[j - 8..j - 4] != [0; 4] { continue; }
+        let handles = two_handles(b, j, end, sk.short_handles);
+        let Some(v) = param_value(b, j - 2).filter(|v| *v != 0.0 && v.is_finite()) else { continue };
+        if handles.is_empty() { continue; }
+        let mut operands: Vec<Handle> = handles.iter().map(|&(tag, id)| Handle {
+            cls: tags.get(&tag).filter(|c| matches!(c.as_str(), "sgLineHandle" | "sgArcHandle")).cloned().unwrap_or_else(|| "sgPointHandle".into()), id,
+        }).collect();
+        operands.sort_by_key(|h| h.cls == "sgLineHandle");
+        let apart = circles_apart(sk, &operands, v);
+        let cls = apart.as_ref().and_then(|on| if on[0].cls == "sgArcHandle" { Some("sgPntPntDist") } else { measured_as(sk, on, v) });
+        right += cls.is_some() as usize;
+        if let (Some(cls), Some(on)) = (cls, apart) {
+            measured.push(Dim { name: nm.to_string(), cls: cls.into(), value: v, handles: on });
+        }
+        let guess = ["sgPntPntDist", "sgPntLineDist", "sgLLDist"][operands.iter().filter(|h| h.cls == "sgLineHandle").count()];
+        read.push(Dim { name: nm.to_string(), cls: cls.unwrap_or(guess).into(), value: v, handles: operands });
+    }
+    if 2 * right <= read.len() { return; }
+    sk.measured = measured;
+    for dim in read {
+        match sk.dims.iter_mut().find(|d| d.name == dim.name) {
+            None => sk.dims.push(dim),
+            Some(old) if (old.value.abs() - dim.value.abs()).abs() > 1e-9 => *old = dim,
+            _ => {}
+        }
+    }
+}
+
+/// Whether a value (metres or radians) is the one SolidWorks shows, as far as that is rounded: a
+/// text with a degree sign is an angle, any other a length in the unit (as mm).
+fn shown_as(text: &str, value: f64, unit: f64) -> bool {
+    static R: OnceLock<[regex::Regex; 2]> = OnceLock::new();
+    let [other, number] = R.get_or_init(|| [regex::Regex::new(r"<[^>]*>|[0-9]+ ?[xX] ").unwrap(), regex::Regex::new(r"[0-9]*[.,]?[0-9]+").unwrap()]);
+    let value = if text.contains('°') { value.to_degrees() } else { value * 1000.0 / unit }.abs();
+    number.find_iter(&other.replace_all(text, " ")).any(|m| {
+        let digits = m.as_str().replace(',', ".");
+        let places = digits.split_once('.').map_or(0, |(_, part)| part.len() as i32);
+        let shown: f64 = digits.parse().unwrap_or(0.0);
+        shown != 0.0 && (value - shown).abs() <= 0.5001 * 10f64.powi(-places) + 1e-9
+    })
+}
+
+/// The unit SolidWorks shows the file's lengths in, as mm: the one in which most of the shown
+/// lengths fit a parameter record of their name. sketches: (start, end, [(name, text), ...]).
+pub(super) fn shown_unit(b: &[u8], sketches: &[(usize, usize, &[(String, String)])], units: &[f64]) -> Option<f64> {
+    let mut fit = vec![0; units.len()];
+    for &(s, e, shown) in sketches.iter().filter(|x| !x.2.is_empty()) {
+        let mut values: HashMap<String, Vec<f64>> = HashMap::new();
+        for (j, nm) in parameter_records(b, s, e.min(b.len())) {
+            if let Some(v) = param_value(b, j.saturating_sub(2)).filter(|v| v.is_finite()) {
+                values.entry(nm).or_default().push(v);
+            }
+        }
+        for (nm, text) in shown.iter().filter(|x| !x.1.contains('°')) {
+            for (n, unit) in units.iter().enumerate() {
+                fit[n] += values.get(nm).is_some_and(|vs| vs.iter().any(|v| shown_as(text, *v, *unit))) as usize;
+            }
+        }
+    }
+    let best = *fit.iter().max()?;
+    let mut first = (0..units.len()).filter(|n| fit[*n] == best);
+    let n = first.next()?;
+    (best > 0 && first.next().is_none()).then(|| units[n])
+}
+
+/// A sketch keeps a dimension's earlier states and those of others that had its name. The one in
+/// force has the value SolidWorks shows for it, and is an angle where that has a degree sign. So a
+/// dimension read otherwise, or not at all, is taken from the last record that fits.
+fn shown_dimensions(b: &[u8], tags: &Tags, sk: &mut Sketch, s: usize, e: usize) {
+    static R: OnceLock<regex::Regex> = OnceLock::new();
+    let round = R.get_or_init(|| regex::Regex::new(r"(?i)^\s*(?:R|Ø|DIA|<MOD-DIAM>)").unwrap());
+    let Some(unit) = sk.shown_unit else { return };
+    let e = e.min(b.len());
+    let parameters = parameter_records(b, s, e);
+    let known: HashMap<String, usize> = sk.dims.iter().enumerate().map(|(n, d)| (d.name.clone(), n)).collect();
+    for (nm, text) in &sk.shown.clone() {
+        if sk.counts.contains_key(nm) { continue; }
+        let angle = text.contains('°');
+        let now = known.get(nm).map(|n| &sk.dims[*n]).filter(|d| shown_as(text, d.value, unit));
+        let (v, mut handles) = if let Some(now) = now {
+            if (now.cls == "sgAnglDim") == angle { continue; }
+            (now.value, now.handles.clone())
+        } else {
+            let fits = parameters.iter().filter(|p| p.1 == *nm)
+                .filter_map(|p| param_value(b, p.0.saturating_sub(2)).filter(|v| v.is_finite() && shown_as(text, *v, unit)).map(|v| (p.0, v))).last();
+            let Some((j, v)) = fits else { continue };
+            (v, dimension_handles(b, tags, j, e.min(j + 400), &parameters, sk.short_handles))
+        };
+        let round_one = handles.len() == 1 && round.is_match(text);
+        for h in &mut handles {
+            if !matches!(h.cls.as_str(), "sgPointHandle" | "sgLineHandle" | "sgArcHandle") {
+                h.cls = if round_one { "sgArcHandle" } else { "sgPointHandle" }.into();
+            }
+        }
+        let lines = handles.iter().filter(|h| h.cls == "sgLineHandle").count();
+        let mut exact = false;
+        let cls = if angle {
+            if handles.len() != 2 || lines != 2 { continue; }
+            exact = measured_as(sk, &handles, v) == Some("sgAnglDim");
+            "sgAnglDim"
+        } else if round_one {
+            if handles[0].cls != "sgArcHandle" { continue; }
+            "sgCircleDim"
+        } else if handles.len() == 2 {
+            handles.sort_by_key(|h| h.cls == "sgLineHandle");
+            let apart = circles_apart(sk, &handles, v);
+            let cls = apart.as_ref().and_then(|on| if on[0].cls == "sgArcHandle" { Some("sgPntPntDist") } else { measured_as(sk, on, v) });
+            match (cls.filter(|c| *c != "sgAnglDim"), apart) {
+                (Some(cls), Some(on)) => { handles = on; exact = true; cls }
+                _ => ["sgPntPntDist", "sgPntLineDist", "sgLLDist"][lines],
+            }
+        } else {
+            continue;
+        };
+        let dim = Dim { name: nm.clone(), cls: cls.into(), value: v, handles };
+        sk.measured.retain(|m| m.name != *nm);
+        if exact { sk.measured.push(dim.clone()); }
+        match known.get(nm) {
+            Some(n) => sk.dims[*n] = dim,
+            None => sk.dims.push(dim),
+        }
+    }
+}
+
+/// A distance along an axis between two points as far apart both ways fits either axis. Its
+/// record's class tells which: the class name where it is declared, else the class number, which
+/// is the same all through the file, where the other distances with it all run along one axis.
+pub(super) fn settle_axes(b: &[u8], mut sketches: Vec<&mut Sketch>) {
+    const AXES: [&str; 2] = ["sgPntPntHorDist", "sgPntPntVertDist"];
+    let mut told: IndexMap<[u8; 2], HashSet<&str>> = IndexMap::new();
+    let mut open = Vec::new();
+    for (k, sk) in sketches.iter().enumerate() {
+        let last: HashMap<String, usize> = parameter_records(b, sk.offset, sk.end.min(b.len())).into_iter().map(|(j, nm)| (nm, j)).collect();
+        for (n, m) in sk.measured.iter().enumerate() {
+            let Some(cls) = AXES.into_iter().find(|c| *c == m.cls) else { continue };
+            let Some(&j) = last.get(&m.name).filter(|j| **j >= 24) else { continue };
+            let at = |h: &Handle| sk.raw_point_ids.get(h.id as usize).copied().flatten().and_then(|p| sk.points.get(&p)).copied();
+            let [Some(p), Some(q)] = [at(&m.handles[0]), at(&m.handles[1])] else { continue };
+            let named = AXES.into_iter().find(|c| b[..j - 8].ends_with(c.as_bytes()));
+            let number = [b[j - 10], b[j - 9]];
+            if ((p.0 - q.0).abs() - (p.1 - q.1).abs()).abs() < 1e-9 {
+                open.push((k, n, named, number));
+            } else if named.is_none() {
+                told.entry(number).or_default().insert(cls);
+            }
+        }
+    }
+    for (k, n, named, number) in open {
+        let one = told.get(&number).filter(|t| t.len() == 1).and_then(|t| t.iter().next().copied());
+        let Some(cls) = named.or(one) else { continue };
+        let sk = &mut *sketches[k];
+        let was = std::mem::replace(&mut sk.measured[n].cls, cls.into());
+        let name = &sk.measured[n].name;
+        for d in sk.dims.iter_mut().filter(|d| d.name == *name && d.cls == was) { d.cls = cls.into(); }
+    }
 }
 
 /// Read each dimension class's current parameter and only the handles before the next parameter.
@@ -2606,7 +3521,7 @@ fn read_dimensions(b: &[u8], raw_tags: &Tags, declared: &Tags, sk: &mut Sketch, 
             for rel in rel_head().captures_iter(&b[s..e]) {
                 let start = s + rel.get(0).unwrap().end();
                 let end = e.min(start + 200);
-                for h in handle_re().captures_iter(&b[start..end]) {
+                for h in handle_re(sk.short_handles).captures_iter(&b[start..end]) {
                     let tag = u16_at(b, start + h.get(1).unwrap().start()) as u32;
                     if !matches!(raw_tags.get(&tag).map(String::as_str), Some("sgPointHandle" | "sgLineHandle" | "sgArcHandle")) {
                         unknown.insert(tag);
@@ -2659,7 +3574,7 @@ fn read_dimensions(b: &[u8], raw_tags: &Tags, declared: &Tags, sk: &mut Sketch, 
             continue;
         }
         if let Some(Some(cls)) = boundaries.iter().filter(|(at, _)| *at <= j - 10).map(|(_, cls)| cls).last() {
-            let handles = dimension_handles(b, tags, j, e, &parameters);
+            let handles = dimension_handles(b, tags, j, e, &parameters, sk.short_handles);
             let count = |kind: &str| handles.iter().filter(|h| h.cls == kind).count();
             let compatible = match cls.as_str() {
                 "sgPntPntDist" | "sgPntPntHorDist" | "sgPntPntVertDist" => count("sgPointHandle") >= 2,
@@ -2686,7 +3601,7 @@ fn read_dimensions(b: &[u8], raw_tags: &Tags, declared: &Tags, sk: &mut Sketch, 
         if nm.is_empty() {
             continue;
         }
-        let handles = dimension_handles(b, tags, j, end, &parameters);
+        let handles = dimension_handles(b, tags, j, end, &parameters, sk.short_handles);
         found.insert(nm, (cls.clone(), v, handles));
     }
     let order = if sk.point_order.is_empty() { sk.points.keys().copied().collect::<Vec<_>>() } else { sk.point_order.clone() };
@@ -2701,7 +3616,7 @@ fn read_dimensions(b: &[u8], raw_tags: &Tags, declared: &Tags, sk: &mut Sketch, 
         if found.contains_key(nm) {
             continue;
         }
-        let handles = dimension_handles(b, tags, j, e, &parameters);
+        let handles = dimension_handles(b, tags, j, e, &parameters, sk.short_handles);
         let kinds: Vec<&str> = handles.iter().map(|h| h.cls.as_str()).collect();
         let Some(v) = param_value(b, j.saturating_sub(2)) else { continue };
         if kinds == ["sgPointHandle", "sgPointHandle"] {
@@ -2934,11 +3849,14 @@ fn read_relations(b: &[u8], tags: &Tags, sk: &mut Sketch, s: usize, e: usize) {
             (s + m.start(), s + m.end(), c.get(1).unwrap().as_bytes()[0])
         })
         .collect();
-    for (n, &(_st, mend, kind)) in heads.iter().enumerate() {
+    for (n, &(st, mend, kind)) in heads.iter().enumerate() {
+        if b[st + 6] != 0 {
+            continue; // no longer in force: it only ends the one before it
+        }
         let end = if n + 1 < heads.len() { heads[n + 1].0 } else { e.min(mend + 200) };
         let (mut groups, mut cur): (Vec<Vec<Handle>>, Vec<Handle>) = (vec![], vec![]);
         let hi = end.min(mend + 200);
-        for at in finditer(handle_re(), b, mend, hi) {
+        for at in finditer(handle_re(sk.short_handles), b, mend, hi) {
             let tag = u16_at(b, at) as u32;
             let hid = u16_at(b, at + 2) as u32;
             if tag == 0xFFFF {
@@ -2964,11 +3882,28 @@ fn read_relations(b: &[u8], tags: &Tags, sk: &mut Sketch, s: usize, e: usize) {
     }
 }
 
+/// Whether the `1E 00` at `k` is a curve record's first end, the 31st point of the sketch's list,
+/// and not the mark a point's coordinates follow. A curve record goes on with its last end (u16),
+/// its flag (u16, 0 construction or 1), two zero bytes and its direction as a double, 1 or -1. In
+/// a point record those bytes are the end of x and the start of y.
+fn curve_starts_at_30(b: &[u8], k: usize) -> bool {
+    k + 16 <= b.len() && matches!(b[k + 4..k + 8], [0 | 1, 0, 0, 0]) && f64_at(b, k + 8).abs() == 1.0
+}
+
+/// Whether a point's x and y follow the u16 at k. It is mostly `1E 00`; in others some of the three
+/// bits above the lowest two are clear (`0E`, `12`, `1A`, `16`). A curve record has its first
+/// end there.
+fn point_mark(b: &[u8], k: usize) -> bool {
+    k + 18 <= b.len() && b[k] & 0xe3 == 2 && b[k + 1] == 0 && !curve_starts_at_30(b, k)
+        && (b[k] == 0x1e || [f64_at(b, k + 2), f64_at(b, k + 10)].iter().all(|v| *v == 0.0 || (1e-30 < v.abs() && v.abs() < 1000.0)))
+}
+
 /// Curve-handle tags for a file whose numbering has drifted before its first sketch,
 /// as `_handle_tags_file`: only where no handle tag in any point's list is one the numbering
 /// gives a curve class, those tags take the curve classes in the order the stream brings them in.
 pub fn handle_tags_file(b: &[u8], tags: &Tags, recs: &[crate::archive::Record]) -> Tags {
     let curve = |c: Option<&String>| matches!(c.map(|s| s.as_str()), Some("sgLineHandle") | Some("sgArcHandle"));
+    let size = if short_handles(b, 0, b.len()) { 8 } else { 12 };
     let mut seen: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
     let mut from = 0;
     while let Some(i) = find_in(b, &[0xff, 0xff, 0x1f, 0x00], from, b.len()) {
@@ -2981,7 +3916,7 @@ pub fn handle_tags_file(b: &[u8], tags: &Tags, recs: &[crate::archive::Record]) 
         }
         let mut k = j + 22;
         for _ in 0..16 {
-            if k + 12 > b.len() {
+            if k + size > b.len() {
                 break;
             }
             let t = u16_at(b, k) as u32;
@@ -2989,7 +3924,7 @@ pub fn handle_tags_file(b: &[u8], tags: &Tags, recs: &[crate::archive::Record]) 
                 break;
             }
             seen.insert(t);
-            k += 12;
+            k += size;
         }
     }
     let mut out = Tags::new();
@@ -3009,14 +3944,134 @@ pub fn handle_tags_file(b: &[u8], tags: &Tags, recs: &[crate::archive::Record]) 
 }
 
 /// A sketch record: a point (id, x, y, located) or a curve (id, first end, last end, flag, tail).
-enum Ent {
+pub(super) enum Ent {
     P(u32, f64, f64, bool),
     S(u32, u16, u16, u16, [u16; 6]),
+    /// A curve on a model edge (first end, last end, tail), only where asked for.
+    E(u16, u16, [u16; 6]),
+}
+
+/// The line at each position of the sketch's list of curve records, by which newer files name
+/// lines in dimensions: (first end, last end, whether it lies on a model edge, whether it is
+/// construction), None for a curve that is no line read.
+fn record_lines(ents: &[Ent], raw_ids: &[Option<u32>], points: &IndexMap<u32, (f64, f64)>) -> Vec<Option<(u32, u32, bool, bool)>> {
+    ents.iter().filter_map(|x| match x {
+        Ent::P(..) => None,
+        Ent::S(_, a, c, flag, tail) => Some((*a, *c, tail, false, *flag == 0)),
+        Ent::E(a, c, tail) => Some((*a, *c, tail, true, true)),
+    }).map(|(a, c, tail, edge, axis)| {
+        let at = |k: u16| raw_ids.get(k as usize).copied().flatten().filter(|p| points.contains_key(p));
+        let (pa, pc) = (at(a)?, at(c)?);
+        (tail[1] != 0xFFFE && pa != pc).then_some((pa, pc, edge, axis))
+    }).collect()
+}
+
+/// The circles and arcs of the same list, which dimensions number by themselves: (centre, first
+/// end, whether it lies on a model edge), None where one is not read or its ends are not as far
+/// from its centre.
+fn record_circles(ents: &[Ent], raw_ids: &[Option<u32>], points: &IndexMap<u32, (f64, f64)>) -> Vec<Option<(u32, u32, bool)>> {
+    ents.iter().filter_map(|x| match x {
+        Ent::S(_, a, c, _, tail) if tail[1] == 0xFFFE => Some((tail[0], *a, *c, false)),
+        Ent::E(a, c, tail) if tail[1] == 0xFFFE => Some((tail[0], *a, *c, true)),
+        _ => None,
+    }).map(|(centre, a, c, edge)| {
+        let at = |k: u16| raw_ids.get(k as usize).copied().flatten().and_then(|id| Some((id, *points.get(&id)?)));
+        let ((pk, m), (pa, u), (_, v)) = (at(centre)?, at(a)?, at(c)?);
+        let (r, r2) = ((u.0 - m.0).hypot(u.1 - m.1), (v.0 - m.0).hypot(v.1 - m.1));
+        (r > 1e-9 && (r - r2).abs() < 1e-9).then_some((pk, pa, edge))
+    }).collect()
+}
+
+/// Add the construction circles and arcs only a curve record holds: the points' own list of curves
+/// leaves some out. They bound no profile, but dimensions and relations name them. Each gets the
+/// number that list would give it, where the other curves' numbers say how it counts.
+fn construction_rounds(sk: &mut Sketch, ents: &[Ent]) {
+    let apart = |sk: &Sketch, p: u32, q: u32| (sk.points[&p].0 - sk.points[&q].0).hypot(sk.points[&p].1 - sk.points[&q].1);
+    let drawn = |sk: &Sketch, (a, c): (u32, u32), pk: Option<u32>| -> Option<String> {
+        let near = |p: u32, q: u32| apart(sk, p, q) < 1e-9;
+        let Some(pk) = pk else { return sk.lines.iter().position(|l| *l == (a, c) || *l == (c, a)).map(|n| format!("l{}", n + 1)) };
+        if a == c {
+            let r = apart(sk, pk, a);
+            return sk.circles.iter().position(|&(m, radius)| near(m, pk) && (radius - r).abs() < 1e-9).map(|n| format!("c{}", n + 1));
+        }
+        sk.arcs.iter().position(|&(x, y, m)| near(m, pk) && [x, y].iter().all(|p| near(*p, a) || near(*p, c))
+            && [a, c].iter().all(|q| near(x, *q) || near(y, *q))).map(|n| format!("a{}", n + 1))
+    };
+    let mut number: HashMap<(String, String), i64> = HashMap::new();
+    for ((kind, h), cid) in &sk.curve_of {
+        number.entry((kind.clone(), cid.clone())).or_insert(*h as i64);
+    }
+    let (mut steps, mut new): (HashMap<i64, usize>, Vec<(u32, String)>) = Default::default();
+    for x in ents {
+        let Ent::S(rid, a, c, flag, tail) = x else { continue };
+        let at = |k: u16| sk.raw_point_ids.get(k as usize).copied().flatten().filter(|p| sk.points.contains_key(p));
+        let (Some(pa), Some(pc)) = (at(*a), at(*c)) else { continue };
+        let rounded = tail[1] == 0xFFFE;
+        let pk = if rounded { at(tail[0]) } else { None };
+        if rounded && pk.is_none() || !rounded && pa == pc { continue; }
+        let r = pk.map_or(0.0, |pk| apart(sk, pk, pa));
+        if pk.is_some_and(|pk| r < TOL || (r - apart(sk, pk, pc)).abs() >= 1e-9) { continue; }
+        if let Some(cid) = drawn(sk, (pa, pc), pk) {
+            if let Some(h) = number.get(&(if rounded { "arc" } else { "line" }.to_string(), cid)) {
+                *steps.entry(h - *rid as i64).or_default() += 1;
+            }
+        } else if let (Some(pk), 0) = (pk, *flag) {
+            if pa == pc {
+                sk.circles.push((pk, r));
+                sk.construction_circles.insert(sk.circles.len() - 1);
+                new.push((*rid, format!("c{}", sk.circles.len())));
+            } else {
+                sk.arcs.push((pa, pc, pk));
+                sk.construction_arcs.insert(sk.arcs.len() - 1);
+                new.push((*rid, format!("a{}", sk.arcs.len())));
+            }
+        }
+    }
+    let Some((step, _)) = steps.into_iter().max_by_key(|&(d, n)| (n, -d.abs(), d)) else { return };
+    for (rid, cid) in new {
+        if let Ok(h) = u16::try_from(rid as i64 + step) {
+            sk.curve_of.entry(("arc".into(), h)).or_insert(cid);
+        }
+    }
 }
 
 /// A sketch's point and curve records in order (see the Python `_entities`).
 /// Ported from cadkit-kernel crates/ck-sldprt/src/sketch.rs `entities`, MIT OR Apache-2.0.
-fn entities(b: &[u8], s: usize, e: usize) -> Vec<Ent> {
+pub(super) fn entities(b: &[u8], s: usize, e: usize) -> Vec<Ent> {
+    entities_on(b, s, e, false, None)
+}
+
+/// `entities`, with each curve's segment number, the u32 before its id, which the region records
+/// name it by, and whether an arc or circle runs anticlockwise (the i32 sense is 1, else -1). A
+/// record drawn in a line style of its own (`FF*4 <u16> FF FF` for the FF*8) is then read too.
+pub(super) fn entities_numbered(b: &[u8], s: usize, e: usize) -> (Vec<Ent>, Vec<(u32, bool)>) {
+    let mut numbers = Vec::new();
+    (entities_on(b, s, e, true, Some(&mut numbers)), numbers)
+}
+
+/// (segment number, whether it runs anticlockwise) of the curve record with its head at h.
+fn segment(b: &[u8], h: usize, k: usize) -> (u32, bool) {
+    (if h >= 8 { u32_at(b, h - 8) } else { 0 }, u32_at(b, k + 16) != u32::MAX)
+}
+
+/// Ids whose first record, one of those `entities` reads, refers to no other object: it has `00 00`
+/// where the record of a model vertex or of the origin has the object's class.
+fn unattached_points(b: &[u8], s: usize, e: usize) -> HashSet<u32> {
+    static HEAD: OnceLock<regex::bytes::Regex> = OnceLock::new();
+    let re = HEAD.get_or_init(|| regex::bytes::Regex::new(
+        r"(?s-u)(.{4})\xff\xff[\x00-\x40]\x00[\x01-\x08]\xff{8}\x00\x00\x80\xbf.{16}\x80\xbf(..)").unwrap());
+    let mut first: HashMap<u32, bool> = HashMap::new();
+    for m in re.captures_iter(&b[s.saturating_sub(4)..e.min(b.len())]) {
+        first.entry(u32_at(&m[1], 0)).or_insert(m[2] == [0, 0]);
+    }
+    first.into_iter().filter(|x| x.1).map(|x| x.0).collect()
+}
+
+/// A curve on a model edge refers to that edge as a point on something outside does, with its ends
+/// further on: past an `F0 3F` (and 8 zero bytes in newer streams), a zero flag and a -1.0 eight
+/// bytes on, as in a plain construction curve. It counts as a point not located, unless `edges` asks for it.
+/// A record drawn in a line style of its own (a small number in the header's third FF pair) too.
+fn entities_on(b: &[u8], s: usize, e: usize, edges: bool, mut numbers: Option<&mut Vec<(u32, bool)>>) -> Vec<Ent> {
     let e = e.min(b.len());
     let mut heads = Vec::new();
     let mut i = s.max(4);
@@ -3024,7 +4079,8 @@ fn entities(b: &[u8], s: usize, e: usize) -> Vec<Ent> {
         if j + 13 > e {
             break;
         }
-        if b[j + 2] <= 0x40 && b[j + 3] == 0 && (1..=8).contains(&b[j + 4]) && b[j + 5..j + 13] == [0xff; 8] {
+        if b[j + 2] <= 0x40 && b[j + 3] == 0 && (1..=8).contains(&b[j + 4]) && b[j + 5..j + 9] == [0xff; 4] && b[j + 11..j + 13] == [0xff; 2]
+            && (b[j + 9..j + 11] == [0xff; 2] || (edges || numbers.is_some()) && b[j + 10] == 0) {
             heads.push(j);
             i = j + 13;
         } else {
@@ -3062,6 +4118,26 @@ fn entities(b: &[u8], s: usize, e: usize) -> Vec<Ent> {
                 }
                 o = q + 1;
             }
+            if edges && found.is_none() {
+                let mut o = h + 35;
+                let mut edge = None;
+                let mark: &[u8] = if zeros { &[0xf0, 0x3f, 0, 0, 0, 0, 0, 0, 0, 0] } else { &[0xf0, 0x3f] };
+                while let Some(q) = find_in(b, mark, o, end) {
+                    let k = q + mark.len();
+                    if k + 32 <= b.len() && b[k + 4..k + 6] == [0; 2] && b[k + 8..k + 16] == (-1.0f64).to_le_bytes() {
+                        if let Some(numbers) = numbers.as_deref_mut() {
+                            numbers.push(segment(b, h, k));
+                        }
+                        edge = Some(Ent::E(u16_at(b, k), u16_at(b, k + 2), std::array::from_fn(|t| u16_at(b, k + 20 + 2 * t))));
+                        break;
+                    }
+                    o = q + 2;
+                }
+                if let Some(edge) = edge {
+                    out.push(edge);
+                    continue;
+                }
+            }
             let (x, y) = found.unwrap_or((0.0, 0.0));
             out.push(Ent::P(pid, x, y, found.is_some()));
             continue;
@@ -3074,10 +4150,7 @@ fn entities(b: &[u8], s: usize, e: usize) -> Vec<Ent> {
             }
             k += 8;
         }
-        if b.get(k..k + 2) == Some(&[0x1e, 0x00]) {
-            if k + 18 > b.len() {
-                continue;
-            }
+        if point_mark(b, k) {
             let (x, y) = (f64_at(b, k + 2), f64_at(b, k + 10));
             if x.is_finite() && y.is_finite() {
                 out.push(Ent::P(pid, x, y, true));
@@ -3085,22 +4158,92 @@ fn entities(b: &[u8], s: usize, e: usize) -> Vec<Ent> {
         } else if k + 32 <= b.len() {
             let tail: [u16; 6] = std::array::from_fn(|t| u16_at(b, k + 20 + 2 * t));
             out.push(Ent::S(pid, u16_at(b, k), u16_at(b, k + 2), u16_at(b, k + 4), tail));
+            if let Some(numbers) = numbers.as_deref_mut() {
+                numbers.push(segment(b, h, k));
+            }
         }
     }
     out
 }
 
+fn joined(a: u32, b: u32) -> (u32, u32) {
+    (a.min(b), a.max(b))
+}
+
+/// Whether curves from the records join every two points that a line or arc read from the points'
+/// handles joins, and are at least one more for each line that has one end there. The kind may
+/// differ (see the Python `_holds_the_reading`).
+fn holds_the_reading(sk: &Sketch, lines: &[(u32, u32)], arcs: &[(u32, u32, u32)], circles: &[(u32, f64)], one_ended: usize) -> bool {
+    let pairs: HashSet<(u32, u32)> = lines.iter().map(|l| joined(l.0, l.1)).chain(arcs.iter().map(|a| joined(a.0, a.1))).collect();
+    sk.lines.iter().map(|l| joined(l.0, l.1)).chain(sk.arcs.iter().map(|a| joined(a.0, a.1))).all(|p| pairs.contains(&p))
+        && arcs.len() + circles.len() >= sk.circles.len()
+        && lines.len() + arcs.len() + circles.len() >= sk.lines.len() + sk.arcs.len() + sk.circles.len() + one_ended
+}
+
+/// Add the curves of the records that the points' handles did not give; what was read keeps its
+/// numbers. False, with nothing added, where a curve is of another kind there (see the Python
+/// `_add_missing`).
+#[allow(clippy::too_many_arguments)]
+fn add_missing(
+    sk: &mut Sketch, points: &IndexMap<u32, (f64, f64)>, lines: &[(u32, u32)], arcs: &[(u32, u32, u32)], circles: &[(u32, f64)],
+    cons: &std::collections::BTreeSet<usize>, partial: &IndexMap<u16, Vec<u32>>,
+) -> bool {
+    let of_lines = |v: &[(u32, u32)]| -> HashSet<(u32, u32)> { v.iter().map(|l| joined(l.0, l.1)).collect() };
+    let of_arcs = |v: &[(u32, u32, u32)]| -> HashSet<(u32, u32)> { v.iter().map(|a| joined(a.0, a.1)).collect() };
+    let near = |c: (u32, f64), d: (u32, f64)| {
+        let (p, q) = (sk.points[&c.0], points[&d.0]);
+        (p.0 - q.0).hypot(p.1 - q.1) < TOL && (c.1 - d.1).abs() < TOL
+    };
+    let other: Vec<usize> = (0..sk.circles.len()).filter(|&n| !circles.iter().any(|d| near(sk.circles[n], *d))).collect();
+    let mut new: Vec<(u32, f64)> = circles.iter().filter(|d| !sk.circles.iter().any(|c| near(*c, **d))).copied().collect();
+    let (mut have, had_arcs) = (of_lines(&sk.lines), of_arcs(&sk.arcs));
+    if !have.is_subset(&of_lines(lines)) || !had_arcs.is_subset(&of_arcs(arcs)) {
+        return false;
+    }
+    // one circle round another point: the record names its centre, the handle only a point on it
+    if !other.is_empty() {
+        if other.len() != 1 || new.len() != 1 || !of_arcs(arcs).is_subset(&had_arcs) {
+            return false;
+        }
+        sk.circles[other[0]] = new.pop().unwrap();
+    }
+    let mut ends: Vec<(u16, u32)> =
+        partial.iter().filter(|(cid, ps)| ps.len() == 1 && !sk.curve_of.contains_key(&("line".to_string(), **cid))).map(|(cid, ps)| (*cid, ps[0])).collect();
+    for (n, l) in lines.iter().enumerate() {
+        if !have.insert(joined(l.0, l.1)) {
+            continue;
+        }
+        if cons.contains(&n) {
+            sk.construction.insert(sk.lines.len());
+        }
+        sk.lines.push(*l);
+        // (the line this end belongs to: its number stays the handle's)
+        let own: Vec<usize> = (0..ends.len()).filter(|&k| ends[k].1 == l.0 || ends[k].1 == l.1).collect();
+        if let [k] = own[..] {
+            sk.curve_of.insert(("line".into(), ends.remove(k).0), format!("l{}", sk.lines.len()));
+        }
+    }
+    sk.arcs.extend(arcs.iter().filter(|a| !had_arcs.contains(&joined(a.0, a.1))));
+    sk.circles.extend(new);
+    for (p, xy) in points {
+        sk.points.entry(*p).or_insert(*xy);
+    }
+    true
+}
+
 /// Where the handle reading leaves curves unread, the sketch's curve records instead (see the
 /// Python `_curves_from_records`). After cadkit-kernel crates/ck-sldprt/src/sketch.rs
 /// `build_sketch`, MIT OR Apache-2.0.
-fn curves_from_records(b: &[u8], sk: &mut Sketch, s: usize, e: usize) {
+fn curves_from_records(b: &[u8], sk: &mut Sketch, s: usize, e: usize, partial: &IndexMap<u16, Vec<u32>>) {
     static BAD: OnceLock<regex::Regex> = OnceLock::new();
     let re = BAD.get_or_init(|| regex::Regex::new(r"^(?:arc \d+: no centre found .*|(line|arc) \d+ has \d+ (end )?points)$").unwrap());
     let bad: Vec<String> = sk.problems.iter().filter(|p| re.is_match(p)).cloned().collect();
-    // (nor where the only trouble is a line read with one end, which `complete_one_ended` closes
-    // from the handles, nor beside an ellipse, which the records don't hold as one)
+    // (where the only trouble is lines read with one end, the records also have to hold every curve
+    // read, and one more for each such line; else `complete_one_ended` closes them. Nor beside an
+    // ellipse, which the records don't hold as one)
     let read = !sk.lines.is_empty() || !sk.arcs.is_empty() || !sk.circles.is_empty();
-    if (read && bad.iter().all(|p| is_one_end(p))) || !sk.ellipses.is_empty() || !sk.conics.is_empty() {
+    let settled = read && bad.iter().all(|p| is_one_end(p));
+    if (settled && bad.is_empty()) || !sk.ellipses.is_empty() || !sk.conics.is_empty() {
         return;
     }
     let ents = entities(b, s, e);
@@ -3154,6 +4297,8 @@ fn curves_from_records(b: &[u8], sk: &mut Sketch, s: usize, e: usize) {
                 arcs.push((pa, pc, pk));
                 curve_of.insert(("arc".into(), cid as u16), format!("a{}", arcs.len()));
             }
+        } else if super::splines::is_record(&tail) {
+            continue; // (a spline: read by itself, `splines::read`)
         } else if a == c {
             return;
         } else {
@@ -3169,6 +4314,15 @@ fn curves_from_records(b: &[u8], sk: &mut Sketch, s: usize, e: usize) {
     }
     if lines.is_empty() && arcs.is_empty() && circles.is_empty() {
         return;
+    }
+    if settled {
+        if !holds_the_reading(sk, &lines, &arcs, &circles, bad.len()) {
+            return;
+        }
+        if add_missing(sk, &points, &lines, &arcs, &circles, &cons, partial) {
+            sk.problems.retain(|p| !bad.contains(p));
+            return;
+        }
     }
     sk.points = points;
     sk.lines = lines;
@@ -3396,7 +4550,7 @@ mod tests {
         assert!(sk.origin_external);
     }
 
-    fn parameter(name: &str, value: f64) -> Vec<u8> {
+    pub(super) fn parameter(name: &str, value: f64) -> Vec<u8> {
         let mut out = vec![0xff, 0xfe, 0xff, name.len() as u8];
         out.extend(name.encode_utf16().flat_map(u16::to_le_bytes));
         out.extend([0; 8]);
@@ -3405,6 +4559,146 @@ mod tests {
         out.extend([0xff, 0xfe, 0xff, 0, 0, 0]);
         out.extend(value.to_le_bytes());
         out
+    }
+
+    #[test]
+    fn references_of_eight_bytes_are_read_like_those_of_twelve() {
+        let (p, l) = (0x8010u16, 0x8020u16);
+        let read = |zeros: usize| {
+            let handle = |tag: u16, id: u16| [&tag.to_le_bytes()[..], &id.to_le_bytes(), &[0xff; 4], &vec![0; zeros]].concat();
+            let mut raw = Vec::new();
+            // a triangle: each point lists the two lines it is on
+            for (id, (x, y), on) in [(1u32, (0.0f64, 0.0f64), [1, 3]), (2, (0.05, 0.0), [1, 2]), (3, (0.0, 0.03), [2, 3])] {
+                raw.extend(id.to_le_bytes());
+                raw.extend([0xff, 0xff, 0x1f, 0, 1]);
+                raw.extend([0xff; 8]);
+                raw.extend([0, 0, 0x80, 0xbf]);
+                raw.extend([0; 16]);
+                raw.extend([0x80, 0xbf, 0, 0, 4, 0]);
+                raw.extend([0; 18]);
+                raw.extend([0xf0, 0x3f, 0x1e, 0]);
+                raw.extend(x.to_le_bytes());
+                raw.extend(y.to_le_bytes());
+                raw.extend([0, 0, 2, 0]);
+                for n in on { raw.extend(handle(l, n)); }
+                raw.extend([0, 0, 0xfe, 0xff, 0xff, 0xff]);
+                raw.extend([0; 40]);
+            }
+            for (name, v, ids) in [("D1", 0.05, [0, 1]), ("D2", 0.03, [0, 2])] {
+                raw.extend([0x99, 0x87, 0, 0, 0, 0, 0x88, 0x88, 4, 0x80]);
+                raw.extend(parameter(name, v));
+                for id in ids { raw.extend(handle(p, id)); }
+                raw.extend([1, 0, 1, 0, 1, 0]);
+            }
+            raw.extend([1, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0xfe, 0xff, 0, 0]);
+            raw.extend(handle(l, 1));
+            raw.extend([0; 8]);
+            raw.extend([0xff; 8]);
+            raw.extend([0; 40]);
+            let tags: Tags = [(p as u32, "sgPointHandle".to_string()), (l as u32, "sgLineHandle".to_string())].into();
+            let mut sk = Sketch::new("S", 0);
+            sk.end = raw.len();
+            read_sketch(&raw, &tags, &mut sk, 0, raw.len(), None, false);
+            assert_eq!(sk.short_handles, zeros == 0);
+            assert_eq!(sk.relations.len(), 1);
+            assert_eq!(sk.relations[0].groups.iter().map(|g| g.iter().map(|h| (h.cls.as_str(), h.id)).collect::<Vec<_>>()).collect::<Vec<_>>(), [[("line", 1)]]);
+            let mut lines: Vec<_> = sk.lines.iter().map(|&(a, b)| (a.min(b), a.max(b))).collect();
+            lines.sort();
+            (lines, sk.dims.iter().map(|d| (d.name.clone(), d.value)).collect::<Vec<_>>())
+        };
+        let want = (vec![(1, 2), (1, 3), (2, 3)], vec![("D1".to_string(), 0.05), ("D2".to_string(), 0.03)]);
+        assert_eq!(read(4), want);
+        assert_eq!(read(0), want);
+    }
+
+    #[test]
+    fn a_round_value_is_read_in_the_older_parameter_layout_too() {
+        let record = |zeros: usize, value: &[u8], number: u32| {
+            let mut out = vec![4, 0x80, 0xff, 0xfe, 0xff, 2, b'D', 0, b'1', 0];
+            out.extend([0; 8]);
+            out.extend([0xff; 4]);
+            out.extend(vec![0; zeros]);
+            out.extend(value);
+            out.extend([0; 3]);
+            out.extend(number.to_le_bytes());
+            out.extend([0; 14]);
+            out
+        };
+        for v in [0.5f64, 0.25, 0.0, -0.125, 2.0, 0.0127] {
+            for zeros in [2, 6] {
+                assert_eq!(param_value(&record(zeros, &v.to_le_bytes(), 47), 0), Some(v), "{zeros}");
+            }
+        }
+        // a number of copies in the newer layout is not taken for a size of the older one
+        let copies = record(6, &5u32.to_le_bytes(), 47);
+        assert!(param_value(&copies, 0).unwrap().abs() < 1e-80);
+        // cut off after the value, as before
+        assert_eq!(param_value(&record(6, &0.5f64.to_le_bytes(), 47)[..36], 0), Some(0.5));
+    }
+
+    #[test]
+    fn an_earlier_size_under_the_name_of_a_number_of_copies_is_dropped() {
+        let read = |records: &[Vec<u8>]| {
+            let raw = [b"\xff\xff\x01\0\x0c\0sgPntPntDist\0\0\0\0\x88\x88\x04\x80".to_vec(), records.concat()].concat();
+            let mut sk = Sketch::new("S", 0);
+            sk.end = raw.len();
+            read_sketch(&raw, &Tags::new(), &mut sk, 0, raw.len(), None, false);
+            (sk.dims.iter().map(|d| (d.name.clone(), d.value)).collect::<Vec<_>>(), sk.counts.get("D1").copied())
+        };
+        let mut size = parameter("D1", 0.016);
+        for id in [0u16, 1] {
+            size.extend([0x10, 0x80]);
+            size.extend(id.to_le_bytes());
+            size.extend([0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0]);
+        }
+        let copies = [vec![0x99, 0x87, 0, 0, 0, 0, 0x88, 0x88, 4, 0x80], parameter("D1", f64::from_le_bytes([5, 0, 0, 0, 0, 0, 0, 0x37]))].concat();
+        assert_eq!(read(&[size.clone()]), (vec![("D1".to_string(), 0.016)], None));
+        assert_eq!(read(&[size.clone(), copies.clone()]), (vec![], Some(5)));
+        assert_eq!(read(&[copies, size]).1, None); // the last record is the current one
+    }
+
+    #[test]
+    fn the_last_record_of_a_dimension_is_its_current_state() {
+        // a run per name: (value, handles); 0x8010 names a point here, 0x8020 a line
+        let state = |name: &str, value: f64, handles: [(u16, u16); 2]| {
+            let mut out = vec![0x99, 0x87, 0, 0, 0, 0, 0x88, 0x88, 4, 0x80];
+            out.extend(parameter(name, value));
+            for (tag, id) in handles {
+                out.extend(tag.to_le_bytes());
+                out.extend(id.to_le_bytes());
+                out.extend([0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0]);
+            }
+            out
+        };
+        let (p, l) = (0x8010, 0x8020);
+        let sketch = || {
+            let mut sk = Sketch::new("S", 0);
+            sk.points.extend([(10, (0.0, 0.0)), (20, (0.1, 0.0)), (30, (0.1, 0.04)), (40, (0.0, 0.04))]);
+            sk.raw_point_ids = vec![Some(10), Some(20), Some(30), Some(40)];
+            sk.record_lines = vec![Some((10, 20, false, false)), Some((30, 40, false, false)), Some((20, 30, false, false))];
+            sk
+        };
+        let tags: Tags = [(0x8020, "sgLineHandle".to_string())].into();
+        let first = [state("D1", 0.1, [(p, 0), (p, 1)]), state("D1", 0.03, [(l, 0), (l, 1)]), state("D1", 0.04, [(l, 0), (l, 1)]),
+                     state("D2", 0.1, [(l, 2), (p, 0)]), state("D3", std::f64::consts::FRAC_PI_2, [(l, 0), (l, 2)])].concat();
+        let read = |raw: &[u8], known: Vec<Dim>| {
+            let mut sk = sketch();
+            sk.dims = known;
+            current_dimensions(raw, &tags, &mut sk, 0, raw.len());
+            sk.dims.iter().map(|d| (d.name.clone(), d.cls.clone(), d.value, d.handles.iter().map(|h| h.id).collect::<Vec<_>>())).collect::<Vec<_>>()
+        };
+        let old = |value| vec![Dim { name: "D1".into(), cls: "sgPntPntDist".into(), value, handles: vec![] }];
+        let want = |rows: &[(&str, &str, f64, &[u32])]| rows.iter().map(|(n, c, v, h)| (n.to_string(), c.to_string(), *v, h.to_vec())).collect::<Vec<_>>();
+        let rest: [(&str, &str, f64, &[u32]); 2] = [("D2", "sgPntLineDist", 0.1, &[0, 2]), ("D3", "sgAnglDim", std::f64::consts::FRAC_PI_2, &[0, 2])];
+        assert_eq!(read(&first, old(0.1)), want(&[("D1", "sgLLDist", 0.04, &[0, 1]), rest[0], rest[1]]));
+        // one already read with the current value stays as it was read
+        assert_eq!(read(&first, old(0.04))[0], want(&[("D1", "sgPntPntDist", 0.04, &[])])[0]);
+        // a current state that is not understood is kept over an earlier one, for the writer to leave out
+        let raw = [first.clone(), state("D1", 0.07, [(l, 0), (l, 1)])].concat();
+        assert_eq!(read(&raw, old(0.1))[0], want(&[("D1", "sgLLDist", 0.07, &[0, 1])])[0]);
+        // where they mostly measure something else, the numbers mean something else
+        let raw = [state("D1", 0.07, [(l, 0), (l, 1)]), state("D2", 0.1, [(l, 2), (p, 0)])].concat();
+        assert_eq!(read(&raw, old(0.1)), want(&[("D1", "sgPntPntDist", 0.1, &[])]));
     }
 
     #[test]
@@ -3424,6 +4718,26 @@ mod tests {
         read_dimensions(&raw, &tags, &tags, &mut sk, 0, raw.len());
         assert_eq!(sk.dims, [Dim { name: "D9".into(), cls: "sgPntPntDist".into(), value: 0.0365125,
             handles: vec![Handle { cls: "sgPointHandle".into(), id: 0 }, Handle { cls: "sgPointHandle".into(), id: 1 }] }]);
+    }
+
+    #[test]
+    fn a_relation_no_longer_in_force_only_ends_the_one_before() {
+        let relation = |kind: u32, dead: u8, ids: &[u16]| {
+            let mut r = kind.to_le_bytes().to_vec();
+            r.extend([2, 0, dead, 0, 0, 0, 0, 0, 0xfe, 0xff, 0, 0]);
+            for id in ids {
+                r.extend(0x80b4u16.to_le_bytes());
+                r.extend(id.to_le_bytes());
+                r.extend([0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0]);
+            }
+            r
+        };
+        let raw = [relation(13, 0, &[3, 2, 0]), relation(13, 1, &[4, 5, 6]), relation(26, 1, &[7, 8]), relation(9, 0, &[1, 2])].concat();
+        let mut sk = Sketch::new("S", 0);
+        read_relations(&raw, &[(0x80b4, "sgPointHandle".to_string())].into(), &mut sk, 0, raw.len());
+        let got: Vec<(u32, Vec<Vec<u32>>)> = sk.relations.iter()
+            .map(|r| (r.kind, r.groups.iter().map(|g| g.iter().map(|h| h.id).collect()).collect())).collect();
+        assert_eq!(got, [(13, vec![vec![3, 2, 0]]), (9, vec![vec![1, 2]])]);
     }
 
     #[test]
@@ -3509,6 +4823,32 @@ mod tests {
     }
 
     #[test]
+    fn legacy_lines_can_reference_saved_curve_records() {
+        let tags = [(0x8231, "sgLineHandle".to_string())].into();
+        let mut b = Vec::new();
+        for id in [0u16, 2] {
+            b.extend(0x8231u16.to_le_bytes()); b.extend(id.to_le_bytes()); b.extend([0xff; 4]);
+        }
+        b.extend([1u8, 0].repeat(3)); b.extend([0; 4]);
+        let mut sk = Sketch::new("Sketch", 0);
+        sk.points.extend([(1,(0.0,0.0)), (2,(1.0,0.0)), (3,(0.0,0.005)), (4,(1.0,0.005))]);
+        sk.lines.push((1,2));
+        sk.curve_of.insert(("line".into(),1), "l1".into());
+        sk.srec_geom.insert(("line".into(),2), (3,4,None));
+        let read = |sk: &Sketch, value| legacy_dimension_lines(&b, &tags, 0, b.len(), &[], &[], sk, "sgLLDist", value);
+        assert_eq!(read(&sk, 0.005), [Handle { cls: "sgLineHandle".into(), id: 1 },
+                                      Handle { cls: "sgLineHandle".into(), id: 2 }]);
+        assert!(read(&sk, 0.004).is_empty());
+        sk.points.extend([(5,(0.0,-0.005)), (6,(1.0,-0.005))]);
+        sk.lines.push((5,6)); sk.curve_of.insert(("line".into(),3), "l2".into());
+        assert_eq!(read(&sk, 0.005), [Handle { cls: "sgLineHandle".into(), id: 1 },
+                                      Handle { cls: "sgLineHandle".into(), id: 3 }]);
+        sk.points.insert(5, (0.0, 0.01)); sk.points.insert(6, (1.0, 0.01));
+        sk.srec_geom.insert(("line".into(), 0), (5,6,None));
+        assert!(read(&sk, 0.005).is_empty());
+    }
+
+    #[test]
     fn dimension_handles_stop_after_the_first_contiguous_run() {
         let mut raw = parameter("D5", 0.004);
         for id in [8u16] {
@@ -3524,7 +4864,7 @@ mod tests {
         raw.extend([0; 4]);
         let parameters = parameter_records(&raw, 0, raw.len());
         let tags = [(0x80c9, "sgArcHandle".to_string())].into();
-        let handles = dimension_handles(&raw, &tags, parameters[0].0, raw.len(), &parameters);
+        let handles = dimension_handles(&raw, &tags, parameters[0].0, raw.len(), &parameters, false);
         assert_eq!(handles, [Handle { cls: "sgArcHandle".into(), id: 8 }]);
     }
 
@@ -3807,6 +5147,41 @@ mod tests {
     }
 
     #[test]
+    fn independent_reference_line_pairs_recover_separately() {
+        let mut sk = Sketch::new("S", 0);
+        sk.points.extend([(1, (0.0, 0.0)), (2, (0.010, 0.0)), (3, (0.0, 0.003)), (4, (0.010, 0.003)),
+            (101, (0.0, 0.020)), (102, (0.010, 0.020)), (103, (0.0, 0.025)), (104, (0.010, 0.025))]);
+        sk.relations = vec![Relation { kind: 9, groups: [(0, 10), (1, 10), (2, 20), (3, 20),
+            (100, 30), (101, 30), (102, 40), (103, 40)].into_iter().map(|(p, l)| vec![
+                Handle { cls: "point".into(), id: p }, Handle { cls: "line".into(), id: l }]).collect() }];
+        sk.dims = [("D1", 0.003, 10, 20), ("D2", 0.005, 30, 40)].into_iter().map(|(name, value, a, b)| Dim {
+            name: name.into(), cls: "sgLLDist".into(), value,
+            handles: vec![Handle { cls: "sgLineHandle".into(), id: a }, Handle { cls: "sgLineHandle".into(), id: b }],
+        }).collect();
+        recover_dimension_lines(&mut sk);
+        assert_eq!(sk.lines, [(1, 2), (3, 4), (101, 102), (103, 104)]);
+        assert_eq!(sk.construction, [0, 1, 2, 3].into());
+    }
+
+    #[test]
+    fn joint_reference_lines_check_other_saved_dimensions() {
+        let mut sk = Sketch::new("S", 0);
+        sk.points.extend([(1, (0.0, 0.0)), (2, (0.010, 0.0)), (3, (0.0, 0.003)), (4, (0.010, 0.003)),
+            (5, (0.0, 0.007)), (6, (0.010, 0.007))]);
+        sk.lines = vec![(5, 6)];
+        sk.curve_of.insert(("line".into(), 1), "l1".into());
+        sk.relations = vec![Relation { kind: 9, groups: [(0, 10), (1, 10), (2, 20), (3, 20)].into_iter().map(|(p, l)| vec![
+            Handle { cls: "point".into(), id: p }, Handle { cls: "line".into(), id: l }]).collect() }];
+        sk.dims = [("D1", 0.003, 10, 20), ("D2", 0.099, 1, 10)].into_iter().map(|(name, value, a, b)| Dim {
+            name: name.into(), cls: "sgLLDist".into(), value,
+            handles: vec![Handle { cls: "sgLineHandle".into(), id: a }, Handle { cls: "sgLineHandle".into(), id: b }],
+        }).collect();
+        recover_dimension_lines(&mut sk);
+        assert_eq!(sk.lines, [(5, 6)]);
+        assert_eq!(sk.curve_of.len(), 1);
+    }
+
+    #[test]
     fn reference_line_rejects_multiple_dimension_valid_readings() {
         let mut sk = Sketch::new("S", 0);
         sk.points.extend([(1, (0.0, 0.0015)), (2, (0.010, 0.0015)), (3, (0.0, 0.0)), (4, (0.010, 0.0)), (5, (0.0, 0.003)), (6, (0.010, 0.003))]);
@@ -3829,6 +5204,7 @@ mod tests {
 #[cfg(test)]
 mod segment_tests {
     // F-039: segment records number their end points by file age (see the Python test_segments).
+    use super::tests::parameter;
     use super::*;
 
     /// One segment record: u32 curve id, `FF FF 1F 00`, `F0 3F`, then the two references, the flag
@@ -3929,6 +5305,257 @@ mod segment_tests {
     }
 
     #[test]
+    fn a_curve_on_a_model_edge_is_read_at_its_place_among_the_curves() {
+        // the newer layout: 8 zero bytes before the body, and a reference to the edge before both
+        let record = |id: u32, refers: bool, body: &[u8]| {
+            let mut r = id.to_le_bytes().to_vec();
+            r.extend([0xff, 0xff, 0x1f, 0, 3]);
+            r.extend([0xff; 8]);
+            r.extend([0, 0, 0x80, 0xbf]);
+            r.extend([0; 16]);
+            r.extend([0x80, 0xbf]);
+            if refers { r.extend([0xca, 0x80]); r.extend([7; 60]); } else { r.extend([0; 20]); }
+            r.extend([0xf0, 0x3f]);
+            r.extend([0; 8]);
+            r.extend(body);
+            r
+        };
+        let curve = |a: u16, c: u16, flag: u16, minus: f64| {
+            let mut r: Vec<u8> = [a, c, flag, 0].iter().flat_map(|v| v.to_le_bytes()).collect();
+            r.extend(minus.to_le_bytes());
+            r.extend([0; 40]);
+            r
+        };
+        let points: IndexMap<u32, (f64, f64)> = [(10, (0.0, 0.0)), (20, (1.0, 0.0)), (30, (0.0, 1.0))].into_iter().collect();
+        let raw = [Some(10), Some(20), Some(30)];
+        let plain = Some((10, 20, false, false));
+        for (flag, minus, want) in [(0, -1.0, vec![Some((30, 10, true, true)), plain]), (1, -1.0, vec![plain]), (0, 1.0, vec![plain])] {
+            let mut b = Vec::new();
+            for (id, (x, y)) in &points {
+                let mut body = vec![0x1e, 0];
+                body.extend(x.to_le_bytes());
+                body.extend(y.to_le_bytes());
+                body.extend([0; 20]);
+                b.extend(record(*id, false, &body));
+            }
+            b.extend(record(9, true, &curve(2, 0, flag, minus)));
+            b.extend(record(1, false, &curve(0, 1, 1, -1.0)));
+            assert_eq!(record_lines(&entities_on(&b, 0, b.len(), true, None), &raw, &points), want);
+            // a line whose header holds a small number among the FF counts too, asked for only
+            let mut odd = record(2, false, &curve(1, 2, 0, -1.0));
+            odd[13..15].copy_from_slice(&[4, 0]);
+            let with: Vec<u8> = [&b[..], &odd].concat();
+            let more: Vec<_> = want.iter().copied().chain([Some((20, 30, false, true))]).collect();
+            assert_eq!(record_lines(&entities_on(&with, 0, with.len(), true, None), &raw, &points), more);
+            assert_eq!(entities(&with, 0, with.len()).len(), entities(&b, 0, b.len()).len());
+            // not asked for, it is the unlocated point it always was
+            let located: Vec<bool> = entities(&b, 0, b.len()).iter().filter_map(|x| if let Ent::P(_, _, _, at) = x { Some(*at) } else { None }).collect();
+            assert_eq!(located, [true, true, true, false]);
+        }
+    }
+
+    #[test]
+    fn circles_are_numbered_among_themselves_and_one_on_a_model_edge_is_among_them() {
+        // the older layout: no zero bytes between `F0 3F` and the body
+        let record = |id: u32, refers: bool, body: &[u8]| {
+            let mut r = id.to_le_bytes().to_vec();
+            r.extend([0xff, 0xff, 0x1f, 0, 3]);
+            r.extend([0xff; 8]);
+            r.extend([0, 0, 0x80, 0xbf]);
+            r.extend([0; 16]);
+            r.extend([0x80, 0xbf]);
+            if refers { r.extend([0xca, 0x80]); r.extend([7; 60]); } else { r.extend([0; 20]); }
+            r.extend([0xf0, 0x3f]);
+            r.extend(body);
+            r
+        };
+        let curve = |a: u16, c: u16, centre: Option<u16>, flag: u16| {
+            let mut r: Vec<u8> = [a, c, flag, 0].iter().flat_map(|v| v.to_le_bytes()).collect();
+            r.extend((-1.0f64).to_le_bytes());
+            r.extend([0; 4]);
+            r.extend([centre.unwrap_or(0xFFFE), if centre.is_some() { 0xFFFE } else { 0xFFFF }].iter().flat_map(|v| v.to_le_bytes()));
+            r.extend([0; 16]);
+            r
+        };
+        let points: IndexMap<u32, (f64, f64)> = [(10, (0.0, 0.0)), (20, (0.1, 0.0)), (30, (0.06, 0.0)), (40, (0.0, 0.05))].into_iter().collect();
+        let mut b = Vec::new();
+        for (id, (x, y)) in &points {
+            let mut body = vec![0x1e, 0];
+            body.extend(x.to_le_bytes());
+            body.extend(y.to_le_bytes());
+            body.extend([0; 20]);
+            b.extend(record(*id, false, &body));
+        }
+        for (id, refers, body) in [(1, false, curve(1, 2, None, 1)), (2, false, curve(2, 2, Some(0), 1)),
+                                   (3, false, curve(1, 3, Some(0), 1)), (9, true, curve(3, 3, Some(0), 0))] {
+            b.extend(record(id, refers, &body));
+        }
+        let raw = [Some(10), Some(20), Some(30), Some(40)];
+        let ents = entities_on(&b, 0, b.len(), true, None);
+        assert_eq!(record_circles(&ents, &raw, &points), [Some((10, 30, false)), None, Some((10, 40, true))]); // the second no arc
+        assert_eq!(record_lines(&ents, &raw, &points), [Some((20, 30, false, false)), None, None, None]);
+        let located: Vec<bool> = entities(&b, 0, b.len()).iter().filter_map(|x| if let Ent::P(_, _, _, at) = x { Some(*at) } else { None }).collect();
+        assert_eq!(located, [true, true, true, true, false]);
+    }
+
+    #[test]
+    fn two_circles_with_one_centre_are_as_far_apart_as_their_edges() {
+        let state = |name: &str, value: f64, handles: [(u16, u16); 2]| {
+            let mut out = vec![0x99, 0x87, 0, 0, 0, 0, 0x88, 0x88, 4, 0x80];
+            out.extend(parameter(name, value));
+            for (tag, id) in handles {
+                out.extend(tag.to_le_bytes());
+                out.extend(id.to_le_bytes());
+                out.extend([0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0]);
+            }
+            out
+        };
+        let read = |raw: &[u8]| {
+            let mut sk = Sketch::new("S", 0);
+            sk.points.extend([(1, (0.02, 0.01)), (2, (0.06, 0.01)), (3, (0.02, 0.01)), (4, (0.02, 0.06)), (5, (0.12, 0.01)), (6, (0.15, 0.01))]);
+            sk.raw_point_ids = vec![Some(1), Some(2), None, Some(3), Some(4), Some(5), Some(6)];
+            sk.record_circles = vec![Some((1, 2, false)), Some((5, 6, false)), Some((3, 4, true))];
+            let tags: Tags = [(0x8030, "sgArcHandle".to_string())].into();
+            current_dimensions(raw, &tags, &mut sk, 0, raw.len());
+            sk.measured.iter().map(|d| (d.name.clone(), d.cls.clone(), d.handles.iter().map(|h| (h.cls.clone(), h.id)).collect::<Vec<_>>())).collect::<Vec<_>>()
+        };
+        let c = 0x8030;
+        let want = |name: &str, cls: &str, a: u32, b: u32| (name.to_string(), "sgPntPntDist".to_string(), vec![(cls.to_string(), a), (cls.to_string(), b)]);
+        assert_eq!(read(&[state("D1", 0.01, [(c, 0), (c, 2)]), state("D2", 0.1, [(c, 1), (c, 2)]), state("D3", 0.1, [(c, 1), (0x8010, 0)])].concat()),
+                   [want("D1", "sgArcHandle", 0, 2), want("D2", "sgPointHandle", 5, 3), want("D3", "sgPointHandle", 5, 0)]);
+        assert_eq!(read(&state("D1", 0.02, [(c, 0), (c, 2)])), []);
+    }
+
+    #[test]
+    fn construction_circles_and_arcs_only_their_records_hold() {
+        let mut sk = Sketch::new("S", 0);
+        sk.points.extend([(1, (0.0, 0.0)), (2, (0.01, 0.0)), (3, (0.03, 0.0)), (4, (0.04, 0.0)), (5, (0.0, 0.03))]);
+        sk.raw_point_ids = (1..=5).map(Some).collect();
+        sk.lines = vec![(1, 3)];
+        sk.curve_of.insert(("line".into(), 0), "l1".into());
+        let (straight, round) = ([0, 0xFFFF, 0, 0, 0, 0], [0, 0xFFFE, 0, 0, 0, 0]);
+        let ents = [Ent::S(1, 0, 2, 1, straight), Ent::S(2, 1, 1, 0, round), Ent::S(3, 2, 4, 0, round), Ent::S(4, 3, 3, 1, round)];
+        for _ in 0..2 {
+            construction_rounds(&mut sk, &ents);
+            // one that isn't construction is left to the readers of the profile
+            assert_eq!((&sk.circles, &sk.arcs), (&vec![(1, 0.01)], &vec![(3, 5, 1)]));
+            assert!(sk.construction_circles.contains(&0) && sk.construction_arcs.contains(&0));
+            let numbers: Vec<_> = sk.curve_of.iter().map(|((_, h), c)| (*h, c.as_str())).collect();
+            assert_eq!(numbers, [(0, "l1"), (1, "c1"), (2, "a1")]);
+        }
+    }
+
+    #[test]
+    fn the_state_in_force_is_the_one_whose_value_is_shown() {
+        const P: u16 = 0x8010;
+        const L: u16 = 0x8020;
+        let state = |name: &str, v: f64, handles: [(u16, u16); 2]| {
+            let mut out = vec![0; 10];
+            out.extend(parameter(name, v));
+            for (tag, id) in handles {
+                out.extend(tag.to_le_bytes());
+                out.extend(id.to_le_bytes());
+                out.extend([0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0]);
+            }
+            out
+        };
+        let right = std::f64::consts::FRAC_PI_2;
+        let raw = [state("D1", 0.1, [(P, 0), (P, 1)]), state("D1", 0.04, [(L, 0), (L, 1)]), state("D1", 0.07, [(L, 0), (L, 1)]),
+                   state("D2", right, [(L, 0), (L, 2)]), state("D3", 0.1, [(P, 0), (P, 1)])].concat();
+        let shown = |texts: &[(&str, &str)], unit: Option<f64>| {
+            let mut sk = Sketch::new("S", 0);
+            sk.points.extend([(10, (0.0, 0.0)), (20, (0.1, 0.0)), (30, (0.1, 0.04)), (40, (0.0, 0.04))]);
+            sk.raw_point_ids = vec![Some(10), Some(20), Some(30), Some(40)];
+            sk.record_lines = vec![Some((10, 20, false, false)), Some((30, 40, false, false)), Some((20, 30, false, false))];
+            let lines = vec![Handle { cls: "sgLineHandle".into(), id: 0 }, Handle { cls: "sgLineHandle".into(), id: 2 }];
+            for (name, value) in [("D1", 0.07), ("D2", right)] {
+                sk.dims.push(Dim { name: name.into(), cls: "sgLLDist".into(), value, handles: lines.clone() });
+            }
+            sk.shown = texts.iter().map(|(n, t)| (n.to_string(), t.to_string())).collect();
+            sk.shown_unit = unit;
+            let tags: Tags = [(L as u32, "sgLineHandle".to_string())].into();
+            shown_dimensions(&raw, &tags, &mut sk, 0, raw.len());
+            sk.dims.iter().map(|d| (d.name.clone(), d.cls.clone(), d.value, d.handles.iter().map(|h| h.id).collect::<Vec<_>>())).collect::<Vec<_>>()
+        };
+        let row = |name: &str, cls: &str, v: f64, a: u32, b: u32| (name.to_string(), cls.to_string(), v, vec![a, b]);
+        let wrong = [row("D1", "sgLLDist", 0.07, 0, 2), row("D2", "sgLLDist", right, 0, 2)];
+        assert_eq!(shown(&[("D1", "40"), ("D2", "90°"), ("D3", "2x 100,0")], Some(1.0)),
+                   [row("D1", "sgLLDist", 0.04, 0, 1), row("D2", "sgAnglDim", right, 0, 2), row("D3", "sgPntPntDist", 0.1, 0, 1)]);
+        // no record has the value shown, or the unit isn't known: as before
+        assert_eq!(shown(&[("D1", "41"), ("D3", "<MOD-DIAM>7")], Some(1.0)), wrong);
+        assert_eq!(shown(&[("D1", "40")], None), wrong);
+
+        let raw = [state("D1", 0.0508, [(P, 0), (P, 1)]), state("D2", 0.00635, [(P, 0), (P, 1)])].concat();
+        let unit = |a: &str, b: &str| shown_unit(&raw, &[(0, raw.len(), &[("D1".to_string(), a.to_string()), ("D2".to_string(), b.to_string())][..])],
+                                                 &[1.0, 25.4, 10.0, 1000.0, 304.8]);
+        assert_eq!((unit("2", ".25"), unit("50.8", "6.35"), unit("3", "90°")), (Some(25.4), Some(1.0), None));
+    }
+
+    #[test]
+    fn a_distance_that_fits_both_axes_runs_along_the_one_its_class_names() {
+        const V: u16 = 0x8055;
+        let state = |name: &str, head: &[u8], v: f64, ids: [u16; 2]| {
+            let mut out = head.to_vec();
+            out.extend([0; 8]);
+            out.extend(parameter(name, v));
+            for id in ids {
+                out.extend(0x8010u16.to_le_bytes());
+                out.extend(id.to_le_bytes());
+                out.extend([0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0]);
+            }
+            out
+        };
+        let read = |raw: &[u8]| {
+            let mut sk = Sketch::new("S", 0);
+            sk.end = raw.len();
+            sk.points.extend([(1, (0.0, 0.0)), (2, (0.03, 0.03)), (3, (0.05, 0.02))]);
+            sk.raw_point_ids = vec![Some(1), Some(2), Some(3)];
+            current_dimensions(raw, &Tags::new(), &mut sk, 0, raw.len());
+            settle_axes(raw, vec![&mut sk]);
+            assert_eq!(sk.dims.iter().map(|d| &d.cls).collect::<Vec<_>>(), sk.measured.iter().map(|d| &d.cls).collect::<Vec<_>>());
+            sk.dims.iter().map(|d| d.cls.replace("sgPntPnt", "")).collect::<Vec<_>>()
+        };
+        let pad = |tag: u16| [vec![0; 20], tag.to_le_bytes().to_vec()].concat();
+        let both = state("D1", &pad(V), 0.03, [0, 1]);
+        // its class number is that of a vertical distance elsewhere
+        assert_eq!(read(&[both.clone(), state("D2", &pad(V), 0.02, [0, 2])].concat()), ["VertDist", "VertDist"]);
+        // nothing tells, or another number does: as before
+        assert_eq!(read(&both), ["HorDist"]);
+        assert_eq!(read(&[both, state("D2", &pad(V + 1), 0.02, [0, 2])].concat()), ["HorDist", "VertDist"]);
+        // a number of copies is no size, though its bytes read as one are nearly 0, as these points measure
+        let copies = f64::from_le_bytes([3, 0, 0, 0, 0, 0, 0, 0x1a]);
+        let count = |known: bool| {
+            let raw = [state("D1", &pad(V), 0.02, [0, 2]), state("D2", &pad(V), copies, [0, 3])].concat();
+            let mut sk = Sketch::new("S", 0);
+            sk.points.extend([(1, (0.0, 0.0)), (3, (0.05, 0.02)), (4, (0.05, 0.0))]);
+            sk.raw_point_ids = vec![Some(1), None, Some(3), Some(4)];
+            if known { sk.counts = whole_numbers(&raw, 0, raw.len()); }
+            current_dimensions(&raw, &Tags::new(), &mut sk, 0, raw.len());
+            (sk.counts.get("D2").copied(), sk.dims.len())
+        };
+        assert_eq!((count(false), count(true)), ((None, 2), (Some(3), 1)));
+        // the first of a class declares its name
+        assert_eq!(read(&state("D1", b"\0\0\0\0\0\0\0\0sgPntPntVertDist", 0.03, [0, 1])), ["VertDist"]);
+    }
+
+    #[test]
+    fn a_parameter_that_holds_a_whole_number() {
+        let number = |name: &str, n: u32, text: bool| {
+            let mut out = parameter(name, 0.0);
+            out.truncate(out.len() - 14);
+            if text { out.extend([0xff, 0xfe, 0xff, 0]); }
+            out.extend([0, 0]);
+            out.extend(n.to_le_bytes());
+            out.extend([0, 0, 0, 0x35]);
+            out.extend([0; 8]);
+            out
+        };
+        let raw = [number("D1", 6, true), number("D2", 24, false), number("D1", 7, true), parameter("D3", 0.25), number("D4", 1, true),
+                   number("D5", 501, true)].concat();
+        assert_eq!(whole_numbers(&raw, 0, raw.len()), IndexMap::from([("D2".to_string(), 24), ("D1".to_string(), 7)]));
+    }
+
+    #[test]
     fn old_file_positions_decode_to_ids_and_add_centrelines() {
         let mut b = Vec::new();
         for id in [10u32, 20, 30, 40, 50] {
@@ -4006,6 +5633,48 @@ mod attachment_tests {
             handles: vec![Handle { cls: "sgLineHandle".into(), id: 0 }, Handle { cls: "sgLineHandle".into(), id: 7 }] }];
         sk.curve_of.insert(("line".to_string(), 0), "l1".to_string());
         sk
+    }
+
+    fn point_line_sketch() -> Sketch {
+        let mut sk = Sketch::new("S", 0);
+        sk.points.extend([(1, (-0.04, 0.07)), (2, (0.05, 0.08)), (3, (0.0, 0.02))]);
+        sk.point_order = vec![1, 2, 3];
+        sk.raw_point_ids = vec![None, None, Some(3)];
+        sk.dims = vec![Dim { name: "D1".into(), cls: "sgPntLineDist".into(), value: 0.01,
+            handles: vec![Handle { cls: "sgPointHandle".into(), id: 2 }, Handle { cls: "sgLineHandle".into(), id: 7 }] }];
+        sk
+    }
+
+    #[test]
+    fn point_line_attachment_links_unique_projected_edge() {
+        let mut sk = point_line_sketch();
+        let b = attachment(0.01, (-0.02, 0.01), (0.03, 0.01));
+        recover_attachment_lines(&b, &mut sk, 0, b.len());
+        assert_eq!(sk.curve_of[&("line".into(), 7)], "l1");
+        assert!(sk.construction.contains(&0));
+        let (a, c) = sk.lines[0];
+        assert_eq!((sk.points[&a], sk.points[&c]), ((-0.02, 0.01), (0.03, 0.01)));
+    }
+
+    #[test]
+    fn point_line_attachment_rejects_ambiguous_or_missing_records() {
+        let b = attachment(0.01, (-0.02, 0.01), (0.03, 0.01));
+        for case in ["point", "line", "raw", "resolved", "record", "distance"] {
+            let mut sk = point_line_sketch();
+            let mut data = b.clone();
+            match case {
+                "point" => { sk.points.insert(2, (0.05, 0.0)); }
+                "line" => data.extend(attachment(0.01, (-0.04, 0.03), (0.05, 0.03))),
+                "raw" => sk.raw_point_ids[2] = None,
+                "resolved" => { sk.curve_of.insert(("line".into(), 7), "l9".into()); }
+                "record" => { sk.srec_geom.insert(("line".into(), 7), (1, 2, None)); }
+                "distance" => { sk.points.insert(3, (0.0, 0.04)); }
+                _ => unreachable!(),
+            }
+            recover_attachment_lines(&data, &mut sk, 0, data.len());
+            assert!(sk.lines.is_empty(), "{case}");
+            assert_eq!(sk.curve_of.get(&("line".into(), 7)).map(String::as_str), if case == "resolved" { Some("l9") } else { None }, "{case}");
+        }
     }
 
     #[test]
@@ -4141,5 +5810,148 @@ mod centre_tests {
         sk.points.insert(5, (0.0, 0.0));
         symmetric_points(&mut sk);
         assert_eq!(sk.points[&5], (0.0, 0.0));
+    }
+}
+
+#[cfg(test)]
+mod missing_curve_tests {
+    use super::*;
+
+    /// A square's points 1 to 4 and a fifth in its middle.
+    fn points() -> IndexMap<u32, (f64, f64)> {
+        [(1, (0.0, 0.0)), (2, (1.0, 0.0)), (3, (1.0, 1.0)), (4, (0.0, 1.0)), (5, (0.5, 0.5))].into_iter().collect()
+    }
+    const SQUARE: [(u32, u32); 4] = [(1, 2), (2, 3), (3, 4), (4, 1)];
+
+    #[test]
+    fn records_add_what_a_one_ended_line_lacks() {
+        let mut sk = Sketch::new("profile", 0);
+        sk.points = points().into_iter().take(3).collect();
+        sk.lines = vec![(2, 3), (1, 2)];
+        sk.curve_of = [(("line".to_string(), 7), "l1".to_string()), (("line".to_string(), 8), "l2".to_string())].into_iter().collect();
+        let partial: IndexMap<u16, Vec<u32>> = [(5, vec![3]), (6, vec![1])].into_iter().collect();
+        assert!(holds_the_reading(&sk, &SQUARE, &[], &[], 2));
+        assert!(add_missing(&mut sk, &points(), &SQUARE, &[], &[], &[3].into(), &partial));
+        // the curves read keep their numbers, and each end's line takes that end's
+        assert_eq!(sk.lines, [(2, 3), (1, 2), (3, 4), (4, 1)]);
+        assert_eq!(sk.construction, [3].into());
+        let of = |n: u16| sk.curve_of[&("line".to_string(), n)].as_str();
+        assert_eq!([of(7), of(8), of(5), of(6)], ["l1", "l2", "l3", "l4"]);
+        assert_eq!(sk.points[&4], (0.0, 1.0));
+    }
+
+    #[test]
+    fn records_that_lack_a_curve_read_are_not_taken() {
+        let mut sk = Sketch::new("profile", 0);
+        sk.points = points();
+        sk.lines = vec![(1, 3)];
+        assert!(!holds_the_reading(&sk, &SQUARE, &[], &[], 1));
+        sk.lines = vec![(1, 2), (2, 3), (3, 4)];
+        assert!(holds_the_reading(&sk, &SQUARE, &[], &[], 1));
+        assert!(!holds_the_reading(&sk, &SQUARE, &[], &[], 2));
+    }
+
+    #[test]
+    fn a_record_puts_a_circle_round_its_centre() {
+        let mut sk = Sketch::new("profile", 0);
+        sk.points = points();
+        sk.circles = vec![(2, 1.0)];
+        let none = IndexMap::new();
+        // an arc there: nothing is added
+        assert!(!add_missing(&mut sk, &points(), &[(1, 2)], &[(2, 3, 5)], &[], &Default::default(), &none));
+        assert!(sk.lines.is_empty() && sk.circles == [(2, 1.0)]);
+        let r = 0.5f64.sqrt();
+        assert!(add_missing(&mut sk, &points(), &[(1, 2)], &[], &[(5, r)], &Default::default(), &none));
+        assert_eq!((sk.circles, sk.lines), (vec![(5, r)], vec![(1, 2)]));
+    }
+}
+
+#[cfg(test)]
+mod placed_point_tests {
+    use super::*;
+
+    #[test]
+    fn only_free_points_of_the_sketch_itself_are_placed() {
+        let mut b = Vec::new();
+        for (pid, x, kind, state) in [(1u32, 0.01f64, 1u16, 4u8), (2, 0.03, 1, 5), (3, 0.05, 8, 4), (4, 0.07, 1, 4)] {
+            let mut head = vec![0xff, 0xff, 0x1f, 0, 1];
+            head.extend([0xff; 8]);
+            head.extend([0; 41]);
+            head[37] = state;
+            b.extend(pid.to_le_bytes());
+            b.extend(head);
+            b.extend([0xf0, 0x3f]);
+            b.extend([0; 8]);
+            b.extend([0x1e, 0]);
+            b.extend(x.to_le_bytes());
+            b.extend(0.02f64.to_le_bytes());
+            b.extend(kind.to_le_bytes());
+            b.extend([0; 50]);
+        }
+        let mut sk = Sketch::new("placement", 0);
+        read_sketch_once(&b, &Tags::new(), &mut sk, 0, b.len(), None, &Tags::new(), false);
+        assert_eq!(sk.points.len(), 4);
+        assert_eq!(sk.placed_points, vec![1, 4]);
+    }
+
+    #[test]
+    fn a_point_with_another_mark_keeps_its_place_in_the_list() {
+        let record = |id: u32, body: &[u8]| {
+            let mut v = id.to_le_bytes().to_vec();
+            v.extend([0xff, 0xff, 0x1f, 0, 3]);
+            v.extend([0xff; 8]);
+            v.extend([0, 0, 0x80, 0xbf]);
+            v.extend([0; 16]);
+            v.extend([0x80, 0xbf]);
+            v.extend([0; 22]);
+            v.extend([0xf0, 0x3f]);
+            v.extend([0; 8]);
+            v.extend(body);
+            v.extend([0; 48]);
+            v
+        };
+        let marks = [0x1eu16, 0x12, 0x0e, 0x1a, 0x16, 0x0a];
+        let mut b: Vec<u8> = marks.iter().zip(1u32..).flat_map(|(mark, id)| {
+            record(id, &[&mark.to_le_bytes()[..], &(0.01 * (id - 1) as f64).to_le_bytes(), &0.02f64.to_le_bytes()].concat())
+        }).collect();
+        // curves from the 19th and the 15th point stay curves; so does an end that no point mark is
+        for (id, a, way) in [(1u32, 0x12u16, 1.0f64), (2, 0x0e, -1.0), (3, 0x11, 1.0)] {
+            b.extend(record(id, &[&a.to_le_bytes()[..], &[3, 0, 1, 0, 0, 0], &way.to_le_bytes()].concat()));
+        }
+        let ents = entities(&b, 0, b.len());
+        let points: Vec<_> = ents.iter().filter_map(|x| match x { Ent::P(id, x, y, at) => Some((*id, *x, *y, *at)), _ => None }).collect();
+        assert_eq!(points, (0..6).map(|n| (n + 1, 0.01 * n as f64, 0.02, true)).collect::<Vec<_>>());
+        let ends: Vec<_> = ents.iter().filter_map(|x| match x { Ent::S(_, a, c, ..) => Some((*a, *c)), _ => None }).collect();
+        assert_eq!(ends, vec![(0x12, 3), (0x0e, 3), (0x11, 3)]);
+    }
+
+    #[test]
+    fn a_curve_from_the_31st_point_is_no_second_record_of_the_point_with_its_number() {
+        let record = |id: u32, body: &[u8]| {
+            let mut v = id.to_le_bytes().to_vec();
+            v.extend([0xff, 0xff, 0x1f, 0, 1]);
+            v.extend([0xff; 8]);
+            v.extend([0, 0, 0x80, 0xbf]);
+            v.extend([0; 16]);
+            v.extend([0x80, 0xbf]);
+            v.extend([0; 22]);
+            v.extend([0xf0, 0x3f]);
+            v.extend([0; 8]);
+            v.extend(body);
+            v.extend([0; 48]);
+            v
+        };
+        let point = |x: f64, y: f64| [&[0x1e, 0][..], &x.to_le_bytes(), &y.to_le_bytes()].concat();
+        let curve = |a: u16, c: u16, flag: u16, way: f64| [&a.to_le_bytes()[..], &c.to_le_bytes(), &flag.to_le_bytes(), &[0, 0], &way.to_le_bytes()].concat();
+        // points whose y or x is 1 or 0 stay points
+        let mut b: Vec<u8> = [(-0.0254, 0.0225), (1.0, 1.0), (0.0, 1.0), (0.0, 0.0)].iter().zip(16..).flat_map(|(&(x, y), id)| record(id, &point(x, y))).collect();
+        for (id, flag, way) in [(16, 1, -1.0), (17, 0, 1.0)] {
+            b.extend(record(id, &curve(30, 6, flag, way)));
+        }
+        let mut sk = Sketch::new("Sketch1", 0);
+        read_sketch_once(&b, &Tags::new(), &mut sk, 0, b.len(), None, &Tags::new(), false);
+        assert_eq!([16, 17, 18, 19].map(|id| sk.points[&id]), [(-0.0254, 0.0225), (1.0, 1.0), (0.0, 1.0), (0.0, 0.0)]);
+        let curves: Vec<_> = entities(&b, 0, b.len()).into_iter().filter_map(|x| match x { Ent::S(id, a, c, flag, _) => Some((id, a, c, flag)), _ => None }).collect();
+        assert_eq!(curves, vec![(16, 30, 6, 1), (17, 30, 6, 0)]);
     }
 }
