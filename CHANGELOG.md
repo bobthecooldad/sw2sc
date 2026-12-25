@@ -8,6 +8,9 @@ Each release has a survey log in `logs/survey-<version>.md`.
   by the feature that made them.
 - Old files: a fillet or chamfer where one face number names nothing is now read. The edges with that
   face as a side are left out, when three in four remain; the rebuild still has to match the part.
+- A cut or boss recorded before its sketch now takes the sketch KeyWords names for it, not the one
+  before it. Both converters.
+- An open profile's last side recorded as construction is tried as a drawn line in the rebuild.
 
 ### Added
 - Sketch relations whose point handles carry a tag the file gives no handle class are now read, so those

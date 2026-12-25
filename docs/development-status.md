@@ -1243,3 +1243,13 @@ record structure and behavior. Avoid file-specific tests, identifiers and expect
 - Checked: Python reads of 387 public sample parts are unchanged, round for round. Rust library
   tests 487 pass; 438 Python tests run, 29 skipped. One test fails in each language on the SolidCraft
   nightly: the hair-smaller fillet workaround is no longer needed there.
+
+## 2026-12-25: issue #20, why the fully read part did not rebuild
+
+- A cut recorded before its own sketch was given the previous sketch. KeyWords names the sketch;
+  it is now used and moved ahead of the cut. Among public sample parts one changes (three gussets).
+- An open profile's last side carried the construction flag although the part has a face on it. The
+  rebuild now also tries it as drawn; the volume comparison decides. The second cut then matches.
+- Still not rebuilt: two rounds of the same radius share a face narrower than twice the radius, and
+  SolidCraft refuses the second ("larger than the faces beside its edges allow"). One fillet of
+  both edges builds but removes far too much. Not worked around.

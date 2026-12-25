@@ -1609,6 +1609,7 @@ def read(sw) -> list[Feature] | None:
                      {f.fid for f in out if f.kind in ("boss", "cut")}, _unread_ids(edge_tags, out))
     from .patternread import read_pattern_records
     read_pattern_records(b, recs, out)
+    _own_later_sketches(out, kw)
     out = _place_holes(out)
     ribs.finish(out, b)
     from . import regions
@@ -2103,6 +2104,24 @@ def _place_by_profile(after: list) -> None:
     sk.add_plane(plane, how)
     sk.end = host.sketch.end if host.sketch else 0
     host.kind, host.reason, host.sketch, host.points3d = "sketch", "", sk, []
+
+
+def _own_later_sketches(feats: list, kw: str) -> None:
+    """A boss or cut whose record stands before its sketch's: it was given the sketch before it,
+    while KeyWords names the one sketch it consumes. That sketch is moved ahead of it."""
+    heads = {}
+    for m in re.finditer(r"<[A-Za-z]+\b[^>]*\bDissectableChildren=\"[^\"]*\"[^>]*>", kw):
+        name = re.search(r'\bName="([^"]*)"', m[0])
+        kids = re.findall(r"\d+", re.search(r'DissectableChildren="([^"]*)"', m[0])[1])
+        if name and len(kids) == 1:
+            heads[html.unescape(name[1])] = int(kids[0])
+    for f in [x for x in feats if x.kind in ("boss", "cut") and x.name in heads]:
+        i = feats.index(f)
+        later = next((s for s in feats[i + 1:] if s.kind == "sketch" and s.fid == heads[f.name] and s.sketch.points), None)
+        if later:
+            feats.remove(later)
+            feats.insert(i, later)
+            f.profile = later.name
 
 
 def _place_holes(feats: list) -> list:

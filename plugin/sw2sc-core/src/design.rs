@@ -3844,6 +3844,12 @@ pub fn recoverable_profile_lines(sk: &Sketch) -> Vec<usize> {
             }
         }
     }
+    if occupied.is_empty() {
+        let on = continued_chain(sk);
+        if !on.is_empty() {
+            return on;
+        }
+    }
     let mut edges: Vec<(usize, K, K)> = Vec::new();
     let mut seen = HashSet::new();
     for (i, &(a, b)) in sk.lines.iter().enumerate() {
@@ -3891,6 +3897,46 @@ pub fn recoverable_profile_lines(sk: &Sketch) -> Vec<usize> {
     promoted
 }
 
+/// Where a sketch draws one open chain and a single construction line runs on from an end of it to
+/// a point of no other drawn line: that line may be the chain's last side, its flag misleading.
+fn continued_chain(sk: &Sketch) -> Vec<usize> {
+    let mut ends = Vec::new();
+    for &(a, b) in &sk.lines {
+        let (Some(&a), Some(&b)) = (sk.points.get(&a), sk.points.get(&b)) else { return vec![] };
+        ends.push((key9(a), key9(b)));
+    }
+    let drawn: Vec<usize> = (0..ends.len()).filter(|i| !sk.construction.contains(i)).collect();
+    let mut degree: HashMap<(i64, i64), usize> = HashMap::new();
+    for &i in &drawn {
+        *degree.entry(ends[i].0).or_default() += 1;
+        *degree.entry(ends[i].1).or_default() += 1;
+    }
+    let open: Vec<(i64, i64)> = degree.iter().filter(|(_, &n)| n == 1).map(|(k, _)| *k).collect();
+    let Some(&first) = drawn.first() else { return vec![] };
+    let mut reached = HashSet::from([ends[first].0, ends[first].1]);
+    for _ in &drawn {
+        for &i in &drawn {
+            if reached.contains(&ends[i].0) || reached.contains(&ends[i].1) {
+                reached.extend([ends[i].0, ends[i].1]);
+            }
+        }
+    }
+    if open.len() != 2 || degree.values().any(|&n| n > 2) || reached.len() != degree.len() {
+        return vec![];
+    }
+    let mut found = Vec::new();
+    for end in open {
+        let on: Vec<usize> = sk.construction.iter().copied().filter(|&i| {
+            ends.get(i).is_some_and(|&(a, b)| (a == end && !degree.contains_key(&b)) || (b == end && !degree.contains_key(&a)))
+        }).collect();
+        if let [one] = on[..] {
+            found.push(one);
+        }
+    }
+    found.sort_unstable();
+    found
+}
+
 #[cfg(test)]
 mod profile_line_tests {
     use super::*;
@@ -3906,6 +3952,19 @@ mod profile_line_tests {
         sk.construction.insert(6);
         assert!(recoverable_profile_lines(&sk).is_empty());
         sk.lines.push((5,7));
+        assert!(recoverable_profile_lines(&sk).is_empty());
+    }
+
+    #[test]
+    fn a_construction_line_running_on_from_an_open_chain_may_be_its_last_side() {
+        let mut sk = Sketch::new("Profile", 0);
+        sk.points.extend([(1,(0.,0.)),(2,(4.,0.)),(3,(16.,13.)),(4,(53.,16.)),(5,(48.,13.))]);
+        sk.lines = vec![(1,2),(2,3),(3,4)];
+        sk.construction.insert(2);
+        assert_eq!(recoverable_profile_lines(&sk), vec![2]);
+        // two construction lines at that end: which one is the side isn't known
+        sk.lines.push((3,5));
+        sk.construction.insert(3);
         assert!(recoverable_profile_lines(&sk).is_empty());
     }
 

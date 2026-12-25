@@ -17,6 +17,10 @@ def recoverable_profile_lines(sk):
             if curve.startswith("l") and curve[1:].isdigit():
                 a, b = sk.lines[int(curve[1:]) - 1]
                 occupied.update((key(sk.points[a]), key(sk.points[b])))
+    if not occupied:
+        on = _continued_chain(sk, key)
+        if on:
+            return on
     edges, seen = [], set()
     for i, (a, b) in enumerate(sk.lines):
         if a not in sk.points or b not in sk.points:
@@ -58,6 +62,33 @@ def recoverable_profile_lines(sk):
                 and drawn >= 2 and drawn * 2 >= len(component)):
             promoted.extend(i for i, _, _ in component if i in sk.construction)
     return sorted(promoted)
+
+
+def _continued_chain(sk, key):
+    """Where a sketch draws one open chain and a single construction line runs on from an end of it
+    to a point of no other drawn line: that line may be the chain's last side, its flag misleading."""
+    if any(a not in sk.points or b not in sk.points for a, b in sk.lines):
+        return []
+    ends = [(key(sk.points[a]), key(sk.points[b])) for a, b in sk.lines]
+    drawn = [i for i in range(len(ends)) if i not in sk.construction]
+    degree = Counter(v for i in drawn for v in ends[i])
+    open_ends = [v for v, n in degree.items() if n == 1]
+    if len(open_ends) != 2 or max(degree.values()) > 2:
+        return []
+    reached = set(ends[drawn[0]])
+    for _ in drawn:
+        for i in drawn:
+            if reached.intersection(ends[i]):
+                reached.update(ends[i])
+    if len(reached) != len(degree):
+        return []
+    found = []
+    for end in open_ends:
+        on = [i for i in sk.construction if i < len(ends) and end in ends[i]
+              and ends[i][ends[i][0] == end] not in degree]
+        if len(on) == 1:
+            found += on
+    return sorted(found)
 
 
 def nested_loop_drops(sk):

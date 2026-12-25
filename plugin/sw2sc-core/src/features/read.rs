@@ -3134,6 +3134,7 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
     }
     super::sources::read_sources(b, &recs, &mut out);
     apply_end_faces(&mut out, &edge_tags);
+    own_later_sketches(&mut out, &kw);
     let mut out = place_holes(out);
     super::ribs::finish(&mut out, b);
     super::regions::read(b, &mut out);
@@ -3229,6 +3230,35 @@ fn scale_factors(b: &[u8], s: usize, e: usize) -> Option<[f64; 3]> {
     };
     let stop = e.min(b.len()).saturating_sub(24);
     (start..stop).map(|k| f64s::<3>(b, k)).find(|v| v.iter().all(|x| 1e-3 < *x && *x < 1e3))
+}
+
+/// A boss or cut whose record stands before its sketch's: it was given the sketch before it, while
+/// KeyWords names the one sketch it consumes. That sketch is moved ahead of it.
+fn own_later_sketches(out: &mut Vec<Feature>, kw: &str) {
+    let head = Regex::new(r#"<[A-Za-z]+\b[^>]*\bDissectableChildren="([^"]*)"[^>]*>"#).unwrap();
+    let name = Regex::new(r#"\bName="([^"]*)""#).unwrap();
+    let mut consumed: HashMap<String, u32> = HashMap::new();
+    for m in head.captures_iter(kw) {
+        let kids: Vec<u32> = m[1].split(|c: char| !c.is_ascii_digit()).filter_map(|s| s.parse().ok()).collect();
+        if let ([one], Some(n)) = (&kids[..], name.captures(&m[0])) {
+            consumed.insert(unescape(&n[1]), *one);
+        }
+    }
+    let mut i = 0;
+    while i < out.len() {
+        let wanted = (out[i].kind == "boss" || out[i].kind == "cut").then(|| consumed.get(&out[i].name)).flatten();
+        let later = wanted.and_then(|&id| {
+            (i + 1..out.len()).find(|&j| out[j].kind == "sketch" && out[j].fid == id && out[j].sketch.as_ref().is_some_and(|s| !s.points.is_empty()))
+        });
+        if let Some(j) = later {
+            let sketch = out.remove(j);
+            let used = sketch.name.clone();
+            out.insert(i, sketch);
+            out[i + 1].profile = Some(used);
+            i += 1;
+        }
+        i += 1;
+    }
 }
 
 /// A Hole Wizard hole's sizes as KeyWords shows them on its own sketches: (what it is, the text
