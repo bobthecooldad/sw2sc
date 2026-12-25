@@ -2670,6 +2670,20 @@ fn rounds_kept(ctx: &mut Ctx, choices: &Choices, p: Picks, f: &Feature, edges: &
             return (eased, d2, r2);
         }
     }
+    if f.kind == "chamfer" && r.as_ref().is_some_and(|e| !e.errors.is_empty()) {
+        // the chain ran on along edges SolidWorks didn't name: without it, on every piece of
+        // each circle's rim
+        let mut before = d.clone();
+        if let Some(features) = before["features"].as_array_mut() {
+            features.pop();
+        }
+        let whole = fillets::whole_circles(&before, edges, ctx.ev);
+        let alone = p.with(&f.name, edges_value(&whole)).with(&format!("nochain:{}", f.name), json!(true));
+        let (d2, r2) = ctx.prefix(choices, &alone, &f.name);
+        if r2.as_ref().is_some_and(|e| e.errors.is_empty()) {
+            return (alone, d2, r2);
+        }
+    }
     if f.kind != "fillet" || edges.len() < 2 || !refused(&r) {
         return (p, d, r);
     }

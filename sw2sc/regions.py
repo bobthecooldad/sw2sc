@@ -110,9 +110,9 @@ def _contour(b: bytes, p: int, sketches: set, known):
             p += 2
         else:                   # a vertex goes with it, ended by 02 00*11
             m = _VERTEX_END.search(b, p, p + 2 * _WRITTEN_OUT)
-            if not m:
+            p = m.end() if m else _model_edge(b, p, sketches, known)
+            if p is None:
                 return None
-            p = m.end()
         refs = []
         for _ in range(4):
             ref = _reference(b, p, sketches, known)
@@ -120,10 +120,48 @@ def _contour(b: bytes, p: int, sketches: set, known):
                 return None
             known, p = ref[1], ref[3]
             refs.append(ref)
-        if refs[3][2] is None:
-            return None
         edges.append((refs[1][2], refs[2][2], refs[3][2], refs[3][0]))
+    edges = _joined(edges)
     return (edges, known, p) if edges else None
+
+
+def _model_edge(b: bytes, p: int, sketches: set, known):
+    """Where the references of a model edge start, after a vertex that does not end as the others do:
+    the first place four references to faces read. None where there is none."""
+    for start in range(p, p + 2 * _WRITTEN_OUT):
+        at, seen = start, known
+        for _ in range(4):
+            ref = _reference(b, at, sketches, seen)
+            if ref is None or ref[2] is not None:
+                break
+            seen, at = ref[1], ref[3]
+        else:
+            return start
+    return None
+
+
+def _joined(edges: list):
+    """The edges without those that are no curve of the sketch (edges of the model, with no number),
+    where one lies between two pieces of one curve: the pieces are that curve again. None where one
+    lies anywhere else."""
+    if all(e[2] is not None for e in edges):
+        return edges
+    out, lead, gap = [], False, False
+    for edge in edges:
+        if edge[2] is None:
+            lead, gap = lead or not out, bool(out)
+        elif out and out[-1][2] == edge[2] and (gap or out[-1][1] is None or edge[0] is None):
+            out[-1], gap = (out[-1][0], edge[1], edge[2], out[-1][3]), False
+        elif gap:
+            return None
+        else:
+            out.append(edge)
+    if (lead or gap) and len(out) > 1:       # (it lies between the last piece and the first)
+        if out[0][2] != out[-1][2]:
+            return None
+        last = out.pop()
+        out[0] = (last[0], out[0][1], out[0][2], out[0][3])
+    return out
 
 
 def picked_contours(b: bytes, start: int, end: int, sketches: set):

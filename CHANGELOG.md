@@ -6,6 +6,10 @@ Each release has a survey log in `logs/survey-<version>.md`.
 ## [Unreleased]
 
 ### Added
+- A picked region whose record lists an edge of the model with no curve number, between two pieces of one
+  curve, is now read. Both converters.
+- A chamfer that is refused with its edges' tangent chain is tried without it, on every piece of each circle's
+  rim: SolidWorks names a rim once where SolidCraft may have it in two. Both converters.
 - A circle a sketch stores twice, neither record having made a face, is first left out of the extrude that
   uses the whole sketch, then kept if that does not fit. It cut one hole too many. Both converters.
 - A sketch dimension is now read from the record whose value SolidWorks shows for it, and as an angle where that
