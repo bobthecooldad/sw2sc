@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 use super::sketch::{entities_numbered, Ent};
 use super::{u16_at, u32_at, Feature, Sketch};
 use crate::design;
+use crate::edge_regions;
 
 /// A region's outline: its curves, each with the side of it the region lies on where that is read.
 pub type Region = Vec<(String, Option<&'static str>)>;
@@ -885,7 +886,12 @@ fn read_regions(b: &[u8], feats: &mut [Feature]) {
                 feats[k].regions_unread = NO_CURVE.into();
                 feats[k].edge_regions = Some(Box::new((sk, regions)));
             }
-            Ok((sk, regions)) => {
+            Ok((mut sk, mut regions)) => {
+                drop_crossed_circles(&sk, &mut regions);
+                // (not where another feature takes its profile from the sketch as it is)
+                if feats.iter().filter(|g| g.profile == feats[k].profile).count() == 1 {
+                    set_aside_across(&mut sk, &regions);
+                }
                 feats[own].sketch = Some(sk);
                 feats[k].regions = Some(regions);
             }
@@ -893,6 +899,42 @@ fn read_regions(b: &[u8], feats: &mut [Feature]) {
             Err(why) => feats[k].regions_unread = why,
         }
     }
+}
+
+/// Leaves out a region that is a whole circle where a line another region names runs across it: the
+/// line would cut the circle up, so it is no region of the sketch (a record left from before the
+/// sketch changed).
+fn drop_crossed_circles(sk: &Sketch, regions: &mut Vec<Region>) {
+    let crossed = |region: &Region, others: &[Region]| {
+        let [(id, _)] = region.as_slice() else { return false };
+        let Some(edge_regions::Curve::Circle(m, r)) = edge_regions::drawn(sk, id) else { return false };
+        others.iter().flatten().any(|(c, _)| match edge_regions::drawn(sk, c) {
+            Some(edge_regions::Curve::Line(a, b)) => {
+                let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+                let t = (((m.0 - a.0) * dx + (m.1 - a.1) * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
+                dist(m, (a.0 + t * dx, a.1 + t * dy)) < r - 1e-6 && dist(m, a).max(dist(m, b)) > r + 1e-6
+            }
+            _ => false,
+        })
+    };
+    let all = regions.clone();
+    regions.retain(|x| !crossed(x, &all));
+}
+
+/// Makes construction of each curve no region names that meets one a region does: the record names
+/// all that bounds its regions, so a curve drawn across or up to one (the chain an offset was made
+/// from, say) is none of the profile. One clear of them may be a hole in a region, and stays.
+fn set_aside_across(sk: &mut Sketch, regions: &[Region]) {
+    let named: BTreeSet<&str> = regions.iter().flatten().map(|(c, _)| c.as_str()).collect();
+    let bounds: Vec<_> = named.iter().filter_map(|id| edge_regions::drawn(sk, id)).collect();
+    let across = |kind: char, n: usize| (0..n).filter(|i| {
+        let id = format!("{kind}{}", i + 1);
+        !named.contains(id.as_str()) && edge_regions::drawn(sk, &id).is_some_and(|c| bounds.iter().any(|b| edge_regions::meet(c, *b)))
+    }).collect::<Vec<_>>();
+    let (lines, arcs, circles) = (across('l', sk.lines.len()), across('a', sk.arcs.len()), across('c', sk.circles.len()));
+    sk.construction.extend(lines);
+    sk.construction_arcs.extend(arcs);
+    sk.construction_circles.extend(circles);
 }
 
 /// An area in square metres that the regions' own can't be larger than.
@@ -931,6 +973,29 @@ pub fn profiles(sk: &Sketch, regions: &[Region], by_curves: bool) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_curve_no_region_names_is_set_aside_where_it_meets_one() {
+        let mut sk = Sketch::default();
+        for (n, p) in [(0.0, 0.0), (4.0, 0.0), (4.0, 2.0), (0.0, 2.0), (2.0, -1.0), (2.0, 3.0), (1.0, 1.0)].into_iter().enumerate() {
+            sk.points.insert(n as u32 + 1, (p.0 * 1e-3, p.1 * 1e-3));
+        }
+        sk.lines = vec![(1, 2), (2, 3), (3, 4), (4, 1), (5, 6)];
+        sk.circles = vec![(7, 0.5e-3), (3, 0.5e-3)];
+        let region: Region = ["l1", "l2", "l3", "l4"].iter().map(|c| (c.to_string(), None)).collect();
+        set_aside_across(&mut sk, &[region]);
+        // the line across and the circle on a corner go; the circle inside is a hole
+        assert_eq!(sk.construction.clone().into_iter().collect::<Vec<_>>(), [4]);
+        assert_eq!(sk.construction_circles.clone().into_iter().collect::<Vec<_>>(), [1]);
+        // a circle picked whole that one of those lines runs across is no region
+        let one = |c: &str| vec![(c.to_string(), None)];
+        let mut picked: Vec<Region> = vec![["l1", "l2"].iter().map(|c| (c.to_string(), None)).collect(), one("c1"), one("c2")];
+        sk.circles.push((1, 0.5e-3));
+        picked.push(one("c3"));
+        drop_crossed_circles(&sk, &mut picked);
+        assert_eq!((picked.len(), picked.contains(&one("c1"))), (2, true));
+        assert!(!picked.contains(&one("c2")) && !picked.contains(&one("c3")));
+    }
 
     // the side the region is on
     const LEFT: &str = "moSegmRightTrimEdgeIdRep_c";
