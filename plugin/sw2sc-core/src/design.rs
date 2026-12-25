@@ -2011,13 +2011,26 @@ fn run_dims(sk: &mut Sketch, dims: &[crate::features::Dim], index: &IndexMap<u32
             };
             if let (Some(centre), true) = (centre, line_cid.starts_with('l') && cindex.contains_key(line_cid)) {
                 if let Some(&(a, b)) = line_cid[1..].parse::<usize>().ok().and_then(|n| sk.lines.get(n.saturating_sub(1))) {
+                    let points = &p;
                     let (pa, pb, p) = (p[&a], p[&b], p[&centre]);
                     let (dx, dy) = (pb.0 - pa.0, pb.1 - pa.1);
                     let length = dx.hypot(dy);
                     let distance = if length > 0.0 { ((p.0 - pa.0) * dy - (p.1 - pa.1) * dx).abs() / length } else { -1.0 };
+                    // else to the circle's edge, its far side or its near one
+                    let n = arc_cid[1..].parse::<usize>().ok().and_then(|n| n.checked_sub(1));
+                    let radius = match n {
+                        Some(n) if arc_cid.starts_with('c') => sk.circles.get(n).map(|c| c.1),
+                        Some(n) => sk.arcs.get(n).map(|a| dist(points[&a.0], p)),
+                        None => None,
+                    };
                     if (distance - val).abs() < 1e-9 {
                         if let Some(pi) = pidx(centre) {
                             con = Some(obj(json!({"type": "point_line_distance", "p": pi, "l": cindex[line_cid]})));
+                        }
+                    } else if let (Some(r), Some(&c)) = (radius, cindex.get(arc_cid)) {
+                        let far = (distance + r - val).abs() < 1e-9;
+                        if distance >= 0.0 && (far || (distance - r - val).abs() < 1e-9) {
+                            con = Some(obj(json!({"type": "line_circle_distance", "c": c, "l": cindex[line_cid], "far": far})));
                         }
                     }
                 }

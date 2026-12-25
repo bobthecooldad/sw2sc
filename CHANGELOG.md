@@ -4,6 +4,7 @@ Versions follow [semantic versioning](https://semver.org). The version is in `VE
 Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
+- Plugin: a dimension from a line to the edge of an arc or circle is kept.
 - Plugin: a sweep that only touches the part is tried as a body of its own.
 - Plugin: a contour picked by its outline is filled, loops inside it included.
 - Plugin: a sketch whose own origin is away from the model's is also tried placed by the model's.
