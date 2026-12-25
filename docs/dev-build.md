@@ -1,3 +1,49 @@
+# Testing the dev build
+
+This is a test build. It can be wrong. Keep your SolidWorks files, and check a converted model
+before you rely on it.
+
+## Set up
+
+1. Install SolidCraft 0.71.0. That is the version this build was checked with; newer versions
+   have not been checked yet.
+2. Download `sw2sc-dev.zip` from the
+   [dev-build release](https://github.com/bobthecooldad/sw2sc/releases/tag/dev-build).
+3. In SolidCraft: Preferences > Plugins > Install plugin..., choose `sw2sc-dev.zip`, and allow the
+   memory it asks for and reading the folder of the file you open.
+
+## What to try
+
+- File > Open a `.sldprt`. It arrives either with its feature tree, or as a plain imported solid
+  with an import report saying why.
+- Where a tree arrives, compare it with the original, then change a few dimensions and watch what
+  moves.
+- File > Open a `.sldasm`, with its parts in the same folder.
+
+## Known limits
+
+- Many parts still arrive as plain imported solids, among them parts with sketch text.
+- Large parts can take several minutes. The plugin stops searching after 300 s and gives the solid.
+- A tree is delivered only after its shape is checked against the saved solid. In our own, separate
+  check 2 of 21 delivered trees still differed very slightly.
+- Some dimensions are missing, or do nothing when changed.
+- Parts drawn in inches open in millimetres.
+- Some assembly mates and pattern layouts are not converted; the import report lists them.
+
+## Results with SolidCraft 0.71.0
+
+On 23 parts that have rebuilt before: 21 arrive with their tree, 19 pass the separate shape check
+and 14 the dimension check too. On 28 harder parts: 25, 23 and 6. These are selected parts, so
+expect fewer trees on your own.
+
+## Reporting
+
+Open an [issue](https://github.com/bobthecooldad/sw2sc/issues) with the SolidCraft version, the
+import report, how long it took, and whether you got a tree or a solid. Issues are public: attach a
+file only if you may share it.
+
+---
+
 # Development build verification, 2026-12-21
 
 The dev build includes the Priority 1 sketch and geometry recovery work,
