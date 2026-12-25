@@ -7,6 +7,12 @@ Each release has a survey log in `logs/survey-<version>.md`.
 - Old files: fillets and chamfers whose face numbers lie close together where the file's own count
   drifts are now read. Both converters.
 - A rib with a draft angle is now read, and written with its draft as a parameter. Both converters. The rebuild tries the draft leaning each way.
+- Plugin: a sweep that only touches the part is tried as a body of its own.
+- Plugin: a contour picked by its outline is filled, loops inside it included.
+- Plugin: a sketch whose own origin is away from the model's is also tried placed by the model's.
+- Plugin: an extrusion ending up to a face is also tried from the plane of the extrusion before it.
+- Plugin: a cut or boss ending a distance off a face is rebuilt with that face and offset.
+- Plugin: a fillet with several radii gives each edge its own.
 - Old files: more fillets and chamfers that name faces by number are read, including faces first written
   by the feature that made them.
 - Old files: a fillet or chamfer where one face number names nothing is now read. The edges with that

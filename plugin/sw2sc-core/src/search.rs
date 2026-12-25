@@ -3093,6 +3093,25 @@ fn end_offsets(f: &Feature) -> Vec<f64> {
     } else { vec![0.0] }
 }
 
+/// An end a distance off a face that isn't named: the spans from the sketch plane to that
+/// distance either side of each flat face across the extrude.
+fn offset_face_spans(f: &Feature, feats: &[Feature], faces: &[Value], planes: &HashMap<String, usize>) -> Vec<(&'static str, f64)> {
+    let mut out: Vec<(&str, f64)> = Vec::new();
+    if f.end_type != Some(5) { return out; }
+    let Some(axis) = extrusion_axis(f, feats, planes) else { return out; };
+    for face in faces {
+        let Some(v) = face_axis_offset(face, axis.0, axis.1) else { continue };
+        for off in end_offsets(f) {
+            let signed = v + off;
+            let side = if signed > 0.0 { "positive" } else { "negative" };
+            if signed.abs() > 1e-6 && out.len() < 16 && !out.iter().any(|(d, s)| *d == side && (*s - signed.abs()).abs() < 1e-6) {
+                out.push((side, signed.abs()));
+            }
+        }
+    }
+    out
+}
+
 /// Prefer a span from the sketch plane to an explicitly named face.
 fn named_end_spans(f: &Feature, feats: &[Feature], d: &Value, faces: &[Value], planes: &HashMap<String, usize>) -> Vec<(&'static str, f64)> {
     let Some(axis) = extrusion_axis(f, feats, planes) else { return vec![]; };
@@ -4459,11 +4478,22 @@ fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Pick
                 anchor = anchored_end_pair(&f, ctx.feats, &d0, &faces, &ctx.planes);
                 let other_spans = end_spans.into_iter().filter(|(d,v)| !named_spans.iter().any(|(nd,nv)| d == nd && (v-nv).abs() < 1e-6)).collect::<Vec<_>>();
                 end_spans = named_spans.iter().copied().chain(other_spans).collect();
+                for more in offset_face_spans(&f, ctx.feats, &faces, &ctx.planes) {
+                    if !end_spans.iter().any(|(d, v)| *d == more.0 && (v - more.1).abs() < 1e-6) { end_spans.push(more); }
+                }
                 tos.extend(named_end_faces(&f, ctx.feats, &d0, &faces).into_iter().take(8).map(|face| Some(face["point"].clone())));
                 tos.push(None);
                 for point in faces.iter().filter(|x| x.get("plane_normal").is_some_and(|n| !n.is_null())).take(16).map(|x| x["point"].clone())
                     .chain(crate::features::endrefs::curved_face_points(&f, &faces)) {
                     if !tos.contains(&Some(point.clone())) { tos.push(Some(point)); }
+                }
+                // a distance off a face: each face with the offset either way, so that the
+                // dimension stays the file's; a plain depth only where no face gives it
+                if let Some(off) = f.depth_mm.filter(|d| f.end_type == Some(5) && d.is_finite() && *d > 0.0) {
+                    let faced: Vec<Option<Value>> = tos.iter().flatten()
+                        .flat_map(|at| [-off, off].map(|v| Some(json!({"at": at, "off": v})))).collect();
+                    tos = faced;
+                    tos.push(None);
                 }
             } else {
                 tos.push(None);
@@ -4815,7 +4845,10 @@ fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Pick
                 c2.insert(f.name.clone(), json!([opt, op]));
                 let mut p_to = picks.clone();
                 if let Some(to) = &to {
-                    p_to = p_to.with(&format!("to:{}", f.name), to.clone());
+                    p_to = p_to.with(&format!("to:{}", f.name), to.get("at").unwrap_or(to).clone());
+                    if let Some(off) = to.get("off") {
+                        p_to = p_to.with(&format!("tooffset:{}", f.name), off.clone());
+                    }
                 }
                 if let Some(sp) = sp {
                     p_to = p_to.with(&format!("span:{}", f.name), json!(sp));
@@ -5554,10 +5587,17 @@ fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Pick
                 return false;
             }
             let mut seen = Vec::new();
-            for swap in [false, true] {
-                let p2 = picks.with(&format!("swap:{}", f.name), json!(swap));
-                if try_pick(ctx, sh, i, choices, p2, &mut seen, true, sink) {
-                    return true;
+            // (merged into the body it touches, then as a body of its own)
+            for apart in [false, true] {
+                if apart && (f.kind != "sweep" || i == 0) { break; }
+                for swap in [false, true] {
+                    let mut p2 = picks.with(&format!("swap:{}", f.name), json!(swap));
+                    if apart { p2 = p2.with(&format!("apart:{}", f.name), json!(true)); }
+                    // (the two ways have one volume and box, told apart by their area alone)
+                    let mut own = Vec::new();
+                    if try_pick(ctx, sh, i, choices, p2, if apart { &mut own } else { &mut seen }, true, sink) {
+                        return true;
+                    }
                 }
             }
             false
@@ -6465,6 +6505,16 @@ fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Pick
                     }
                     ranked.sort_by_key(|(s, m, _)| (std::cmp::Reverse(*s), *m)); // stable
                     tries = ranked.into_iter().map(|(_s, _m, p2)| p2).collect();
+                }
+                // a fillet with several sizes: each way of giving its edges one, after the one size
+                let count = edges.iter().map(|e| &e.1).collect::<HashSet<_>>().len();
+                let sizes = f.variable_radii_mm.len() + 1;
+                if f.kind == "fillet" && sizes > 1 && (2..=4).contains(&count) {
+                    let mixed: Vec<Picks> = tries.iter().flat_map(|p| (1..sizes.pow(count as u32)).map(|mut n| {
+                        let which: Vec<usize> = (0..count).map(|_| { let k = n % sizes; n /= sizes; k }).collect();
+                        p.with(&format!("radii:{}", f.name), json!(which))
+                    })).collect();
+                    tries.extend(mixed);
                 }
                 for p2 in tries {
                     if ctx.late() {
