@@ -33,7 +33,7 @@ before you rely on it.
 ## Results with SolidCraft 0.71.0
 
 On 23 parts that have rebuilt before: 21 arrive with their tree, 19 pass the separate shape check
-and 14 the dimension check too. On 28 harder parts: 25, 23 and 4. These are selected parts, so
+and 14 the dimension check too. On 28 harder parts: 25, 23 and 6. These are selected parts, so
 expect fewer trees on your own.
 
 ## Reporting
