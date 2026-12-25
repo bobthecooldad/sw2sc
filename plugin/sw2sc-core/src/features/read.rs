@@ -2812,9 +2812,19 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
                     dmap.entry("D3".into()).or_insert(spacing);
                 }
             }
+            let mut held = super::patterns::recorded_values(b, r.offset, end, kind);
+            // both dimensions renamed: neither KeyWords nor the record has them as D1 and D3
+            if kind == "linear" && !dmap.contains_key("D1") && !dmap.contains_key("D3") && held.count1.is_none() {
+                let shown = kw_feature_own(&kw, nm).map(|i| kw_dims_any(&i)).unwrap_or_default();
+                if let Some((count, spacing)) = c0.as_ref().and_then(|(c, ..)| super::patterns::renamed_values(c, &shown)) {
+                    let text = shown.iter().find(|(_, v)| v.parse() != Ok(count));
+                    dmap.insert("D1".into(), count.to_string());
+                    dmap.insert("D3".into(), text.map_or_else(|| count.to_string(), |x| x.1.clone()));
+                    (held.count1, held.spacing1) = (Some(f64::from(count)), Some(spacing));
+                }
+            }
             let val = |k: &str| dmap.get(k).and_then(|v| first_number(&unescape(v), true));
             let angle = dims.iter().find(|(_, v)| unescape(v).contains('°')).and_then(|(k, _)| val(k));
-            let held = super::patterns::recorded_values(b, r.offset, end, kind);
             let some = |x: Option<f64>| x.filter(|&v| v != 0.0);
             let count1 = some(val("D1")).or(held.count1).or(val("D1"));
             let angle = some(angle).or(held.angle).or(angle);

@@ -4,6 +4,8 @@ Versions follow [semantic versioning](https://semver.org). The version is in `VE
 Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
+- Plugin: old files that keep several sketches in the configuration's own stream now have each
+  one read, and a linear pattern whose two dimensions were renamed gets its count and spacing.
 - Plugin: straight sketch patterns keep their numbers of copies and spacings as parameters, and two
   patterns with the same number of copies are written instead of skipped.
 - Old files: fillets and chamfers whose face numbers lie close together where the file's own count
