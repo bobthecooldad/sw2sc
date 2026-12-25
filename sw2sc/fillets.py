@@ -763,16 +763,13 @@ def _merged_face_edges(prefix, feats, sc, faces, wanted, records=None):
             continue
         ext = g.get("extent", {})
         if (ext.get("convention") != "total_distance" or ext.get("through_all") or
-                "to" in ext or "distance2" in ext or ext.get("direction") not in ("positive", "negative", "symmetric")):
+                "distance2" in ext or ext.get("direction") not in ("positive", "negative", "symmetric")):
             continue
         depth = number(ext.get("distance"))
         start = number(ext.get("start_offset", 0))
-        if depth is None or start is None or depth <= 0:
+        if depth is None or start is None:
             continue
         direction = ext["direction"]
-        lo, hi = ((start, start + depth) if direction == "positive" else
-                  (start - depth, start) if direction == "negative" else
-                  (start - depth/2, start + depth/2))
         sk = by_id.get(g.get("sketch"), {})
         plane = sk.get("plane", {})
         if sk.get("type") != "sketch" or plane.get("type") != "custom":
@@ -784,6 +781,19 @@ def _merged_face_edges(prefix, feats, sc, faces, wanted, records=None):
         normal = unit(cross(x, y))
         if normal is None:
             continue
+        # up to a point: as deep as the point lies from the sketch's plane
+        if ext.get("to") is None:
+            if depth <= 0:
+                continue
+            lo, hi = ((start, start + depth) if direction == "positive" else
+                      (start - depth, start) if direction == "negative" else
+                      (start - depth/2, start + depth/2))
+            far = -depth if direction == "negative" else depth
+        else:
+            far = dot(sub(ext["to"], origin), normal)
+            if depth != 0 or start != 0 or abs(far) <= 1e-6:
+                continue
+            lo, hi = min(far, 0.), max(far, 0.)
         points = sk.get("sketch", {}).get("points", [])
         selected = {c for loop in g["profiles"].get("loops", []) for c in loop}
 
@@ -848,9 +858,8 @@ def _merged_face_edges(prefix, feats, sc, faces, wanted, records=None):
             if any(within(p, a) for i, a in enumerate(polygons) for j, b in enumerate(polygons) if i != j
                    for p in b + [[sum(v[k] for v in b) / len(b) for k in range(3)]]):
                 continue
-            height = depth if direction == "positive" else -depth
             for polygon in polygons:
-                for which, h in (("start", 0.), ("top", height)):
+                for which, h in (("start", 0.), ("top", far)):
                     caps.append((g["id"], which, polygon, normal, [origin[k] + h * normal[k] for k in range(3)]))
         except (KeyError, IndexError, TypeError, ValueError):
             continue

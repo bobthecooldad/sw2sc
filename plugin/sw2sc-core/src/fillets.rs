@@ -1072,18 +1072,25 @@ fn merged_face_edges(prefix: &Value, feats: &[Feature], sc: &[ScEdge], faces: &[
         let Some(g) = by_name(&f.name) else { continue };
         if g["type"] != "extrude" || g["operation"] != "join" || !g["thin"].is_null() || g["profiles"]["type"] != "curves" { continue; }
         let e = &g["extent"];
-        if e["convention"] != "total_distance" || e["through_all"] == true || !e["to"].is_null() || !e["distance2"].is_null() { continue; }
+        if e["convention"] != "total_distance" || e["through_all"] == true || !e["distance2"].is_null() { continue; }
         let (Some(depth), Some(start)) = (number(&e["distance"]), if e["start_offset"].is_null() { Some(0.0) } else { number(&e["start_offset"]) }) else { continue };
-        if depth <= 0.0 { continue; }
-        let (lo, hi) = match e["direction"].as_str() {
-            Some("positive") => (start, start + depth), Some("negative") => (start - depth, start),
-            Some("symmetric") => (start - depth/2.0, start + depth/2.0), _ => continue,
-        };
         let Some(sk) = g["sketch"].as_i64().and_then(by_id) else { continue };
         if sk["type"] != "sketch" || sk["plane"]["type"] != "custom" { continue; }
         let p = &sk["plane"]["plane"];
         let (Some(o), Some(x), Some(y)) = (vec3(&p["origin"]), vec3(&p["x_dir"]), vec3(&p["y_dir"])) else { continue };
         let Some(n) = unit(cross(x, y)) else { continue };
+        // up to a point: as deep as the point lies from the sketch's plane
+        let (lo, hi, far) = if e["to"].is_null() {
+            if depth <= 0.0 { continue; }
+            match e["direction"].as_str() {
+                Some("positive") => (start, start + depth, depth), Some("negative") => (start - depth, start, -depth),
+                Some("symmetric") => (start - depth/2.0, start + depth/2.0, depth), _ => continue,
+            }
+        } else {
+            let Some(h) = vec3(&e["to"]).map(|t| dot(sub(t, o), n)) else { continue };
+            if depth != 0.0 || start != 0.0 || h.abs() <= 1e-6 { continue; }
+            (h.min(0.0), h.max(0.0), h)
+        };
         let at = |i: &Value| -> Option<V> {
             let p = &sk["sketch"]["points"].get(i.as_u64()? as usize)?["pos"];
             let (u, v) = (p[0].as_f64()?, p[1].as_f64()?);
@@ -1143,7 +1150,7 @@ fn merged_face_edges(prefix: &Value, feats: &[Feature], sc: &[ScEdge], faces: &[
         };
         if polygons.iter().enumerate().any(|(i, a)| polygons.iter().enumerate().any(|(j, b)| i != j && b.iter().copied().chain([middle(b)]).any(|p| within(p, a)))) { continue; }
         for (poly, id) in polygons.iter().filter_map(|p| Some((p, g["id"].as_i64()?))) {
-            for (which, h) in [("start", 0.0), ("top", if e["direction"] == "positive" { depth } else { -depth })] {
+            for (which, h) in [("start", 0.0), ("top", far)] {
                 caps.push((id, which.into(), poly.clone(), n, [0, 1, 2].map(|k| o[k] + h*n[k])));
             }
         }
@@ -2086,6 +2093,27 @@ mod tests {
         assert!(merged_face_edges(&design, &[f.clone()], &sc, &[face.clone()], &wanted, &bad).is_empty());
         design["features"][2]["profiles"]["loops"] = json!([["l1","l2","l3","l4"],["l1","l2","l3","l4"]]);
         assert!(merged_face_edges(&design, &[f], &sc, &[face], &wanted, &records).is_empty());
+    }
+
+    #[test]
+    fn a_pad_up_to_a_point_has_caps_where_the_point_lies() {
+        let design = json!({"features": [
+            {"id":2,"name":"First","type":"extrude"},
+            {"id":3,"name":"Profile","type":"sketch","plane":{"type":"custom","plane":{"origin":[10,0,0],"x_dir":[1,0,0],"y_dir":[0,1,0]}},
+             "sketch":{"points":[{"pos":[0,0]},{"pos":[10,0]},{"pos":[10,10]},{"pos":[0,10]}],
+             "curves":[{"id":"l1","type":"line","a":0,"b":1},{"id":"l2","type":"line","a":1,"b":2},
+                       {"id":"l3","type":"line","a":2,"b":3},{"id":"l4","type":"line","a":3,"b":0}]}},
+            {"id":4,"name":"Pad","type":"extrude","operation":"join","sketch":3,
+             "profiles":{"type":"curves","loops":[["l1","l2","l3","l4"]]},
+             "extent":{"convention":"total_distance","direction":"negative","distance":"0","to":[7,3,10]}}]});
+        let mut f = Feature::new("boss", "Pad", 0, ""); f.fid = 40;
+        let side = ("side", 4, "l2".into());
+        let sc = vec![((("end", 2, "top".into()), side.clone()), json!([20,5,10]), "edge".into())];
+        let face = json!({"name":"F2:top","plane_normal":[0,0,1],"point":[5,5,10]});
+        let records = vec![json!({"name":"edge","start":[20,0,10],"end":[20,10,10],"mid":[20,5,10],"length":10})];
+        let aliases = merged_face_edges(&design, &[f], &sc, &[face], &HashSet::from([40]), &records);
+        assert_eq!(aliases.len(), 1);
+        assert_eq!(aliases[0].0, (("end", 4, "top".into()), side));
     }
 
     /// A pad of two outlines side by side has two bounded caps; one within the other is a hole.

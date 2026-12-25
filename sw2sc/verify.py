@@ -1636,6 +1636,21 @@ def _named_end_points(f, feats, design, faces):
     return [face["point"] for face in _named_end_faces(f, feats, design, faces)[:8]]
 
 
+def _up_to_points(f, feats, faces, planes):
+    """A point on each flat face of the body, to try an up-to end on. With no face named in the
+    file, those square to the extrusion and off the sketch's plane come first: an extrusion mostly
+    ends on one, and each other point costs a search of everything after it."""
+    flat = [x for x in faces if x.get("plane_normal")]
+    if f.end_face is None and f.end_type in (4, 5):
+        axis = _extrusion_axis(f, feats, planes)
+        if axis is not None:
+            def square(face):
+                offset = _face_axis_offset(face, axis)
+                return offset is not None and abs(offset) > 1e-6
+            flat.sort(key=lambda face: not square(face))
+    return [tuple(x["point"]) for x in flat]
+
+
 def _extrusion_axis(f, feats, planes):
     sk = next((x.sketch for x in feats if x.name == f.profile and x.sketch), None)
     if not sk or not sk.planes:
@@ -2810,7 +2825,7 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                 named_pairs = _named_end_pairs(f, feats, d0, faces, planes or {})
                 anchor = _anchored_end_pair(f, feats, d0, faces, planes or {})
                 tos = _named_end_points(f, feats, d0, faces) + [None]
-                for point in [tuple(x["point"]) for x in faces if x.get("plane_normal")][:16] + curved_face_points(f, faces):
+                for point in _up_to_points(f, feats, faces, planes or {})[:16] + curved_face_points(f, faces):
                     if point not in tos:
                         tos.append(point)
             from .endrefs import next_spans, target_spans

@@ -3058,6 +3058,19 @@ fn extrusion_axis(f: &Feature, feats: &[Feature], planes: &HashMap<String, usize
     Some((n, origin.map(|v| v*1000.0)))
 }
 
+/// A point on each flat face of the body, to try an up-to end on. With no face named in the file,
+/// those square to the extrusion and off the sketch's plane come first: an extrusion mostly ends
+/// on one, and each other point costs a search of everything after it.
+fn up_to_points(f: &Feature, feats: &[Feature], faces: &[Value], planes: &HashMap<String, usize>) -> Vec<Value> {
+    let mut flat: Vec<&Value> = faces.iter().filter(|x| x.get("plane_normal").is_some_and(|n| !n.is_null())).collect();
+    if f.end_face.is_none() && matches!(f.end_type, Some(4 | 5)) {
+        if let Some(axis) = extrusion_axis(f, feats, planes) {
+            flat.sort_by_key(|face| !face_axis_offset(face, axis.0, axis.1).is_some_and(|v| v.abs() > 1e-6));
+        }
+    }
+    flat.into_iter().map(|x| x["point"].clone()).collect()
+}
+
 /// Only parallel planar faces establish a distance along the sketch normal.
 fn face_axis_offset(face: &Value, n: [f64; 3], origin: [f64; 3]) -> Option<f64> {
     let vec3 = |v: &Value| -> Option<[f64; 3]> {
@@ -4461,7 +4474,7 @@ fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Pick
                 end_spans = named_spans.iter().copied().chain(other_spans).collect();
                 tos.extend(named_end_faces(&f, ctx.feats, &d0, &faces).into_iter().take(8).map(|face| Some(face["point"].clone())));
                 tos.push(None);
-                for point in faces.iter().filter(|x| x.get("plane_normal").is_some_and(|n| !n.is_null())).take(16).map(|x| x["point"].clone())
+                for point in up_to_points(&f, ctx.feats, &faces, &ctx.planes).into_iter().take(16)
                     .chain(crate::features::endrefs::curved_face_points(&f, &faces)) {
                     if !tos.contains(&Some(point.clone())) { tos.push(Some(point)); }
                 }
@@ -6817,6 +6830,25 @@ mod rebuild_tests {
         assert!(!temporary_box_matches_record(&[profile.clone(), first.clone(), prefix.clone()], &planes, &prefix, &r, true));
         prefix.bbox_center_mm = Some([0.0, 0.0, 6.0]); first.depth_mm = Some(8.0);
         assert!(!temporary_box_matches_record(&[profile, first, prefix.clone()], &planes, &prefix, &r, true));
+    }
+
+    #[test]
+    fn up_to_ends_with_no_named_face_try_faces_square_to_the_extrusion_first() {
+        use crate::features::{FaceRef, FRONT};
+        let mut profile = Feature::new("sketch", "Profile", 0, "test");
+        let mut sk = Sketch::new("Profile", 0); sk.add_plane(&(FRONT, [0.0;3]), "test", false); profile.sketch = Some(sk);
+        let mut boss = Feature::new("boss", "Boss", 0, "test");
+        boss.profile = Some("Profile".into()); boss.end_type = Some(4);
+        let feats = vec![profile, boss.clone()];
+        let face = |n: [f64;3], p: [f64;3]| json!({"plane_normal": n, "point": p});
+        // a side face, the sketch's own plane, a face the boss could end on
+        let faces = [face([1.0,0.0,0.0], [5.0,0.0,3.0]), face([0.0,0.0,-1.0], [1.0,1.0,0.0]), face([0.0,0.0,1.0], [1.0,1.0,9.0])];
+        let planes = HashMap::new();
+        assert_eq!(up_to_points(&boss, &feats, &faces, &planes),
+            vec![json!([1.0,1.0,9.0]), json!([5.0,0.0,3.0]), json!([1.0,1.0,0.0])]);
+        // a face the file names has its own way: the order stays
+        boss.end_face = Some(FaceRef { side: true, fid: 1, v: 1 });
+        assert_eq!(up_to_points(&boss, &feats, &faces, &planes)[0], json!([5.0,0.0,3.0]));
     }
 
     #[test]

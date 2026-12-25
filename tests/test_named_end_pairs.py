@@ -92,3 +92,18 @@ def test_anchor_requires_opposing_sides_of_the_named_source():
     attempts = list(verify._extrude_attempts(f, [("negative", 12.)], [("negative", 10., -2.)],
                                              [None], [None], [None], [False], [], True))
     assert [(x[5], x[6]) for x in attempts] == [(10., -2.), (12., None)]
+
+
+def test_up_to_ends_with_no_named_face_try_square_faces_first():
+    sk = features.Sketch("Profile", 0)
+    sk.add_plane((features.FRONT, (0., 0., 0.)), "test")
+    profile = SimpleNamespace(name="Profile", fid=99, sketch=sk)
+    f = SimpleNamespace(profile="Profile", end_type=4, end_face=None)
+    # a side face, the sketch's own plane, a face the boss could end on
+    faces = [{"point": [5, 0, 3], "plane_normal": [1, 0, 0]},
+             {"point": [1, 1, 0], "plane_normal": [0, 0, -1]},
+             {"point": [1, 1, 9], "plane_normal": [0, 0, 1]}]
+    assert verify._up_to_points(f, [profile], faces, {}) == [(1, 1, 9), (5, 0, 3), (1, 1, 0)]
+    # a face the file names has its own way: the order stays
+    f.end_face = ("side", 1, 1)
+    assert verify._up_to_points(f, [profile], faces, {})[0] == (5, 0, 3)
