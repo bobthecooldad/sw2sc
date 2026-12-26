@@ -6,6 +6,8 @@ Each release has a survey log in `logs/survey-<version>.md`.
 ## [Unreleased]
 - Lofts and cut lofts are now converted, with their guide curves. Where the guides run straight
   from profile to profile, the walls are built ruled between each two profiles.
+- Plugin: a width that equal, tangent arcs already fix is now written as a reference dimension, so
+  changing the other one no longer makes SolidCraft report a conflict.
 - Plugin: sketches hidden in the active display state are now hidden, not only those hidden in
   every display state.
 - Plugin: when two features use one sketch, the copy's dimensions now follow the original's, so
