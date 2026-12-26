@@ -253,8 +253,10 @@ pub fn faces_pair(reference: &Value, candidate: &Value, tol: f64) -> bool {
     face_pairing(reference, candidate, tol).is_some()
 }
 
-/// For each face of the reference, the face of the candidate it is (`faces_pair`).
-fn face_pairing(reference: &Value, candidate: &Value, tol: f64) -> Option<Vec<usize>> {
+/// For each face of the reference, the face of the candidate it is (`faces_pair`), and for each
+/// face of the candidate the one it counts as: itself, or the other half of a face it is part of
+/// (SolidCraft cuts a round face in two at its seam, where the part's own solid need not).
+fn face_pairing(reference: &Value, candidate: &Value, tol: f64) -> Option<(Vec<usize>, Vec<usize>)> {
     const PLAIN: [&str; 5] = ["plane", "cylinder", "cone", "sphere", "torus"];
     let list = |v: &Value| -> Option<Vec<(Value, bool, f64, [f64; 3])>> {
         v.as_array()?.iter().map(|f| {
@@ -265,7 +267,8 @@ fn face_pairing(reference: &Value, candidate: &Value, tol: f64) -> Option<Vec<us
         }).collect()
     };
     let (wanted, candidates) = (list(reference)?, list(candidate)?);
-    if wanted.is_empty() || wanted.len() != candidates.len() { return None; }
+    if wanted.is_empty() || wanted.len() > candidates.len() { return None; }
+    let mut counts_as: Vec<usize> = (0..candidates.len()).collect();
     let mut left: Vec<_> = candidates.into_iter().enumerate().collect();
     // (the surface's own numbers: everything but the area, the centre and how the face is named)
     let surface = |f: &Value| {
@@ -273,37 +276,54 @@ fn face_pairing(reference: &Value, candidate: &Value, tol: f64) -> Option<Vec<us
         if let Some(o) = f.as_object_mut() { ["area", "centroid", "exact"].iter().for_each(|k| { o.remove(*k); }); }
         f
     };
-    wanted.iter().map(|(f, plain, area, at)| {
+    let whole: Vec<Option<usize>> = wanted.iter().map(|(f, plain, area, at)| {
         let found = left.iter().enumerate().filter(|(_, (_, (g, p, b, c)))| {
             (area - b).abs() <= 1e-4 * area.max(*b) && dist3(at, c) <= tol
                 && if *plain && *p { geometry_close(&surface(f), &surface(g), "", tol / REL) }
                    else { ![f, g].iter().any(|x| x["surface_type"] == "plane" || x["surface_type"] == "cylinder") }
         }).min_by(|x, y| dist3(at, &x.1.1.3).total_cmp(&dist3(at, &y.1.1.3))).map(|(k, _)| k);
         found.map(|k| left.swap_remove(k).0)
-    }).collect()
+    }).collect();
+    // a face with no like may be two of the other's on the same surface: their areas together,
+    // about the centre of both
+    let pairing = wanted.iter().zip(whole).map(|((f, plain, area, at), found)| {
+        if found.is_some() { return found; }
+        let on: Vec<usize> = (0..left.len()).filter(|&k| *plain && left[k].1.1 && geometry_close(&surface(f), &surface(&left[k].1.0), "", tol / REL)).collect();
+        let (i, j) = on.iter().flat_map(|&i| on.iter().filter(move |&&j| j > i).map(move |&j| (i, j))).find(|&(i, j)| {
+            let ((b, c), (d, e)) = ((( left[i].1.2), left[i].1.3), (left[j].1.2, left[j].1.3));
+            (area - (b + d)).abs() <= 1e-4 * area && dist3(at, &std::array::from_fn(|k| (c[k] * b + e[k] * d) / (b + d))) <= tol
+        })?;
+        let (second, first) = (left.swap_remove(j).0, left.swap_remove(i).0);
+        counts_as[second] = first;
+        Some(first)
+    }).collect::<Option<Vec<_>>>()?;
+    left.is_empty().then_some((pairing, counts_as))
 }
 
 /// Whether each two faces that pair (`faces_pair`) meet along as much edge in one solid as in the
 /// other. The two may cut the same lines into pieces at other places (a closed edge begins
 /// elsewhere, one edge is two), which `edges_pair` takes only a little of.
 pub fn edges_total_alike(reference_faces: &Value, candidate_faces: &Value, reference: &Value, candidate: &Value, tol: f64) -> bool {
-    let Some(pairing) = face_pairing(reference_faces, candidate_faces, tol) else { return false };
+    let Some((pairing, counts_as)) = face_pairing(reference_faces, candidate_faces, tol) else { return false };
     // (the total length, and the number of edges, between each two faces, by the candidate's numbers)
     let totals = |faces: &Value, edges: &Value, number: &dyn Fn(usize) -> Option<usize>| -> Option<BTreeMap<(usize, usize), (f64, usize)>> {
         let names: Vec<&str> = faces.as_array()?.iter().map(|f| f["name"].as_str().unwrap_or("")).collect();
-        let face = |side: &str| {
+        // (two bodies may name their faces alike: a name is looked for in the edge's own body)
+        let (of_face, of_edge) = (body_numbers(faces), body_numbers(edges));
+        let face = |side: &str, body: usize| {
             let found = |n: &str| {
-                let mut like = names.iter().enumerate().filter(|(_, m)| **m == n);
+                let mut like = names.iter().enumerate().filter(|(k, m)| **m == n && of_face[*k] == body);
                 like.next().filter(|_| like.next().is_none()).map(|(k, _)| k)
             };
             // (an edge's own number follows its last face: `a|b~2`)
             found(side).or_else(|| side.rsplit_once('~').and_then(|(n, _)| found(n))).and_then(number)
         };
         let mut totals = BTreeMap::new();
-        for e in edges.as_array()? {
+        for (e, &body) in edges.as_array()?.iter().zip(&of_edge) {
             let name = e["name"].as_str().filter(|n| !n.is_empty())?;
             let Some((a, b)) = two_faces(name) else { continue };
-            let (a, b) = (face(a)?, face(b)?);
+            let (a, b) = (face(a, body)?, face(b, body)?);
+            if a == b { continue; }      // a seam between two halves of one face
             let total: &mut (f64, usize) = totals.entry((a.min(b), a.max(b))).or_default();
             total.0 += e["length"].as_f64().filter(|l| l.is_finite())?;
             total.1 += 1;
@@ -312,10 +332,20 @@ pub fn edges_total_alike(reference_faces: &Value, candidate_faces: &Value, refer
     };
     let (Some(a), Some(b)) = (
         totals(reference_faces, reference, &|k| pairing.get(k).copied()),
-        totals(candidate_faces, candidate, &|k| Some(k)),
+        totals(candidate_faces, candidate, &|k| counts_as.get(k).copied()),
     ) else { return false };
     !a.is_empty() && a.len() == b.len()
         && a.iter().all(|(k, (l, n))| b.get(k).is_some_and(|(m, o)| (l - m).abs() <= 2.0 * tol * (n.max(o) + 1) as f64 / 2.0))
+}
+
+/// Which body each entry of a list of faces or edges is of: each body's entries are numbered from
+/// zero, one body after another.
+fn body_numbers(list: &Value) -> Vec<usize> {
+    let mut body = 0;
+    list.as_array().map_or(vec![], |l| l.iter().enumerate().map(|(k, x)| {
+        body += usize::from(k > 0 && x["index"] == 0);
+        body
+    }).collect())
 }
 
 /// Whether the edges of the two lists are the same lines: each has its like in the other, and those
@@ -601,6 +631,17 @@ mod tests {
         let multi_b = Eval { bodies: multi_a.bodies.clone(), ..b };
         assert!(same(Some(&multi_a), Some(&multi_a)));
         assert!(!same(Some(&multi_a), Some(&multi_b)));
+    }
+
+    #[test]
+    fn two_halves_of_one_round_face_pair_with_it() {
+        let face = |area: f64, x: f64| json!({"surface_type": "cylinder", "cylinder": {"axis": [0.0, 0.0, 1.0], "origin": [0.0, 0.0, 0.0], "radius": 1.0},
+                                              "area": area, "centroid": [x, 0.0, 0.0]});
+        let whole = json!([face(3.0, 1.0)]);
+        assert!(faces_pair(&whole, &json!([face(1.0, -0.5), face(2.0, 1.75)]), 0.01));
+        // not two that aren't about its centre, nor with a face over
+        assert!(!faces_pair(&whole, &json!([face(1.0, -0.5), face(2.0, 2.5)]), 0.01));
+        assert!(!faces_pair(&whole, &json!([face(3.0, 1.0), face(2.0, 1.75)]), 0.01));
     }
 
     #[test]

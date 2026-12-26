@@ -4,6 +4,10 @@ Versions follow [semantic versioning](https://semver.org). The version is in `VE
 Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
+- Plugin: a cut through both halves of a circle a line runs across now cuts the whole circle, a
+  split's plane is also tried as its record gives it in the plane's own axes, a split may take any
+  of a part's bodies, and the shape check now pairs a round face SolidCraft cuts at its seam and
+  tells apart faces two bodies name alike.
 - Dimension check: a dimension of a sketch of circles that no feature uses is now tested by
   extruding that sketch in a copy of the design, instead of counting as having no effect.
 - A cut limited to some of the part's bodies (its feature scope) now cuts only those. Both
