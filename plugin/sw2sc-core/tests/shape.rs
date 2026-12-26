@@ -6,7 +6,7 @@ use sw2sc_core::cli::CliEvaluator;
 use sw2sc_core::design::{design, Choices, Picks};
 use sw2sc_core::features::{Feature, Sketch, FRONT};
 use serde_json::{json, Value};
-use sw2sc_core::verify::{edges_pair, faces_pair, same, same_boundary, same_shape, same_shape_by_faces, Eval, Evaluator};
+use sw2sc_core::verify::{edges_pair, edges_total_alike, faces_pair, same, same_boundary, same_shape, same_shape_by_faces, Eval, Evaluator};
 
 // CliEvaluator uses a process-specific scratch directory.
 static CLI_TEST: Mutex<()> = Mutex::new(());
@@ -30,6 +30,20 @@ fn the_slit_of_a_rounded_face_is_no_edge() {
     // an edge between the blend and another face counts
     assert!(!edges_pair(&part, &with("F3:top|F5:blend(F3:top|F4:side:c1)"), 0.01));
     assert!(!edges_pair(&part, &with("F5:blend(F3:top|F4:side:c1)|F4:side:c1"), 0.01));
+}
+
+#[test]
+fn edges_cut_at_other_places_total_alike_between_each_two_faces() {
+    let face = |name: &str, z: f64| json!({"name": name, "surface_type": "plane", "area": 4.0, "centroid": [0.0, 0.0, z]});
+    let faces = |a: &str, b: &str| json!([face(a, 0.0), face(b, 1.0)]);
+    let edge = |name: &str, length: f64| json!({"name": name, "length": length});
+    let (ours, part) = (faces("F1:a", "F1:b"), faces("F3:face:0", "F3:face:1"));
+    let whole = json!([edge("F3:face:0|F3:face:1", 8.0)]);
+    let cut = json!([edge("F1:a|F1:b~1", 3.0), edge("F1:a|F1:b~2", 5.0)]);
+    assert!(edges_total_alike(&part, &ours, &whole, &cut, 0.01));
+    // shorter between them, or a face the list doesn't have
+    assert!(!edges_total_alike(&part, &ours, &whole, &json!([edge("F1:a|F1:b", 7.9)]), 0.01));
+    assert!(!edges_total_alike(&part, &ours, &whole, &json!([edge("F1:a|F1:c", 8.0)]), 0.01));
 }
 
 /// Two 1 mm cubes, the second at `x`, listed as `bodies` bodies; with `turned`, one edge elsewhere.

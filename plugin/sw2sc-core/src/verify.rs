@@ -12,6 +12,7 @@
 //! `evaluate` interface inside the importer.
 
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 
 use crate::features::Feature;
 
@@ -244,11 +245,16 @@ pub fn same_boundary<E: Evaluator + ?Sized>(ev: &mut E, reference: &Value, candi
     let (Some(rf), Some(cf)) = (ev.faces(reference), ev.faces(candidate)) else { return false };
     if !faces_pair(&rf, &cf, tol) { return false; }
     let (Some(re), Some(ce)) = (ev.edges(reference), ev.edges(candidate)) else { return false };
-    edges_pair(&re, &ce, tol)
+    edges_pair(&re, &ce, tol) || edges_total_alike(&rf, &cf, &re, &ce, tol)
 }
 
 /// Whether each face of one list is a different face of the other (`same_boundary`).
 pub fn faces_pair(reference: &Value, candidate: &Value, tol: f64) -> bool {
+    face_pairing(reference, candidate, tol).is_some()
+}
+
+/// For each face of the reference, the face of the candidate it is (`faces_pair`).
+fn face_pairing(reference: &Value, candidate: &Value, tol: f64) -> Option<Vec<usize>> {
     const PLAIN: [&str; 5] = ["plane", "cylinder", "cone", "sphere", "torus"];
     let list = |v: &Value| -> Option<Vec<(Value, bool, f64, [f64; 3])>> {
         v.as_array()?.iter().map(|f| {
@@ -258,22 +264,58 @@ pub fn faces_pair(reference: &Value, candidate: &Value, tol: f64) -> bool {
             Some((c, plain, area, at))
         }).collect()
     };
-    let (Some(wanted), Some(mut left)) = (list(reference), list(candidate)) else { return false };
-    if wanted.is_empty() || wanted.len() != left.len() { return false; }
+    let (wanted, candidates) = (list(reference)?, list(candidate)?);
+    if wanted.is_empty() || wanted.len() != candidates.len() { return None; }
+    let mut left: Vec<_> = candidates.into_iter().enumerate().collect();
     // (the surface's own numbers: everything but the area, the centre and how the face is named)
     let surface = |f: &Value| {
         let mut f = f.clone();
         if let Some(o) = f.as_object_mut() { ["area", "centroid", "exact"].iter().for_each(|k| { o.remove(*k); }); }
         f
     };
-    wanted.iter().all(|(f, plain, area, at)| {
-        let found = left.iter().enumerate().filter(|(_, (g, p, b, c))| {
+    wanted.iter().map(|(f, plain, area, at)| {
+        let found = left.iter().enumerate().filter(|(_, (_, (g, p, b, c)))| {
             (area - b).abs() <= 1e-4 * area.max(*b) && dist3(at, c) <= tol
                 && if *plain && *p { geometry_close(&surface(f), &surface(g), "", tol / REL) }
                    else { ![f, g].iter().any(|x| x["surface_type"] == "plane" || x["surface_type"] == "cylinder") }
-        }).min_by(|x, y| dist3(at, &x.1.3).total_cmp(&dist3(at, &y.1.3))).map(|(k, _)| k);
-        found.map(|k| left.swap_remove(k)).is_some()
-    })
+        }).min_by(|x, y| dist3(at, &x.1.1.3).total_cmp(&dist3(at, &y.1.1.3))).map(|(k, _)| k);
+        found.map(|k| left.swap_remove(k).0)
+    }).collect()
+}
+
+/// Whether each two faces that pair (`faces_pair`) meet along as much edge in one solid as in the
+/// other. The two may cut the same lines into pieces at other places (a closed edge begins
+/// elsewhere, one edge is two), which `edges_pair` takes only a little of.
+pub fn edges_total_alike(reference_faces: &Value, candidate_faces: &Value, reference: &Value, candidate: &Value, tol: f64) -> bool {
+    let Some(pairing) = face_pairing(reference_faces, candidate_faces, tol) else { return false };
+    // (the total length, and the number of edges, between each two faces, by the candidate's numbers)
+    let totals = |faces: &Value, edges: &Value, number: &dyn Fn(usize) -> Option<usize>| -> Option<BTreeMap<(usize, usize), (f64, usize)>> {
+        let names: Vec<&str> = faces.as_array()?.iter().map(|f| f["name"].as_str().unwrap_or("")).collect();
+        let face = |side: &str| {
+            let found = |n: &str| {
+                let mut like = names.iter().enumerate().filter(|(_, m)| **m == n);
+                like.next().filter(|_| like.next().is_none()).map(|(k, _)| k)
+            };
+            // (an edge's own number follows its last face: `a|b~2`)
+            found(side).or_else(|| side.rsplit_once('~').and_then(|(n, _)| found(n))).and_then(number)
+        };
+        let mut totals = BTreeMap::new();
+        for e in edges.as_array()? {
+            let name = e["name"].as_str().filter(|n| !n.is_empty())?;
+            let Some((a, b)) = two_faces(name) else { continue };
+            let (a, b) = (face(a)?, face(b)?);
+            let total: &mut (f64, usize) = totals.entry((a.min(b), a.max(b))).or_default();
+            total.0 += e["length"].as_f64().filter(|l| l.is_finite())?;
+            total.1 += 1;
+        }
+        Some(totals)
+    };
+    let (Some(a), Some(b)) = (
+        totals(reference_faces, reference, &|k| pairing.get(k).copied()),
+        totals(candidate_faces, candidate, &|k| Some(k)),
+    ) else { return false };
+    !a.is_empty() && a.len() == b.len()
+        && a.iter().all(|(k, (l, n))| b.get(k).is_some_and(|(m, o)| (l - m).abs() <= 2.0 * tol * (n.max(o) + 1) as f64 / 2.0))
 }
 
 /// Whether the edges of the two lists are the same lines: each has its like in the other, and those
@@ -309,11 +351,17 @@ pub fn edges_pair(reference: &Value, candidate: &Value, tol: f64) -> bool {
 
 /// Whether an edge's name joins two faces. A blend's own name, `blend(a|b)`, is of one face.
 fn between_faces(name: &str) -> bool {
+    two_faces(name).is_some()
+}
+
+/// The two faces an edge's name joins.
+fn two_faces(name: &str) -> Option<(&str, &str)> {
     let mut depth = 0i32;
-    name.chars().any(|c| {
+    let at = name.char_indices().find(|&(_, c)| {
         depth += i32::from(c == '(') - i32::from(c == ')');
         c == '|' && depth == 0
-    })
+    })?.0;
+    Some((&name[..at], &name[at + 1..]))
 }
 
 fn dist3(a: &[f64; 3], b: &[f64; 3]) -> f64 {
