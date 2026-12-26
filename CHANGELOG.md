@@ -10,6 +10,11 @@ Each release has a survey log in `logs/survey-<version>.md`.
 - Plugin: features a Toolbox part switches off in the configuration shown (a screw's thread) are
   left out of the rebuild.
 - Plugin: a hexagon socket or other regular polygon can now be tried a quarter turn round.
+- Plugin: a picked region whose record leaves out its last piece is now read, and a copy of that
+  sketch keeps reading its own regions.
+- Plugin: a sweep with a circular profile is rebuilt, its diameter a parameter. Where the part's
+  file keeps the swept bends as spline approximations, up to 0.005% of volume is accepted (see the
+  README).
 - Plugin: old files that keep several sketches in the configuration's own stream now have each
   one read, and a linear pattern whose two dimensions were renamed gets its count and spacing.
 - An imported body that features are built on is now found in the import's own records, so the
@@ -18,7 +23,7 @@ Each release has a survey log in `logs/survey-<version>.md`.
   patterns with the same number of copies are written instead of skipped.
 - Old files: fillets and chamfers whose face numbers lie close together where the file's own count
   drifts are now read. Both converters.
-- A rib with a draft angle is now read, and written with its draft as a parameter. Both converters. The rebuild tries the draft leaning each way.
+- A rib with a draft angle is now read, and written with its draft as a parameter. Both converters. An in-plane rib keeps SolidWorks' thickness at its sketch line, and the rebuild tries the draft leaning each way.
 - Plugin: a sweep whose path sketch writes its plane after its curves is rebuilt.
 - Plugin: in an inch file, a one-figure dimension such as a 1 inch diameter now tells the unit.
 - Plugin: an offset between two circles that names neither is kept.

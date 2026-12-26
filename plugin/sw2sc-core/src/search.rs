@@ -17,7 +17,7 @@ use crate::features::{DraftRecord, Feature, Sketch};
 use crate::features::extrudeends;
 use crate::fillets::{self, Amap};
 use crate::pyfmt::{g, repr, round};
-use crate::verify::{fully_decoded, gap, same, same_volume, Eval, Evaluator, MAX_FILLET_CHOICES, REL, SAME, TIME_BUDGET};
+use crate::verify::{fully_decoded, gap, same, same_volume, same_volume_within, shape_rel, Eval, Evaluator, MAX_FILLET_CHOICES, REL, SAME, TIME_BUDGET};
 
 pub const MAX_TRIES: usize = 120;
 
@@ -543,7 +543,7 @@ impl Ctx<'_> {
             self.out.left_out = self.left_out.clone();
             return true;
         }
-        if !same(r.as_ref(), self.rf.as_ref()) || !same_volume(r.as_ref(), self.rf.as_ref()) {
+        if !same(r.as_ref(), self.rf.as_ref()) || !same_volume_within(r.as_ref(), self.rf.as_ref(), shape_rel(&self.reference, d)) {
             return false;
         }
         // Totals and centres can agree for different solids. Require a geometric check after
@@ -554,7 +554,7 @@ impl Ctx<'_> {
         // large part four times, and is not done again for the same design)
         let Some(placed) = placed else { return self.ev.shape_matches(&reference, d) || self.only_rounds_differ(d, d).is_some() };
         let r = self.ev.evaluate(&placed);
-        if !same(r.as_ref(), self.rf.as_ref()) || !same_volume(r.as_ref(), self.rf.as_ref()) 
+        if !same(r.as_ref(), self.rf.as_ref()) || !same_volume_within(r.as_ref(), self.rf.as_ref(), shape_rel(&self.reference, &placed)) 
             || !self.ev.shape_matches(&reference, &placed) && self.only_rounds_differ(d, &placed).is_none() {
             return false;
         }
