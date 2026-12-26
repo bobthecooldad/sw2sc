@@ -6,6 +6,24 @@ Each release has a survey log in `logs/survey-<version>.md`.
 ## [Unreleased]
 - A round with one edge SolidCraft says it takes the whole of is tried without that edge. Both converters.
 - A part with a long feature tree no longer runs the plugin out of stack.
+- Plugin: a scale keeps the factors it was given where its record lists the bodies it scales, scales every body, and an uneven scale no longer writes a file SolidCraft refuses to read.
+- Plugin: a fillet on the floor of a shelled part (a tub) is now rebuilt.
+- Combines of all the part's bodies are now rebuilt, the way they combine checked against the shape.
+- Plugin: an angle dimension on a line named only by its saved record now drives the sketch.
+- Dimension check: a note typed straight after a dimension's value (such as a fraction) is no
+  longer read as part of the value.
+- Two holes in one sketch could be read round the same centre, leaving one hole out of the part.
+- Gussets are now converted: the profile the gusset draws, extruded by its thickness both ways,
+  as a body of its own.
+- A draft of a round face is now read: its face record runs longer than the reader looked, and a
+  following feature's sketch stored next to it no longer gets in the way. Both converters.
+- Plugin: the points that hold a sketch of converted edges to the model's corners are now projected
+  from those corners, so the sketch follows when an earlier dimension changes.
+- Plugin: an offset drawn to both sides of construction lines now keeps both distances, and a
+  hole placed on a dimensioned point of a layout sketch follows that dimension.
+- Plugin: a diameter dimension that lands on a curve without a centre no longer stops the whole
+  import.
+- A sketch used by two features keeps each copy's outline offset on that copy's own dimension, which follows the first copy's. The dimension check accepts a follower that reaches no profile when the first copy's responds.
 - Tools: the picture comparison no longer counts how dark an outline both models share is
   drawn, as where a round face's seam edge falls on the other side of it.
 - Plugin: the sketches a sweep, loft or rib is made from are now hidden, as SolidWorks shows
@@ -612,6 +630,13 @@ Sketch relations whose point handles carry a tag the file gives no handle class 
   feature SolidCraft refused most often as not supported yet, and how often.
 
 ### Fixed
+- A torus whose tube crosses its axis (an apple or lemon shape, as a domed or barrelled face has) is
+  now written as that shape alone, not the whole tube, on which SolidCraft left faces out and opened
+  the stored solid as surfaces. Both converters.
+- A part of a ring whose cross-section is a spline now gets the seam edge its face needs. SolidCraft
+  left such faces out and opened the stored solid as surfaces. Plugin converter.
+- An edge along a closed intersection curve whose chart ends microns from where it began no longer goes
+  the long way round it, which left a face out and opened the stored solid as surfaces. Both converters.
 - An intersection edge whose chart is a few points far apart is now put on its surfaces. It was drawn off
   them, the face it bounded was left out and the stored solid opened as surfaces without a volume. Both converters.
 - Work with SolidCraft 0.69: it now notes that a cut removes all of a body, which the plugin took

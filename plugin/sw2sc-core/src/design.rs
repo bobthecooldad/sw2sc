@@ -2261,10 +2261,9 @@ fn run_dims(sk: &mut Sketch, dims: &[crate::features::Dim], index: &IndexMap<u32
             let mut r = c.get("r").and_then(Value::as_f64);
             if r.is_none() {
                 // an arc: its radius from its points
-                let ci = c["c"].as_u64().unwrap() as usize;
-                let ai = c["a"].as_u64().unwrap() as usize;
-                let ctr = index.iter().find(|(_, v)| **v == ci).map(|(k, _)| *k);
-                let st = index.iter().find(|(_, v)| **v == ai).map(|(k, _)| *k);
+                // (a curve read as something else than an arc has no centre: no radius to give)
+                let at = |key: &str| c[key].as_u64().and_then(|i| index.iter().find(|(_, v)| **v == i as usize).map(|(k, _)| *k));
+                let (ctr, st) = (at("c"), at("a"));
                 if let (Some(ctr), Some(st)) = (ctr, st) {
                     r = Some(dist(p[&st], p[&ctr]) * 1000.0);
                 }
@@ -2716,6 +2715,16 @@ fn sketch_constraints(sk: &mut Sketch, index: &IndexMap<u32, usize>, curves: &mu
                 }
             }
         }
+        // an angle on a line only its record names (as dimensions count them), where the two
+        // records' lines do stand at that angle
+        if con.is_none() && d.cls == "sgAnglDim" && d.handles.len() == 2 && d.handles.iter().all(|h| h.cls == "sgLineHandle")
+            && d.handles.iter().any(|h| !sk.curve_of.contains_key(&curve_key("line", h.id)))
+        {
+            let line = |n: usize| sk.record_lines.get(d.handles[n].id as usize).copied().flatten();
+            if let (Some(a), Some(b)) = (line(0), line(1)) {
+                if write_turn(sk, &d.name, d.value, &[a, b], &p, index, curves, &mut cons, &mut params) { continue; }
+            }
+        }
         let mut many = Vec::new();
         if con.is_none() && d.cls == "sgSkOffsetDim" && d.handles.is_empty() {
             many = unnamed_offset(sk, index, curves, &cons, d.value);
@@ -3126,10 +3135,18 @@ fn two_sided_offset(
     }).collect();
     let twin = |base: usize, side: f64| -> Option<usize> {
         let (u, c, s, e) = placed[base]?;
-        let mut found = (0..placed.len()).filter(|&j| !sk.construction.contains(&j) && placed[j].is_some_and(|(v, c2, s2, e2)| {
-            (u.0 * v.1 - u.1 * v.0).abs() <= T && (c2 - c - side).abs() <= T && (s2 - s).abs() <= T && (e2 - e).abs() <= T
-        }));
-        found.next().filter(|_| found.next().is_none())
+        let at = |guide: bool| {
+            let mut found = (0..placed.len()).filter(|&j| sk.construction.contains(&j) == guide && placed[j].is_some_and(|(v, c2, s2, e2)| {
+                (u.0 * v.1 - u.1 * v.0).abs() <= T && (c2 - c - side).abs() <= T && (s2 - s).abs() <= T && (e2 - e).abs() <= T
+            }));
+            (found.next(), found.next())
+        };
+        // a slot's sides may themselves be guides, its outline drawn along parts of them
+        match at(false) {
+            (None, _) => match at(true) { (found, None) => found, _ => None },
+            (found, None) => found,
+            _ => None,
+        }
     };
     let mut triples: Vec<(usize, usize, usize)> = Vec::new();
     for base in 0..sk.lines.len() {
@@ -5819,6 +5836,14 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                 out.push(json!({"id": nid, "name": f.name, "type": "combine", "suppressed": false, "target": got["target"],
                                 "tools": [got["tool"]], "operation": got["op"], "keep_tools": false}));
             }
+            "combine" => {
+                // the bodies the rebuild found it takes, and how
+                let Some(got) = pick(&format!("combine:{}", f.name)).cloned() else {
+                    return pending(name, feats, planes, choices, constraints, &selected, &face_of, loose_curves(out, &ids, &sk_of), nid, &feats[fi].name.clone());
+                };
+                out.push(json!({"id": nid, "name": f.name, "type": "combine", "suppressed": false, "target": got["target"],
+                                "tools": got["tools"], "operation": got["op"], "keep_tools": false}));
+            }
             "deletebody" => {
                 // the bodies the rebuild found it removes (either search pick: `delete:` or
                 // `deletebody:`)
@@ -5832,10 +5857,14 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                 let Some(got) = pick(&format!("scale:{}", f.name)).cloned() else {
                     return pending(name, feats, planes, choices, constraints, &selected, &face_of, loose_curves(out, &ids, &sk_of), nid, &feats[fi].name.clone());
                 };
-                let body = out.iter().find_map(|x| x.get("body_names").and_then(|b| b.get(0)).cloned());
+                let bodies = pick(&format!("scalebodies:{}", f.name)).filter(|b| b.as_array().is_some_and(|b| !b.is_empty())).cloned().unwrap_or_else(|| {
+                    let body = out.iter().find_map(|x| x.get("body_names").and_then(|b| b.get(0)).cloned());
+                    json!(body.map_or(vec![], |b| vec![b]))
+                });
                 let [sx, sy, sz] = f.scale.unwrap_or([1.0; 3]);
+                // (`factor` is read even where `factors` gives one for each axis)
                 let mut g = json!({"id": nid, "name": f.name, "type": "scale", "suppressed": false,
-                                   "bodies": body.map_or(vec![], |b| vec![b]), "origin": got});
+                                   "bodies": bodies, "factor": "1", "origin": got});
                 if (sx - sy).abs() < 1e-12 && (sx - sz).abs() < 1e-12 {
                     g["factor"] = json!(repr(sx));
                 } else {
@@ -6856,11 +6885,76 @@ pub fn design_tail(name: &str, feats: &[Feature], mut out: Vec<Value>, nid: i64)
     }
     crate::redundant::mark(&mut out, &mut params);
     share_sketch_params(&out, &mut params);
+    link_hole_points(&mut out);
     let mut d = json!({"format": "solidcraft/55", "name": name, "units": "mm", "params": params, "features": out, "next_id": nid});
     if let Some(sheet) = sheet_rules(feats) {
         d["sheet"] = sheet;
     }
     d
+}
+
+/// A hole's point that nothing in its own sketch places, but that lies on a dimensioned point of an
+/// earlier layout sketch no feature uses, is placed by that sketch in SolidWorks: project the point
+/// into the hole's sketch, so the holes follow the dimension.
+fn link_hole_points(features: &mut [Value]) {
+    fn world(f: &Value, p: &Value) -> Option<[f64; 3]> {
+        let v3 = |key: &str| -> Option<[f64; 3]> {
+            let a = f["plane"]["plane"][key].as_array()?;
+            Some([a.first()?.as_f64()?, a.get(1)?.as_f64()?, a.get(2)?.as_f64()?])
+        };
+        let (o, x, y) = (v3("origin")?, v3("x_dir")?, v3("y_dir")?);
+        let (u, v) = (p["pos"][0].as_f64()?, p["pos"][1].as_f64()?);
+        Some(std::array::from_fn(|k| o[k] + u * x[k] + v * y[k]))
+    }
+    let used: Vec<Value> = features.iter()
+        .flat_map(|f| [f["sketch"].clone(), f["points"]["sketch"].clone()])
+        .filter(Value::is_number).collect();
+    let mut links = Vec::new();
+    for hole in features.iter().filter(|f| f["type"] == "hole") {
+        let Some(at) = features.iter().position(|f| f["type"] == "sketch" && f["id"] == hole["points"]["sketch"]) else { continue };
+        let own = &features[at];
+        if own["sketch"]["constraints"].as_array().is_some_and(|c| !c.is_empty()) || own["sketch"].get("links").is_some() {
+            continue;
+        }
+        let mut here = Vec::new();
+        for id in hole["points"]["ids"].as_array().into_iter().flatten() {
+            let Some(point) = own["sketch"]["points"].as_array().into_iter().flatten()
+                .find(|p| p["id"] == *id && p["fixed"] != true) else { continue };
+            let Some(here_at) = world(own, point) else { continue };
+            let mut found = Vec::new();
+            for source in features[..at].iter().filter(|f| f["type"] == "sketch" && !used.contains(&f["id"])) {
+                let cons = source["sketch"]["constraints"].as_array();
+                for (k, p) in source["sketch"]["points"].as_array().into_iter().flatten().enumerate().skip(1) {
+                    let dimensioned = cons.into_iter().flatten()
+                        .any(|c| c.get("param").is_some() && (c["p"] == k || c["q"] == k));
+                    if dimensioned && world(source, p).is_some_and(|w| (0..3).all(|i| (w[i] - here_at[i]).abs() < 1e-6)) {
+                        found.push((source["id"].clone(), p["id"].clone()));
+                    }
+                }
+            }
+            if let [one] = found.as_slice() {
+                here.push((id.clone(), one.clone()));
+            }
+        }
+        if !here.is_empty() {
+            links.push((at, here));
+        }
+    }
+    for (at, here) in links {
+        let sketch = &mut features[at]["sketch"];
+        let mut list = Vec::new();
+        for (n, (id, (source, point))) in here.into_iter().enumerate() {
+            let link = format!("j{}", n + 1);
+            if let Some(p) = sketch["points"].as_array_mut().and_then(|a| a.iter_mut().find(|p| p["id"] == id)) {
+                p["fixed"] = json!(true);
+                p["link"] = json!(link);
+                list.push(json!({"id": link, "kind": "project",
+                                 "source": {"type": "sketch_point", "sketch": source, "point": point}}));
+            }
+        }
+        sketch["counters"]["j"] = json!(list.len());
+        sketch["links"] = json!(list);
+    }
 }
 
 /// A sketch used by two features is read once for each, the later ones as `name<n>`. Their dimensions
@@ -6885,8 +6979,18 @@ fn share_sketch_params(features: &[Value], params: &mut [Value]) {
         }
     }
     for (own, theirs) in shared {
-        if let Some(p) = params.iter_mut().find(|p| p["name"] == own) {
-            p["expr"] = json!(theirs);
+        let names: HashSet<String> = params.iter().filter_map(|p| p["name"].as_str().map(String::from)).collect();
+        let expr = |n: &str| params.iter().find(|p| p["name"] == n).and_then(|p| p["expr"].as_str()).unwrap_or("").to_string();
+        // a value worked out from the dimension (the width an outside offset leaves): the two
+        // copies' dimensions are what is shared, and each value stays worked out from its own
+        let (mine, first) = (expr(&own), expr(&theirs));
+        let inner: Vec<(String, String)> = mine.split_whitespace().zip(first.split_whitespace())
+            .filter(|(a, b)| a != b && names.contains(*a) && names.contains(*b))
+            .map(|(a, b)| (a.to_string(), b.to_string())).collect();
+        for (own, theirs) in if inner.is_empty() { vec![(own, theirs)] } else { inner } {
+            if let Some(p) = params.iter_mut().find(|p| p["name"] == own) {
+                p["expr"] = json!(theirs);
+            }
         }
     }
 }
@@ -7108,6 +7212,21 @@ mod tests {
         assert_eq!(coil["axis"], json!([0.0, -1.0, 0.0]));
     }
     use super::*;
+
+    #[test]
+    fn a_hole_on_a_dimensioned_layout_point_follows_it() {
+        let plane = json!({"type": "face", "plane": {"origin": [0.0, 1.0, 0.0], "x_dir": [1.0, 0.0, 0.0], "y_dir": [0.0, 0.0, -1.0]}});
+        let mut fs = vec![
+            json!({"id": 1, "type": "sketch", "plane": plane, "sketch": {"constraints": [{"type": "distance", "p": 0, "q": 1, "param": "L_D1"}],
+                   "points": [{"id": "origin", "pos": [0.0, 0.0]}, {"id": "p2", "pos": [15.0, 0.0]}]}}),
+            json!({"id": 2, "type": "sketch", "plane": plane, "sketch": {"constraints": [],
+                   "points": [{"id": "origin", "pos": [0.0, 0.0]}, {"id": "p1", "pos": [15.0, 0.0], "fixed": false}]}}),
+            json!({"id": 3, "type": "hole", "points": {"sketch": 2, "ids": ["p1"]}}),
+        ];
+        link_hole_points(&mut fs);
+        assert_eq!(fs[1]["sketch"]["points"][1]["link"], "j1");
+        assert_eq!(fs[1]["sketch"]["links"][0]["source"], json!({"type": "sketch_point", "sketch": 1, "point": "p2"}));
+    }
 
     #[test]
     fn dimension_filter_keeps_parameter_constraints_and_updates_counters() {

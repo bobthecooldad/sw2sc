@@ -1,0 +1,139 @@
+//! Sketch points SolidWorks ties to corners of the model. A sketch of converted edges holds its
+//! corners by points with no curve of their own, coincident with its curves' ends. Written as
+//! free points they stay behind when an earlier dimension moves the corner, so each one that sits
+//! on a vertex of the body built before the sketch is projected from that vertex.
+
+use crate::verify::{same, same_volume, Evaluator};
+use serde_json::{json, Value};
+use std::collections::{BTreeSet, HashSet};
+
+/// mm: how close a sketch point lies to the vertex it is tied to.
+const AT_VERTEX: f64 = 1e-6;
+
+fn v3(v: &Value) -> Option<[f64; 3]> {
+    Some([v.get(0)?.as_f64()?, v.get(1)?.as_f64()?, v.get(2)?.as_f64()?])
+}
+
+/// The indices of the points of `sketch` that no drawn curve uses and a coincidence holds to one that a
+/// curve uses. Curves and constraints name points by their place in the list, the origin first.
+fn tie_points(sketch: &Value) -> Vec<usize> {
+    let used: HashSet<u64> = sketch["curves"].as_array().into_iter().flatten()
+        .filter(|c| c["construction"] != true)
+        .flat_map(|c| ["a", "b", "c"].iter().filter_map(|k| c[*k].as_u64()))
+        .collect();
+    let mut out = Vec::new();
+    for k in sketch["constraints"].as_array().into_iter().flatten().filter(|k| k["type"] == "coincident") {
+        let (Some(p), Some(q)) = (k["p"].as_u64(), k["q"].as_u64()) else { continue };
+        for (a, b) in [(p, q), (q, p)] {
+            if a != 0 && !used.contains(&a) && used.contains(&b) && !out.contains(&(a as usize)) {
+                out.push(a as usize);
+            }
+        }
+    }
+    out
+}
+
+/// Where the sketch point `n` of `g` lies in the model.
+fn model_position(g: &Value, n: usize) -> Option<[f64; 3]> {
+    let plane = &g["plane"]["plane"];
+    let (o, x, y) = (v3(&plane["origin"])?, v3(&plane["x_dir"])?, v3(&plane["y_dir"])?);
+    let point = g["sketch"]["points"].get(n)?;
+    let (u, v) = (point["pos"][0].as_f64()?, point["pos"][1].as_f64()?);
+    Some([0, 1, 2].map(|k| o[k] + u * x[k] + v * y[k]))
+}
+
+/// The faces of an edge's name, split at the bars outside brackets.
+fn faces_of(edge: &str) -> Vec<&str> {
+    let (mut out, mut depth, mut from) = (Vec::new(), 0i32, 0);
+    for (i, c) in edge.char_indices() {
+        match c {
+            '[' => depth += 1,
+            ']' => depth -= 1,
+            '|' if depth == 0 => {
+                out.push(&edge[from..i]);
+                from = i + 1;
+            }
+            _ => {}
+        }
+    }
+    out.push(&edge[from..]);
+    out
+}
+
+/// SolidCraft's name of the vertex at `at`: the faces of the edges that end there. None where no
+/// edge does, or a face there has a name qualified by others.
+fn vertex_name(edges: &[Value], at: [f64; 3]) -> Option<String> {
+    let mut faces = BTreeSet::new();
+    for e in edges {
+        let ends_here = ["start", "end"].iter()
+            .any(|k| v3(&e[*k]).is_some_and(|p| (0..3).all(|i| (p[i] - at[i]).abs() < AT_VERTEX)));
+        if ends_here {
+            faces.extend(faces_of(e["name"].as_str()?));
+        }
+    }
+    (faces.len() >= 3 && faces.iter().all(|f| !f.contains('#'))).then(|| faces.into_iter().collect::<Vec<_>>().join("|"))
+}
+
+/// `design` with its sketches' tie points projected from the vertices they sit on, or None where
+/// there is nothing to tie or the tied design doesn't build to the same part.
+pub fn link(design: &Value, ev: &mut dyn Evaluator) -> Option<Value> {
+    let mut out = design.clone();
+    let features = design["features"].as_array()?;
+    let mut bodies: Vec<&str> = Vec::new();
+    let mut tied = false;
+    for (i, g) in features.iter().enumerate() {
+        let ties = if g["type"] == "sketch" && g["sketch"].get("links").is_none() { tie_points(&g["sketch"]) } else { Vec::new() };
+        let at: Vec<(usize, [f64; 3])> = ties.into_iter().filter_map(|n| model_position(g, n).map(|at| (n, at))).collect();
+        if !at.is_empty() && !bodies.is_empty() {
+            let mut before = design.clone();
+            before["features"] = json!(features[..i]);
+            let edges = ev.edges(&before).and_then(|e| e.as_array().cloned()).unwrap_or_default();
+            let mut links = Vec::new();
+            let mut points = g["sketch"]["points"].as_array()?.clone();
+            for (n, at) in at {
+                let Some(name) = vertex_name(&edges, at) else { continue };
+                let link = format!("j{}", links.len() + 1);
+                points[n]["fixed"] = json!(true);
+                points[n]["link"] = json!(link);
+                links.push(json!({"id": link, "kind": "project",
+                    "source": {"type": "vertex", "body": bodies[0], "at": at}, "vertex_name": name}));
+            }
+            if !links.is_empty() {
+                let sketch = &mut out["features"][i]["sketch"];
+                sketch["counters"]["j"] = json!(links.len());
+                sketch["links"] = json!(links);
+                sketch["points"] = json!(points);
+                tied = true;
+            }
+        }
+        bodies.extend(g["body_names"].as_array().into_iter().flatten().filter_map(Value::as_str));
+    }
+    if !tied {
+        return None;
+    }
+    let (a, b) = (ev.evaluate(design)?, ev.evaluate(&out)?);
+    (b.errors.is_empty() && same(Some(&b), Some(&a)) && same_volume(Some(&b), Some(&a))).then_some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_vertex_is_named_by_the_faces_of_its_edges() {
+        let edges = vec![
+            json!({"name": "F7:top|F9:side:l3", "start": [0.0, 0.0, 1.0], "end": [2.0, 0.0, 1.0]}),
+            json!({"name": "F9:side:l3|F9:side:l4", "start": [0.0, 0.0, 0.0], "end": [0.0, 0.0, 1.0]}),
+            json!({"name": "F7:top|F9:side:l4", "start": [0.0, 0.0, 1.0], "end": [0.0, 2.0, 1.0]}),
+        ];
+        assert_eq!(vertex_name(&edges, [0.0, 0.0, 1.0]).as_deref(), Some("F7:top|F9:side:l3|F9:side:l4"));
+        assert_eq!(vertex_name(&edges, [5.0, 0.0, 0.0]), None);
+    }
+
+    #[test]
+    fn only_a_curveless_point_held_to_a_curve_end_is_a_tie() {
+        let sketch = json!({"curves": [{"id": "l1", "type": "line", "a": 1, "b": 2}],
+            "constraints": [{"type": "coincident", "p": 3, "q": 1}, {"type": "coincident", "p": 2, "q": 0}]});
+        assert_eq!(tie_points(&sketch), [3]);
+    }
+}

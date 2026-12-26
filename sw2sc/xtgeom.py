@@ -48,7 +48,8 @@ class GeomError(Exception):
 
 
 def torus_surface(center, axis, x_axis, major, minor):
-    """Exact rational surface for a torus whose tube reaches the axis."""
+    """Exact rational surface for a torus whose tube reaches the axis: the apple (major > 0) or
+    lemon (major < 0) alone, the tube's arc from where it leaves the axis to where it is back."""
     axis = unit(axis)
     x = unit(sub(x_axis, mul(axis, dot(x_axis, axis))))
     y = cross(axis, x)
@@ -57,9 +58,18 @@ def torus_surface(center, axis, x_axis, major, minor):
     circle = [(1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1), (0, -1), (1, -1), (1, 0)]
     weights = [1.0 if i % 2 == 0 else math.sqrt(0.5) for i in range(9)]
     knots = [0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 4]
+    # Round the whole tube the other shape lies inside this one, and SolidCraft leaves out faces
+    # on such a surface.
+    reach = math.acos(max(-1.0, min(1.0, -major / minor)))
+    half = reach / 4
+    arc = [(math.cos(reach), -math.sin(reach), 1.0)]
+    for i in range(4):
+        mid, end = -reach + (2 * i + 1) * half, -reach + (2 * i + 2) * half
+        arc.append((math.cos(mid) / math.cos(half), math.sin(mid) / math.cos(half), math.cos(half)))
+        arc.append((math.cos(end), math.sin(end), 1.0))
     grid = [[add(center, add(mul(add(mul(x, cu), mul(y, su)), major + minor * cv), mul(axis, minor * sv)))
-             for cv, sv in circle] for cu, su in circle]
-    return nurbs.Surface(2, 2, knots, knots, grid, [[a * b for b in weights] for a in weights])
+             for cv, sv, _ in arc] for cu, su in circle]
+    return nurbs.Surface(2, 2, knots, knots, grid, [[a * b for _, _, b in arc] for a in weights])
 
 
 # --- neutral B-rep ------------------------------------------------------------------------
@@ -1402,7 +1412,10 @@ def _fit_between(pts, start, end) -> nurbs.Curve:
     if start is None or end is None:
         q = pts
     else:
-        closed = math.dist(pts[0], pts[-1]) < 1e-7
+        # A chart round a whole loop may end a little short of where it began (where two
+        # surfaces touch, they are told apart there to microns only).
+        length = sum(math.dist(a, b) for a, b in zip(pts, pts[1:]))
+        closed = math.dist(pts[0], pts[-1]) < max(min(0.001 * length, 2e-5), 1e-7)
         s0, _ = _project_param(pts, start)
         s1, _ = _project_param(pts, end)
         if math.dist(start, end) < 1e-9 and closed:
