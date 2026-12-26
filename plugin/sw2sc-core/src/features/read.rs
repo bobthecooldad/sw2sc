@@ -3505,6 +3505,18 @@ fn read_stream(sw: &SwFile, stream: &str) -> Option<Vec<Feature>> {
         let end = starts.iter().copied().filter(|&o| o > f.offset).min().unwrap_or(b.len()).min(b.len());
         f.import_body = b.get(f.offset..end).and_then(crate::step::record_body);
     }
+    // A cut whose feature scope names bodies lists each as a body record with a face of it.
+    for f in out.iter_mut().filter(|f| f.kind == "cut") {
+        let end = starts.iter().copied().filter(|&o| o > f.offset).min().unwrap_or(b.len()).min(b.len());
+        let first = recs.partition_point(|r| r.offset < f.offset);
+        let bodies: Vec<usize> = recs[first..].iter().take_while(|r| r.offset < end)
+            .filter(|r| r.cls == "moCompSolidBody_c").map(|r| r.offset).collect();
+        for (i, &at) in bodies.iter().enumerate() {
+            if let Some(face) = face_ref_at(b, bodies.get(i + 1).copied().unwrap_or(end), at) {
+                f.scope.push(face.1);
+            }
+        }
+    }
     let selections: Vec<_> = out.iter().map(|f| {
         if !matches!(f.kind.as_str(), "draft" | "moveface") {
             return (None, Vec::new(), Some(MoveMode::Offset));

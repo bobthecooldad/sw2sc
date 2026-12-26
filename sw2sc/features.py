@@ -520,6 +520,7 @@ class Feature:
     hole_axes: list = field(default_factory=list)  # for each placement point, its hole's axis in the solid, oriented into the material
     alt_kind: str | None = None  # an extrude whose name says the other kind (boss / cut): tried too
     own_body: bool = False       # a boss that doesn't join the bodies it touches
+    scope: list = field(default_factory=list)  # a cut limited to some bodies: per body, the feature whose face names it
     from_face: bool = False      # an extrude of a sketch with no curves of its own: a face of the body's outline
     mirror_face: tuple | None = None  # a mirror's face: (side|end, feature id, entity|0/1)
     mirror_planes: list = field(default_factory=list)  # planes its record names: frames
@@ -1656,6 +1657,16 @@ def read(sw) -> list[Feature] | None:
             from . import geometry
             end = min((g.offset for g in out if g.offset > f.offset), default=len(b))
             f.import_body = geometry.record_body(b[f.offset:end])
+    # A cut whose feature scope names bodies lists each as a body record with a face of it.
+    for f in out:
+        if f.kind != "cut":
+            continue
+        end = min((g.offset for g in out if g.offset > f.offset), default=len(b))
+        bodies = [r.offset for r in recs if f.offset <= r.offset < end and r.cls == "moCompSolidBody_c"]
+        for at, stop in zip(bodies, bodies[1:] + [end]):
+            m = _FACE_REF.search(b, at, stop)
+            if m:
+                f.scope.append(struct.unpack("<I", m[3])[0])
     from .drafts import planar_selection, move_mode, move_selection
     for f in out:
         if f.kind in ("draft", "moveface"):

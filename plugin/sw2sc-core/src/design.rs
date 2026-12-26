@@ -5307,6 +5307,16 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                         g["extent"]["taper2"] = json!(lean(two, "D4"));
                     }
                 }
+                if f.kind == "cut" && !f.scope.is_empty() {
+                    // only the bodies its scope names, when each is one a feature here made
+                    let named: Vec<Value> = f.scope.iter().filter_map(|fid| {
+                        let made = feats.iter().find(|x| x.fid == *fid)?;
+                        out.iter().find(|x| x["name"] == json!(made.name))?.get("body_names")?.get(0).cloned()
+                    }).collect();
+                    if named.len() == f.scope.len() {
+                        g["targets"] = json!(named);
+                    }
+                }
                 if let Some(th) = f.thin_mm.filter(|v| *v != 0.0) {
                     let mut cur: Vec<String> = (0..sk.lines.len()).filter(|n| !sk.construction.contains(n)).map(|n| format!("l{}", n + 1)).collect();
                     cur.extend((0..sk.arcs.len()).filter(|n| !construction_arc(sk, *n)).map(|n| format!("a{}", n + 1)));
@@ -6839,11 +6849,40 @@ pub fn design_tail(name: &str, feats: &[Feature], mut out: Vec<Value>, nid: i64)
         }
     }
     crate::redundant::mark(&mut out, &mut params);
+    share_sketch_params(&out, &mut params);
     let mut d = json!({"format": "solidcraft/55", "name": name, "units": "mm", "params": params, "features": out, "next_id": nid});
     if let Some(sheet) = sheet_rules(feats) {
         d["sheet"] = sheet;
     }
     d
+}
+
+/// A sketch used by two features is read once for each, the later ones as `name<n>`. Their dimensions
+/// are one dimension in SolidWorks, so each copy's parameter follows the first's.
+fn share_sketch_params(features: &[Value], params: &mut [Value]) {
+    let sketch = |name: &str| features.iter().find(|f| f["type"] == "sketch" && f["name"] == name).map(|f| &f["sketch"]);
+    let mut shared: Vec<(String, String)> = Vec::new();
+    for f in features.iter().filter(|f| f["type"] == "sketch") {
+        let Some(name) = f["name"].as_str() else { continue };
+        let Some((base, n)) = name.strip_suffix('>').and_then(|s| s.rsplit_once('<')) else { continue };
+        let Some(first) = sketch(base) else { continue };
+        if n.parse::<u32>().is_err() || first["curves"] != f["sketch"]["curves"] {
+            continue;
+        }
+        for c in f["sketch"]["constraints"].as_array().into_iter().flatten() {
+            let Some(own) = c["param"].as_str() else { continue };
+            let same = first["constraints"].as_array().into_iter().flatten()
+                .find(|x| x["id"] == c["id"] && x["type"] == c["type"] && x["value"] == c["value"]);
+            if let Some(theirs) = same.and_then(|x| x["param"].as_str()) {
+                shared.push((own.to_string(), theirs.to_string()));
+            }
+        }
+    }
+    for (own, theirs) in shared {
+        if let Some(p) = params.iter_mut().find(|p| p["name"] == own) {
+            p["expr"] = json!(theirs);
+        }
+    }
 }
 
 /// A boss whose length parameters carry opposing signed depths reaches its
