@@ -2890,6 +2890,10 @@ fn read_stream(sw: &SwFile, stream: &str) -> Option<Vec<Feature>> {
             f = Feature::new("tbd", nm, r.offset, cls);
             (f.combine, f.combine_bodies) = super::combines::read_combine(b, r.offset, end);
             f.reason = super::combines::reason(f.combine, &f.combine_bodies);
+            if !f.combine_bodies.is_empty() {
+                f.kind = "combine".into(); // (which of the design's bodies: tried in the rebuild)
+                f.reason = String::new();
+            }
         } else if cls == "moSweep_c" || cls == "moSweepCut_c" {
             // a sweep: a profile and a path, the two sketches before it (the profile the one
             // with a closed loop; the search tries them the other way round too)

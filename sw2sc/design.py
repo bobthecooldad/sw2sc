@@ -3362,6 +3362,16 @@ def design(name: str, feats: list[Feature], choices: dict, planes: dict | None =
             out.append({"id": nid, "name": f.name, "type": "combine", "suppressed": False,
                         "target": got["target"], "tools": [got["tool"]], "operation": got["op"],
                         "keep_tools": False})
+        elif f.kind == "combine":
+            got = (fillets or {}).get("combine:" + f.name)
+            if got is None:       # the bodies it takes are chosen in the design so far (verify)
+                d = pend_tail(out, nid)
+                skip(f.name, "a combine: its bodies are picked in the rebuild")
+                d["pending"] = f.name
+                return d
+            out.append({"id": nid, "name": f.name, "type": "combine", "suppressed": False,
+                        "target": got["target"], "tools": got["tools"], "operation": got["op"],
+                        "keep_tools": False})
         elif f.kind == "deletebody":
             gone = (fillets or {}).get("deletebody:" + f.name)
             if gone is None:       # the body it removed is chosen in the design so far (verify)

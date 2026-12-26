@@ -1588,7 +1588,7 @@ def _can_trim_after(feats, f):
     if at is None:
         return False
     prior_cut = any(x.kind in ("cut", "hole") for x in feats[:at + 1])
-    trims = ("cut", "hole", "revcut", "sweepcut", "loftcut", "fillet", "chamfer", "draft", "sheetconvert", "deletebody", "thicken", "split", "surfcut",
+    trims = ("cut", "hole", "revcut", "sweepcut", "loftcut", "fillet", "chamfer", "draft", "sheetconvert", "deletebody", "thicken", "split", "surfcut", "combine",
              "sheetbase", "sheettab", "sheetedge", "sheetcorner", "sheetclose", "sheetfold")
     return any(x.kind in trims or getattr(x, "alt_kind", None) == "cut"
                or (x.kind in ("pattern", "mirror") and prior_cut) for x in feats[at + 1:])
@@ -2497,7 +2497,7 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
     import math as _m
     sheet_ops = ("sheetbase", "sheettab", "sheetedge", "sheetcorner", "sheetclose", "sheetfold", "sheetconvert", "thicken")
     order = [f for f in feats if f.kind in ("boss", "cut", "revolve", "revcut", "fillet", "chamfer", "hole", "mirror", "thread", "pattern", "dome", "rib", "split",
-                                            "sweep", "sweepcut", "loft", "loftcut", "shell", "scale", "draft", "moveface", "surfcut", "deletebody", *sheet_ops)]
+                                            "sweep", "sweepcut", "loft", "loftcut", "shell", "scale", "draft", "moveface", "surfcut", "deletebody", "combine", *sheet_ops)]
     # a scale changes the solid's size and place: before it, neither the volume bounds nor the
     # part's box say anything about the solid built so far
     first_scale = next((k for k, f in enumerate(order) if f.kind == "scale"), len(order))
@@ -3445,6 +3445,26 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
             if not ok(r, i, planes) or not reachable(r, i):
                 return
             yield from advance(choices, picked, r["volume"])
+            return
+        if f.kind == "combine":
+            # as many bodies as there are so far: all of them joined, or the others cut from one
+            _d, r0 = _prefix(name, feats, choices, planes, constraints, picked, f.name, cli, tmp)
+            names = list((r0 or {}).get("bodies") or [])
+            if len(names) < 2 or len(names) != len(f.combine_bodies):
+                return
+            seen = []
+            for op in [o for o in ("join", "cut") if f.combine in (None, o)]:
+                for target in names[:1] if op == "join" else names:
+                    got = {"target": target, "tools": [n for n in names if n != target], "op": op}
+                    p2 = dict(picked, **{"combine:" + f.name: got})
+                    _d, r = _prefix(name, feats, choices, planes, constraints, p2, f.name, cli, tmp)
+                    if not ok(r, i, planes) or not reachable(r, i):
+                        continue
+                    key = geometry_key(r)
+                    if key in seen:
+                        continue
+                    seen.append(key)
+                    yield from advance(choices, p2, r["volume"])
             return
         if f.kind == "deletebody":
             # which body or bodies it removed: the split-off pieces (one cut can leave several),

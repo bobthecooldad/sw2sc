@@ -2477,15 +2477,27 @@ fn torus_surface(center: V, axis: V, x_axis: V, major: f64, minor: f64) -> Resul
     if norm(axis) < 0.5 || norm(x) < 0.5 || !major.is_finite() || !minor.is_finite() || minor <= 0.0 {
         return gerr("invalid torus frame or radii");
     }
+    // A tube that crosses the axis makes an apple (major > 0) or a lemon (major < 0), and the
+    // surface is that shape alone: the tube's arc from where it leaves the axis to where it is
+    // back on it. Round the whole tube the other shape lies inside the one, and SolidCraft leaves
+    // out faces on such a surface.
+    let reach = (-major / minor).clamp(-1.0, 1.0).acos();
+    let half = reach / 4.0;
+    let mut arc = vec![(reach.cos(), -reach.sin(), 1.0)];
+    for i in 0..4 {
+        let (mid, end) = (-reach + (2 * i + 1) as f64 * half, -reach + (2 * i + 2) as f64 * half);
+        arc.push((mid.cos() / half.cos(), mid.sin() / half.cos(), half.cos()));
+        arc.push((end.cos(), end.sin(), 1.0));
+    }
     // Quadratic rational quarter circles, joined at their tangent points.
     let circle = [(1.0, 0.0), (1.0, 1.0), (0.0, 1.0), (-1.0, 1.0), (-1.0, 0.0),
                   (-1.0, -1.0), (0.0, -1.0), (1.0, -1.0), (1.0, 0.0)];
     let weights: Vec<f64> = (0..9).map(|i| if i % 2 == 0 { 1.0 } else { 0.5_f64.sqrt() }).collect();
     let knots = vec![0., 0., 0., 1., 1., 2., 2., 3., 3., 4., 4., 4.];
-    let grid: Vec<Vec<V>> = circle.iter().map(|&(cu, su)| circle.iter().map(|&(cv, sv)| {
+    let grid: Vec<Vec<V>> = circle.iter().map(|&(cu, su)| arc.iter().map(|&(cv, sv, _)| {
         add(center, add(mul(add(mul(x, cu), mul(y, su)), major + minor * cv), mul(axis, minor * sv)))
     }).collect()).collect();
-    let w = weights.iter().map(|u| weights.iter().map(|v| u * v).collect()).collect();
+    let w = weights.iter().map(|u| arc.iter().map(|v| u * v.2).collect()).collect();
     Ok(Surface::new(2, 2, knots.clone(), knots, grid, Some(w))?)
 }
 
@@ -2503,14 +2515,15 @@ mod torus_surface_tests {
     #[test]
     fn spindle_surface_is_exact_after_rotation_and_translation() {
         let (center, axis, x) = ([2., -3., 4.], [0., 1., 0.], [1., 0., 0.]);
-        for major in [0.5, 1.0] {
+        for major in [0.5, -0.5, 1.0] {
             let s = torus_surface(center, axis, x, major, 1.0).unwrap();
             for (u, v) in [(0., 0.), (0.37, 1.24), (1.1, 2.7), (3.9, 3.2), (4., 4.)] {
                 let p = sub(s.at(u, v), center);
                 let h = dot(p, axis);
                 let r = (dot(p, p) - h * h).max(0.0).sqrt();
                 let residual = |r: f64| (r - major).powi(2) + h * h - 1.0;
-                assert!(residual(r).abs().min(residual(-r).abs()) < 1e-12);
+                // the apple or lemon alone: its points are the tube's on their own side of the axis
+                assert!(residual(r).abs() < 1e-12);
             }
         }
     }
