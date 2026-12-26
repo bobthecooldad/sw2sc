@@ -4,6 +4,8 @@ Versions follow [semantic versioning](https://semver.org). The version is in `VE
 Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
+- Plugin: sketches hidden in the active display state are now hidden, not only those hidden in
+  every display state.
 - Plugin: a sketch dimension the others already fix (a slot width its end circle already sets) is
   now written as a reference dimension, so changing the driving one no longer conflicts with it.
 - Plugin: a slot line that only touches its end circle at the top, bottom or side is now tied there,

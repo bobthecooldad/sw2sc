@@ -10,9 +10,14 @@
 //!   state object. Each is an object number, or a class number with the top bit set and the
 //!   object's bytes.
 //!
+//! Ahead of them `visStateKeyData_c` names the display states: u32 5, u32, u32 number of entries,
+//! u32 0, then per configuration with states three u32: the number of its active display state,
+//! 1, and another; then per state its name (`FF FE FF`, length, UTF-16) and u32 the number of the
+//! configuration it belongs to.
+//!
 //! A visual state object (`visStateVisualStateAttribute_c`) is five u32: 1, shown (1) or hidden
 //! (0), 6, 1, 0. A part has one of each at most, so an object number says which it is.
-//! Mirrors sw2sc/visibility.py.
+//! sw2sc/visibility.py has all but the active display state.
 use std::collections::HashSet;
 
 use serde_json::{json, Value};
@@ -45,13 +50,56 @@ fn places(b: &[u8], what: &[u8]) -> Vec<usize> {
     b.windows(what.len()).enumerate().filter(|(_, w)| *w == what).map(|(p, _)| p).collect()
 }
 
-/// The ids of the features hidden in every display state. Empty where any of it reads otherwise
-/// than the layout above, or no state is recorded.
-pub fn hidden_features(b: &[u8]) -> HashSet<u32> {
-    read(b).unwrap_or_default()
+/// The number (from 0) of configuration `config`'s active display state, None where the names'
+/// header doesn't say.
+fn active_state(b: &[u8], config: u32) -> Option<usize> {
+    const KEYS: &[u8] = b"visStateKeyData_c";
+    const NAME: &[u8] = b"\xff\xfe\xff";
+    let at = *places(b, KEYS).first()? + KEYS.len();
+    let (version, entries, zero) = (u32_at(b, at)?, u32_at(b, at + 8)? as usize, u32_at(b, at + 12)?);
+    if version != 5 || zero != 0 || !(1..=1024).contains(&entries) {
+        return None;
+    }
+    let mut active = Vec::new();
+    for k in 0..entries {
+        let p = at + 16 + 12 * k;
+        let state = u32_at(b, p)? as usize;
+        if state == 0 || u32_at(b, p + 4)? != 1 {
+            return None;
+        }
+        active.push(state);
+    }
+    let mut name = at + 16 + 12 * entries;
+    if b.get(name..name + 3)? != NAME {
+        return None;
+    }
+    if let [only] = active[..] {
+        return Some(only - 1);
+    }
+    // each state's configuration, in the states' order
+    let mut owners = Vec::new();
+    while owners.len() < *active.iter().max()? {
+        let end = name + 4 + 2 * *b.get(name + 3)? as usize;
+        owners.push(u32_at(b, end)?);
+        if owners.len() < *active.iter().max()? {
+            name = end + b.get(end..)?.windows(3).take(64).position(|w| w == NAME)?;
+        }
+    }
+    let mine: Vec<usize> = active.iter().copied().filter(|&s| owners[s - 1] == config).collect();
+    match mine[..] {
+        [state] => Some(state - 1),
+        _ => None,
+    }
 }
 
-fn read(b: &[u8]) -> Option<HashSet<u32>> {
+/// The ids of the features hidden in configuration `config`'s active display state, or, where that
+/// isn't recorded, in every display state. Empty where any of it reads otherwise than the layout
+/// above, or no state is recorded.
+pub fn hidden_features(b: &[u8], config: u32) -> HashSet<u32> {
+    read(b, active_state(b, config)).unwrap_or_default()
+}
+
+fn read(b: &[u8], active: Option<usize>) -> Option<HashSet<u32>> {
     let first_at = places(b, STATE).first()? + STATE.len();
     let first = state_at(b, first_at)?;
     let declared = places(b, FEATURE);
@@ -69,13 +117,17 @@ fn read(b: &[u8]) -> Option<HashSet<u32>> {
     let mut tags = HashSet::new();
     let mut hidden = HashSet::new();
     let (id, states) = record(b, start, class, first)?;
-    if states.iter().all(|s| !s) {
+    let is_hidden = |shown: &[bool]| match active.and_then(|n| shown.get(n)) {
+        Some(shown) => !shown,
+        None => shown.iter().all(|s| !s),
+    };
+    if is_hidden(&states) {
         hidden.insert(id);
     }
     for p in start + 1..b.len() {
         let Some((id, shown)) = record(b, p, class, first).filter(|r| r.1.len() == states.len()) else { continue };
         tags.insert(u16_at(b, p - 2)?);     // this class again, not a face's or a body's
-        if shown.iter().all(|s| !s) {
+        if is_hidden(&shown) {
             hidden.insert(id);
         }
     }
@@ -183,21 +235,48 @@ mod tests {
     #[test]
     fn a_feature_hidden_in_every_display_state_is_hidden() {
         let records = [(20, vec![SHOWN, SHOWN]), (21, vec![HIDDEN, HIDDEN]), (22, vec![SHOWN, HIDDEN]), (23, vec![HIDDEN, HIDDEN])];
-        assert_eq!(hidden_features(&stream(&records, 0)), HashSet::from([21, 23]));
+        assert_eq!(hidden_features(&stream(&records, 0), 0), HashSet::from([21, 23]));
         // the first record writes the hidden state out itself
-        assert_eq!(hidden_features(&stream(&records[1..], 0)), HashSet::from([21, 23]));
+        assert_eq!(hidden_features(&stream(&records[1..], 0), 0), HashSet::from([21, 23]));
+    }
+
+    /// The names' header: each entry's active state, then each state's configuration.
+    fn names(active: &[u32], owners: &[u32]) -> Vec<u8> {
+        let mut b = b"visStateKeyData_c".to_vec();
+        for v in [5, 1, active.len() as u32, 0] { b.extend(v.to_le_bytes()) }
+        for s in active {
+            for v in [*s, 1, *s] { b.extend(v.to_le_bytes()) }
+        }
+        for owner in owners {
+            b.extend([0xff, 0xfe, 0xff, 1, b'A', 0]);
+            for v in [*owner, 0, 0, 0] { b.extend(v.to_le_bytes()) }
+        }
+        b
+    }
+
+    #[test]
+    fn the_active_display_state_of_the_configuration_decides() {
+        let records = [(20, vec![SHOWN, HIDDEN]), (21, vec![HIDDEN, SHOWN])];
+        let states = stream(&records, 0);
+        let with = |header: Vec<u8>| [header, states.clone()].concat();
+        assert_eq!(hidden_features(&with(names(&[2], &[0, 0])), 0), HashSet::from([20]));
+        assert_eq!(hidden_features(&with(names(&[1], &[0, 0])), 0), HashSet::from([21]));
+        // one state each: the second configuration's is the second
+        assert_eq!(hidden_features(&with(names(&[1, 2], &[0, 1])), 1), HashSet::from([20]));
+        // no entry for this configuration: only what every state hides
+        assert!(hidden_features(&with(names(&[1, 2], &[0, 1])), 7).is_empty());
     }
 
     #[test]
     fn a_display_state_record_read_otherwise_hides_nothing() {
         let records = [(20, vec![SHOWN]), (21, vec![HIDDEN])];
-        assert!(hidden_features(&[]).is_empty());
-        assert!(hidden_features(&stream(&records, 1)).is_empty());      // no hidden state
+        assert!(hidden_features(&[], 0).is_empty());
+        assert!(hidden_features(&stream(&records, 1), 0).is_empty());      // no hidden state
         let whole = stream(&records, 0);
-        assert!(hidden_features(&whole[..whole.len() - 1]).is_empty()); // cut short
+        assert!(hidden_features(&whole[..whole.len() - 1], 0).is_empty()); // cut short
         let mut twice = whole.clone();
         twice.extend(FEATURE);
-        assert!(hidden_features(&twice).is_empty());
+        assert!(hidden_features(&twice, 0).is_empty());
     }
 
     #[test]
