@@ -6,6 +6,8 @@ Each release has a survey log in `logs/survey-<version>.md`.
 ## [Unreleased]
 - Dimension check: a dimension of a sketch of circles that no feature uses is now tested by
   extruding that sketch in a copy of the design, instead of counting as having no effect.
+- A cut limited to some of the part's bodies (its feature scope) now cuts only those. Both
+  converters.
 - Plugin: in a part of several bodies, a cut whose material an earlier cut has already taken no
   longer stops the rebuild.
 - Plugin: offset dimensions that name no curve are now placed by the file's own record of each

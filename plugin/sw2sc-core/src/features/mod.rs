@@ -519,6 +519,9 @@ pub struct Feature {
     pub alt_kind: Option<String>,
     /// A boss that doesn't join the bodies it touches.
     pub own_body: bool,
+    /// A cut limited to some of the part's bodies: per body it names, the feature whose face
+    /// names it. Empty: every body the cut reaches.
+    pub scope: Vec<u32>,
     /// An extrude of a sketch with no curves of its own: a face of the body's outline (chosen in the rebuild).
     pub from_face: bool,
     /// A mirror's (or shell's) face.
