@@ -1341,7 +1341,9 @@ def read(sw) -> list[Feature] | None:
                 f.angle_deg = round(deg, 9) if deg is not None else 0.0
                 f.draft_deg = deg if deg else None
                 from .drafts import recorded_draft
-                f.draft_record = recorded_draft(b, r.offset, end) if f.draft_deg else None
+                # (a later feature's sketch, kept just before it, brings face wrappers of its own)
+                own = next((x.offset for x in recs if r.offset < x.offset < end and x.cls == "moProfileFeature_c"), end)
+                f.draft_record = recorded_draft(b, r.offset, own) if f.draft_deg else None
                 if f.draft_record:
                     pass
                 elif not f.draft_deg or f.mirror_face is None or not f.draft_faces:
