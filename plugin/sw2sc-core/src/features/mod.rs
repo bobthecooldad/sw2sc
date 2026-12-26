@@ -63,6 +63,7 @@ pub const FILLET: &str = "Fillet_c";
 pub const CHAMFER: &str = "Chamfer_c";
 pub const HOLE: &str = "moHoleWzd_c";
 pub const MIRRORS: [&str; 2] = ["moMirrorPattern_c", "moMirrorSolid_c"];
+pub const GUSSET: &str = "moGusset_c";
 pub const THREAD: &str = "moSweepThread_c";
 pub const CUT: &str = "moICE_c";
 /// Sheet metal: the part's sheet metal settings (thickness, bend radius, K-factor) and its first

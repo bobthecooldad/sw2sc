@@ -2995,6 +2995,22 @@ fn read_stream(sw: &SwFile, stream: &str) -> Option<Vec<Feature>> {
                     f.translate = Some(t.map(|x| x * 1000.0));
                 }
             }
+        } else if cls == GUSSET {
+            // a gusset: the profile it draws for itself (the sketch recorded right after it),
+            // extruded by its thickness, D1
+            f = Feature::new("boss", nm, r.offset, cls);
+            let own = named.get(n + 1).filter(|x| x.1.cls == SKETCH);
+            let stop = named.get(n + 2).map_or(b.len(), |x| x.1.offset);
+            let d1 = kw_element(&kw, nm).map(|i| kw_dims(&i)).unwrap_or_default().into_iter().find(|d| d.0 == "D1").map(|d| d.1);
+            f.depth_mm = d1.and_then(|t| kw_length(Some(&t), b, r.offset, stop, &mut unit)).filter(|&v| v > 0.0);
+            f.end_type = Some(0);
+            f.mid_plane = true;
+            f.own_body = true; // (SolidWorks keeps a gusset a body of its own)
+            f.profile = own.map(|x| x.2.clone());
+            if f.depth_mm.is_none() || f.profile.is_none() {
+                f.kind = "tbd".into();
+                f.reason = "gusset's thickness or profile not read".into();
+            }
         } else if cls == "moRib_c" {
             // its thickness, the side of its sketch the wall lies on and the sketch (ribs.rs)
             f = Feature::new("rib", nm, r.offset, cls);
@@ -3302,6 +3318,13 @@ fn read_stream(sw: &SwFile, stream: &str) -> Option<Vec<Feature>> {
         out.push(f);
         if is_sketch {
             last_sketch = Some(out.len() - 1);
+        }
+    }
+    // a gusset's profile is recorded after it: put before it, as the sketch an extrude takes is
+    for k in 0..out.len().saturating_sub(1) {
+        if out[k].cls == GUSSET && out[k + 1].kind == "sketch" && out[k].profile.as_ref() == Some(&out[k + 1].name) {
+            out[k + 1].sketch.as_mut().unwrap().used = true;
+            out.swap(k, k + 1);
         }
     }
     let config = stream.strip_prefix("Contents/Config-").and_then(|s| s.strip_suffix("-ResolvedFeatures")).and_then(|s| s.parse().ok()).unwrap_or(0);

@@ -4,6 +4,9 @@ Versions follow [semantic versioning](https://semver.org). The version is in `VE
 Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
+- Two holes in one sketch could be read round the same centre, leaving one hole out of the part.
+- Gussets are now converted: the profile the gusset draws, extruded by its thickness both ways,
+  as a body of its own.
 - Tools: the picture comparison no longer counts how dark an outline both models share is
   drawn, as where a round face's seam edge falls on the other side of it.
 - Plugin: the sketches a sweep, loft or rib is made from are now hidden, as SolidWorks shows
