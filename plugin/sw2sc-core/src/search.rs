@@ -1982,7 +1982,9 @@ fn nested_loop_drops(sk: &Sketch) -> Vec<Vec<String>> {
     let loops = design::loops(sk);
     if !(2..=4).contains(&loops.len()) { return vec![]; }
     if !loops.iter().enumerate().any(|(i, (_, p))| loops.iter().enumerate().any(|(j, (_, q))|
-        i != j && p.first().is_some_and(|&v| design::inside(v, q)))) { return vec![]; }
+        i != j
+        // (most of it, not its first point alone: a circle inscribed in a square touches it there)
+        && p.iter().filter(|&&v| design::inside(v, q)).count() * 2 > p.len())) { return vec![]; }
     let mut ids = HashSet::new();
     if loops.iter().flat_map(|(curves, _)| curves).any(|c| !ids.insert(c.clone())) { return vec![]; }
     loops.iter().enumerate().map(|(keep, _)| loops.iter().enumerate()
@@ -4990,6 +4992,12 @@ fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Pick
                 starts.retain(|v| (v - start).abs() > 1e-6);
                 starts.insert(0, start);
             }
+            if let Some(from) = f.hole.get("from_mm").and_then(Value::as_f64) {
+                for start in [from, -from] {
+                    starts.retain(|v| (v - start).abs() > 1e-6);
+                    starts.insert(0, start);
+                }
+            }
             let order = if first {
                 let frame = f.profile.as_ref().and_then(|name| {
                     let k = ctx.planes.get(name).copied().unwrap_or(0);
@@ -5022,7 +5030,7 @@ fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Pick
                         extrudeends::order_ways(&f, *op, &mut turns, normal, own_start);
                         for (opt, sp, st) in turns {
                             for dr in &drops {
-                                if to.is_some() && (dr.is_some() || sp.is_some() || opt == "symmetric") || st.is_some() && (to.is_some() || sp.is_some()) {
+                                if to.is_some() && (dr.is_some() || sp.is_some() || opt == "symmetric") || st.is_some() && (to.is_some() || sp.is_some_and(|sp| sp != 0.0 || !f.hole.contains_key("from_mm"))) {
                                     continue;
                                 }
                                 attempts.push((*side, *open, long.clone(), to.clone(), *op, opt, sp, st, dr.clone()));

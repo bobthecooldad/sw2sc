@@ -4,6 +4,8 @@ Versions follow [semantic versioning](https://semver.org). The version is in `VE
 Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
+- Plugin: a cut up to the next face that starts off its sketch's plane is now tried that way, and a circle
+  inscribed in its sketch's square can be the profile alone.
 - Plugin: a rebuild with the part's volume, area and box but its mass elsewhere is retried with a
   sketch turned half round in its plane, so a plane read the wrong way round no longer loses the tree.
 - A cut or boss saved ahead of the sketch drawn inside it now finds that sketch. Both converters.

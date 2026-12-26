@@ -384,6 +384,10 @@ fn set_end(f: &mut Feature, kind: i32) {
     match kind {
         // up to the next face: a length parameter it carries is a leftover
         2 => {
+            // (or how far off its sketch's plane it starts: offered to the search, which checks it)
+            if let Some(d) = f.depth_mm.filter(|d| *d > 0.0) {
+                f.hole.insert("from_mm".into(), serde_json::json!(d));
+            }
             f.through_all = false;
             f.depth_mm = None;
         }
