@@ -2029,7 +2029,11 @@ impl<'a> Converter<'a> {
             let same = self.orient_by_neighbours(&spec, &loops, idx);
             return Ok(Face { surface: spec, same_sense: same, loops, approx: true, source: format!("{} {sidx}", snode.name), colour });
         }
-        Ok(Face { surface: spec, same_sense: natural != flip.unwrap_or(false), loops, approx, source: format!("{} {sidx}", snode.name), colour })
+        let same = natural != flip.unwrap_or(false);
+        if let Some(one) = seam_band(&spec, same, &loops) {
+            loops = vec![one];
+        }
+        Ok(Face { surface: spec, same_sense: same, loops, approx, source: format!("{} {sidx}", snode.name), colour })
     }
 
     fn blend_surface(&mut self, sn: &Node, loops: &[Loop]) -> Result<Surface, GeomError> {
@@ -2717,6 +2721,82 @@ pub fn edge_samples(e: &Edge, k: usize) -> Vec<V> {
     }
 }
 
+/// The one loop of a band of a surface of revolution whose profile is a closed spline, bounded by
+/// two of its meridians (part of a ring): the two loops joined by an arc about the axis, used
+/// there and back. SolidCraft takes no loop that goes round such a profile by itself.
+fn seam_band(surface: &SurfSpec, same_sense: bool, loops: &[Loop]) -> Option<Loop> {
+    let SurfSpec::Revolution(profile, o, a) = surface else { return None };
+    let CurveSpec::BSpline(c) = profile.as_ref() else { return None };
+    let (u0, u1) = c.domain();
+    let prof: Vec<V> = (0..=2000).map(|i| v3(&c.at(u0 + (u1 - u0) * i as f64 / 2000.0))).collect();
+    let length = |p: &[V]| p.windows(2).map(|w| dist(w[0], w[1])).sum::<f64>();
+    let whole = length(&prof);
+    let [first, second] = loops else { return None };
+    if dist(prof[0], prof[2000]) > 1e-6 * whole || first.edges.is_empty() || second.edges.is_empty() {
+        return None;
+    }
+    let a = unit(*a);
+    // a point's height along the axis, and its way and distance out from it
+    let about = |p: V| {
+        let d = sub(p, *o);
+        let h = dot(d, a);
+        let out = sub(d, mul(a, h));
+        (h, unit(out), norm(out))
+    };
+    let along = |(e, forward): &(Rc<Edge>, bool)| {
+        let mut p = edge_samples(e, 65);
+        if !*forward {
+            p.reverse();
+        }
+        p
+    };
+    for l in [first, second] {
+        let pts: Vec<V> = l.edges.iter().flat_map(&along).collect();
+        let way = about(*pts.first()?).1;
+        let round: f64 = l.edges.iter().map(|e| length(&along(e))).sum();
+        if (round - whole).abs() > 0.01 * whole || pts.iter().any(|p| dot(about(*p).1, way) < 1.0 - 1e-8) {
+            return None;
+        }
+    }
+    let from = |(e, forward): &(Rc<Edge>, bool)| if *forward { e.start.clone() } else { e.end.clone() };
+    let (i, j, start, end) = first.edges.iter().enumerate().find_map(|(i, e)| {
+        let v = from(e)?;
+        let (h, _, rho) = about(v.point);
+        second.edges.iter().enumerate().find_map(|(j, f)| {
+            let w = from(f)?;
+            let (k, _, r) = about(w.point);
+            ((h - k).abs() < 1e-7 && (rho - r).abs() < 1e-7).then(|| (i, j, v.clone(), w.clone()))
+        })
+    })?;
+    // the profile's direction at the start, turned to the start's meridian
+    let (h, out, rho) = about(start.point);
+    let meridian: Vec<(f64, f64)> = prof.iter().map(|p| (about(*p).0, about(*p).2)).collect();
+    let at = (0..2000).min_by(|&x, &y| {
+        let off = |i: usize| (meridian[i].0 - h).hypot(meridian[i].1 - rho);
+        off(x).total_cmp(&off(y))
+    })?;
+    let (before, after) = (meridian[(at + 1999) % 2000], meridian[(at + 1) % 2000]);
+    let tangent = add(mul(a, after.0 - before.0), mul(out, after.1 - before.1));
+    let leaving = along(&first.edges[i]);
+    // the face lies on the left of its loop seen from outside it: this way round the axis
+    let turn = -dot(sub(leaving[1], leaving[0]), tangent).signum() * if same_sense { 1.0 } else { -1.0 };
+    let normal = mul(a, turn);
+    let there = about(end.point).1;
+    if dot(out, there) > 1.0 - 1e-8 {
+        return None;
+    }
+    let arc = CurveSpec::Circle(add(*o, mul(a, h)), normal, out, rho);
+    let seam = Rc::new(Edge { id: new_id(), start: Some(start), end: Some(end), curve: arc, same_sense: true, approx: false, source: "seam".into() });
+    let mut edges = first.edges.clone();
+    edges.rotate_left(i);
+    edges.push((seam.clone(), true));
+    let mut back = second.edges.clone();
+    back.rotate_left(j);
+    edges.extend(back);
+    edges.push((seam, false));
+    Some(Loop { edges, vertex: None })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn arc_samples(c: V, n: V, x: V, a: f64, b: f64, s: V, t: V, same: bool, k: usize) -> Vec<V> {
     let y = cross(n, x);
@@ -2844,7 +2924,10 @@ fn at(pts: &[V], s: f64) -> V {
 fn fit_between(pts: &[V], start: Option<V>, end: Option<V>) -> Result<Curve, GeomError> {
     let mut q: Vec<V> = match (start, end) {
         (Some(start), Some(end)) => {
-            let closed = dist(pts[0], pts[pts.len() - 1]) < 1e-7;
+            // A chart round a whole loop may end a little short of where it began (where two
+            // surfaces touch, they are told apart there to microns only).
+            let len: f64 = pts.windows(2).map(|w| dist(w[0], w[1])).sum();
+            let closed = dist(pts[0], pts[pts.len() - 1]) < (0.001 * len).min(2e-5).max(1e-7);
             let (s0, _) = project_param(pts, start);
             let (s1, _) = project_param(pts, end);
             let sl = |a: usize, b: usize| -> Vec<V> { if a < b && a <= pts.len() { pts[a..b.min(pts.len())].to_vec() } else { vec![] } };
@@ -3091,6 +3174,48 @@ mod tests {
         assert!(dist(kept, q) < 1e-9 && dist(solved, q) > 1e-6, "{kept:?} {solved:?}");
         // where they cross, a point goes onto the line
         assert!(dist(meet(0.5, [0.0101, 1e-4, 0.003]).0, [0.01, 0.0, 0.003]) < 1e-9);
+    }
+
+    #[test]
+    fn an_edge_ending_where_a_loop_of_a_chart_almost_closes_takes_the_short_way() {
+        // a circle charted round from angle 0 to a hair short of it, and its last quarter's edge
+        let at = |t: f64| -> V { [0.01 * t.cos(), 0.01 * t.sin(), 0.0] };
+        let pts: Vec<V> = (0..=64).map(|i| at((2.0 * PI - 4e-4) * i as f64 / 64.0)).collect();
+        let c = fit_between(&pts, Some(at(1.5 * PI)), Some(pts[0])).unwrap();
+        let (lo, hi) = c.domain();
+        assert!((0..=32).all(|i| {
+            let p = v3(&c.at(lo + (hi - lo) * i as f64 / 32.0));
+            p[0] > -1e-6 && p[1] < 1e-6
+        }));
+    }
+
+    #[test]
+    fn a_quarter_of_a_ring_with_a_spline_profile_is_given_a_seam() {
+        // a tube of radius 1 mm, 5 mm out from the z axis, cut at 0 and at 90 degrees
+        let at = |way: f64, t: f64| -> V {
+            let rho = 0.005 + 0.001 * t.cos();
+            [rho * way.cos(), rho * way.sin(), 0.001 * t.sin()]
+        };
+        let ring = |way: f64| {
+            let pts: Vec<Vec<f64>> = (0..=32).map(|i| at(way, 2.0 * PI * (i % 32) as f64 / 32.0).to_vec()).collect();
+            nurbs::interpolate_ring(&pts, 3).unwrap()
+        };
+        let surface = SurfSpec::Revolution(Box::new(CurveSpec::BSpline(ring(0.0))), [0.0; 3], [0.0, 0.0, 1.0]);
+        let meridian = |way: f64, forward: bool| {
+            let v = Rc::new(Vertex { id: new_id(), point: at(way, 0.0) });
+            let e = Edge { id: new_id(), start: Some(v.clone()), end: Some(v), curve: CurveSpec::BSpline(ring(way)), same_sense: true, approx: false, source: String::new() };
+            Loop { edges: vec![(Rc::new(e), forward)], vertex: None }
+        };
+        // whichever way the loops go round, the seam turns to the side the face is on
+        for (forward, turn) in [(false, 1.0), (true, -1.0)] {
+            let one = seam_band(&surface, true, &[meridian(0.0, forward), meridian(0.5 * PI, !forward)]).unwrap();
+            assert_eq!(one.edges.len(), 4);
+            let (seam, there) = &one.edges[1];
+            assert!(*there && !one.edges[3].1 && Rc::ptr_eq(seam, &one.edges[3].0));
+            let CurveSpec::Circle(centre, normal, _, radius) = &seam.curve else { panic!("not an arc") };
+            assert!(dist(*centre, [0.0; 3]) < 1e-12 && (radius - 0.006).abs() < 1e-12);
+            assert!((normal[2] - turn).abs() < 1e-12, "{forward}: {normal:?}");
+        }
     }
 
     #[test]
