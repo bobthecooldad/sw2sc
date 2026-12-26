@@ -4804,6 +4804,45 @@ fn face_sketch(name: &str, fid: i64, p: [f64; 3], n: [f64; 3], body: &str) -> Va
                       "counters": {"j": 1, "l": 0, "p": 0}}})
 }
 
+/// The name's ending of the round [`meeting_round`] takes out of a fillet.
+pub const MEETING: &str = " (meeting)";
+
+/// What the second radius of a meeting pair is times the first: SolidCraft rolls two rounds of one
+/// radius off the face between them as one round, where SolidWorks leaves both, meeting in a crease.
+const MEETING_APART: &str = "1.000001";
+
+/// A fillet `g` with the edges of `pairs` (each two edge names whose rounds run into each other)
+/// taken into a round of their own, each edge at its own size: (what is left of it, that round).
+/// SolidCraft builds rounds that meet in a crease only where no other kind of edge is picked
+/// with them. None where nothing would be left or nothing taken.
+fn meeting_round(g: &Value, pairs: &[Value]) -> Option<(Value, Value)> {
+    let names = g["edge_names"].as_array()?;
+    let edges = g["edges"].as_array()?;
+    let second: HashSet<&str> = pairs.iter().filter_map(|p| p[1].as_str()).collect();
+    let taken: HashSet<&str> = pairs.iter().filter_map(|p| p[0].as_str()).chain(second.iter().copied()).collect();
+    let (mut rest, mut meeting) = (g.clone(), g.clone());
+    for (part, mine) in [(&mut rest, false), (&mut meeting, true)] {
+        let at: Vec<usize> = (0..names.len().min(edges.len())).filter(|&i| names[i].as_str().is_some_and(|n| taken.contains(n)) == mine).collect();
+        if at.is_empty() {
+            return None;
+        }
+        part["edges"] = json!(at.iter().map(|&i| edges[i].clone()).collect::<Vec<_>>());
+        part["edge_names"] = json!(at.iter().map(|&i| names[i].clone()).collect::<Vec<_>>());
+        let size = |i: usize| g["edge_radii"].get(i).or(Some(&g["radius"])).and_then(Value::as_str).unwrap_or_default().to_string();
+        if mine {
+            let sizes: Vec<String> = at.iter().map(|&i| {
+                if names[i].as_str().is_some_and(|n| second.contains(n)) { format!("({}) * {MEETING_APART}", size(i)) } else { size(i) }
+            }).collect();
+            part["radius"] = json!(size(at[0]));
+            part["edge_radii"] = json!(sizes);
+        } else if g.get("edge_radii").is_some() {
+            part["edge_radii"] = json!(at.iter().map(|&i| size(i)).collect::<Vec<_>>());
+        }
+    }
+    meeting["name"] = json!(format!("{}{MEETING}", g["name"].as_str().unwrap_or("")));
+    Some((rest, meeting))
+}
+
 /// mm: half the side of the square a flipped cut takes from (past any part).
 pub const FLIP_SQUARE: f64 = 10000.0;
 
@@ -5148,7 +5187,17 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                         g["tangent_chain"] = json!(false);
                     }
                 }
-                out.push(g);
+                // two rounds that meet in a crease across the face between them: a round of their own
+                let pairs = pick(&format!("meet:{}", f.name)).and_then(Value::as_array).cloned().unwrap_or_default();
+                match meeting_round(&g, &pairs) {
+                    Some((rest, mut meeting)) => {
+                        out.push(rest);
+                        nid += 1;
+                        meeting["id"] = json!(nid);
+                        out.push(meeting);
+                    }
+                    None => out.push(g),
+                }
             }
             "sheetedge" => {
                 // an edge flange: its edge as a fillet's are found, its position and side tried
@@ -6470,7 +6519,8 @@ pub fn design_tail(name: &str, feats: &[Feature], mut out: Vec<Value>, nid: i64)
     }
     for f in feats.iter().filter(|f| (f.kind == "fillet" || f.kind == "chamfer") && !f.full_round && written.contains(&f.name)) {
         params.push(json!({"name": param_name(&f.name, "D1"), "expr": repr(round(f.radius_mm.unwrap_or(0.0), 9)), "model": true, "unit": "mm"}));
-        if out.iter().any(|g| g["name"].as_str() == Some(f.name.as_str()) && g.get("edge_radii").is_some()) {
+        let meeting = format!("{}{MEETING}", f.name);
+        if out.iter().any(|g| g["name"].as_str().is_some_and(|n| n == f.name || n == meeting) && g.get("edge_radii").is_some()) {
             for (name, size) in &f.variable_radii_mm {
                 params.push(json!({"name": param_name(&f.name, name), "expr": repr(round(*size, 9)), "model": true, "unit": "mm"}));
             }
@@ -6588,6 +6638,21 @@ fn both_ways_depth2(f: &Feature) -> Option<f64> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn rounds_that_meet_are_taken_into_their_own_fillet() {
+        use serde_json::json;
+        let g = json!({"id": 3, "name": "Fillet2", "edges": [[0, 0, 0], [1, 0, 0], [2, 0, 0]],
+                       "edge_names": ["a", "b", "c"], "radius": "Fillet2_D1", "edge_radii": ["Fillet2_D2", "Fillet2_D1", "Fillet2_D1"]});
+        let (rest, meeting) = super::meeting_round(&g, &[json!(["b", "c"])]).unwrap();
+        assert_eq!(rest["edge_names"], json!(["a"]));
+        assert_eq!(rest["edge_radii"], json!(["Fillet2_D2"]));
+        assert_eq!(meeting["name"], "Fillet2 (meeting)");
+        assert_eq!(meeting["edge_names"], json!(["b", "c"]));
+        assert_eq!(meeting["edge_radii"], json!(["Fillet2_D1", "(Fillet2_D1) * 1.000001"]));
+        // nothing would be left, so nothing is split
+        assert!(super::meeting_round(&g, &[json!(["a", "b"]), json!(["c", "a"])]).is_none());
+        assert!(super::meeting_round(&g, &[]).is_none());
+    }
     #[test]
     fn sizes_and_angles_read_by_record_positions() {
         let mut sk = Sketch::new("S", 0);
