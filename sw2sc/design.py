@@ -2778,6 +2778,12 @@ def design(name: str, feats: list[Feature], choices: dict, planes: dict | None =
                 g["extent"]["taper"] = sign + param_name(f.name, "D3") if one else "0 deg"
                 if "distance2" in g["extent"]:
                     g["extent"]["taper2"] = sign + param_name(f.name, "D4") if two else "0 deg"
+            if f.kind == "cut" and f.scope:   # only the bodies its scope names, when each is one a feature here made
+                made = {x.fid: x.name for x in feats}
+                bodies = {x["name"]: x["body_names"][0] for x in out if x.get("body_names")}
+                named = [bodies[made[i]] for i in f.scope if made.get(i) in bodies]
+                if len(named) == len(f.scope):
+                    g["targets"] = named
             if f.thin_mm:   # a wall along all its sketch's curves, on the side the search chooses
                 sk = sk_of[f.profile]
                 cur = [f"l{n + 1}" for n in range(len(sk.lines)) if n not in sk.construction] + \
