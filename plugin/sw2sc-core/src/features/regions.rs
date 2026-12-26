@@ -297,6 +297,21 @@ fn rings(edges: &[Edge]) -> Option<Vec<Vec<&Edge>>> {
     closed_runs(&edges.iter().collect::<Vec<_>>())
 }
 
+/// A long loop can be written without its last piece, a stretch of the curve before its first
+/// edge and after its last: the edges with that piece added (its side as the curve's other
+/// stretches have it). None where the edges close as written, or nothing says what is missing.
+fn with_closing_edge(edges: &[Edge]) -> Option<Vec<Edge>> {
+    let (first, last) = (edges.first()?, edges.last()?);
+    let missing = first.0.filter(|&n| last.1 == Some(n) && n != first.2 && n != last.2)?;
+    if rings(edges).is_some() {
+        return None;
+    }
+    let class = edges.iter().find(|e| e.2 == missing)?.3.clone();
+    let mut out = edges.to_vec();
+    out.push((Some(last.2), Some(first.2), missing, class));
+    rings(&out).is_some().then_some(out)
+}
+
 fn closed_runs<'a>(edges: &[&'a Edge]) -> Option<Vec<Vec<&'a Edge>>> {
     let (mut out, mut run): (Vec<Vec<&Edge>>, Vec<&Edge>) = (Vec::new(), Vec::new());
     for (n, &edge) in edges.iter().enumerate() {
@@ -488,6 +503,8 @@ fn picked_regions(b: &[u8], source: &Sketch, start: usize, contours: &[Vec<Edge>
     }
     let mut out = Vec::new();
     for edges in contours {
+        let whole = with_closing_edge(edges);
+        let edges = whole.as_deref().unwrap_or(edges);
         let runs = rings(edges).ok_or("a region's edges do not close")?;
         let mut outlines: Vec<Region> = Vec::new();
         for run in runs {
@@ -586,6 +603,11 @@ fn picked_regions(b: &[u8], source: &Sketch, start: usize, contours: &[Vec<Edge>
 /// again has few of its curve records the second time. None where their curves differ.
 fn with_construction_of(sk: &Sketch, source: &Sketch) -> Option<Sketch> {
     let (mut a, mut b) = (sk.clone(), source.clone());
+    // (the lines another feature's regions added to the first reading, on the same points)
+    let added = source.lines.get(a.lines.len()..).unwrap_or_default();
+    if added.iter().all(|l| a.points.contains_key(&l.0) && a.points.contains_key(&l.1)) {
+        a.lines.extend_from_slice(added);
+    }
     let arcs: BTreeSet<usize> = [&sk.construction_arcs, &sk.arc_construction, &source.construction_arcs, &source.arc_construction].into_iter().flatten().copied().collect();
     for s in [&mut a, &mut b] {
         s.construction = sk.construction.union(&source.construction).copied().collect();

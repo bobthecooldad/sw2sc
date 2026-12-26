@@ -4,6 +4,17 @@ Versions follow [semantic versioning](https://semver.org). The version is in `VE
 Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
+- Plugin: a base revolve and fillets kept in the configuration's own stream are now read, and a
+  pattern can repeat a revolved cut.
+- Plugin: a blind cut whose depth was renamed now keeps its depth.
+- Plugin: features a Toolbox part switches off in the configuration shown (a screw's thread) are
+  left out of the rebuild.
+- Plugin: a hexagon socket or other regular polygon can now be tried a quarter turn round.
+- Plugin: a picked region whose record leaves out its last piece is now read, and a copy of that
+  sketch keeps reading its own regions.
+- Plugin: a sweep with a circular profile is rebuilt, its diameter a parameter. Where the part's
+  file keeps the swept bends as spline approximations, up to 0.005% of volume is accepted (see the
+  README).
 - Plugin: old files that keep several sketches in the configuration's own stream now have each
   one read, and a linear pattern whose two dimensions were renamed gets its count and spacing.
 - An imported body that features are built on is now found in the import's own records, so the
