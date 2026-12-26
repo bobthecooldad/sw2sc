@@ -4,6 +4,7 @@ Versions follow [semantic versioning](https://semver.org). The version is in `VE
 Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
+- Plugin: every further offset dimension of a sketch is now read with its current value.
 - Plugin: cuts whose sketch region record names only part of what bounds them keep their curves,
   and stray lines lying along a longer line are set aside.
 - Plugin: a split cut by a sketch of two separate lines is now rebuilt, and older files'
