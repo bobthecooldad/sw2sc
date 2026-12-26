@@ -125,8 +125,12 @@ def named_alike(reference, theirs, ours):
 
 
 def plain(design):
-    """The design without colours or materials, so only shape can make a picture differ."""
+    """The design without colours, materials or drawn sketches, so only shape can make a picture
+    differ: the saved solid has no sketches to show."""
     d = {k: v for k, v in design.items() if k not in ("appearances", "materials", "user_materials")}
+    sketches = [f["id"] for f in d["features"] if "sketch" in str(f.get("type", ""))]
+    if sketches:
+        d["visibility"] = dict(d.get("visibility") or {}, hidden_sketches=sketches, shown_sketches=[])
     d["features"] = [dict(f, step=re.sub(r"(?m)^#\d+\s*=\s*(STYLED_ITEM|MECHANICAL_DESIGN_GEOMETRIC_PRESENTATION_REPRESENTATION)\b.*\n", "", f["step"]))
                      if isinstance(f.get("step"), str) else f for f in d["features"]]
     return d

@@ -497,6 +497,10 @@ fn recover(b: &[u8], named: Vec<Named>, kw: &str) -> Vec<Named> {
         }
     }
     let taken: HashSet<usize> = named.iter().map(|x| x.1.offset).collect();
+    // the one thin extrude class the file declares: a later thin extrude is a reference to it
+    let thin_classes: HashSet<&str> = named.iter().map(|x| x.1.cls.as_str()).filter(|c| matches!(*c, "moBossThin_c" | "moCutThin_c" | "moExtruThin_c")).collect();
+    let thin_class: Option<&str> = thin_classes.iter().next().copied().filter(|_| thin_classes.len() == 1);
+    let walls = walled_extrudes(kw);
     let mut extra: Vec<Named> = Vec::new();
     for (e, nm, t) in &listed {
         let units: Vec<u16> = nm.encode_utf16().collect();
@@ -529,7 +533,10 @@ fn recover(b: &[u8], named: Vec<Named>, kw: &str) -> Vec<Named> {
             // is, on SolidWorks 2014-2025 parts, more often another record named alike)
             if b[at - 1] & 0x80 != 0 && b[at - 3] & 0x80 != 0 && !taken.contains(&(at - 4)) {
                 let mut c = cls.clone().or_else(|| tag_cls.get(&u16_at(b, at - 4)).map(|s| s.to_string()));
-                if (e == "Extrusion" || e == "Cut") && !matches!(c.as_deref(), Some(BOSS) | Some(CUT) | Some("moCut_c")) {
+                if c.is_none() && e == "Extrusion" && nm.contains("Thin") && walls.contains(nm.as_str()) {
+                    c = thin_class.map(str::to_string);
+                }
+                if (e == "Extrusion" || e == "Cut") && !thin_class.is_some_and(|k| c.as_deref() == Some(k)) && !matches!(c.as_deref(), Some(BOSS) | Some(CUT) | Some("moCut_c")) {
                     // An untyped extrusion can be a boss or a cut. A name or
                     // an independently identified class must establish its kind.
                     c = if e == "Cut" || says_cut(nm) {
@@ -2574,7 +2581,11 @@ fn read_stream(sw: &SwFile, stream: &str) -> Option<Vec<Feature>> {
             // (a cut through a thin wall carries the wall's record too: one KeyWords lists with
             // no dimension at all is not thin itself)
             let bare = Regex::new(&format!(r#"<Extrusion [^>]*Name="{}"[^>]*/>"#, regex::escape(&escape(nm)))).unwrap().is_match(&kw);
-            if thin_record && !bare && f.thin_mm.is_none_or(|v| v == 0.0) {
+            // (a plain extrude on a thin one's faces refers to its wall too: KeyWords gives it
+            // a depth and nothing else)
+            let borrowed = out.iter().any(|g| g.thin_mm.is_some())
+                && re.captures(&kw).is_some_and(|c| matches!(&kw_dims(&c[2])[..], [(d, _)] if d == "D1"));
+            if thin_record && !bare && !borrowed && f.thin_mm.is_none_or(|v| v == 0.0) {
                 f.kind = "tbd".into();
                 f.reason = "thin extrude's thickness not read".into();
             }
