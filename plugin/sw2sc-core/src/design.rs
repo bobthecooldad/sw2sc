@@ -2554,6 +2554,9 @@ fn run_dims(sk: &mut Sketch, dims: &[crate::features::Dim], index: &IndexMap<u32
             if off.is_empty() {
                 (off, lp, sources) = capped_offset_constraints(sk, index, &cindex, val, &pname, offset_done);
             }
+            if off.is_empty() {
+                (off, lp, sources) = two_sided_offset(sk, index, &cindex, &d, &pname);
+            }
             if !off.is_empty() {
                 sk.offsets.push(json!({"loop": lp, "sources": sources, "param": pname, "value": round(mm, 9)}));
                 for mut c in off {
@@ -3000,6 +3003,77 @@ fn offset_constraints(
     }
     done.extend(free.iter().cloned());
     (out, free, sources)
+}
+
+/// An offset to both sides keeps one dimension for each side, equal, naming nothing: lines with a
+/// twin of their own length at that distance on each side. The file does not say which dimension
+/// is which side; the first takes the side towards +x (or +y).
+fn two_sided_offset(
+    sk: &Sketch, index: &IndexMap<u32, usize>, cindex: &HashMap<String, usize>, d: &crate::features::Dim, pname: &str,
+) -> (Vec<Map<String, Value>>, Vec<String>, Vec<String>) {
+    const T: f64 = 1e-7;
+    let empty = || (vec![], vec![], vec![]);
+    let offsets: Vec<&crate::features::Dim> = sk.dims.iter().filter(|x| x.cls == "sgSkOffsetDim").collect();
+    let [first, second] = offsets[..] else { return empty() };
+    if !first.handles.is_empty() || !second.handles.is_empty() || (first.value - second.value).abs() > T || first.value <= T {
+        return empty();
+    }
+    let p = &sk.points;
+    // each line's way (towards +x, or +y), its place across it and its stretch along it
+    let placed: Vec<Option<((f64, f64), f64, f64, f64)>> = sk.lines.iter().map(|&(a, b)| {
+        let (a, b) = (p[&a], p[&b]);
+        let l = (b.0 - a.0).hypot(b.1 - a.1);
+        if l <= T { return None; }
+        let mut u = ((b.0 - a.0) / l, (b.1 - a.1) / l);
+        if u.1 < -T || (u.1.abs() <= T && u.0 < 0.0) { u = (-u.0, -u.1); }
+        let along = |z: (f64, f64)| z.0 * u.0 + z.1 * u.1;
+        // across: positive towards +x for an upright line, towards +y for a level one
+        let mut n = (-u.1, u.0);
+        if n.0 < -T || (n.0.abs() <= T && n.1 < 0.0) { n = (-n.0, -n.1); }
+        Some((u, a.0 * n.0 + a.1 * n.1, along(a).min(along(b)), along(a).max(along(b))))
+    }).collect();
+    let twin = |base: usize, side: f64| -> Option<usize> {
+        let (u, c, s, e) = placed[base]?;
+        let mut found = (0..placed.len()).filter(|&j| !sk.construction.contains(&j) && placed[j].is_some_and(|(v, c2, s2, e2)| {
+            (u.0 * v.1 - u.1 * v.0).abs() <= T && (c2 - c - side).abs() <= T && (s2 - s).abs() <= T && (e2 - e).abs() <= T
+        }));
+        found.next().filter(|_| found.next().is_none())
+    };
+    let mut triples: Vec<(usize, usize, usize)> = Vec::new();
+    for base in 0..sk.lines.len() {
+        let (Some(plus), Some(minus)) = (twin(base, first.value), twin(base, -first.value)) else { continue };
+        if triples.iter().all(|x| x.1 != plus && x.2 != minus) {
+            triples.push((base, plus, minus));
+        }
+    }
+    if triples.len() < 2 {
+        return empty();
+    }
+    let (mut out, mut lp, mut sources) = empty();
+    for (base, plus, minus) in triples {
+        let line = if d.name == first.name { plus } else { minus };
+        let (key, from) = (format!("l{}", line + 1), format!("l{}", base + 1));
+        let (Some(&a), Some(&b), Some(&pt)) = (cindex.get(&key), cindex.get(&from), index.get(&sk.lines[line].0)) else { return empty() };
+        out.push(obj(json!({"type": "parallel", "a": a, "b": b})));
+        out.push(obj(json!({"type": "point_line_distance", "p": pt, "l": b, "param": pname, "value": round(first.value * 1000.0, 9)})));
+        // and its ends stay level with the line's own
+        let Some((u, ..)) = placed[line] else { return empty() };
+        let level = match (u.0.abs() <= T, u.1.abs() <= T) {
+            (true, _) => Some("horizontal_points"),
+            (_, true) => Some("vertical_points"),
+            _ => None,
+        };
+        let along = |id: u32| p[&id].0 * u.0 + p[&id].1 * u.1;
+        for end in level.iter().flat_map(|_| [sk.lines[line].0, sk.lines[line].1]) {
+            let mate = [sk.lines[base].0, sk.lines[base].1].into_iter().find(|m| (along(*m) - along(end)).abs() <= T);
+            if let (Some(&x), Some(&y)) = (mate.and_then(|m| index.get(&m)), index.get(&end)) {
+                out.push(obj(json!({"type": level, "p": x, "q": y})));
+            }
+        }
+        lp.push(key);
+        sources.push(from);
+    }
+    (out, lp, sources)
 }
 
 /// A dimensioned open path offset with two straight end caps.
@@ -6601,6 +6675,7 @@ pub fn design_tail(name: &str, feats: &[Feature], mut out: Vec<Value>, nid: i64)
             }
         }
     }
+    crate::redundant::mark(&mut out, &mut params);
     let mut d = json!({"format": "solidcraft/55", "name": name, "units": "mm", "params": params, "features": out, "next_id": nid});
     if let Some(sheet) = sheet_rules(feats) {
         d["sheet"] = sheet;
