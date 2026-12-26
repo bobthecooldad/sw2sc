@@ -4,6 +4,7 @@ Versions follow [semantic versioning](https://semver.org). The version is in `VE
 Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
+- Combines of all the part's bodies are now rebuilt, the way they combine checked against the shape.
 - Two holes in one sketch could be read round the same centre, leaving one hole out of the part.
 - Gussets are now converted: the profile the gusset draws, extruded by its thickness both ways,
   as a body of its own.

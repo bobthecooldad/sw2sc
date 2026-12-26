@@ -5826,6 +5826,14 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                 out.push(json!({"id": nid, "name": f.name, "type": "combine", "suppressed": false, "target": got["target"],
                                 "tools": [got["tool"]], "operation": got["op"], "keep_tools": false}));
             }
+            "combine" => {
+                // the bodies the rebuild found it takes, and how
+                let Some(got) = pick(&format!("combine:{}", f.name)).cloned() else {
+                    return pending(name, feats, planes, choices, constraints, &selected, &face_of, loose_curves(out, &ids, &sk_of), nid, &feats[fi].name.clone());
+                };
+                out.push(json!({"id": nid, "name": f.name, "type": "combine", "suppressed": false, "target": got["target"],
+                                "tools": got["tools"], "operation": got["op"], "keep_tools": false}));
+            }
             "deletebody" => {
                 // the bodies the rebuild found it removes (either search pick: `delete:` or
                 // `deletebody:`)
