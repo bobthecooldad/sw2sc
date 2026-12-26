@@ -2832,15 +2832,30 @@ fn unnamed_offset(sk: &Sketch, index: &IndexMap<u32, usize>, curves: &mut Vec<Va
             });
             if driven { continue; }
             if let (Some(ca), Some(cb), Some(&pa)) = (cid(&format!("l{}", i + 1)), cid(&format!("l{}", j + 1)), index.get(&sk.lines[i].0)) {
-                pairs.push((ca, cb, pa));
+                pairs.push((ca, cb, pa, i, j));
             }
         }
     }
-    if let [(a, b, q)] = pairs[..] {
+    if let [(a, b, q, ..)] = pairs[..] {
         // the value goes on the distance, so it comes first
         return vec![obj(json!({"type": "point_line_distance", "p": q, "l": b})), obj(json!({"type": "parallel", "a": a, "b": b}))];
     }
-    if !pairs.is_empty() { return vec![]; }
+    // several pairs are one offset where each runs into arcs that far apart in radius (the corners
+    // of an offset outline); otherwise which pair it is can't be told
+    let radii = |i: usize| -> Vec<f64> {
+        let (a, b) = sk.lines[i];
+        sk.arcs.iter().enumerate()
+            .filter(|(n, arc)| !sk.construction_arcs.contains(n) && [arc.0, arc.1].iter().any(|e| *e == a || *e == b))
+            .map(|(_, arc)| dist(p[&arc.0], p[&arc.2]))
+            .collect()
+    };
+    let cornered = pairs.iter().all(|&(.., i, j)| radii(i).iter().any(|r| radii(j).iter().any(|s| ((r - s).abs() - val).abs() < T)));
+    if !pairs.is_empty() {
+        if !cornered { return vec![]; }
+        return pairs.into_iter().flat_map(|(a, b, q, ..)| {
+            [obj(json!({"type": "point_line_distance", "p": q, "l": b})), obj(json!({"type": "parallel", "a": a, "b": b}))]
+        }).collect();
+    }
     let arcs: Vec<(usize, (f64, f64), f64)> = (0..sk.arcs.len()).filter(|i| !sk.construction_arcs.contains(i))
         .filter_map(|i| Some((cid(&format!("a{}", i + 1))?, p[&sk.arcs[i].2], dist(p[&sk.arcs[i].0], p[&sk.arcs[i].2])))).collect();
     let mut rings = Vec::new();

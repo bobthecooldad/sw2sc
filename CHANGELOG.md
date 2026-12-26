@@ -4,6 +4,7 @@ Versions follow [semantic versioning](https://semver.org). The version is in `VE
 Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
+- Plugin: an offset dimension with no named edges now drives both sides of an offset outline, told by the corner arcs that differ in radius by its value.
 - Plugin: a cut's points on the part's corners only choose its plane where some of its lines also lie along the part's edges (a part had stopped rebuilding).
 - Plugin: a part whose first shape is wider than the part itself, trimmed by a later cut, rebuilds: the search no longer holds it to the part's box, ends a boss up to a surface on the farthest face first, puts a row of cuts that fits the body before one that runs off it, and mirrors a pattern's original with it first.
 - Plugin: a rebuild with the part's volume, area and box but its mass elsewhere is retried with a
