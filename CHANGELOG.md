@@ -4,6 +4,8 @@ Versions follow [semantic versioning](https://semver.org). The version is in `VE
 Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
+- Plugin: a diameter dimension that lands on a curve without a centre no longer stops the whole
+  import.
 - Plugin: a polygon's size dimension on its inscribed construction circle now changes the polygon.
 - Lofts and cut lofts are now converted, with their guide curves. Where the guides run straight
   from profile to profile, the walls are built ruled between each two profiles.
