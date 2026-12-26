@@ -6,6 +6,8 @@ Each release has a survey log in `logs/survey-<version>.md`.
 ## [Unreleased]
 - Plugin: in a part of several bodies, a cut whose material an earlier cut has already taken no
   longer stops the rebuild.
+- Plugin: offset dimensions that name no curve are now placed by the file's own record of each
+  offset.
 - Plugin: a blind cut that runs both ways from its sketch now cuts both ways.
 - Plugin: a sketch dimension the others already fix (a slot width its end circle already sets) is
   now written as a reference dimension, so changing the driving one no longer conflicts with it.
