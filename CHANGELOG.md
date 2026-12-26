@@ -624,6 +624,9 @@ Sketch relations whose point handles carry a tag the file gives no handle class 
   feature SolidCraft refused most often as not supported yet, and how often.
 
 ### Fixed
+- A torus whose tube crosses its axis (an apple or lemon shape, as a domed or barrelled face has) is
+  now written as that shape alone, not the whole tube, on which SolidCraft left faces out and opened
+  the stored solid as surfaces. Both converters.
 - A part of a ring whose cross-section is a spline now gets the seam edge its face needs. SolidCraft
   left such faces out and opened the stored solid as surfaces. Plugin converter.
 - An edge along a closed intersection curve whose chart ends microns from where it began no longer goes
