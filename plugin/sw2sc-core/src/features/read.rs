@@ -1598,8 +1598,14 @@ fn split_profile(b: &[u8], recs: &[Record], k: usize, end: usize, feats: &[Featu
         if p + 4 > end || end > b.len() { return (true, None); }
         if b[p + 1] & 0x80 == 0 || b[p + 2..p + 4] != [2, 0] { return (true, None); }
         if p + 89 > end { return (true, None); }
-        let (marker, fid) = (u32_at(b, p + 81), u32_at(b, p + 85));
-        if marker != 18000 || fid == 0 { return (true, None); }
+        // Older files have no marker: the sketch ID follows 16 bytes of 0xFF and 16 zeros.
+        let older = b[p + 45..p + 61].iter().all(|&v| v == 0xff) && b[p + 61..p + 77].iter().all(|&v| v == 0);
+        let fid = match u32_at(b, p + 81) {
+            18000 => u32_at(b, p + 85),
+            _ if older => u32_at(b, p + 77),
+            _ => return (true, None),
+        };
+        if fid == 0 { return (true, None); }
         refs.push(fid);
     }
     if !present { return (false, None); }
@@ -5542,6 +5548,13 @@ mod tests {
                        (true, if nested { None } else { Some("first".into()) }));
             assert_eq!(split_profile(&b, &records, 0, 30, &fs), (true, None));
         }
+        // older layout: no marker, the ID after 16 bytes of 0xFF and 16 zeros
+        let mut b = vec![0; 6];
+        let mut old = wrapper(0, false, 7);
+        old[45..61].fill(0xff);
+        old[77..81].copy_from_slice(&11u32.to_le_bytes());
+        b.extend(old);
+        assert_eq!(split_profile(&b, &records, 0, b.len(), &fs), (true, Some("first".into())));
         for (id, marker) in [(99, 18000), (11, 7)] {
             let mut b = vec![0; 6];
             b.extend(wrapper(id, false, marker));

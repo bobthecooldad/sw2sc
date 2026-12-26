@@ -3056,9 +3056,11 @@ fn read_segments(b: &[u8], sk: &mut Sketch, s: usize, e: usize, partial: &IndexM
     (segs, 0)
 }
 
-const DIM_CLASSES: [&str; 8] = [
+const DIM_CLASSES: [&str; 9] = [
     "sgPntPntDist", "sgPntPntHorDist", "sgPntPntVertDist", "sgCircleDim", "sgPntLineDist", "sgLLDist", "sgAnglDim",
     "sgSkOffsetDim",
+    // the offset dimension's name in older files (kept as `sgSkOffsetDim`)
+    "sgOffsetDim",
 ];
 
 /// The value of a dimension's parameter record starting at s (see the Python for the layout), in
@@ -3632,7 +3634,8 @@ fn read_dimensions(b: &[u8], raw_tags: &Tags, declared: &Tags, sk: &mut Sketch, 
             continue;
         }
         let handles = dimension_handles(b, tags, j, end, &parameters, sk.short_handles);
-        found.insert(nm, (cls.clone(), v, handles));
+        let cls = if cls == "sgOffsetDim" { "sgSkOffsetDim" } else { cls.as_str() };
+        found.insert(nm, (cls.to_string(), v, handles));
     }
     let order = if sk.point_order.is_empty() { sk.points.keys().copied().collect::<Vec<_>>() } else { sk.point_order.clone() };
     let mut raw_points: Vec<(u32, f64, f64, bool)> = entities(b, s, e).iter().filter_map(|x| {
