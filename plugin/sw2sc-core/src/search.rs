@@ -1249,6 +1249,14 @@ fn along_edges(sk: &crate::features::Sketch, plane: &crate::features::Frame, edg
     sum
 }
 
+/// How many of a sketch's points, placed on a plane, are ends of the part's own edges (mm).
+fn corner_hits(pts: &[(f64, f64)], (axes, t): &([[f64; 3]; 3], [f64; 3]), edges: &[([f64; 3], [f64; 3], [f64; 3])]) -> usize {
+    pts.iter().filter(|(u, v)| {
+        let w = [0, 1, 2].map(|i| (t[i] + u * axes[0][i] + v * axes[1][i]) * 1000.0);
+        edges.iter().any(|(a, b, _)| [a, b].iter().any(|c| (0..3).all(|i| (c[i] - w[i]).abs() < 1e-3)))
+    }).count()
+}
+
 /// Prefer frames that put more of the sketch's lines on edges of the reference solid.
 /// The score is used only to order candidates. The complete solid still needs verification.
 fn edge_alignment_rank(sk: &crate::features::Sketch, plane: &crate::features::Frame, edges: &[([f64; 3], [f64; 3], [f64; 3])]) -> i64 {
@@ -1711,12 +1719,23 @@ fn search(ctx: &mut Ctx, guided: bool) -> Option<Value> {
                 let rank = aligned(k);
                 if cut_only && -rank as f64 >= along_whole(sk) { rank } else { 0 }
             };
+            // (before that, a cut's points on the part's own corners: most of them there is surer
+            // than lines along edges, which a part's mirrored side often has too)
+            let on_corners = |k: usize| -> i64 {
+                match (sk.planes.get(k), &ctx.ref_edges) {
+                    (Some((p, _)), Some(e)) if cut_only => {
+                        let hits = corner_hits(&pts, p, e);
+                        if hits >= 4 && 2 * hits >= pts.len() { -(hits as i64) } else { 0 }
+                    }
+                    _ => 0,
+                }
+            };
             let center_rank = |k: usize| !sk.planes.get(k).is_some_and(|(frame, _)| first_extrude_plane_matches(ctx.feats, name, frame));
             let unsupported = |k: usize| next_sketches.contains(name) && ctx.ref_planes.as_ref().is_some_and(|planes|
                 !planes.is_empty() && !plane_has_reference_support(&sk.planes[k].0, planes));
             // the ends of an extrusion's own depth say which plane it starts from
             let unrecorded = |k: usize| extrudeends::depth_misfit(ctx.feats, name, &sk.planes[k].0);
-            ks.sort_by_cached_key(|k| ((unrecorded(*k), unsupported(*k)), turned(*k), on_fold(*k), center_rank(*k), end_face_plane_rank(ctx.feats, name, &sk.planes[*k].1), on_edges(*k), outside(*k), off_edges(*k), off_face(*k), aligned(*k),
+            ks.sort_by_cached_key(|k| ((unrecorded(*k), unsupported(*k)), turned(*k), on_fold(*k), center_rank(*k), end_face_plane_rank(ctx.feats, name, &sk.planes[*k].1), (on_corners(*k), on_edges(*k)), outside(*k), off_edges(*k), off_face(*k), aligned(*k),
                 if guided { plane_source_rank(&sk.planes[*k].1) } else { 0 })); // stable
             ks
         })
