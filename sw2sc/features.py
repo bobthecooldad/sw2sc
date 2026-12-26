@@ -19,7 +19,7 @@ import struct
 from dataclasses import dataclass, field, replace
 from itertools import takewhile
 
-from . import archive, combines, ribs, sheetread, written_faces
+from . import archive, combines, lofts, ribs, sheetread, written_faces
 
 STREAM = "Contents/Config-0-ResolvedFeatures"
 _CONFIG_STREAM = re.compile(r"^Contents/Config-(\d+)-ResolvedFeatures$")
@@ -250,6 +250,7 @@ def _is_fillet_class(cls: str, saved_type: str | None) -> bool:
     return cls == FILLET or (cls == "edgeRadiusObject_c" and saved_type == "Fillet")
 HOLE = "moHoleWzd_c"
 MIRRORS = {"moMirrorPattern_c", "moMirrorSolid_c"}
+GUSSET = "moGusset_c"
 THREAD = "moSweepThread_c"
 PATTERNS = {"moLPattern_c": "linear", "moCirPattern_c": "circular", "moCurvePattern_c": "curve"}
 
@@ -536,6 +537,8 @@ class Feature:
     bends_unread: bool = False  # a sheet conversion's bend references were incomplete
     dome_mm: float | None = None  # a dome's height
     path: str | None = None       # a sweep's path sketch (its profile sketch is `profile`)
+    sections: list = field(default_factory=list)  # a loft's profile sketches, in the order it goes through them
+    guides: list = field(default_factory=list)    # the sketches a loft's guide curves are drawn in
     helix: tuple | None = None    # a helical sweep's pitch (mm) and turns
     scale: tuple | None = None    # a scale's factors (x, y, z)
     translate: tuple | None = None  # a body move's translation (mm)
@@ -1338,7 +1341,9 @@ def read(sw) -> list[Feature] | None:
                 f.angle_deg = round(deg, 9) if deg is not None else 0.0
                 f.draft_deg = deg if deg else None
                 from .drafts import recorded_draft
-                f.draft_record = recorded_draft(b, r.offset, end) if f.draft_deg else None
+                # (a later feature's sketch, kept just before it, brings face wrappers of its own)
+                own = next((x.offset for x in recs if r.offset < x.offset < end and x.cls == "moProfileFeature_c"), end)
+                f.draft_record = recorded_draft(b, r.offset, own) if f.draft_deg else None
                 if f.draft_record:
                     pass
                 elif not f.draft_deg or f.mirror_face is None or not f.draft_faces:
@@ -1367,6 +1372,18 @@ def read(sw) -> list[Feature] | None:
             f = Feature("tbd", nm, r.offset, r.cls)
             f.combine, f.combine_bodies = combines.read_combine(b, r.offset, end)
             f.reason = combines.reason(f.combine, f.combine_bodies)
+        elif r.cls in ("moBlend_c", "moBlendCut_c"):
+            # a loft: its profile sketches in order, and the sketches of its guide curves
+            f = Feature("loft" if r.cls == "moBlend_c" else "loftcut", nm, r.offset, r.cls)
+            sketches = {x.fid: x for x in out if x.kind == "sketch"}
+            sections, guides = lofts.read_loft(b, recs, r.offset, end, set(sketches))
+            for x in (sketches[n] for n in sections + guides):
+                x.sketch.used = True
+            f.sections = [sketches[n].name for n in sections]
+            f.guides = [sketches[n].name for n in guides]
+            lofts.planes_on_guides([sketches[n] for n in sections], [sketches[n] for n in guides])
+            if len(f.sections) < 2:
+                f.kind, f.reason = "tbd", "loft's profiles not read"
         elif r.cls in ("moSweep_c", "moSweepCut_c"):
             # a sweep: a profile and a path, the two sketches before it (the profile the one with
             # a closed loop; the search tries them the other way round too)
@@ -1402,6 +1419,20 @@ def read(sw) -> list[Feature] | None:
                 f.kind, f.reason = "tbd", "body move's transform not read"
             else:
                 f.rotation, f.translate = mv[0], tuple(x * 1000 for x in mv[1])
+        elif r.cls == GUSSET:
+            # a gusset: the profile it draws for itself (the sketch recorded right after it),
+            # extruded by its thickness, D1
+            f = Feature("boss", nm, r.offset, r.cls)
+            own = named[n + 1] if n + 1 < len(named) and named[n + 1][1].cls == SKETCH else None
+            stop = named[n + 2][1].offset if n + 2 < len(named) else len(b)
+            m = re.search(r'<Extrusion [^>]*Name="%s"[^>/]*>(.*?)</Extrusion>' % re.escape(html.escape(nm)), kw, re.S)
+            d1 = re.search(r'<Dimension Name="D1">([^<]*)</Dimension>', m.group(1)) if m else None
+            mm = _kw_length(d1.group(1), b, r.offset, stop, unit) if d1 else None
+            f.depth_mm, f.end_type, f.mid_plane = mm if mm and mm > 0 else None, 0, True
+            f.own_body = True       # (SolidWorks keeps a gusset a body of its own)
+            f.profile = own[2] if own else None
+            if not f.depth_mm or not f.profile:
+                f.kind, f.reason = "tbd", "gusset's thickness or profile not read"
         elif r.cls == "moRib_c":
             # its thickness, the side of its sketch the wall lies on and the sketch (ribs.py)
             f = Feature("rib", nm, r.offset, r.cls)
@@ -1589,6 +1620,11 @@ def read(sw) -> list[Feature] | None:
         f.bbox_center_mm = _bbox_center_mm(b, recs, rec_offsets, r.offset, end)
         f.fid = _fid(b, r)
         out.append(f)
+    # a gusset's profile is recorded after it: put before it, as the sketch an extrude takes is
+    for k in range(len(out) - 1):
+        if out[k].cls == GUSSET and out[k + 1].kind == "sketch" and out[k].profile == out[k + 1].name:
+            out[k + 1].sketch.used = True
+            out[k], out[k + 1] = out[k + 1], out[k]
     from .visibility import STREAM as display_states, hidden_features
     hidden = hidden_features(sw.streams.get(display_states) or b"")
     for f in out:
@@ -1608,6 +1644,15 @@ def read(sw) -> list[Feature] | None:
             if any(abs(c) > 1e-12 for c in offset):
                 origin = tuple(sum(offset[j] * axes[j][k] for j in range(3)) for k in range(3))
                 sk.add_plane((axes, origin), how + ", its offset in the plane's axes")
+    # a sketch whose own origin is not where the model's falls on its plane keeps the model's as a
+    # point of outside geometry: geometry drawn on that point also has its plane tried shifted so
+    from .design import _displaced_origin
+    for f in out:
+        if f.kind != "sketch" or (at := _displaced_origin(f.sketch)) is None:
+            continue
+        for axes, offset, how in list(f.sketch.planes):
+            origin = tuple(offset[k] - at[0] * axes[0][k] - at[1] * axes[1][k] for k in range(3))
+            f.sketch.add_plane((axes, origin), how + ", the model's origin at its outside point")
     sheetread.finalize(out)
     _apply_end_faces(edge_tags, {f.fid for f in out if f.kind in ("fillet", "chamfer") or f.cls == "VarFillet_c"},
                      {f.fid for f in out if f.kind in ("boss", "cut")}, _unread_ids(edge_tags, out))
@@ -2201,7 +2246,7 @@ def _place_holes(feats: list) -> list:
     empty = {f.name for f in out if f.kind == "sketch" and not (_sketch_curves(f.sketch) or f.sketch.spatial_lines or f.sketch.spatial_points)}
     for k, f in enumerate(out):
         if f.kind in ("boss", "cut") and f.profile in empty:
-            if not any(x.kind in ("boss", "cut", "revolve", "revcut", "sweep", "import") for x in out[:k]):
+            if not any(x.kind in ("boss", "cut", "revolve", "revcut", "sweep", "loft", "import") for x in out[:k]):
                 # the first solid feature: there is no model for it to select edges of, so its
                 # sketch's curves weren't read
                 f.kind, f.reason = "tbd", "its sketch's curves weren't read"
@@ -2211,9 +2256,11 @@ def _place_holes(feats: list) -> list:
                 f.from_face = True
         elif f.kind in ("revolve", "revcut", "sweep", "sweepcut") and (f.profile in empty or getattr(f, "path", None) in empty):
             f.kind, f.reason = "tbd", "its sketch has no curves of its own (likely model edges it selects)"
+        elif f.kind in ("loft", "loftcut") and any(p in empty for p in f.sections):
+            f.kind, f.reason = "tbd", "its sketch has no curves of its own (likely model edges it selects)"
     # a sketch no feature uses (SolidWorks allows them) whose plane isn't read doesn't touch the
     # solid: it stays in the tree as TBD, and isn't written
-    used = {f.profile for f in out if f.profile}
+    used = {f.profile for f in out if f.profile} | {n for f in out for n in (*f.sections, *f.guides)}
     for f in out:
         if f.kind == "sketch" and f.name not in used and not f.sketch.planes:
             s = f.sketch

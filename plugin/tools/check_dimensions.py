@@ -8,6 +8,7 @@ without errors and move the solid. Outcomes per dimension:
 
     responds         the solid changed and rebuilt cleanly
     hidden           the body changed at the feature the dimension belongs to, and a later one hides it
+    shared           follows the same dimension of another copy of its sketch, which responds
     reference        written as a reference dimension: its sketch's other dimensions and relations
                      fix it, so it cannot be edited on its own
     missing          decoded from the source, but not a parameter of the delivery
@@ -42,7 +43,7 @@ import source_freedom
 from sw2sc.design import param_name
 from sw2sc.swfile import SwFile
 
-ACCEPTED = {"responds", "hidden", "reference_only", "reference"}
+ACCEPTED = {"responds", "hidden", "reference_only", "reference", "shared"}
 UNITS_MM = (1, 25.4, 10, 1000, 304.8)
 HOLE_SIZES = ("diameter", "depth", "cs_diameter", "cb_diameter", "cb_depth")
 
@@ -114,7 +115,10 @@ def listed_dimensions(keywords):
 def shown_as(text, value, size):
     """Whether a value is the one shown, as far as that is rounded; size is that of its last digit's unit."""
     text = re.sub(r"<[^>]*>|[0-9]+ ?[xX] ", " ", text)
-    for number in re.findall(r"[0-9]*[.,]?[0-9]+", text):
+    numbers = re.findall(r"[0-9]*[.,]?[0-9]+", text)
+    # a note typed after the value runs into it: in `0.631/2" pipe` the value is 0.63
+    numbers += [n[:-1] for n in re.findall(r"([0-9]*[.,][0-9]{2,})/[0-9]", text)]
+    for number in numbers:
         whole, _dot, part = number.replace(",", ".").partition(".")
         if abs(abs(value) / size - float(f"{whole or 0}.{part or 0}")) <= 0.5001 * 10 ** -len(part) + 1e-9:
             return True
@@ -401,6 +405,12 @@ def check(cli, folder, source, design, jobs=3, listed=None):
 
     with ThreadPoolExecutor(max(1, jobs)) as pool:
         results = list(pool.map(judge, expected))
+    # a sketch two features use has a parameter in each copy that follows the first: one dimension,
+    # which the first answers for where the copy's own profile does not reach it
+    follows = {p.get("name"): p.get("expr") for p in design.get("params", [])}
+    answers = {n for n, outcome, _t in results if outcome == "responds"}
+    results = [(n, "shared", f"follows {follows[n]}") if outcome == "no_effect" and follows.get(n) in answers
+               else (n, outcome, note) for n, outcome, note in results]
     wrong = misread(expected, listed or {})
     results = [(n, *wrong.pop(n)) if n in wrong else (n, outcome, note) for n, outcome, note in results]
     results += [(n, *found) for n, found in wrong.items()]

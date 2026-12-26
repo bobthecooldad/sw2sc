@@ -9,6 +9,7 @@ pub mod design;
 mod redundant;
 pub mod left_out;
 pub mod on_face;
+mod link_points;
 pub mod edge_regions;
 pub mod line_regions;
 pub mod features;

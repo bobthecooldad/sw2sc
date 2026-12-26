@@ -1345,9 +1345,15 @@ fn recorded_arc_centres(sk: &mut Sketch) {
     let p = &sk.points;
     let d = |a: u32, b: u32| (p[&a].0 - p[&b].0).hypot(p[&a].1 - p[&b].1);
     // a circle round a point nothing counts as a centre, where the one segment record from a point
-    // on its rim round to itself names a centre that is counted
+    // on its rim round to itself names a centre that is counted. The same for a circle round a
+    // point more curves claim than it counts (a hole read round the centre of another)
+    let mut claims = HashMap::<u32, usize>::new();
+    for c in sk.arcs.iter().map(|a| a.2).chain(sk.circles.iter().map(|c| c.0)) {
+        *claims.entry(c).or_default() += 1;
+    }
     for (centre, radius) in sk.circles.iter_mut() {
-        if !p.contains_key(centre) || sk.centre_of.get(centre) != Some(&0) {
+        let over = sk.centre_of.get(centre).is_some_and(|n| claims[centre] > *n as usize);
+        if !p.contains_key(centre) || !(sk.centre_of.get(centre) == Some(&0) || over) {
             continue;
         }
         let found: Vec<(u32, u32)> = sk.srec_geom.iter().filter_map(|((kind, _), &(x, y, q))| {
@@ -1357,7 +1363,8 @@ fn recorded_arc_centres(sk: &mut Sketch) {
                 && (d(*centre, x) - *radius).abs() < TOL).then_some((x, q))
         }).collect();
         if let [(x, q)] = found[..] {
-            if d(q, x) > TOL {
+            if d(q, x) > TOL && q != *centre {
+                if let Some(n) = claims.get_mut(centre) { *n -= 1; }
                 (*centre, *radius) = (q, d(q, x));
             }
         }
@@ -1493,6 +1500,19 @@ mod recorded_arc_tests {
         sk.srec_geom.insert(("arc".into(), 1), (3, 3, Some(2)));
         recorded_arc_centres(&mut sk);
         assert_eq!(sk.circles, [(2, 1.0)]);
+    }
+
+    #[test]
+    fn a_circle_round_an_overclaimed_point_takes_the_centre_its_record_names() {
+        let mut sk = Sketch::new("synthetic", 0);
+        sk.points.extend([(1, (0.0, 0.0)), (2, (5.0, 0.0)), (3, (6.0, 0.0)), (4, (1.0, 0.0))]);
+        sk.centre_of = [(1, 1), (2, 1)].into_iter().collect();
+        sk.circle_markers.extend([3, 4]);
+        sk.circles = vec![(1, 6.0), (1, 1.0)];
+        sk.srec_geom.insert(("arc".into(), 1), (3, 3, Some(2)));
+        sk.srec_geom.insert(("arc".into(), 2), (4, 4, Some(1)));
+        recorded_arc_centres(&mut sk);
+        assert_eq!(sk.circles, [(2, 1.0), (1, 1.0)]);
     }
 
     fn sketch() -> Sketch {

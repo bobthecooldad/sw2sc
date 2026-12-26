@@ -254,7 +254,7 @@ def _annotate_merges(b: bytes, feats: list, offsets: list) -> None:
     usual = min(counts, key=lambda t: (-counts[t], t)) if counts else None
     for f, ends in found:
         said = [merged for tag, _follows, merged in ends if tag is None or tag == usual]
-        f.own_body = f.kind == "boss" and bool(said) and not said[-1]
+        f.own_body = f.kind == "boss" and (bool(said) and not said[-1] or f.cls == "moGusset_c")
 
 
 def annotate(sw, feats: list | None) -> list | None:
