@@ -495,6 +495,14 @@ pub fn renumbered_features(built: &Value, base_id: i64) -> Vec<Value> {
                 g[key] = json!(remap.get(&s).copied().unwrap_or(s));
             }
         }
+        for key in ["sections", "rails"] {
+            // a loft's profiles and guide curves
+            for item in g.get_mut(key).and_then(Value::as_array_mut).into_iter().flatten() {
+                if let Some(s) = item.get("sketch").and_then(Value::as_i64) {
+                    item["sketch"] = json!(remap.get(&s).copied().unwrap_or(s));
+                }
+            }
+        }
         if let Some(s) = g.get("points").and_then(|p| p.get("sketch")).and_then(Value::as_i64) {
             g["points"]["sketch"] = json!(remap.get(&s).copied().unwrap_or(s)); // a hole's sketch
         }

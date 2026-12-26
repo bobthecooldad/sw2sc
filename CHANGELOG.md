@@ -4,6 +4,8 @@ Versions follow [semantic versioning](https://semver.org). The version is in `VE
 Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
+- Lofts and cut lofts are now converted, with their guide curves. Where the guides run straight
+  from profile to profile, the walls are built ruled between each two profiles.
 - Plugin: in a part of several bodies, a cut whose material an earlier cut has already taken no
   longer stops the rebuild.
 - Plugin: offset dimensions that name no curve are now placed by the file's own record of each

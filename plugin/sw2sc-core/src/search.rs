@@ -942,7 +942,7 @@ fn helix_needs_solid_reference(feats: &[Feature], rf: &Eval) -> bool {
 /// still end as surfaces.
 fn reference_has_no_volume(feats: &[Feature], reference: &Value, rf: &Eval) -> Option<&'static str> {
     let any = |kinds: &[&str]| feats.iter().any(|f| kinds.contains(&f.kind.as_str()));
-    if rf.volume.is_some_and(|v| v != 0.0) || !any(&["boss", "revolve", "sweep", "rib", "sheetbase"]) {
+    if rf.volume.is_some_and(|v| v != 0.0) || !any(&["boss", "revolve", "sweep", "loft", "rib", "sheetbase"]) {
         return None;
     }
     let closed = reference["features"].as_array().into_iter().flatten().filter_map(|f| f["step"].as_str())
@@ -3305,7 +3305,7 @@ fn sequential(ctx: &mut Ctx, choices: &Choices, sink: &mut Sink) -> bool {
         .iter()
         .filter(|f| {
             [
-                "boss", "cut", "revolve", "revcut", "fillet", "chamfer", "hole", "mirror", "thread", "pattern", "dome", "rib", "split", "sweep", "sweepcut", "shell", "draft", "moveface", "scale",
+                "boss", "cut", "revolve", "revcut", "fillet", "chamfer", "hole", "mirror", "thread", "pattern", "dome", "rib", "split", "sweep", "sweepcut", "loft", "loftcut", "shell", "draft", "moveface", "scale",
                 "sheetbase", "sheetconvert", "sheettab", "sheetedge", "sheetcorner", "sheetclose", "sheetfold", "surfcut", "deletebody", "thicken",
             ]
             .contains(&f.kind.as_str())
@@ -3354,7 +3354,7 @@ fn sequential(ctx: &mut Ctx, choices: &Choices, sink: &mut Sink) -> bool {
         match f.kind.as_str() {
             "boss" => most(f, ctx.feats),
             "cut" if f.alt_kind.as_deref() == Some("boss") => most(f, ctx.feats),
-            "cut" | "hole" | "revcut" | "sweepcut" | "shell" if f.alt_kind.is_none() || f.alt_kind.as_deref() == Some("cut") => Some(0.0),
+            "cut" | "hole" | "revcut" | "sweepcut" | "loftcut" | "shell" if f.alt_kind.is_none() || f.alt_kind.as_deref() == Some("cut") => Some(0.0),
             "fillet" | "chamfer" => ext.and_then(|e| rounds_fill(f, e / 2.0)),
             "pattern" | "mirror" => copies_nothing_added(&order, k).then_some(0.0),
             _ => None,
@@ -3373,7 +3373,7 @@ fn sequential(ctx: &mut Ctx, choices: &Choices, sink: &mut Sink) -> bool {
             "hole" => (Some(0.0), hole_takes(f, ctx.feats)),
             "fillet" | "chamfer" => { let v = round_changes(f, &lengths); (v, v) }
             "cut" if f.alt_kind.as_deref() == Some("boss") => (most(f, ctx.feats), None),
-            "cut" | "revcut" | "sweepcut" | "shell" => (Some(0.0), None),
+            "cut" | "revcut" | "sweepcut" | "loftcut" | "shell" => (Some(0.0), None),
             "pattern" | "mirror" => (copies_nothing_added(&order, k).then_some(0.0), None),
             _ => (None, None),
         }
@@ -3390,7 +3390,7 @@ fn sequential(ctx: &mut Ctx, choices: &Choices, sink: &mut Sink) -> bool {
         .map(|f| {
             let at = ctx.feats.iter().position(|x| x.name == f.name).unwrap_or(0);
             ctx.feats[at + 1..].iter().any(|x| {
-                ["cut", "hole", "revcut", "sweepcut", "fillet", "chamfer", "draft", "sheetconvert", "deletebody", "thicken", "split", "surfcut"].contains(&x.kind.as_str())
+                ["cut", "hole", "revcut", "sweepcut", "loftcut", "fillet", "chamfer", "draft", "sheetconvert", "deletebody", "thicken", "split", "surfcut"].contains(&x.kind.as_str())
                     || x.alt_kind.as_deref() == Some("cut")
                     || (["pattern", "mirror"].contains(&x.kind.as_str()) && ctx.feats[..=at].iter().any(|y| ["cut", "hole"].contains(&y.kind.as_str())))
             })
@@ -3401,7 +3401,7 @@ fn sequential(ctx: &mut Ctx, choices: &Choices, sink: &mut Sink) -> bool {
     // (a pattern copies features: one with nothing before it that adds material but the first
     // solid only copies cuts, holes and rounds, and adds none)
     let adds_kind = |x: &Feature| {
-        ["boss", "revolve", "sweep", "mirror", "thread", "dome", "rib", "scale", "draft", "moveface", "import", "thicken", "sheetbase", "sheetconvert", "sheettab", "sheetedge", "sheetclose"]
+        ["boss", "revolve", "sweep", "loft", "mirror", "thread", "dome", "rib", "scale", "draft", "moveface", "import", "thicken", "sheetbase", "sheetconvert", "sheettab", "sheetedge", "sheetclose"]
             .contains(&x.kind.as_str())
             || x.alt_kind.as_deref() == Some("boss")
     };
@@ -3525,7 +3525,7 @@ fn only_takes_away(rest: &[Feature]) -> bool {
     rest.iter().all(|f| match f.kind.as_str() {
         "sketch" | "absorbed" | "plane" => true,
         "cut" => f.alt_kind.as_deref() != Some("boss"),
-        "hole" | "revcut" | "sweepcut" | "shell" | "surfcut" => true,
+        "hole" | "revcut" | "sweepcut" | "loftcut" | "shell" | "surfcut" => true,
         _ => false,
     })
 }
@@ -3655,7 +3655,7 @@ fn hole_takes(f: &Feature, feats: &[Feature]) -> Option<f64> {
 /// Whether a pattern or mirror repeats only what takes material away: no boss, and no fillet or
 /// chamfer, which may fill a corner.
 fn copies_nothing_added(order: &[Feature], k: usize) -> bool {
-    let takes = |x: &Feature| ["cut", "hole", "revcut", "sweepcut"].contains(&x.kind.as_str()) && x.alt_kind.as_deref() != Some("boss");
+    let takes = |x: &Feature| ["cut", "hole", "revcut", "sweepcut", "loftcut"].contains(&x.kind.as_str()) && x.alt_kind.as_deref() != Some("boss");
     sources(&order[k], &order[..k]).is_some_and(|names| {
         names.iter().all(|n| (0..k).any(|j| order[j].name == *n && (takes(&order[j]) || ["pattern", "mirror"].contains(&order[j].kind.as_str()) && copies_nothing_added(order, j))))
     })
@@ -4499,7 +4499,7 @@ fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Pick
         "boss" | "cut" => {
             let mut seen: Vec<GeoKey> = Vec::new();
             let at = ctx.feats.iter().position(|x| x.name == f.name).unwrap_or(0);
-            let first = !sh.order[..i].iter().any(|x| ["boss", "cut", "revolve", "revcut", "sweep", "sheetbase"].contains(&x.kind.as_str()))
+            let first = !sh.order[..i].iter().any(|x| ["boss", "cut", "revolve", "revcut", "sweep", "loft", "sheetbase"].contains(&x.kind.as_str()))
                 && !ctx.feats[..at].iter().any(|x| x.kind == "import");
             let mut ops = extrude_ops(&f, first);
             // the last solid feature may be left unmerged, where the two only touch: same volume,
@@ -5690,6 +5690,17 @@ fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Pick
                 Some(k) => ctx.planes.insert(prof, k),
                 None => ctx.planes.remove(&prof),
             };
+            false
+        }
+        "loft" | "loftcut" => {
+            // (ruled from section to section where the guides run so, following the guides as
+            // rails, then without them)
+            for way in ["ruled", "rails", "plain"] {
+                if way != "plain" && f.guides.is_empty() { continue; }
+                if way == "ruled" && f.sections.len() < 3 { continue; }
+                let p2 = picks.with(&format!("loft:{}", f.name), json!(way));
+                if try_pick(ctx, sh, i, choices, p2, &mut Vec::new(), true, sink) { return true; }
+            }
             false
         }
         "sweep" | "sweepcut" => {

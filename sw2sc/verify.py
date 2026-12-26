@@ -791,10 +791,10 @@ def fully_decoded(feats: list | None) -> bool:
         return False
     # a part whose whole solid is imported bodies has nothing left to decode: its tree
     # rebuilds from the imports alone (verified: 2x5 header, M3 Square Nut match exactly)
-    if not (kinds & {"boss", "cut", "revolve", "revcut", "sweep", "sheetbase"}) and \
+    if not (kinds & {"boss", "cut", "revolve", "revcut", "sweep", "loft", "sheetbase"}) and \
             any(f.kind == "import" and f.import_body for f in feats):
         return True
-    return bool(kinds & {"boss", "cut", "revolve", "revcut", "sweep", "sheetbase"})  # fillets need a solid first
+    return bool(kinds & {"boss", "cut", "revolve", "revcut", "sweep", "loft", "sheetbase"})  # fillets need a solid first
 
 
 def dimension_is_linked(name: str, params: dict, linked: set) -> bool:
@@ -830,7 +830,7 @@ def _reference_has_no_volume(feats: list, reference: dict, ref: dict) -> str | N
     solid, that it opens as surfaces is a fault of its own. A surface part whose tree deletes
     bodies can still end as surfaces."""
     kinds = {f.kind for f in feats}
-    if ref["volume"] or not kinds & {"boss", "revolve", "sweep", "rib", "sheetbase"}:
+    if ref["volume"] or not kinds & {"boss", "revolve", "sweep", "loft", "rib", "sheetbase"}:
         return None
     steps = [f["step"] for f in reference.get("features", []) if isinstance(f.get("step"), str)]
     if any("MANIFOLD_SOLID_BREP" in s or "BREP_WITH_VOIDS" in s for s in steps):
@@ -1588,7 +1588,7 @@ def _can_trim_after(feats, f):
     if at is None:
         return False
     prior_cut = any(x.kind in ("cut", "hole") for x in feats[:at + 1])
-    trims = ("cut", "hole", "revcut", "sweepcut", "fillet", "chamfer", "draft", "sheetconvert", "deletebody", "thicken", "split", "surfcut",
+    trims = ("cut", "hole", "revcut", "sweepcut", "loftcut", "fillet", "chamfer", "draft", "sheetconvert", "deletebody", "thicken", "split", "surfcut",
              "sheetbase", "sheettab", "sheetedge", "sheetcorner", "sheetclose", "sheetfold")
     return any(x.kind in trims or getattr(x, "alt_kind", None) == "cut"
                or (x.kind in ("pattern", "mirror") and prior_cut) for x in feats[at + 1:])
@@ -2194,7 +2194,7 @@ def _copies_nothing_added(order, k) -> bool:
     names = _record_sources(order[k], order[:k])
     if not names:
         return False
-    return all(any(g.name == n and (g.kind in ("cut", "hole", "revcut", "sweepcut") and g.alt_kind != "boss"
+    return all(any(g.name == n and (g.kind in ("cut", "hole", "revcut", "sweepcut", "loftcut") and g.alt_kind != "boss"
                                     or g.kind in ("pattern", "mirror") and _copies_nothing_added(order, j))
                    for j, g in enumerate(order[:k])) for n in names)
 
@@ -2202,7 +2202,7 @@ def _copies_nothing_added(order, k) -> bool:
 def _only_takes_away(rest) -> bool:
     """Whether these features can only take material away. A fillet or chamfer fills an inside
     corner, and a pattern or mirror may copy a boss: they may add."""
-    return all(f.kind in ("sketch", "absorbed", "plane", "hole", "revcut", "sweepcut", "shell", "surfcut")
+    return all(f.kind in ("sketch", "absorbed", "plane", "hole", "revcut", "sweepcut", "loftcut", "shell", "surfcut")
                or (f.kind == "cut" and getattr(f, "alt_kind", None) != "boss") for f in rest)
 
 
@@ -2497,7 +2497,7 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
     import math as _m
     sheet_ops = ("sheetbase", "sheettab", "sheetedge", "sheetcorner", "sheetclose", "sheetfold", "sheetconvert", "thicken")
     order = [f for f in feats if f.kind in ("boss", "cut", "revolve", "revcut", "fillet", "chamfer", "hole", "mirror", "thread", "pattern", "dome", "rib", "split",
-                                            "sweep", "sweepcut", "shell", "scale", "draft", "moveface", "surfcut", "deletebody", *sheet_ops)]
+                                            "sweep", "sweepcut", "loft", "loftcut", "shell", "scale", "draft", "moveface", "surfcut", "deletebody", *sheet_ops)]
     # a scale changes the solid's size and place: before it, neither the volume bounds nor the
     # part's box say anything about the solid built so far
     first_scale = next((k for k, f in enumerate(order) if f.kind == "scale"), len(order))
@@ -2545,7 +2545,7 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
         f = order[k]
         if f.kind == "boss" or f.kind == "cut" and f.alt_kind == "boss":
             return most(f)
-        if f.kind in ("cut", "hole", "revcut", "sweepcut", "shell") and f.alt_kind in (None, "cut"):
+        if f.kind in ("cut", "hole", "revcut", "sweepcut", "loftcut", "shell") and f.alt_kind in (None, "cut"):
             return 0.0
         if f.kind in ("fillet", "chamfer"):
             return _rounds_fill(f, ext / 2) if ext else None
@@ -2569,7 +2569,7 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
             return 0.0, _hole_takes(f, feats)
         if f.kind in ("fillet", "chamfer"):
             return (_round_changes(f, lengths),) * 2
-        if f.kind in ("cut", "revcut", "sweepcut", "shell"):
+        if f.kind in ("cut", "revcut", "sweepcut", "loftcut", "shell"):
             return (most(f) if f.kind == "cut" and f.alt_kind == "boss" else 0.0), None
         if f.kind in ("mirror", "pattern"):
             return (0.0 if _copies_nothing_added(order, k) else None), None
@@ -2614,7 +2614,7 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
 
     # whether anything still to come after step i can add material (and so grow the solid's box):
     # cuts, holes, fillets, chamfers and shells never reach past the solid they work on
-    add_after = [any(x.kind in ("boss", "revolve", "sweep", "mirror", "pattern", "thread", "dome", "rib", "scale", "import", *sheet_ops)
+    add_after = [any(x.kind in ("boss", "revolve", "sweep", "loft", "mirror", "pattern", "thread", "dome", "rib", "scale", "import", *sheet_ops)
                      or getattr(x, "alt_kind", None) == "boss" for x in feats[feats.index(f) + 1:]) for f in order]
 
     takes_only = [_only_takes_away(feats[feats.index(f) + 1:]) for f in order]
@@ -2764,7 +2764,7 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                 yield from step(i, choices, dict(picked, **{"profile_lines:" + f.profile: lines}), vol, planes)
         if f.kind in ("boss", "cut"):
             seen = []
-            first = not any(x.kind in ("boss", "cut", "revolve", "revcut", "sweep", *sheet_ops) for x in order[:i]) and \
+            first = not any(x.kind in ("boss", "cut", "revolve", "revcut", "sweep", "loft", *sheet_ops) for x in order[:i]) and \
                 not any(x.kind == "import" for x in feats[:feats.index(f)])
             ops = _extrude_ops(f, first)
             if getattr(f, "from_face", False):
@@ -3167,6 +3167,17 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                     continue
                 seen.append(key)
                 yield from advance(choices, p2, res["volume"])
+            return
+        if f.kind in ("loft", "loftcut"):
+            # ruled from section to section where the guides run so, following the guides as
+            # rails, then without them
+            for way in ("ruled", "rails", "plain"):
+                if (way != "plain" and not f.guides) or (way == "ruled" and len(f.sections) < 3):
+                    continue
+                p2 = dict(picked, **{"loft:" + f.name: way})
+                _d, res = _prefix(name, feats, choices, planes, constraints, p2, f.name, cli, tmp)
+                if ok(res, i, planes) and reachable(res, i):
+                    yield from advance(choices, p2, res["volume"])
             return
         if f.kind in ("sweep", "sweepcut"):
             if f.helix:
