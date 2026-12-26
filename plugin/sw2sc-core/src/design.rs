@@ -2715,6 +2715,16 @@ fn sketch_constraints(sk: &mut Sketch, index: &IndexMap<u32, usize>, curves: &mu
                 }
             }
         }
+        // an angle on a line only its record names (as dimensions count them), where the two
+        // records' lines do stand at that angle
+        if con.is_none() && d.cls == "sgAnglDim" && d.handles.len() == 2 && d.handles.iter().all(|h| h.cls == "sgLineHandle")
+            && d.handles.iter().any(|h| !sk.curve_of.contains_key(&curve_key("line", h.id)))
+        {
+            let line = |n: usize| sk.record_lines.get(d.handles[n].id as usize).copied().flatten();
+            if let (Some(a), Some(b)) = (line(0), line(1)) {
+                if write_turn(sk, &d.name, d.value, &[a, b], &p, index, curves, &mut cons, &mut params) { continue; }
+            }
+        }
         let mut many = Vec::new();
         if con.is_none() && d.cls == "sgSkOffsetDim" && d.handles.is_empty() {
             many = unnamed_offset(sk, index, curves, &cons, d.value);
