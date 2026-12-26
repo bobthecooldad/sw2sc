@@ -5839,10 +5839,14 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                 let Some(got) = pick(&format!("scale:{}", f.name)).cloned() else {
                     return pending(name, feats, planes, choices, constraints, &selected, &face_of, loose_curves(out, &ids, &sk_of), nid, &feats[fi].name.clone());
                 };
-                let body = out.iter().find_map(|x| x.get("body_names").and_then(|b| b.get(0)).cloned());
+                let bodies = pick(&format!("scalebodies:{}", f.name)).filter(|b| b.as_array().is_some_and(|b| !b.is_empty())).cloned().unwrap_or_else(|| {
+                    let body = out.iter().find_map(|x| x.get("body_names").and_then(|b| b.get(0)).cloned());
+                    json!(body.map_or(vec![], |b| vec![b]))
+                });
                 let [sx, sy, sz] = f.scale.unwrap_or([1.0; 3]);
+                // (`factor` is read even where `factors` gives one for each axis)
                 let mut g = json!({"id": nid, "name": f.name, "type": "scale", "suppressed": false,
-                                   "bodies": body.map_or(vec![], |b| vec![b]), "origin": got});
+                                   "bodies": bodies, "factor": "1", "origin": got});
                 if (sx - sy).abs() < 1e-12 && (sx - sz).abs() < 1e-12 {
                     g["factor"] = json!(repr(sx));
                 } else {

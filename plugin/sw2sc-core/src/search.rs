@@ -5832,9 +5832,13 @@ fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Pick
         "scale" => {
             // about the origin, the centre of mass or the middle of the box of the solid so far
             let mut origins: Vec<Value> = vec![json!([0.0, 0.0, 0.0])];
-            if i > 0 {
-                let prev = sh.order[i - 1].name.clone();
+            // every body so far is scaled
+            let mut bodies: Vec<String> = Vec::new();
+            // (the feature before it: an imported body is none of the search's own steps)
+            let prev = ctx.feats.iter().position(|x| x.name == f.name).and_then(|at| at.checked_sub(1)).map(|at| ctx.feats[at].name.clone());
+            if let Some(prev) = prev {
                 if let (_, Some(r0)) = ctx.prefix(choices, picks, &prev) {
+                    bodies = r0.names.clone();
                     if let Some(c) = r0.com {
                         origins.push(json!(c));
                     }
@@ -5846,7 +5850,7 @@ fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Pick
             let mut seen: Vec<GeoKey> = Vec::new();
             let mut boxes: Vec<Vec<i64>> = Vec::new();
             for o in origins {
-                let p2 = picks.with(&format!("scale:{}", f.name), o);
+                let p2 = picks.with(&format!("scale:{}", f.name), o).with(&format!("scalebodies:{}", f.name), json!(bodies));
                 let (_d, r) = ctx.prefix(choices, &p2, &f.name);
                 if !ok_at(ctx, sh, &r, i) {
                     continue;
