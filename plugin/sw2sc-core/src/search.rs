@@ -4404,10 +4404,14 @@ fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Pick
         }
     }
     if matches!(f.kind.as_str(), "revolve" | "revcut") && picks.get(&format!("revolve_profile:{}", f.name)).is_none() {
-        if let Some(sk) = f.profile.as_deref().and_then(|p| ctx.by_fname(p)).and_then(|g| g.sketch.as_ref()) {
-            for (line, axis, curves) in design::revolve_closures(sk) {
+        if let Some(sk) = f.profile.as_deref().and_then(|p| ctx.by_fname(p)).and_then(|g| g.sketch.clone()) {
+            for (line, axis, curves) in design::revolve_closures(&sk) {
                 let p2 = picks.with(&format!("revolve_closure:{}", f.profile.as_deref().unwrap()), json!(line))
                     .with(&format!("revolve_profile:{}", f.name), json!({"axis": axis, "loop": curves}));
+                if step(ctx, sh, i, choices, &p2, vol, sink) { return true; }
+            }
+            for (_, axis, splits, curves) in design::revolve_halves(&sk) {
+                let p2 = picks.with(&format!("revolve_profile:{}", f.name), json!({"axis": axis, "loop": curves, "splits": splits}));
                 if step(ctx, sh, i, choices, &p2, vol, sink) { return true; }
             }
         }
@@ -6136,7 +6140,14 @@ fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Pick
                         tools.push(json!({"line": chain[0], "curves": &chain[1..]}));
                     }
                 } else {
-                    tools.extend(crate::features::split_curve_ids(&sk).into_iter().map(|curve| json!({"line": curve})));
+                    let curves = crate::features::split_curve_ids(&sk);
+                    tools.extend(curves.iter().map(|curve| json!({"line": curve})));
+                    // two separate lines: split by one, keep a piece, split that by the other
+                    if curves.len() == 2 && curves.iter().all(|c| c.starts_with('l')) {
+                        for (a, b) in [(0, 1), (1, 0)] {
+                            tools.extend([0, 1].map(|k| json!({"line": curves[a], "first_keep": k, "then": curves[b]})));
+                        }
+                    }
                 }
             }
             let mut seen = Vec::new();
