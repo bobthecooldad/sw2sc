@@ -4,6 +4,8 @@ Versions follow [semantic versioning](https://semver.org). The version is in `VE
 Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
+- Plugin: a dimension across the gap to a patterned copy now drives the pattern's spacing
+  instead of conflicting with it.
 - Plugin: every further offset dimension of a sketch is now read with its current value.
 - Plugin: a cut drawn on a face is no longer placed on the mirrored side when most of its points
   sit on the part's own corners the other way round.

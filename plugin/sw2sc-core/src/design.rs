@@ -1565,6 +1565,55 @@ struct Copies {
 /// rows. The file links each curve of a pattern to each of its copies in turn (relation 57; a
 /// circle's last copy also to the first). Written only where the rows of one number of copies make
 /// as many patterns as there are parameters holding that number.
+/// A dimension from a seed line to a point of a copy along a linear pattern's direction is not
+/// the spacing but the spacing less (or plus) the seed's own size. Held as written it fights the
+/// pattern's fixed step, so it gives the spacing instead: the constraint to replace and the
+/// spacing's expression.
+fn gap_spacing(p: &IndexMap<u32, (f64, f64)>, index: &IndexMap<u32, usize>, curves: &[Value], pat: &Copies,
+               cons: &[Value]) -> Option<(usize, String)> {
+    const T: f64 = 1e-6;
+    if pat.turn.is_some() || pat.spacing.is_some() {
+        return None;
+    }
+    let length = pat.shift.0.hypot(pat.shift.1) * 1000.0;
+    let u = (pat.shift.0 * 1000.0 / length, pat.shift.1 * 1000.0 / length);
+    let at: HashMap<u64, (f64, f64)> = index.iter()
+        .filter_map(|(pid, i)| p.get(pid).map(|q| (*i as u64, (q.0 * 1000.0, q.1 * 1000.0)))).collect();
+    let along = |a: (f64, f64), b: (f64, f64)| (a.0 - b.0) * u.0 + (a.1 - b.1) * u.1;
+    let seeds: Vec<u64> = pat.rows.iter().filter_map(|row| curves.iter().find(|c| c["id"] == row[0].as_str()))
+        .flat_map(|c| [c["a"].as_u64(), c["b"].as_u64()]).flatten().collect();
+    cons.iter().enumerate().find_map(|(k, c)| {
+        if c["type"] != "point_line_distance" {
+            return None;
+        }
+        let (param, value) = (c["param"].as_str()?, c["value"].as_f64()?);
+        let line = curves.get(c["l"].as_u64()? as usize)?;
+        if !pat.rows.iter().any(|row| line["id"] == row[0].as_str()) {
+            return None;
+        }
+        let (a, b) = (*at.get(&line["a"].as_u64()?)?, *at.get(&line["b"].as_u64()?)?);
+        if along(b, a).abs() > T {
+            return None; // the line does not lie across the pattern's direction
+        }
+        let q = c["p"].as_u64()?;
+        let &(i, seed, _) = pat.pairs.iter().find(|x| index.get(&x.2).is_some_and(|n| *n as u64 == q))?;
+        let size = along(*at.get(&(*index.get(&seed)? as u64))?, a);
+        let step = i as f64 * length;
+        if (step + size - value).abs() > T || size.abs() <= T {
+            return None;
+        }
+        // the seed's size by its own dimension where it has one
+        let own = cons.iter().find_map(|d| {
+            let (m, n) = (d["p"].as_u64()?, d["q"].as_u64()?);
+            (d["type"] == "distance" && seeds.contains(&m) && seeds.contains(&n)
+                && (d["value"].as_f64()? - size.abs()).abs() < T && (along(at[&m], at[&n]).abs() - size.abs()).abs() < T)
+                .then(|| d["param"].as_str().map(String::from))?
+        }).unwrap_or_else(|| repr(round(size.abs(), 9)));
+        let sum = format!("{param} {} {own}", if size < 0.0 { "+" } else { "-" });
+        Some((k, if i == 1 { sum } else { format!("({sum}) / {i}") }))
+    })
+}
+
 fn write_patterns(sk: &mut Sketch, p: &IndexMap<u32, (f64, f64)>, index: &IndexMap<u32, usize>, curves: &[Value],
                   cons: &mut Vec<Value>, params: &mut Vec<Value>) {
     let mut copies: IndexMap<Handle, Vec<Handle>> = IndexMap::new();
@@ -1595,12 +1644,20 @@ fn write_patterns(sk: &mut Sketch, p: &IndexMap<u32, (f64, f64)>, index: &IndexM
         found.extend(mine);
     }
     let at = |cid: &str| curves.iter().position(|c| c["id"] == cid).unwrap() as u64;
+    let gaps: Vec<Option<(usize, String)>> = found.iter().map(|pat| gap_spacing(p, index, curves, pat, cons)).collect();
     for (n, pat) in found.iter().enumerate() {
         let orbit: HashMap<u64, usize> = pat.rows.iter().enumerate().flat_map(|(r, row)| row.iter().map(move |c| (c, r)))
             .map(|(c, r)| (at(c), r)).collect();
         if let Some((k, _)) = pat.spacing {
             cons[k] = json!({"type": "pattern_spacing", "pattern": format!("pat{}", n + 1), "param": cons[k]["param"],
                              "value": round(pat.shift.0.hypot(pat.shift.1) * 1000.0, 9)});
+        }
+        if let Some((k, expr)) = &gaps[n] {
+            // the dimension is a gap to a copy: the spacing is worked out from it
+            let (name, value) = (format!("{}_Spacing{}", param_name(&sk.name, "D0").trim_end_matches("_D0"), n + 1),
+                                 round(pat.shift.0.hypot(pat.shift.1) * 1000.0, 9));
+            params.push(json!({"name": name, "expr": expr, "model": false, "unit": "mm"}));
+            cons[*k] = json!({"type": "pattern_spacing", "pattern": format!("pat{}", n + 1), "param": name, "value": value});
         }
         for c in cons.iter_mut() {
             let of = |k: &str| c[k].as_u64().and_then(|i| orbit.get(&i));
