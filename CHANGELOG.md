@@ -4,6 +4,7 @@ Versions follow [semantic versioning](https://semver.org). The version is in `VE
 Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
+- Plugin: a cut's points on the part's corners only choose its plane where some of its lines also lie along the part's edges (a part had stopped rebuilding).
 - The shape check no longer draws sketches in its comparison pictures, so a sketch the part shows is not counted as a shape difference.
 - Plugin: a scale keeps the factors it was given where its record lists the bodies it scales, scales every body, and an uneven scale no longer writes a file SolidCraft refuses to read.
 - Plugin: a fillet on the floor of a shelled part (a tub) is now rebuilt.

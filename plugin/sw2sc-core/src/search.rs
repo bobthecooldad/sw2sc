@@ -1740,7 +1740,7 @@ fn search(ctx: &mut Ctx, guided: bool) -> Option<Value> {
                 match (sk.planes.get(k), &ctx.ref_edges) {
                     (Some((p, _)), Some(e)) if cut_only => {
                         let hits = corner_hits(&pts, p, e);
-                        if hits >= 4 && 2 * hits >= pts.len() { -(hits as i64) } else { 0 }
+                        if hits >= 4 && 2 * hits >= pts.len() && along_edges(sk, &sk.planes[k].0, e) > 0.0 { -(hits as i64) } else { 0 }
                     }
                     _ => 0,
                 }
