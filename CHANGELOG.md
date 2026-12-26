@@ -4,6 +4,8 @@ Versions follow [semantic versioning](https://semver.org). The version is in `VE
 Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
+- A cut limited to some of the part's bodies (its feature scope) now cuts only those. Both
+  converters.
 - Plugin: in a part of several bodies, a cut whose material an earlier cut has already taken no
   longer stops the rebuild.
 - Plugin: offset dimensions that name no curve are now placed by the file's own record of each

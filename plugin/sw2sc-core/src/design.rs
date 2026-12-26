@@ -5269,6 +5269,16 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                         g["extent"]["taper2"] = json!(lean(two, "D4"));
                     }
                 }
+                if f.kind == "cut" && !f.scope.is_empty() {
+                    // only the bodies its scope names, when each is one a feature here made
+                    let named: Vec<Value> = f.scope.iter().filter_map(|fid| {
+                        let made = feats.iter().find(|x| x.fid == *fid)?;
+                        out.iter().find(|x| x["name"] == json!(made.name))?.get("body_names")?.get(0).cloned()
+                    }).collect();
+                    if named.len() == f.scope.len() {
+                        g["targets"] = json!(named);
+                    }
+                }
                 if let Some(th) = f.thin_mm.filter(|v| *v != 0.0) {
                     let mut cur: Vec<String> = (0..sk.lines.len()).filter(|n| !sk.construction.contains(n)).map(|n| format!("l{}", n + 1)).collect();
                     cur.extend((0..sk.arcs.len()).filter(|n| !construction_arc(sk, *n)).map(|n| format!("a{}", n + 1)));
