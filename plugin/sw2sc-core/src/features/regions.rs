@@ -888,6 +888,10 @@ fn read_regions(b: &[u8], feats: &mut [Feature]) {
             }
             Ok((mut sk, mut regions)) => {
                 drop_crossed_circles(&sk, &mut regions);
+                if regions.iter().any(|r| open_ended(&sk, r)) {
+                    feats[k].regions_unread = "the curves its record names close no region".into();
+                    continue;
+                }
                 // (not where another feature takes its profile from the sketch as it is)
                 if feats.iter().filter(|g| g.profile == feats[k].profile).count() == 1 {
                     set_aside_across(&mut sk, &regions);
@@ -919,6 +923,20 @@ fn drop_crossed_circles(sk: &Sketch, regions: &mut Vec<Region>) {
     };
     let all = regions.clone();
     regions.retain(|x| !crossed(x, &all));
+}
+
+/// Whether a curve of the region stops short: one of its ends is on no other curve of the region,
+/// and it meets no two of them. Such a record names only part of what bounds its region, so it says
+/// nothing of the curves it leaves out. (A region with a curve not drawn here isn't judged.)
+fn open_ended(sk: &Sketch, region: &Region) -> bool {
+    let ids: BTreeSet<&str> = region.iter().map(|(c, _)| c.as_str()).collect();
+    let Some(curves) = ids.iter().map(|id| edge_regions::drawn(sk, id)).collect::<Option<Vec<_>>>() else { return false };
+    curves.iter().enumerate().any(|(n, curve)| {
+        let (edge_regions::Curve::Line(a, b) | edge_regions::Curve::Arc(a, b, _)) = *curve else { return false };
+        let others = || curves.iter().enumerate().filter(move |(m, _)| *m != n).map(|(_, c)| *c);
+        let loose = [a, b].into_iter().any(|p| !others().any(|c| edge_regions::meet(edge_regions::Curve::Line(p, p), c)));
+        loose && others().filter(|c| edge_regions::meet(*curve, *c)).count() < 2
+    })
 }
 
 /// Makes construction of each curve no region names that meets one a region does: the record names
@@ -995,6 +1013,19 @@ mod tests {
         drop_crossed_circles(&sk, &mut picked);
         assert_eq!((picked.len(), picked.contains(&one("c1"))), (2, true));
         assert!(!picked.contains(&one("c2")) && !picked.contains(&one("c3")));
+    }
+
+    #[test]
+    fn a_record_that_closes_no_region_is_told_from_one_that_does() {
+        let mut sk = Sketch::default();
+        for (n, p) in [(0.0, 0.0), (4.0, 0.0), (4.0, 2.0), (0.0, 2.0), (1.0, 1.0), (2.0, 1.0), (2.0, 1.5)].into_iter().enumerate() {
+            sk.points.insert(n as u32 + 1, (p.0 * 1e-3, p.1 * 1e-3));
+        }
+        sk.lines = vec![(1, 2), (2, 3), (3, 4), (4, 1), (5, 6), (6, 7)];
+        let region = |ids: &[&str]| -> Region { ids.iter().map(|c| (c.to_string(), None)).collect() };
+        assert!(!open_ended(&sk, &region(&["l1", "l2", "l3", "l4"])));
+        // two sides of a hole whose other two the record leaves out
+        assert!(open_ended(&sk, &region(&["l1", "l2", "l3", "l4", "l5", "l6"])));
     }
 
     // the side the region is on
