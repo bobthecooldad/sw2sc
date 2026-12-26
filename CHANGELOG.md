@@ -4,6 +4,8 @@ Versions follow [semantic versioning](https://semver.org). The version is in `VE
 Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
+- Plugin: the offset dimension of older files is now read, and an offset between two circles keeps
+  its distance as an editable dimension.
 - Plugin: a picked region whose record leaves out its last piece is now read, and a copy of that
   sketch keeps reading its own regions.
 - Plugin: a sweep with a circular profile is rebuilt, its diameter a parameter. Where the part's
