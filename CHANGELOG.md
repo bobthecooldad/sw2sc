@@ -4,6 +4,7 @@ Versions follow [semantic versioning](https://semver.org). The version is in `VE
 Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
+- Plugin: a curve pattern whose path is a chain of sketch lines and arcs is rebuilt as a pattern along that path.
 - Plugin: a boundary boss or cut is read as a loft between its profiles, and a loft whose second profile is
   stored as a back reference keeps both profiles.
 - Plugin: a fillet whose record is stored under another class name, but which the part lists as a fillet, is read.

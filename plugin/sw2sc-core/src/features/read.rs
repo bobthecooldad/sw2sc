@@ -1624,10 +1624,21 @@ fn split_profile(b: &[u8], recs: &[Record], k: usize, end: usize, feats: &[Featu
 }
 
 fn straight_pattern_path(b: &[u8], start: usize, end: usize, feats: &[Feature]) -> Option<String> {
+    referenced_sketch(b, start, end, feats, |sk| !sk.used && straight_pattern_line(sk).is_some())
+}
+
+/// The sketch of lines and arcs a curve pattern's record refers to, where its path isn't one
+/// straight line.
+fn curved_pattern_path(b: &[u8], start: usize, end: usize, feats: &[Feature]) -> Option<String> {
+    referenced_sketch(b, start, end, feats, |sk| !sk.arcs.is_empty() && sk.circles.is_empty())
+}
+
+/// The one sketch among those `fits` that the record refers to as a curve.
+fn referenced_sketch(b: &[u8], start: usize, end: usize, feats: &[Feature], fits: impl Fn(&Sketch) -> bool) -> Option<String> {
     let mut found = Vec::new();
     for f in feats {
         let Some(sk) = &f.sketch else { continue };
-        if f.kind != "sketch" || sk.used || f.fid == 0 || straight_pattern_line(sk).is_none() {
+        if f.kind != "sketch" || f.fid == 0 || !fits(sk) {
             continue;
         }
         // The curve-profile reference has a class tag, version 2, 39 zero
@@ -3119,6 +3130,12 @@ fn read_stream(sw: &SwFile, stream: &str) -> Option<Vec<Feature>> {
             if kind == "curve" {
                 f.path = straight_pattern_path(b, r.offset, end, &out);
                 f.pattern.insert("kind".into(), json!("linear"));
+                if f.path.is_none() {
+                    f.path = curved_pattern_path(b, r.offset, end, &out);
+                    if f.path.is_some() {
+                        f.pattern.insert("kind".into(), json!("path"));
+                    }
+                }
             }
             let skip = skipped_copies(b, &recs, r.offset, end);
             if !skip.is_empty() {
@@ -3127,7 +3144,7 @@ fn read_stream(sw: &SwFile, stream: &str) -> Option<Vec<Feature>> {
             let zero = |x: Option<f64>| x.is_none_or(|v| v == 0.0);
             if kind == "curve" && (zero(count1) || zero(spacing1) || f.path.is_none()) {
                 f.kind = "tbd".into();
-                f.reason = "curve pattern's straight path, count or spacing not read".into();
+                f.reason = "curve pattern's path, count or spacing not read".into();
             } else if zero(count1) || (kind == "circular" && zero(angle)) || (kind == "linear" && zero(spacing1)) {
                 f.kind = "tbd".into();
                 f.reason = "pattern's counts not read".into();

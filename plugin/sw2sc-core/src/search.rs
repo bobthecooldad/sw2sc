@@ -6279,6 +6279,16 @@ fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Pick
                     }
                     None => true,
                 });
+            } else if pt.get("kind").and_then(Value::as_str) == Some("path") {
+                // along its sketch's chain: from either end, the copies turned with it or not
+                for (flip, orientation) in [(false, "path"), (true, "path"), (false, "identical"), (true, "identical")] {
+                    let mut p = json!({"type": "path", "count": format!("{}", num("count1").unwrap_or(0.0).trunc() as i64),
+                                       "spacing": repr(num("spacing1").unwrap_or(0.0)), "from_seed": true, "follow_frame": true, "orientation": orientation});
+                    if flip {
+                        p["flip"] = json!(true);
+                    }
+                    pats.push(p);
+                }
             } else {
                 let d0 = ctx.design(choices, picks, None);
                 let faces = ctx.body_faces(&d0);
