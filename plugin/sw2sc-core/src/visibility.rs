@@ -180,14 +180,29 @@ fn record(b: &[u8], at: usize, class: u16, first_shown: bool) -> Option<(u32, Ve
     Some((id, shown))
 }
 
-/// Hides in the design the sketches SolidWorks hides, and those a split cuts with (SolidWorks
-/// takes them into the split; SolidCraft would go on drawing them).
+/// The sketches a sweep, loft or rib uses, at any depth of its fields.
+fn used_sketches(v: &Value, out: &mut Vec<Value>) {
+    match v {
+        Value::Object(o) => o.iter().for_each(|(k, v)| match k.as_str() {
+            "sketch" | "path_sketch" if v.is_number() => out.push(v.clone()),
+            _ => used_sketches(v, out),
+        }),
+        Value::Array(a) => a.iter().for_each(|v| used_sketches(v, out)),
+        _ => {}
+    }
+}
+
+/// Hides in the design the sketches SolidWorks hides, and those a split cuts with or a sweep, loft
+/// or rib is made from (SolidWorks takes them into the feature; SolidCraft would go on drawing
+/// them, where it puts away an extrude's or a revolve's itself).
 pub fn hide_sketches(design: &mut Value, feats: &[Feature]) {
     let names: HashSet<&str> = feats.iter().filter(|f| f.kind == "sketch" && f.hidden).map(|f| f.name.as_str()).collect();
-    let split: Vec<Value> = design["features"].as_array().into_iter().flatten()
-        .filter(|g| g["type"] == "split" && g["sketch"].is_number()).map(|g| g["sketch"].clone()).collect();
+    let mut taken = Vec::new();
+    design["features"].as_array().into_iter().flatten()
+        .filter(|g| ["split", "sweep", "loft", "rib"].iter().any(|t| g["type"] == *t))
+        .for_each(|g| used_sketches(g, &mut taken));
     let ids: Vec<Value> = design["features"].as_array().into_iter().flatten()
-        .filter(|g| g["type"] == "sketch" && (split.contains(&g["id"]) || g["name"].as_str().is_some_and(|n| names.contains(n))))
+        .filter(|g| g["type"] == "sketch" && (taken.contains(&g["id"]) || g["name"].as_str().is_some_and(|n| names.contains(n))))
         .map(|g| g["id"].clone())
         .collect();
     if !ids.is_empty() {
@@ -294,5 +309,16 @@ mod tests {
         feats[2].hidden = true;
         hide_sketches(&mut d, &feats);
         assert_eq!(d["visibility"], json!({"hidden_sketches": [5]}));
+    }
+
+    #[test]
+    fn the_sketches_a_sweep_or_loft_is_made_from_are_hidden() {
+        let sketch = |id: u32| json!({"id": id, "type": "sketch", "name": id.to_string()});
+        let mut d = json!({"features": [sketch(1), sketch(2), sketch(3), sketch(4), sketch(5),
+            {"id": 6, "type": "sweep", "name": "S", "sketch": 1, "path_sketch": 2},
+            {"id": 7, "type": "loft", "name": "L", "sections": [{"sketch": 3}], "rails": [{"sketch": 4}]},
+            {"id": 8, "type": "extrude", "name": "E", "sketch": 5}]});
+        hide_sketches(&mut d, &[]);
+        assert_eq!(d["visibility"], json!({"hidden_sketches": [1, 2, 3, 4]}));
     }
 }
