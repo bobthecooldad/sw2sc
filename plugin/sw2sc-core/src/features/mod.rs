@@ -15,6 +15,7 @@ pub mod extrudeends;
 pub mod planes;
 pub mod read;
 pub mod regions;
+mod lofts;
 pub mod ribs;
 pub mod sketch;
 pub mod splines;
@@ -519,6 +520,9 @@ pub struct Feature {
     pub alt_kind: Option<String>,
     /// A boss that doesn't join the bodies it touches.
     pub own_body: bool,
+    /// A cut limited to some of the part's bodies: per body it names, the feature whose face
+    /// names it. Empty: every body the cut reaches.
+    pub scope: Vec<u32>,
     /// An extrude of a sketch with no curves of its own: a face of the body's outline (chosen in the rebuild).
     pub from_face: bool,
     /// A mirror's (or shell's) face.
@@ -552,6 +556,10 @@ pub struct Feature {
     pub combine_bodies: Vec<u32>,
     /// A sweep's path sketch (its profile sketch is `profile`).
     pub path: Option<String>,
+    /// A loft's profile sketches, in the order it goes through them.
+    pub sections: Vec<String>,
+    /// The sketches a loft's guide curves are drawn in.
+    pub guides: Vec<String>,
     /// A helical sweep's recorded pitch in mm and number of turns.
     pub helix: Option<(f64, f64)>,
     /// A sweep of a circle of this diameter (mm) along its path: no profile sketch is drawn.

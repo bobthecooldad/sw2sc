@@ -559,7 +559,7 @@ pub fn fully_decoded(feats: &[Feature]) -> bool {
     if feats.iter().any(|f| f.kind == "sheetbase") && !feats.iter().any(|f| f.kind == "sheetrule") {
         return false;
     }
-    let solid = feats.iter().any(|f| ["boss", "cut", "revolve", "revcut", "sweep", "sheetbase"].contains(&f.kind.as_str()));
+    let solid = feats.iter().any(|f| ["boss", "cut", "revolve", "revcut", "sweep", "loft", "sheetbase"].contains(&f.kind.as_str()));
     // A source consisting of imported bodies and reference features is already decoded.
     solid || feats.iter().any(|f| f.kind == "import" && f.import_body.is_some())
 

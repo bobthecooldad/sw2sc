@@ -4749,6 +4749,44 @@ fn path_start_frame(sk: &Sketch) -> Option<([f64; 3], [f64; 3], [f64; 3])> {
     Some((origin, across, normal))
 }
 
+/// Whether a loft through three or more sections has guide curves that each run straight from
+/// one section to the next: its walls are then ruled, one piece between each two sections.
+pub(crate) fn ruled_loft(f: &Feature, sk_of: &HashMap<String, Sketch>) -> bool {
+    f.sections.len() > 2 && !f.guides.is_empty() && f.guides.iter().all(|s| {
+        sk_of.get(s).is_some_and(|sk| {
+            let chains = guide_curves(sk);
+            !sk.spatial_lines.is_empty() && !chains.is_empty() && chains.iter().all(|c| c.len() == f.sections.len() - 1)
+        })
+    })
+}
+
+/// The guide curves drawn in a sketch, each one's curves in order: a 3D sketch's lines end to
+/// end (several guides are usually drawn in one), a 2D sketch's curves as one guide.
+fn guide_curves(sk: &Sketch) -> Vec<Vec<String>> {
+    if sk.spatial_lines.is_empty() {
+        let curves = sweep_path_curves(sk);
+        return if curves.is_empty() { vec![] } else { vec![curves] };
+    }
+    let same = |a: &[f64; 3], b: &[f64; 3]| (0..3).all(|k| (a[k] - b[k]).abs() < 1e-7);
+    let lines = &sk.spatial_lines;
+    let ends_at = |p: &[f64; 3]| lines.iter().filter(|l| same(&l.1, p) || same(&l.2, p)).count();
+    let mut left: Vec<usize> = (0..lines.len()).collect();
+    let mut out = Vec::new();
+    // each chain from a free end (a closed one, which is no guide, is left out)
+    while let Some(at) = left.iter().position(|&i| ends_at(&lines[i].1) == 1 || ends_at(&lines[i].2) == 1) {
+        let mut i = left.remove(at);
+        let mut end = if ends_at(&lines[i].1) == 1 { lines[i].2 } else { lines[i].1 };
+        let mut chain = vec![format!("w{}", lines[i].0 as u32 + 1)];
+        while let Some(n) = left.iter().position(|&j| same(&lines[j].1, &end) || same(&lines[j].2, &end)) {
+            i = left.remove(n);
+            end = if same(&lines[i].1, &end) { lines[i].2 } else { lines[i].1 };
+            chain.push(format!("w{}", lines[i].0 as u32 + 1));
+        }
+        out.push(chain);
+    }
+    out
+}
+
 fn sweep_path_curves(sk: &Sketch) -> Vec<String> {
     // (the sketch's own chain is the path where it reads: a sketch can hold other curves besides)
     if !sk.chain_curves.is_empty() {
@@ -5269,6 +5307,16 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                         g["extent"]["taper2"] = json!(lean(two, "D4"));
                     }
                 }
+                if f.kind == "cut" && !f.scope.is_empty() {
+                    // only the bodies its scope names, when each is one a feature here made
+                    let named: Vec<Value> = f.scope.iter().filter_map(|fid| {
+                        let made = feats.iter().find(|x| x.fid == *fid)?;
+                        out.iter().find(|x| x["name"] == json!(made.name))?.get("body_names")?.get(0).cloned()
+                    }).collect();
+                    if named.len() == f.scope.len() {
+                        g["targets"] = json!(named);
+                    }
+                }
                 if let Some(th) = f.thin_mm.filter(|v| *v != 0.0) {
                     let mut cur: Vec<String> = (0..sk.lines.len()).filter(|n| !sk.construction.contains(n)).map(|n| format!("l{}", n + 1)).collect();
                     cur.extend((0..sk.arcs.len()).filter(|n| !construction_arc(sk, *n)).map(|n| format!("a{}", n + 1)));
@@ -5604,6 +5652,39 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                 };
                 out.push(json!({"id": nid, "name": f.name, "type": "shell", "suppressed": false,
                                 "faces": got, "thickness": repr(f.thin_mm.unwrap_or(0.0))}));
+            }
+            "loft" | "loftcut" => {
+                let guides: Vec<(&String, Vec<String>)> = f.guides.iter()
+                    .flat_map(|s| guide_curves(&sk_of[s]).into_iter().map(move |curves| (s, curves)))
+                    .collect();
+                // how its guides are followed: straight from section to section ("ruled"), as
+                // guide rails ("rails") or not at all ("plain")
+                let way = pick(&format!("loft:{}", f.name)).and_then(Value::as_str)
+                    .unwrap_or(if ruled_loft(f, &sk_of) { "ruled" } else { "rails" });
+                let sections: Vec<Value> = f.sections.iter().map(|s| {
+                    let loops = profile_loops(&sk_of[s]);
+                    let profiles = if loops.is_empty() { json!({"type": "all"}) } else { json!({"type": "curves", "loops": loops}) };
+                    json!({"sketch": ids[s], "profiles": profiles})
+                }).collect();
+                // ruled: a loft of its own between each two sections, joined
+                let pieces: Vec<&[Value]> = if way == "ruled" { sections.windows(2).collect() } else { vec![&sections[..]] };
+                let count = pieces.len();
+                for (n, piece) in pieces.into_iter().enumerate() {
+                    let op = if first { "new_body" } else if f.kind == "loftcut" { "cut" } else { "join" };
+                    let title = if n + 1 == count { f.name.clone() } else { format!("{} part {}", f.name, n + 1) };
+                    let mut g = json!({"id": nid, "name": title, "type": "loft", "suppressed": false, "sections": piece, "operation": op});
+                    if way == "rails" && !guides.is_empty() {
+                        g["rails"] = json!(guides.iter().map(|(s, curves)| json!({"sketch": ids[*s], "curves": curves})).collect::<Vec<_>>());
+                    }
+                    if first {
+                        g["body_names"] = json!([f.name]);
+                    }
+                    out.push(g);
+                    first = false;
+                    if n + 1 < count {
+                        nid += 1;
+                    }
+                }
             }
             "sweep" | "sweepcut" => {
                 if let Some((pitch, turns)) = f.helix {
@@ -6768,11 +6849,40 @@ pub fn design_tail(name: &str, feats: &[Feature], mut out: Vec<Value>, nid: i64)
         }
     }
     crate::redundant::mark(&mut out, &mut params);
+    share_sketch_params(&out, &mut params);
     let mut d = json!({"format": "solidcraft/55", "name": name, "units": "mm", "params": params, "features": out, "next_id": nid});
     if let Some(sheet) = sheet_rules(feats) {
         d["sheet"] = sheet;
     }
     d
+}
+
+/// A sketch used by two features is read once for each, the later ones as `name<n>`. Their dimensions
+/// are one dimension in SolidWorks, so each copy's parameter follows the first's.
+fn share_sketch_params(features: &[Value], params: &mut [Value]) {
+    let sketch = |name: &str| features.iter().find(|f| f["type"] == "sketch" && f["name"] == name).map(|f| &f["sketch"]);
+    let mut shared: Vec<(String, String)> = Vec::new();
+    for f in features.iter().filter(|f| f["type"] == "sketch") {
+        let Some(name) = f["name"].as_str() else { continue };
+        let Some((base, n)) = name.strip_suffix('>').and_then(|s| s.rsplit_once('<')) else { continue };
+        let Some(first) = sketch(base) else { continue };
+        if n.parse::<u32>().is_err() || first["curves"] != f["sketch"]["curves"] {
+            continue;
+        }
+        for c in f["sketch"]["constraints"].as_array().into_iter().flatten() {
+            let Some(own) = c["param"].as_str() else { continue };
+            let same = first["constraints"].as_array().into_iter().flatten()
+                .find(|x| x["id"] == c["id"] && x["type"] == c["type"] && x["value"] == c["value"]);
+            if let Some(theirs) = same.and_then(|x| x["param"].as_str()) {
+                shared.push((own.to_string(), theirs.to_string()));
+            }
+        }
+    }
+    for (own, theirs) in shared {
+        if let Some(p) = params.iter_mut().find(|p| p["name"] == own) {
+            p["expr"] = json!(theirs);
+        }
+    }
 }
 
 /// A boss whose length parameters carry opposing signed depths reaches its

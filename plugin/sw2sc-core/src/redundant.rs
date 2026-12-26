@@ -116,6 +116,16 @@ impl Sketch<'_> {
         }
     }
 
+    /// The end a line and an arc share.
+    fn touch(&self, v: &[f64], line: &Value, arc: &Value) -> Option<[f64; 2]> {
+        let (l, a) = (self.curve(line)?.1, self.curve(arc)?.1);
+        if a["type"] != "arc" {
+            return None;
+        }
+        let end = [&l["a"], &l["b"]].into_iter().find(|&p| *p == a["a"] || *p == a["b"])?;
+        self.point(v, end)
+    }
+
     /// What constraint `k` holds at zero (but for its value), at the variables `v`; none for a
     /// kind not measured here, which then makes nothing redundant.
     fn residual(&self, v: &[f64], k: &Value) -> Option<Vec<f64>> {
@@ -158,9 +168,12 @@ impl Sketch<'_> {
                 Some(l) => vec![off(p("p")?, l)],
                 None => { let (o, r) = round("c")?; vec![apart(p("p")?, o) - r] }
             },
+            // (where the line ends on the arc's own end, the radius to it is square to the line: the
+            // distance from the centre to the line does not change to first order there, and would
+            // hold nothing)
             "tangent" => match (line("a"), line("b")) {
-                (Some(l), None) => { let (o, r) = round("b")?; vec![off(o, l).abs() - r] }
-                (None, Some(l)) => { let (o, r) = round("a")?; vec![off(o, l).abs() - r] }
+                (Some(l), None) => { let (o, r) = round("b")?; vec![match self.touch(v, &k["a"], &k["b"]) { Some(q) => (q[0] - o[0]) * l.1[0] + (q[1] - o[1]) * l.1[1], None => off(o, l).abs() - r }] }
+                (None, Some(l)) => { let (o, r) = round("a")?; vec![match self.touch(v, &k["b"], &k["a"]) { Some(q) => (q[0] - o[0]) * l.1[0] + (q[1] - o[1]) * l.1[1], None => off(o, l).abs() - r }] }
                 _ => {
                     let ((a, r), (b, s)) = (round("a")?, round("b")?);
                     let d = apart(a, b);

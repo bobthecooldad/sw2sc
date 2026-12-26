@@ -1,0 +1,28 @@
+import struct
+
+from sw2sc import design, lofts
+from sw2sc.archive import Record
+
+
+def _rec(offset, cls):
+    return Record(offset, 0, cls, False)
+
+
+def test_loft_profiles_and_guides_are_the_sketches_its_records_name():
+    b = bytearray(400)
+    for at, sketch in ((40, 7), (100, 9), (200, 11), (260, 7)):
+        struct.pack_into("<I", b, at + 12, sketch)
+    recs = [_rec(40, "moCompProfile_c"), _rec(100, "moCompProfile_c"), _rec(160, "moWireContact_c"),
+            _rec(200, "moCompProfile_c"), _rec(260, "moCompProfile_c")]
+    assert lofts.read_loft(bytes(b), recs, 0, 400, {7, 9, 11}) == ([7, 9], [11])
+
+
+class _Sketch:
+    def __init__(self, lines):
+        self.spatial_lines = lines
+
+
+def test_guides_drawn_in_one_3d_sketch_are_chained_one_by_one():
+    a, b, c, d, e, f = (0, 0, 0), (1, 1, 0), (0, 2, 0), (5, 0, 0), (6, 1, 0), (5, 2, 0)
+    sk = _Sketch([(0, a, b), (3, f, e), (1, c, b), (2, d, e)])
+    assert design._guide_curves(sk) == [["w1", "w2"], ["w4", "w3"]]

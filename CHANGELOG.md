@@ -4,6 +4,18 @@ Versions follow [semantic versioning](https://semver.org). The version is in `VE
 Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
+- Lofts and cut lofts are now converted, with their guide curves. Where the guides run straight
+  from profile to profile, the walls are built ruled between each two profiles.
+- Plugin: a width that equal, tangent arcs already fix is now written as a reference dimension, so
+  changing the other one no longer makes SolidCraft report a conflict.
+- Plugin: sketches hidden in the active display state are now hidden, not only those hidden in
+  every display state.
+- Plugin: when two features use one sketch, the copy's dimensions now follow the original's, so
+  changing a dimension moves both features.
+- Dimension check: a dimension of a sketch of circles that no feature uses is now tested by
+  extruding that sketch in a copy of the design, instead of counting as having no effect.
+- A cut limited to some of the part's bodies (its feature scope) now cuts only those. Both
+  converters.
 - Plugin: in a part of several bodies, a cut whose material an earlier cut has already taken no
   longer stops the rebuild.
 - Plugin: offset dimensions that name no curve are now placed by the file's own record of each

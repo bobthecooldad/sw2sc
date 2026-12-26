@@ -19,7 +19,7 @@ import struct
 from dataclasses import dataclass, field, replace
 from itertools import takewhile
 
-from . import archive, combines, ribs, sheetread, written_faces
+from . import archive, combines, lofts, ribs, sheetread, written_faces
 
 STREAM = "Contents/Config-0-ResolvedFeatures"
 _CONFIG_STREAM = re.compile(r"^Contents/Config-(\d+)-ResolvedFeatures$")
@@ -520,6 +520,7 @@ class Feature:
     hole_axes: list = field(default_factory=list)  # for each placement point, its hole's axis in the solid, oriented into the material
     alt_kind: str | None = None  # an extrude whose name says the other kind (boss / cut): tried too
     own_body: bool = False       # a boss that doesn't join the bodies it touches
+    scope: list = field(default_factory=list)  # a cut limited to some bodies: per body, the feature whose face names it
     from_face: bool = False      # an extrude of a sketch with no curves of its own: a face of the body's outline
     mirror_face: tuple | None = None  # a mirror's face: (side|end, feature id, entity|0/1)
     mirror_planes: list = field(default_factory=list)  # planes its record names: frames
@@ -535,6 +536,8 @@ class Feature:
     bends_unread: bool = False  # a sheet conversion's bend references were incomplete
     dome_mm: float | None = None  # a dome's height
     path: str | None = None       # a sweep's path sketch (its profile sketch is `profile`)
+    sections: list = field(default_factory=list)  # a loft's profile sketches, in the order it goes through them
+    guides: list = field(default_factory=list)    # the sketches a loft's guide curves are drawn in
     helix: tuple | None = None    # a helical sweep's pitch (mm) and turns
     scale: tuple | None = None    # a scale's factors (x, y, z)
     translate: tuple | None = None  # a body move's translation (mm)
@@ -1366,6 +1369,18 @@ def read(sw) -> list[Feature] | None:
             f = Feature("tbd", nm, r.offset, r.cls)
             f.combine, f.combine_bodies = combines.read_combine(b, r.offset, end)
             f.reason = combines.reason(f.combine, f.combine_bodies)
+        elif r.cls in ("moBlend_c", "moBlendCut_c"):
+            # a loft: its profile sketches in order, and the sketches of its guide curves
+            f = Feature("loft" if r.cls == "moBlend_c" else "loftcut", nm, r.offset, r.cls)
+            sketches = {x.fid: x for x in out if x.kind == "sketch"}
+            sections, guides = lofts.read_loft(b, recs, r.offset, end, set(sketches))
+            for x in (sketches[n] for n in sections + guides):
+                x.sketch.used = True
+            f.sections = [sketches[n].name for n in sections]
+            f.guides = [sketches[n].name for n in guides]
+            lofts.planes_on_guides([sketches[n] for n in sections], [sketches[n] for n in guides])
+            if len(f.sections) < 2:
+                f.kind, f.reason = "tbd", "loft's profiles not read"
         elif r.cls in ("moSweep_c", "moSweepCut_c"):
             # a sweep: a profile and a path, the two sketches before it (the profile the one with
             # a closed loop; the search tries them the other way round too)
@@ -1642,6 +1657,16 @@ def read(sw) -> list[Feature] | None:
             from . import geometry
             end = min((g.offset for g in out if g.offset > f.offset), default=len(b))
             f.import_body = geometry.record_body(b[f.offset:end])
+    # A cut whose feature scope names bodies lists each as a body record with a face of it.
+    for f in out:
+        if f.kind != "cut":
+            continue
+        end = min((g.offset for g in out if g.offset > f.offset), default=len(b))
+        bodies = [r.offset for r in recs if f.offset <= r.offset < end and r.cls == "moCompSolidBody_c"]
+        for at, stop in zip(bodies, bodies[1:] + [end]):
+            m = _FACE_REF.search(b, at, stop)
+            if m:
+                f.scope.append(struct.unpack("<I", m[3])[0])
     from .drafts import planar_selection, move_mode, move_selection
     for f in out:
         if f.kind in ("draft", "moveface"):
@@ -2190,7 +2215,7 @@ def _place_holes(feats: list) -> list:
     empty = {f.name for f in out if f.kind == "sketch" and not (_sketch_curves(f.sketch) or f.sketch.spatial_lines or f.sketch.spatial_points)}
     for k, f in enumerate(out):
         if f.kind in ("boss", "cut") and f.profile in empty:
-            if not any(x.kind in ("boss", "cut", "revolve", "revcut", "sweep", "import") for x in out[:k]):
+            if not any(x.kind in ("boss", "cut", "revolve", "revcut", "sweep", "loft", "import") for x in out[:k]):
                 # the first solid feature: there is no model for it to select edges of, so its
                 # sketch's curves weren't read
                 f.kind, f.reason = "tbd", "its sketch's curves weren't read"
@@ -2200,9 +2225,11 @@ def _place_holes(feats: list) -> list:
                 f.from_face = True
         elif f.kind in ("revolve", "revcut", "sweep", "sweepcut") and (f.profile in empty or getattr(f, "path", None) in empty):
             f.kind, f.reason = "tbd", "its sketch has no curves of its own (likely model edges it selects)"
+        elif f.kind in ("loft", "loftcut") and any(p in empty for p in f.sections):
+            f.kind, f.reason = "tbd", "its sketch has no curves of its own (likely model edges it selects)"
     # a sketch no feature uses (SolidWorks allows them) whose plane isn't read doesn't touch the
     # solid: it stays in the tree as TBD, and isn't written
-    used = {f.profile for f in out if f.profile}
+    used = {f.profile for f in out if f.profile} | {n for f in out for n in (*f.sections, *f.guides)}
     for f in out:
         if f.kind == "sketch" and f.name not in used and not f.sketch.planes:
             s = f.sketch

@@ -2941,6 +2941,25 @@ fn read_stream(sw: &SwFile, stream: &str) -> Option<Vec<Feature>> {
                 f.kind = "tbd".into();
                 f.reason = "sweep's profile and path not found".into();
             }
+        } else if cls == "moBlend_c" || cls == "moBlendCut_c" {
+            // a loft: its profile sketches in order, and the sketches of its guide curves
+            f = Feature::new(if cls == "moBlend_c" { "loft" } else { "loftcut" }, nm, r.offset, cls);
+            let ids: Vec<u32> = out.iter().filter(|x| x.kind == "sketch").map(|x| x.fid).collect();
+            let (sections, guides) = super::lofts::read_loft(b, &recs, r.offset, end, &ids);
+            let mut names = |ids: &[u32]| -> Vec<String> {
+                ids.iter().filter_map(|&id| {
+                    let x = out.iter_mut().find(|x| x.kind == "sketch" && x.fid == id)?;
+                    x.sketch.as_mut()?.used = true;
+                    Some(x.name.clone())
+                }).collect()
+            };
+            f.sections = names(&sections);
+            f.guides = names(&guides);
+            super::lofts::planes_on_guides(&mut out, &f.sections, &f.guides);
+            if f.sections.len() < 2 {
+                f.kind = "tbd".into();
+                f.reason = "loft's profiles not read".into();
+            }
         } else if cls == "moThicken_c" {
             // thicken: with no thickness in KeyWords, the volume a closed surface bounds taken out
             // of the solid or added to it (which, and which body is the surface, the rebuild
@@ -3285,7 +3304,8 @@ fn read_stream(sw: &SwFile, stream: &str) -> Option<Vec<Feature>> {
             last_sketch = Some(out.len() - 1);
         }
     }
-    let hidden = crate::visibility::hidden_features(sw.streams.get(crate::visibility::STREAM).map_or(&[][..], |b| b));
+    let config = stream.strip_prefix("Contents/Config-").and_then(|s| s.strip_suffix("-ResolvedFeatures")).and_then(|s| s.parse().ok()).unwrap_or(0);
+    let hidden = crate::visibility::hidden_features(sw.streams.get(crate::visibility::STREAM).map_or(&[][..], |b| b), config);
     for f in &mut out {
         f.hidden = hidden.contains(&f.fid);
     }
@@ -3485,6 +3505,18 @@ fn read_stream(sw: &SwFile, stream: &str) -> Option<Vec<Feature>> {
     for f in out.iter_mut().filter(|f| f.kind == "import" && f.import_body.is_none()) {
         let end = starts.iter().copied().filter(|&o| o > f.offset).min().unwrap_or(b.len()).min(b.len());
         f.import_body = b.get(f.offset..end).and_then(crate::step::record_body);
+    }
+    // A cut whose feature scope names bodies lists each as a body record with a face of it.
+    for f in out.iter_mut().filter(|f| f.kind == "cut") {
+        let end = starts.iter().copied().filter(|&o| o > f.offset).min().unwrap_or(b.len()).min(b.len());
+        let first = recs.partition_point(|r| r.offset < f.offset);
+        let bodies: Vec<usize> = recs[first..].iter().take_while(|r| r.offset < end)
+            .filter(|r| r.cls == "moCompSolidBody_c").map(|r| r.offset).collect();
+        for (i, &at) in bodies.iter().enumerate() {
+            if let Some(face) = face_ref_at(b, bodies.get(i + 1).copied().unwrap_or(end), at) {
+                f.scope.push(face.1);
+            }
+        }
     }
     let selections: Vec<_> = out.iter().map(|f| {
         if !matches!(f.kind.as_str(), "draft" | "moveface") {
@@ -5182,7 +5214,7 @@ fn place_holes(mut out: Vec<Feature>) -> Vec<Feature> {
         .map(|f| f.name.clone())
         .collect();
     for k in 0..out.len() {
-        let solid_before = out[..k].iter().any(|x| ["boss", "cut", "revolve", "revcut", "sweep", "import"].contains(&x.kind.as_str()));
+        let solid_before = out[..k].iter().any(|x| ["boss", "cut", "revolve", "revcut", "sweep", "loft", "import"].contains(&x.kind.as_str()));
         let f = &mut out[k];
         // (the sketch stays in the tree as read, under its own name)
         if ["boss", "cut"].contains(&f.kind.as_str()) && f.profile.as_ref().is_some_and(|p| empty.contains(p)) {
@@ -5200,9 +5232,12 @@ fn place_holes(mut out: Vec<Feature>) -> Vec<Feature> {
         {
             f.kind = "tbd".into();
             f.reason = "its sketch has no curves of its own (likely model edges it selects)".into();
+        } else if ["loft", "loftcut"].contains(&f.kind.as_str()) && f.sections.iter().any(|p| empty.contains(p)) {
+            f.kind = "tbd".into();
+            f.reason = "its sketch has no curves of its own (likely model edges it selects)".into();
         }
     }
-    let used: HashSet<String> = out.iter().filter_map(|f| f.profile.clone()).collect();
+    let used: HashSet<String> = out.iter().flat_map(|f| f.profile.iter().chain(&f.sections).chain(&f.guides).cloned()).collect();
     for f in out.iter_mut() {
         if f.kind == "sketch" && !used.contains(&f.name) && f.sketch.as_ref().unwrap().planes.is_empty() {
             let s = f.sketch.as_mut().unwrap();
