@@ -316,6 +316,9 @@ pub struct Sketch {
     pub shown: IndexMap<String, String>,
     /// The unit it shows lengths in, as mm.
     pub shown_unit: Option<f64>,
+    /// The sketch's further offsets as its file places them: entry number, signed distance and
+    /// a point on the source curve with the point of the offset one beside it (m).
+    pub offset_entries: Vec<(u32, f64, [(f64, f64); 2])>,
     /// Model parameters its dimensions drive (filled by the design writer).
     pub params: Vec<serde_json::Value>,
     /// Offset loops: {loop, sources, param, value} (SolidCraft ids).

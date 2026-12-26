@@ -511,6 +511,7 @@ fn read_sketch_once(
         sk.problems.push("sketch text: SolidWorks keeps the words, size and place but not the letters' shapes, so SolidCraft's own lettering can't be matched to the solid exactly".into());
     }
     read_dimensions(b, &tags, base, sk, s, e);
+    sk.offset_entries = offset_entries(b, s, e);
     dimensioned_circles(sk);
     read_relations(b, &tags, sk, s, e);
     complete_one_ended(sk, &partial, &segs, shift);
@@ -3540,6 +3541,64 @@ pub(super) fn settle_axes(b: &[u8], mut sketches: Vec<&mut Sketch>) {
     }
 }
 
+/// The entries of a sketch's loop offsets (`sgPGMLoopOffsetEdgeData_c`): the signed distance, 8
+/// zero bytes, the source curves (count and numbers), the entry's number, 0, the distance again and
+/// two 3D points in the sketch's plane that far apart. Told by all of that agreeing.
+fn offset_entries(b: &[u8], s: usize, e: usize) -> Vec<(u32, f64, [(f64, f64); 2])> {
+    let e = e.min(b.len());
+    if find_in(b, b"sgPGMLoopOffset", s, e).is_none() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let points = |at: usize, v: f64| -> Option<[(f64, f64); 2]> {
+        if at + 48 > e {
+            return None;
+        }
+        let x: Vec<f64> = (0..6).map(|i| f64_at(b, at + 8 * i)).collect();
+        (x[2] == 0.0 && x[5] == 0.0 && ((x[3] - x[0]).hypot(x[4] - x[1]) - v.abs()).abs() <= 1e-9)
+            .then(|| [(x[0], x[1]), (x[3], x[4])])
+    };
+    let sized = |v: f64| v.abs() > 1e-5 && v.abs() < 10.0;
+    for p in s..e.saturating_sub(72) {
+        // the first entry's curves are listed apart: its number, 0, the distance and the points
+        if u32_at(b, p) == 1 && u32_at(b, p + 4) == 0 && sized(f64_at(b, p + 8)) {
+            let v = f64_at(b, p + 8);
+            if let Some(x) = points(p + 16, v) {
+                out.push((1, v, x));
+            }
+        }
+        // an offset of edges from outside the sketch: the distance, 1, 0, 1, their count, 1, 0
+        // and the points
+        if sized(f64_at(b, p)) && p + 32 <= e && [1, 0, 1].iter().enumerate().all(|(i, x)| u32_at(b, p + 8 + 4 * i) == *x)
+            && u32_at(b, p + 24) == 1 && u32_at(b, p + 28) == 0
+        {
+            let v = f64_at(b, p);
+            if let Some(x) = points(p + 32, v) {
+                out.push((0, v, x));
+            }
+        }
+        if p + 84 > e {
+            continue;
+        }
+        let v = f64_at(b, p);
+        if !(v.abs() > 1e-5 && v.abs() < 10.0) || b[p + 8..p + 16] != [0; 8] {
+            continue;
+        }
+        let n = u32_at(b, p + 16) as usize;
+        let q = p + 20 + 4 * n.min(8);
+        if !(1..=8).contains(&n) || q + 64 > e || u32_at(b, q + 4) != 0 || (f64_at(b, q + 8).abs() - v.abs()).abs() > 1e-12 {
+            continue;
+        }
+        if let Some(x) = points(q + 16, v) {
+            if u32_at(b, q) > 1 {
+                out.push((u32_at(b, q), v, x));
+            }
+        }
+    }
+    out.sort_by_key(|x| x.0);
+    out
+}
+
 /// Read each dimension class's current parameter and only the handles before the next parameter.
 fn read_dimensions(b: &[u8], raw_tags: &Tags, declared: &Tags, sk: &mut Sketch, s: usize, e: usize) {
     let e = e.min(b.len());
@@ -3637,6 +3696,10 @@ fn read_dimensions(b: &[u8], raw_tags: &Tags, declared: &Tags, sk: &mut Sketch, 
         }
         let handles = dimension_handles(b, tags, j, end, &parameters, sk.short_handles);
         let cls = if cls == "sgOffsetDim" { "sgSkOffsetDim" } else { cls.as_str() };
+        // offsets are kept in the order of their current records, the order they were made in
+        if cls == "sgSkOffsetDim" {
+            found.shift_remove(&nm);
+        }
         found.insert(nm, (cls.to_string(), v, handles));
     }
     let order = if sk.point_order.is_empty() { sk.points.keys().copied().collect::<Vec<_>>() } else { sk.point_order.clone() };

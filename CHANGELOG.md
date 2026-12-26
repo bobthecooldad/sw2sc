@@ -4,6 +4,8 @@ Versions follow [semantic versioning](https://semver.org). The version is in `VE
 Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
+- Plugin: offset dimensions that name no curve are now placed by the file's own record of each
+  offset.
 - Plugin: an offset drawn to both sides of its lines now keeps both distances as dimensions.
 - Plugin: picked slot regions that run round a full circle are now read, so their cuts keep their
   outlines.

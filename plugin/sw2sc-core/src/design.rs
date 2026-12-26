@@ -2557,6 +2557,14 @@ fn run_dims(sk: &mut Sketch, dims: &[crate::features::Dim], index: &IndexMap<u32
             if off.is_empty() {
                 (off, lp, sources) = two_sided_offset(sk, index, &cindex, &d, &pname);
             }
+            let mut derived = Vec::new();
+            if off.is_empty() {
+                (off, lp, sources) = recorded_offset(sk, index, &cindex, &d, &pname);
+            }
+            if off.is_empty() {
+                (off, derived) = outside_offset(sk, index, &cindex, &d, &pname);
+                lp = derived.iter().map(|_| pname.clone()).collect();
+            }
             if !off.is_empty() {
                 sk.offsets.push(json!({"loop": lp, "sources": sources, "param": pname, "value": round(mm, 9)}));
                 for mut c in off {
@@ -2564,6 +2572,7 @@ fn run_dims(sk: &mut Sketch, dims: &[crate::features::Dim], index: &IndexMap<u32
                     cons.push(Value::Object(c));
                 }
                 params.push(json!({"name": pname, "expr": repr(round(mm, 9)), "model": true, "unit": "mm"}));
+                params.append(&mut derived);
                 continue;
             }
             con = ring_offset(sk, &cindex, val, &cons);
@@ -3003,6 +3012,89 @@ fn offset_constraints(
     }
     done.extend(free.iter().cloned());
     (out, free, sources)
+}
+
+/// The line through a point, lying across the way an offset's entry points.
+fn line_across(sk: &Sketch, q: (f64, f64), entry: &[(f64, f64); 2]) -> Option<usize> {
+    const T: f64 = 1e-6;
+    let p = &sk.points;
+    let across = (entry[1].0 - entry[0].0, entry[1].1 - entry[0].1);
+    let size = across.0.hypot(across.1);
+    (0..sk.lines.len()).filter(|i| !sk.construction.contains(i)).find(|&i| {
+        let (a, b) = (p[&sk.lines[i].0], p[&sk.lines[i].1]);
+        let (u, l) = ((b.0 - a.0, b.1 - a.1), (b.0 - a.0).hypot(b.1 - a.1));
+        l > T && ((q.0 - a.0) * u.1 - (q.1 - a.1) * u.0).abs() / l < T && (u.0 * across.0 + u.1 * across.1).abs() / l / size < T
+            && ((q.0 - a.0) * u.0 + (q.1 - a.1) * u.1) / l > -T && ((q.0 - b.0) * u.0 + (q.1 - b.1) * u.1) / l < T
+    })
+}
+
+/// An offset of edges the sketch does not keep (the face's own): the outline it made is as wide as
+/// those edges are, less (or more) the offset on each side. So the line its entry names is held at
+/// that width from the outline's opposite side, which pins neither. For an upright or level line.
+/// Returns the constraint and the parameter it needs.
+fn outside_offset(sk: &Sketch, index: &IndexMap<u32, usize>, cindex: &HashMap<String, usize>, d: &crate::features::Dim,
+                  pname: &str) -> (Vec<Map<String, Value>>, Vec<Value>) {
+    const T: f64 = 1e-6;
+    let empty = || (vec![], vec![]);
+    let Some(entry) = sk.offset_entries.iter().find(|x| x.0 == 0 && (x.1.abs() - d.value).abs() < 1e-9) else { return empty() };
+    if !d.handles.is_empty() || line_across(sk, entry.2[1], &entry.2).is_some() {
+        return empty();
+    }
+    let Some(seed) = line_across(sk, entry.2[0], &entry.2) else { return empty() };
+    let [from, to] = entry.2;
+    // the way from the edges to the outline, and how far the outline's other side lies against it
+    let toward = (from.0 - to.0, from.1 - to.1);
+    let size = toward.0.hypot(toward.1);
+    let across = |z: (f64, f64)| ((z.0 - from.0) * toward.0 + (z.1 - from.1) * toward.1) / size;
+    let p = &sk.points;
+    let key = format!("l{}", seed + 1);
+    let Some((ring, _)) = loops(sk).into_iter().find(|(ids, _)| ids.contains(&key)) else { return empty() };
+    let far = ring.iter().filter_map(|id| id.strip_prefix('l')?.parse::<usize>().ok())
+        .filter_map(|n| {
+            let (a, b) = (across(p[&sk.lines[n - 1].0]), across(p[&sk.lines[n - 1].1]));
+            ((a - b).abs() < T && a > T).then_some((n - 1, a))
+        })
+        .max_by(|a, b| a.1.total_cmp(&b.1));
+    let Some((other, wide)) = far else { return empty() };
+    let (Some(&a), Some(&pt)) = (cindex.get(&key), index.get(&sk.lines[other].0))
+        else { return empty() };
+    let name = format!("{pname}_across");
+    let (mm, offset) = (wide * 1000.0, d.value * 1000.0);
+    // edges outside the outline: it narrows as the offset grows
+    let expr = format!("{} - 2 * {pname}", repr(round(mm + 2.0 * offset, 9)));
+    (vec![obj(json!({"type": "point_line_distance", "p": pt, "l": a, "param": name, "value": round(mm, 9)}))],
+     vec![json!({"name": name, "expr": expr, "model": false, "unit": "mm"})])
+}
+
+/// An offset the file places itself (`Sketch::offset_entries`): the line through its second point
+/// held parallel to the one through its first, at the dimension's distance. The entries follow the
+/// order of the offset dimensions of their distance; where there is one dimension more, the first
+/// one's offset has no entry.
+fn recorded_offset(
+    sk: &Sketch, index: &IndexMap<u32, usize>, cindex: &HashMap<String, usize>, d: &crate::features::Dim, pname: &str,
+) -> (Vec<Map<String, Value>>, Vec<String>, Vec<String>) {
+    let empty = || (vec![], vec![], vec![]);
+    if !d.handles.is_empty() {
+        return empty();
+    }
+    let entries: Vec<_> = sk.offset_entries.iter().filter(|x| x.0 > 0 && (x.1.abs() - d.value).abs() < 1e-9).collect();
+    let dims: Vec<&str> = sk.dims.iter()
+        .filter(|x| x.cls == "sgSkOffsetDim" && x.handles.is_empty() && (x.value - d.value).abs() < 1e-9)
+        .map(|x| x.name.as_str()).collect();
+    let skip = match dims.len().checked_sub(entries.len()) {
+        Some(n @ (0 | 1)) if !entries.is_empty() => n,
+        _ => return empty(),
+    };
+    let Some(entry) = dims.iter().position(|n| *n == d.name).and_then(|k| k.checked_sub(skip)).map(|k| entries[k]) else { return empty() };
+    let [from, to] = entry.2;
+    let (Some(source), Some(line)) = (line_across(sk, from, &entry.2), line_across(sk, to, &entry.2)) else { return empty() };
+    let (key, of) = (format!("l{}", line + 1), format!("l{}", source + 1));
+    let (Some(&a), Some(&b), Some(&pt)) = (cindex.get(&key), cindex.get(&of), index.get(&sk.lines[line].0)) else { return empty() };
+    let out = vec![
+        obj(json!({"type": "parallel", "a": a, "b": b})),
+        obj(json!({"type": "point_line_distance", "p": pt, "l": b, "param": pname, "value": round(d.value * 1000.0, 9)})),
+    ];
+    (out, vec![key], vec![of])
 }
 
 /// An offset to both sides keeps one dimension for each side, equal, naming nothing: lines with a
