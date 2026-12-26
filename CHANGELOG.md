@@ -4,6 +4,8 @@ Versions follow [semantic versioning](https://semver.org). The version is in `VE
 Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
+- Plugin: an offset drawn to both sides of construction lines now keeps both distances, and a
+  hole placed on a dimensioned point of a layout sketch follows that dimension.
 - Lofts and cut lofts are now converted, with their guide curves. Where the guides run straight
   from profile to profile, the walls are built ruled between each two profiles.
 - Plugin: a width that equal, tangent arcs already fix is now written as a reference dimension, so

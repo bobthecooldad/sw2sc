@@ -3126,10 +3126,18 @@ fn two_sided_offset(
     }).collect();
     let twin = |base: usize, side: f64| -> Option<usize> {
         let (u, c, s, e) = placed[base]?;
-        let mut found = (0..placed.len()).filter(|&j| !sk.construction.contains(&j) && placed[j].is_some_and(|(v, c2, s2, e2)| {
-            (u.0 * v.1 - u.1 * v.0).abs() <= T && (c2 - c - side).abs() <= T && (s2 - s).abs() <= T && (e2 - e).abs() <= T
-        }));
-        found.next().filter(|_| found.next().is_none())
+        let at = |guide: bool| {
+            let mut found = (0..placed.len()).filter(|&j| sk.construction.contains(&j) == guide && placed[j].is_some_and(|(v, c2, s2, e2)| {
+                (u.0 * v.1 - u.1 * v.0).abs() <= T && (c2 - c - side).abs() <= T && (s2 - s).abs() <= T && (e2 - e).abs() <= T
+            }));
+            (found.next(), found.next())
+        };
+        // a slot's sides may themselves be guides, its outline drawn along parts of them
+        match at(false) {
+            (None, _) => match at(true) { (found, None) => found, _ => None },
+            (found, None) => found,
+            _ => None,
+        }
     };
     let mut triples: Vec<(usize, usize, usize)> = Vec::new();
     for base in 0..sk.lines.len() {
@@ -6850,11 +6858,76 @@ pub fn design_tail(name: &str, feats: &[Feature], mut out: Vec<Value>, nid: i64)
     }
     crate::redundant::mark(&mut out, &mut params);
     share_sketch_params(&out, &mut params);
+    link_hole_points(&mut out);
     let mut d = json!({"format": "solidcraft/55", "name": name, "units": "mm", "params": params, "features": out, "next_id": nid});
     if let Some(sheet) = sheet_rules(feats) {
         d["sheet"] = sheet;
     }
     d
+}
+
+/// A hole's point that nothing in its own sketch places, but that lies on a dimensioned point of an
+/// earlier layout sketch no feature uses, is placed by that sketch in SolidWorks: project the point
+/// into the hole's sketch, so the holes follow the dimension.
+fn link_hole_points(features: &mut [Value]) {
+    fn world(f: &Value, p: &Value) -> Option<[f64; 3]> {
+        let v3 = |key: &str| -> Option<[f64; 3]> {
+            let a = f["plane"]["plane"][key].as_array()?;
+            Some([a.first()?.as_f64()?, a.get(1)?.as_f64()?, a.get(2)?.as_f64()?])
+        };
+        let (o, x, y) = (v3("origin")?, v3("x_dir")?, v3("y_dir")?);
+        let (u, v) = (p["pos"][0].as_f64()?, p["pos"][1].as_f64()?);
+        Some(std::array::from_fn(|k| o[k] + u * x[k] + v * y[k]))
+    }
+    let used: Vec<Value> = features.iter()
+        .flat_map(|f| [f["sketch"].clone(), f["points"]["sketch"].clone()])
+        .filter(Value::is_number).collect();
+    let mut links = Vec::new();
+    for hole in features.iter().filter(|f| f["type"] == "hole") {
+        let Some(at) = features.iter().position(|f| f["type"] == "sketch" && f["id"] == hole["points"]["sketch"]) else { continue };
+        let own = &features[at];
+        if own["sketch"]["constraints"].as_array().is_some_and(|c| !c.is_empty()) || own["sketch"].get("links").is_some() {
+            continue;
+        }
+        let mut here = Vec::new();
+        for id in hole["points"]["ids"].as_array().into_iter().flatten() {
+            let Some(point) = own["sketch"]["points"].as_array().into_iter().flatten()
+                .find(|p| p["id"] == *id && p["fixed"] != true) else { continue };
+            let Some(here_at) = world(own, point) else { continue };
+            let mut found = Vec::new();
+            for source in features[..at].iter().filter(|f| f["type"] == "sketch" && !used.contains(&f["id"])) {
+                let cons = source["sketch"]["constraints"].as_array();
+                for (k, p) in source["sketch"]["points"].as_array().into_iter().flatten().enumerate().skip(1) {
+                    let dimensioned = cons.into_iter().flatten()
+                        .any(|c| c.get("param").is_some() && (c["p"] == k || c["q"] == k));
+                    if dimensioned && world(source, p).is_some_and(|w| (0..3).all(|i| (w[i] - here_at[i]).abs() < 1e-6)) {
+                        found.push((source["id"].clone(), p["id"].clone()));
+                    }
+                }
+            }
+            if let [one] = found.as_slice() {
+                here.push((id.clone(), one.clone()));
+            }
+        }
+        if !here.is_empty() {
+            links.push((at, here));
+        }
+    }
+    for (at, here) in links {
+        let sketch = &mut features[at]["sketch"];
+        let mut list = Vec::new();
+        for (n, (id, (source, point))) in here.into_iter().enumerate() {
+            let link = format!("j{}", n + 1);
+            if let Some(p) = sketch["points"].as_array_mut().and_then(|a| a.iter_mut().find(|p| p["id"] == id)) {
+                p["fixed"] = json!(true);
+                p["link"] = json!(link);
+                list.push(json!({"id": link, "kind": "project",
+                                 "source": {"type": "sketch_point", "sketch": source, "point": point}}));
+            }
+        }
+        sketch["counters"]["j"] = json!(list.len());
+        sketch["links"] = json!(list);
+    }
 }
 
 /// A sketch used by two features is read once for each, the later ones as `name<n>`. Their dimensions
@@ -7102,6 +7175,21 @@ mod tests {
         assert_eq!(coil["axis"], json!([0.0, -1.0, 0.0]));
     }
     use super::*;
+
+    #[test]
+    fn a_hole_on_a_dimensioned_layout_point_follows_it() {
+        let plane = json!({"type": "face", "plane": {"origin": [0.0, 1.0, 0.0], "x_dir": [1.0, 0.0, 0.0], "y_dir": [0.0, 0.0, -1.0]}});
+        let mut fs = vec![
+            json!({"id": 1, "type": "sketch", "plane": plane, "sketch": {"constraints": [{"type": "distance", "p": 0, "q": 1, "param": "L_D1"}],
+                   "points": [{"id": "origin", "pos": [0.0, 0.0]}, {"id": "p2", "pos": [15.0, 0.0]}]}}),
+            json!({"id": 2, "type": "sketch", "plane": plane, "sketch": {"constraints": [],
+                   "points": [{"id": "origin", "pos": [0.0, 0.0]}, {"id": "p1", "pos": [15.0, 0.0], "fixed": false}]}}),
+            json!({"id": 3, "type": "hole", "points": {"sketch": 2, "ids": ["p1"]}}),
+        ];
+        link_hole_points(&mut fs);
+        assert_eq!(fs[1]["sketch"]["points"][1]["link"], "j1");
+        assert_eq!(fs[1]["sketch"]["links"][0]["source"], json!({"type": "sketch_point", "sketch": 1, "point": "p2"}));
+    }
 
     #[test]
     fn dimension_filter_keeps_parameter_constraints_and_updates_counters() {
