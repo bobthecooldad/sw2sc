@@ -802,7 +802,8 @@ fn recorded_draft(b: &[u8], start: usize, end: usize) -> Option<DraftRecord> {
     }
     let mut sources = Vec::new();
     for (i, h) in headers.iter().enumerate().skip(1) {
-        let hi = headers.get(i + 1).map_or(end, |n| n.0).min(h.0 + 140);
+        // (a face named from a cylinder starts 120 bytes in, so its 24 bytes end past 140)
+        let hi = headers.get(i + 1).map_or(end, |n| n.0).min(h.0 + 160);
         sources.push(face_ref_at(b, hi, h.1)?.1);
     }
     let mut lists: Vec<Vec<[f64; 3]>> = Vec::new();
@@ -2812,7 +2813,9 @@ fn read_stream(sw: &SwFile, stream: &str) -> Option<Vec<Feature>> {
             f.angle_deg = deg.map_or(0.0, |a| py_round(a, 9));
             f.draft_deg = deg.filter(|&a| a != 0.0);
             f.mirror_face = neutral;
-            f.draft_record = f.draft_deg.and_then(|_| recorded_draft(b, r.offset, end));
+            // (a later feature's sketch, kept just before it, brings face wrappers of its own)
+            let own = recs.iter().find(|x| x.offset > r.offset && x.offset < end && x.cls == "moProfileFeature_c").map_or(end, |x| x.offset);
+            f.draft_record = f.draft_deg.and_then(|_| recorded_draft(b, r.offset, own));
             if f.draft_record.is_some() {
                 // the record gives the neutral plane, the pull and a point on each face
             } else if deg.is_none_or(|a| a == 0.0) || neutral.is_none() || faces.is_empty() {
@@ -6005,6 +6008,12 @@ mod tests {
         let read = |b: Vec<u8>| recorded_draft(&b, 1, b.len());
         let d = read(record(0, 3, 2, &pts)).unwrap();
         assert_eq!(read(spaced(0, 3, 2, &pts, 12)).as_ref(), Some(&d)); // the older form
+        // a face named 120 bytes into its wrapper, as from a cylinder
+        let mut far = record(0, 3, 2, &pts);
+        let first = wrapper(7, 3, u32::MAX);
+        let at = far.windows(first.len()).position(|w| w == first).unwrap() + 19;
+        far.splice(at..at, [0u8; 101]);
+        assert_eq!(read(far).as_ref(), Some(&d));
         assert_eq!((d.points, d.origin, d.pull, d.sources),
                    (vec![[10.0, 0.0, 5.0], [0.0, 10.0, 5.0]], [0.0, 0.0, 2.0], [0.0, 0.0, 1.0], vec![7, 7]));
         assert_eq!(read(record(1, 3, 2, &pts)).unwrap().pull, [0.0, 0.0, -1.0]);

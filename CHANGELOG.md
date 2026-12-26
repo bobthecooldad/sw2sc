@@ -4,6 +4,8 @@ Versions follow [semantic versioning](https://semver.org). The version is in `VE
 Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
+- A draft of a round face is now read: its face record runs longer than the reader looked, and a
+  following feature's sketch stored next to it no longer gets in the way. Both converters.
 - Tools: the picture comparison no longer counts how dark an outline both models share is
   drawn, as where a round face's seam edge falls on the other side of it.
 - Plugin: the sketches a sweep, loft or rib is made from are now hidden, as SolidWorks shows
