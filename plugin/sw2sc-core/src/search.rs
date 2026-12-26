@@ -2718,6 +2718,22 @@ fn rounds_kept(ctx: &mut Ctx, choices: &Choices, p: Picks, f: &Feature, edges: &
             return (alone, d2, r2);
         }
     }
+    // one picked edge SolidCraft says the round takes the whole of: the others without it (the
+    // shape check then says whether SolidWorks rounded it)
+    if f.kind == "fillet" && !f.full_round && edges.len() > 1 {
+        if let Some(at) = r.as_ref().and_then(|e| e.errors.iter().find_map(|m| crate::left_out::whole_edge_at(m))) {
+            let far = |e: &(Value, String)| (0..3).map(|k| (e.0[k].as_f64().unwrap_or(f64::MAX) - at[k]).powi(2)).sum::<f64>();
+            if let Some(worst) = (0..edges.len()).min_by(|&a, &b| far(&edges[a]).total_cmp(&far(&edges[b]))).filter(|&n| far(&edges[n]) < 1e-4) {
+                let mut rest = edges.to_vec();
+                rest.remove(worst);
+                let fewer = p.with(&f.name, edges_value(&rest));
+                let (d2, r2) = ctx.prefix(choices, &fewer, &f.name);
+                if r2.as_ref().is_some_and(|e| e.errors.is_empty()) {
+                    return (fewer, d2, r2);
+                }
+            }
+        }
+    }
     let mixed = |r: &Option<Eval>| r.as_ref().is_some_and(|e| e.errors.iter().any(|m| m.contains("a convex and a concave round meeting")));
     if f.kind == "fillet" && mixed(&r) {
         // SolidCraft can't round the two kinds where they meet, and SolidWorks may have rounded

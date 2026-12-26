@@ -3519,6 +3519,18 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                     _d, r3 = _prefix(name, feats, choices, planes, constraints, p3, f.name, cli, tmp)
                     if r3 and not r3["errors"]:
                         p2, r = p3, r3
+                if f.kind == "fillet" and not f.full_round and r and len(edges) > 1:
+                    # one picked edge SolidCraft says the round takes the whole of: the others
+                    # without it (the shape check then says whether SolidWorks rounded it)
+                    at = next((a for a in map(_left_out.whole_edge_at, r["errors"]) if a), None)
+                    if at:
+                        far = lambda e: sum((e[0][k] - at[k]) ** 2 for k in range(3))
+                        worst = min(range(len(edges)), key=lambda n: far(edges[n]))
+                        if far(edges[worst]) < 1e-4:
+                            p3 = dict(p2, **{f.name: edges[:worst] + edges[worst + 1:]})
+                            _d, r3 = _prefix(name, feats, choices, planes, constraints, p3, f.name, cli, tmp)
+                            if r3 and not r3["errors"]:
+                                p2, r = p3, r3
                 if f.kind == "chamfer" and r and r["errors"]:
                     # the chain ran on along edges SolidWorks didn't name: without it, on every
                     # piece of each circle's rim
