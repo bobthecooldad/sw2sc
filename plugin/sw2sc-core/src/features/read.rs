@@ -1823,7 +1823,87 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
             }
         }
     }
+    let off = toolbox_suppressed(sw, &stream);
+    for f in out.iter_mut().filter(|f| off.contains(&f.name)) {
+        f.kind = "absorbed".into();
+        f.reason = "suppressed in this configuration (the Toolbox part's settings)".into();
+    }
     Some(out)
+}
+
+/// A regular polygon about the origin of a face (a socket's hexagon) takes its turn from the
+/// face's own x axis, which can be a quarter turn from the ones read: those frames too, tried last
+/// (the rebuild's shape check picks).
+fn turn_loose_polygons(out: &mut [Feature]) {
+    for sk in out.iter_mut().filter(|f| f.kind == "sketch").filter_map(|f| f.sketch.as_mut()) {
+        let n = sk.points.len();
+        if n < 3 || sk.lines.len() != n || !sk.circles.is_empty() || !sk.arcs.is_empty() {
+            continue;
+        }
+        let radius = sk.points.values().next().map_or(0.0, |p| p.0.hypot(p.1));
+        let tol = 1e-6 * radius;
+        let regular = radius > 0.0
+            && sk.points.values().all(|p| (p.0.hypot(p.1) - radius).abs() <= tol)
+            && sk.points.values().map(|p| p.0).sum::<f64>().abs() <= tol
+            && sk.points.values().map(|p| p.1).sum::<f64>().abs() <= tol;
+        if !regular {
+            continue;
+        }
+        let neg = |v: V3| [-v[0], -v[1], -v[2]];
+        let turned: Vec<(Frame, String)> = sk
+            .planes
+            .iter()
+            .filter(|(_, how)| how.starts_with("face it is on"))
+            .flat_map(|((r, o), how)| {
+                let how = format!("{how}, turned a quarter");
+                [(([r[1], neg(r[0]), r[2]], *o), how.clone()), (([neg(r[1]), r[0], r[2]], *o), how)]
+            })
+            .collect();
+        for (p, how) in turned {
+            sk.add_plane(&p, &how, false);
+        }
+    }
+}
+
+/// The features a Toolbox part's settings suppress in the configuration read: a screw shown
+/// `Simplified` keeps its schematic thread and that thread's pattern, switched off. `Contents/CMgr`
+/// lists for each configuration the dimensions and features its settings control, each name, an
+/// empty string, a `f64` value and a `u32`, before the configuration's name; a feature's entry
+/// (kind 2, the `u32` before its name) is off where the last is 1.
+fn toolbox_suppressed(sw: &SwFile, stream: &str) -> HashSet<String> {
+    let mut off = HashSet::new();
+    let Some(b) = sw.streams.get("Contents/CMgr") else { return off };
+    if find_in(b, b"moToolboxPartSpec_c", 0, b.len()).is_none() {
+        return off;
+    }
+    let number = stream.strip_prefix("Contents/Config-").and_then(|s| s.strip_suffix("-ResolvedFeatures"));
+    let kw = sw.xml("swXmlContents/KeyWords").unwrap_or_default();
+    static CONFIG: OnceLock<Regex> = OnceLock::new();
+    let re = CONFIG.get_or_init(|| Regex::new(r#"<Configuration id="(\d+)" Name="([^"]*)""#).unwrap());
+    let configs: Vec<(String, Vec<u8>)> = re.captures_iter(&kw).map(|c| (c[1].to_string(), stored_string(&unescape(&c[2])))).collect();
+    static ENTRY: OnceLock<BRegex> = OnceLock::new();
+    let entry = ENTRY.get_or_init(|| BRegex::new(r"(?s-u)\x02\x00\x00\x00\xff\xfe\xff(.)").unwrap());
+    for m in entry.captures_iter(b) {
+        let at = m.get(0).map_or(0, |x| x.end());
+        let n = 2 * m[1][0] as usize;
+        let after = [0xff, 0xfe, 0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0];
+        if b.get(at + n..at + n + after.len()) != Some(&after[..]) {
+            continue;
+        }
+        // whose list it is: the next configuration named after it
+        let owner = configs.iter().filter_map(|(id, key)| find_in(b, key, at, b.len()).map(|o| (o, id))).min();
+        if owner.is_some_and(|(_, id)| number == Some(id.as_str())) {
+            off.insert(super::planes::utf16(&b[at..at + n]));
+        }
+    }
+    off
+}
+
+/// A string as the streams write it: `FF FE FF`, its length, its UTF-16.
+fn stored_string(s: &str) -> Vec<u8> {
+    let mut key = vec![0xff, 0xfe, 0xff, u8::try_from(s.encode_utf16().count()).unwrap_or(0)];
+    key.extend(s.encode_utf16().flat_map(u16::to_le_bytes));
+    key
 }
 
 /// Put the solid features only the configuration's stream holds (`held`, with the sketches they
@@ -2413,7 +2493,20 @@ fn read_stream(sw: &SwFile, stream: &str) -> Option<Vec<Feature>> {
                 let re = Regex::new(&format!(r#"(?s)<Extrusion [^>]*Name="{}"[^>/]*>(.*?)</Extrusion>"#, regex::escape(&escape(nm)))).unwrap();
                 let d1 = re.captures(&kw).and_then(|c| kw_dims(&c[1]).into_iter().find(|d| d.0 == "D1")).map(|d| d.1);
                 dep = d1.and_then(|t| kw_length(Some(&t), b, r.offset, end, &mut unit)).filter(|&mm| mm != 0.0).map(|mm| mm / 1000.0);
-            } else if f.kind == "cut" && f.alt_kind.is_none() {
+            }
+            if dep.is_none() && f.end_type == Some(0) {
+                // a blind depth whose one dimension was renamed (`Key_eng`); not a self-closed
+                // element, whose "inside" would be the next one's
+                let own = Regex::new(&format!(r#"(?s)<(?:Extrusion|Cut) [^>]*Name="{}"(?:[^>]*[^>/])?>(.*?)</(?:Extrusion|Cut)>"#, regex::escape(&escape(nm)))).unwrap();
+                let dims = own.captures(&kw).map(|c| kw_dims_any(&c[1])).unwrap_or_default();
+                if let [(name, v)] = &dims[..] {
+                    let renamed = name.strip_prefix('D').is_none_or(|n| n.is_empty() || !n.bytes().all(|c| c.is_ascii_digit()));
+                    let v = unescape(v);
+                    if renamed && v.parse::<f64>().is_ok() {
+                        dep = kw_length(Some(&v), b, r.offset, end, &mut unit).filter(|&mm| mm > 0.0).map(|mm| mm / 1000.0);
+                    }
+                }
+            } else if dep.is_some() && f.kind == "cut" && f.alt_kind.is_none() {
                 // a cut KeyWords lists with no dimension at all (`<Extrusion … />`) goes through all:
                 // its records keep a length parameter all the same (10 mm, the default)
                 let bare = Regex::new(&format!(r#"<Extrusion [^>]*Name="{}"[^>]*/>"#, regex::escape(&escape(nm)))).unwrap();
@@ -3339,6 +3432,7 @@ fn read_stream(sw: &SwFile, stream: &str) -> Option<Vec<Feature>> {
     let mut out = place_holes(out);
     super::ribs::finish(&mut out, b);
     super::regions::read(b, &mut out);
+    turn_loose_polygons(&mut out);
     // NOTE: the saved solid is used ONLY by the rebuild check, never to source feature geometry
     // here. The former solid-evidence passes reconstructed fillet/draft/hole/surface geometry
     // from the answer; they are no longer called, and the features that needed them are TBD until
