@@ -1746,7 +1746,8 @@ fn search(ctx: &mut Ctx, guided: bool) -> Option<Value> {
                 }
             };
             let center_rank = |k: usize| !sk.planes.get(k).is_some_and(|(frame, _)| first_extrude_plane_matches(ctx.feats, name, frame));
-            let unsupported = |k: usize| next_sketches.contains(name) && ctx.ref_planes.as_ref().is_some_and(|planes|
+            // (a sketch on an offset plane lies where no face need be)
+            let unsupported = |k: usize| next_sketches.contains(name) && !sk.planes[k].1.ends_with("(on the offset plane)") && ctx.ref_planes.as_ref().is_some_and(|planes|
                 !planes.is_empty() && !plane_has_reference_support(&sk.planes[k].0, planes));
             // the ends of an extrusion's own depth say which plane it starts from
             let unrecorded = |k: usize| extrudeends::depth_misfit(ctx.feats, name, &sk.planes[k].0);
@@ -2657,6 +2658,11 @@ fn mirror_planes(ctx: &mut Ctx, f: &Feature, choices: &Choices, picks: &Picks) -
         add(read, *x, *y);
         if far && !along {
             add(own, *x, *y);
+        }
+        // (and the other way along them: the translation may be kept inverted, as some sketch
+        // planes' is)
+        if far {
+            add(own.map(|c| -c), *x, *y);
         }
     }
     let d = ctx.design(choices, picks, None);
@@ -4670,6 +4676,14 @@ fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Pick
                 // beyond it, that is through all (span 0)
                 end_spans.extend(["positive", "negative", "symmetric"].map(|side| (side, 0.0)));
             }
+            // (a cut up to the next face from a sketch on an offset plane, mid-part: through both
+            // ways from there first)
+            let mid_part = ctx.by_fname(f.profile.as_deref().unwrap_or("")).and_then(|g| g.sketch.as_ref())
+                .is_some_and(|sk| sk.planes.first().is_some_and(|p| p.1.ends_with("(on the offset plane)")));
+            if f.kind == "cut" && f.end_type == Some(2) && !first && mid_part {
+                end_spans.retain(|e| *e != ("symmetric", 0.0));
+                end_spans.insert(0, ("symmetric", 0.0));
+            }
             // a boss through all reaches as far as the body does: the distance from its sketch
             // plane to the body's box
             let mut spans: HashMap<&str, f64> = HashMap::new();
@@ -4899,7 +4913,10 @@ fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Pick
                     _ => ["positive", "negative", "symmetric"],
                 }
             } else { through_order(ctx, &f) };
-            let order = extrude_order(&f, order);
+            let mut order = extrude_order(&f, order);
+            if f.kind == "cut" && f.end_type == Some(2) && !first && mid_part {
+                order.sort_by_key(|side| *side != "symmetric"); // stable
+            }
             let mut attempts: Vec<Attempt> = Vec::new();
             for (side, open, long) in &ways {
                 for to in &tos {

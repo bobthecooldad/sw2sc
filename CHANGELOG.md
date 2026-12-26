@@ -4,6 +4,7 @@ Versions follow [semantic versioning](https://semver.org). The version is in `VE
 Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
+- Plugin: a sketch on an offset plane goes on that plane where it was read along itself, a cut up to the next face from it is tried both ways, and a mirror about such a plane finds it.
 - Plugin: a scale keeps the factors it was given where its record lists the bodies it scales, scales every body, and an uneven scale no longer writes a file SolidCraft refuses to read.
 - Plugin: a fillet on the floor of a shelled part (a tub) is now rebuilt.
 - Combines of all the part's bodies are now rebuilt, the way they combine checked against the shape.
