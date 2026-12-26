@@ -4,6 +4,8 @@ Versions follow [semantic versioning](https://semver.org). The version is in `VE
 Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
+- Dimension check: a note typed straight after a dimension's value (such as a fraction) is no
+  longer read as part of the value.
 - A draft of a round face is now read: its face record runs longer than the reader looked, and a
   following feature's sketch stored next to it no longer gets in the way. Both converters.
 - Plugin: the points that hold a sketch of converted edges to the model's corners are now projected
