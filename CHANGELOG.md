@@ -6,6 +6,8 @@ Each release has a survey log in `logs/survey-<version>.md`.
 ## [Unreleased]
 - A draft of a round face is now read: its face record runs longer than the reader looked, and a
   following feature's sketch stored next to it no longer gets in the way. Both converters.
+- Plugin: the points that hold a sketch of converted edges to the model's corners are now projected
+  from those corners, so the sketch follows when an earlier dimension changes.
 - Plugin: an offset drawn to both sides of construction lines now keeps both distances, and a
   hole placed on a dimensioned point of a layout sketch follows that dimension.
 - Plugin: a diameter dimension that lands on a curve without a centre no longer stops the whole
