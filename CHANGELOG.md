@@ -4,6 +4,9 @@ Versions follow [semantic versioning](https://semver.org). The version is in `VE
 Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
+- Plugin: two rounds that run into each other across the face between their edges are now
+  rebuilt as a fillet of their own, meeting in a crease as SolidWorks builds them. One radius of the
+  pair is written one part in a million larger, which is what makes SolidCraft keep both.
 - Plugin: a fillet with several radii on many edges now takes each edge's radius from the round
   the part has beside it.
 - Plugin: the offset dimension of older files is now read, and an offset between two circles keeps
