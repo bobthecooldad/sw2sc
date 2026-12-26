@@ -4400,6 +4400,13 @@ pub fn inside(pt: (f64, f64), poly: &[(f64, f64)]) -> bool {
     c
 }
 
+/// The section a modelled thread was swept from: the sketch that follows it in the tree.
+pub fn thread_profile(feats: &[Feature], at: usize) -> Option<usize> {
+    let next = (at + 1..feats.len()).find(|&i| feats[i].kind != "plane")?;
+    let sk = feats[next].sketch.as_ref()?;
+    (feats[next].kind == "sketch" && !profile_loops(sk).is_empty()).then_some(next)
+}
+
 /// Lines a revolve can turn about: the sketch's lines on no closed loop, centrelines first.
 pub fn revolve_axes(sk: &Sketch) -> Vec<String> {
     let in_loops: HashSet<String> = loops(sk).into_iter().flat_map(|(ids, _)| ids).collect();
@@ -5904,6 +5911,21 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                 }
             }
             "thread" => {
+                // a thread that adds its profile's material to the face: the section swept along
+                // the helix (SolidCraft's own thread only cuts)
+                if let Some(swept) = pick(&format!("thread:{}", f.name)).filter(|v| v.is_object()).cloned() {
+                    let mut sketch = swept["sketch"].clone();
+                    sketch["id"] = json!(nid);
+                    sketch["name"] = json!(format!("{} profile", f.name));
+                    sketch["plane"] = json!({"type": "custom", "plane": swept["plane"]});
+                    out.push(sketch);
+                    out.push(json!({"id": nid + 1, "name": f.name, "type": "coil", "suppressed": false, "sketch": nid,
+                        "profiles": {"type": "curves", "loops": swept["loops"]}, "base": swept["base"], "axis": swept["axis"],
+                        "pitch": swept["pitch"], "turns": swept["turns"], "clockwise": swept["clockwise"], "operation": "join"}));
+                    nid += 2;
+                    if Some(f.name.as_str()) == upto { break; }
+                    continue;
+                }
                 let Some(got) = pick(&format!("thread:{}", f.name)).and_then(Value::as_array).cloned() else {
                     return pending(name, feats, planes, choices, constraints, &selected, &face_of, loose_curves(out, &ids, &sk_of), nid, &feats[fi].name.clone());
                 };
