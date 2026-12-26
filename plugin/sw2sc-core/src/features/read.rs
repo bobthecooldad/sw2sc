@@ -3285,7 +3285,8 @@ fn read_stream(sw: &SwFile, stream: &str) -> Option<Vec<Feature>> {
             last_sketch = Some(out.len() - 1);
         }
     }
-    let hidden = crate::visibility::hidden_features(sw.streams.get(crate::visibility::STREAM).map_or(&[][..], |b| b));
+    let config = stream.strip_prefix("Contents/Config-").and_then(|s| s.strip_suffix("-ResolvedFeatures")).and_then(|s| s.parse().ok()).unwrap_or(0);
+    let hidden = crate::visibility::hidden_features(sw.streams.get(crate::visibility::STREAM).map_or(&[][..], |b| b), config);
     for f in &mut out {
         f.hidden = hidden.contains(&f.fid);
     }
