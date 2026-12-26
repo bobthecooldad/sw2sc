@@ -4,6 +4,8 @@ Versions follow [semantic versioning](https://semver.org). The version is in `VE
 Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
+- Plugin: cuts whose sketch region record names only part of what bounds them keep their curves,
+  and stray lines lying along a longer line are set aside.
 - Plugin: a base revolve and fillets kept in the configuration's own stream are now read, and a
   pattern can repeat a revolved cut.
 - Plugin: a blind cut whose depth was renamed now keeps its depth.

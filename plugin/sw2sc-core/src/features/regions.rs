@@ -850,6 +850,14 @@ pub(super) fn read(b: &[u8], feats: &mut [Feature]) {
         }
     }
     read_regions(b, feats);
+    for k in 0..feats.len() {
+        if feats[k].kind != "sketch" { continue }
+        let named: BTreeSet<String> = feats.iter().filter(|g| g.profile.as_ref() == Some(&feats[k].name))
+            .flat_map(|g| g.regions.iter().flatten().flatten().map(|(c, _)| c.clone())).collect();
+        if let Some(sk) = feats[k].sketch.as_mut() {
+            set_aside_along(sk, &named);
+        }
+    }
     let profiles: BTreeSet<String> = feats.iter().filter(|f| matches!(f.kind.as_str(), "boss" | "cut" | "revolve" | "revcut")).filter_map(|f| f.profile.clone()).collect();
     for name in profiles {
         let Some(f) = feats.iter_mut().rev().find(|g| g.kind == "sketch" && g.sketch.is_some() && g.name == name) else { continue };
@@ -910,13 +918,19 @@ fn read_regions(b: &[u8], feats: &mut [Feature]) {
             }
             Ok((mut sk, mut regions)) => {
                 drop_crossed_circles(&sk, &mut regions);
-                if regions.iter().any(|r| open_ended(&sk, r)) {
-                    feats[k].regions_unread = "the curves its record names close no region".into();
-                    continue;
-                }
                 // (not where another feature takes its profile from the sketch as it is)
                 if feats.iter().filter(|g| g.profile == feats[k].profile).count() == 1 {
-                    set_aside_across(&mut sk, &regions);
+                    let mut aside = sk.clone();
+                    set_aside_across(&mut aside, &regions);
+                    let cuts = (&aside.construction, &aside.construction_arcs, &aside.construction_circles) != (&sk.construction, &sk.construction_arcs, &sk.construction_circles);
+                    if cuts && regions.iter().any(|r| open_ended(&sk, r)) {
+                        // the record names only part of what bounds its regions: nothing is left out
+                        // (the sketch keeps any line the record completed it with)
+                        feats[k].regions_unread = "the curves its record names close no region".into();
+                        feats[own].sketch = Some(sk);
+                        continue;
+                    }
+                    sk = aside;
                 }
                 feats[own].sketch = Some(sk);
                 feats[k].regions = Some(regions);
@@ -959,6 +973,27 @@ fn open_ended(sk: &Sketch, region: &Region) -> bool {
         let loose = [a, b].into_iter().any(|p| !others().any(|c| edge_regions::meet(edge_regions::Curve::Line(p, p), c)));
         loose && others().filter(|c| edge_regions::meet(*curve, *c)).count() < 2
     })
+}
+
+/// Makes construction of each line that lies along a longer one and shares an end with nothing (what
+/// an offset or a dimension was drawn from): it bounds no region the longer line doesn't.
+fn set_aside_along(sk: &mut Sketch, named: &BTreeSet<String>) {
+    let drawn = |n: &usize| !sk.construction.contains(n);
+    let mut uses: BTreeMap<u32, usize> = BTreeMap::new();
+    for (a, b) in sk.lines.iter().enumerate().filter(|(n, _)| drawn(n)).map(|(_, l)| (l.0, l.1)).chain(sk.arcs.iter().map(|x| (x.0, x.1))) {
+        *uses.entry(a).or_default() += 1;
+        *uses.entry(b).or_default() += 1;
+    }
+    let ends = |l: &(u32, u32)| Some((*sk.points.get(&l.0)?, *sk.points.get(&l.1)?));
+    let along: Vec<usize> = sk.lines.iter().enumerate().filter(|(n, l)| {
+        if !drawn(n) || named.contains(&format!("l{}", n + 1)) || uses[&l.0] > 1 || uses[&l.1] > 1 { return false }
+        let Some((a, b)) = ends(l) else { return false };
+        sk.lines.iter().enumerate().filter(|(m, _)| m != n && drawn(m)).filter_map(|(_, x)| ends(x)).any(|(c, d)| {
+            let on = |p| edge_regions::meet(edge_regions::Curve::Line(p, p), edge_regions::Curve::Line(c, d));
+            dist(c, d) > dist(a, b) + 1e-9 && on(a) && on(b)
+        })
+    }).map(|(n, _)| n).collect();
+    sk.construction.extend(along);
 }
 
 /// Makes construction of each curve no region names that meets one a region does: the record names
@@ -1048,6 +1083,18 @@ mod tests {
         assert!(!open_ended(&sk, &region(&["l1", "l2", "l3", "l4"])));
         // two sides of a hole whose other two the record leaves out
         assert!(open_ended(&sk, &region(&["l1", "l2", "l3", "l4", "l5", "l6"])));
+    }
+
+    #[test]
+    fn a_loose_line_along_a_longer_one_is_set_aside() {
+        let mut sk = Sketch::default();
+        for (n, p) in [(0.0, 0.0), (4.0, 0.0), (4.0, 2.0), (1.0, 0.0), (2.0, 0.0), (1.0, 1.0), (2.0, 1.0)].into_iter().enumerate() {
+            sk.points.insert(n as u32 + 1, (p.0 * 1e-3, p.1 * 1e-3));
+        }
+        // a corner, a stretch along its first side, and a line clear of both
+        sk.lines = vec![(1, 2), (2, 3), (4, 5), (6, 7)];
+        set_aside_along(&mut sk, &BTreeSet::new());
+        assert_eq!(sk.construction.into_iter().collect::<Vec<_>>(), [2]);
     }
 
     // the side the region is on
