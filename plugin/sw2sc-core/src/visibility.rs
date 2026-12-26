@@ -4,6 +4,7 @@
 //!
 //! * class `moCompFeature_c` (its declaration, then the class number with the top bit set), a
 //!   class number, 43 zero bytes, 16 bytes of FF, 8 zero bytes;
+//!   (16 zero bytes in older files);
 //! * u32 feature id, u32 stamp, u32 number of display states;
 //! * per display state: u32 its number from 1, u32 2, the visual properties object, the visual
 //!   state object. Each is an object number, or a class number with the top bit set and the
@@ -88,6 +89,8 @@ fn record(b: &[u8], at: usize, class: u16, first_shown: bool) -> Option<(u32, Ve
         || head[45..61].iter().any(|v| *v != 0xff) || head[61..].iter().any(|v| *v != 0) {
         return None;
     }
+    // older files have 8 more zero bytes before the id
+    let at = if u32_at(b, at + 69)? == 0 && u32_at(b, at + 73)? == 0 { at + 8 } else { at };
     let (id, count) = (u32_at(b, at + 69)?, u32_at(b, at + 77)?);
     if id == 0 || !(1..=1024).contains(&count) {
         return None;
@@ -121,11 +124,14 @@ fn record(b: &[u8], at: usize, class: u16, first_shown: bool) -> Option<(u32, Ve
     Some((id, shown))
 }
 
-/// Hides in the design the sketches SolidWorks hides.
+/// Hides in the design the sketches SolidWorks hides, and those a split cuts with (SolidWorks
+/// takes them into the split; SolidCraft would go on drawing them).
 pub fn hide_sketches(design: &mut Value, feats: &[Feature]) {
     let names: HashSet<&str> = feats.iter().filter(|f| f.kind == "sketch" && f.hidden).map(|f| f.name.as_str()).collect();
+    let split: Vec<Value> = design["features"].as_array().into_iter().flatten()
+        .filter(|g| g["type"] == "split" && g["sketch"].is_number()).map(|g| g["sketch"].clone()).collect();
     let ids: Vec<Value> = design["features"].as_array().into_iter().flatten()
-        .filter(|g| g["type"] == "sketch" && g["name"].as_str().is_some_and(|n| names.contains(n)))
+        .filter(|g| g["type"] == "sketch" && (split.contains(&g["id"]) || g["name"].as_str().is_some_and(|n| names.contains(n))))
         .map(|g| g["id"].clone())
         .collect();
     if !ids.is_empty() {

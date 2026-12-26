@@ -7,6 +7,15 @@ Each release has a survey log in `logs/survey-<version>.md`.
 - Plugin: two rounds that run into each other across the face between their edges are now
   rebuilt as a fillet of their own, meeting in a crease as SolidWorks builds them. One radius of the
   pair is written one part in a million larger, which is what makes SolidCraft keep both.
+- Plugin: a cut drawn on a face is no longer placed on the mirrored side when most of its points
+  sit on the part's own corners the other way round.
+- Plugin: the shape check no longer rejects a rebuild whose faces all match but whose edges are
+  cut into pieces at other places.
+- Plugin: cuts whose sketch region record names only part of what bounds them keep their curves,
+  and stray lines lying along a longer line are set aside.
+- Plugin: a split cut by a sketch of two separate lines is now rebuilt, and older files'
+  split sketch references and hidden-sketch settings are read.
+- Plugin: a revolve drawn on both sides of its axis now turns one half of the profile.
 - Plugin: a fillet with several radii on many edges now takes each edge's radius from the round
   the part has beside it.
 - Plugin: the offset dimension of older files is now read, and an offset between two circles keeps
