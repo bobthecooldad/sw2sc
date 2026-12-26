@@ -259,6 +259,32 @@ def own_body(design, name):
     return cut, features[holder].get("name")
 
 
+def unused_probe(design, name):
+    """The design with an extrude of the circles of the sketch holding the parameter, where no
+    feature uses that sketch: nothing else would show that the dimension drives it. None otherwise."""
+    features = design.get("features", [])
+    holder = next((f for f in features if f.get("type") == "sketch"
+                   and any(c.get("param") == name for c in f["sketch"].get("constraints", []))), None)
+    if holder is None:
+        return None
+    fid = holder.get("id")
+
+    def names(value):
+        return any(v == fid and k == "sketch" or names(v) for k, v in value.items()) if isinstance(value, dict) \
+            else any(names(v) for v in value) if isinstance(value, list) else False
+    curves = [c for c in holder["sketch"].get("curves", []) if not c.get("construction")]
+    if any(f is not holder and names(f) for f in features) or not curves \
+            or any(c.get("type") != "circle" for c in curves):
+        return None
+    probe = copy.deepcopy(design)
+    probe["features"].append({"id": 1 + max(f.get("id", 0) for f in features), "name": "unused sketch probe",
+                              "type": "extrude", "suppressed": False, "operation": "new_body", "sketch": fid,
+                              "profiles": {"type": "curves", "loops": [[c["id"]] for c in curves]},
+                              "extent": {"convention": "total_distance", "direction": "positive", "distance": "1"},
+                              "body_names": ["unused sketch probe"]})
+    return probe
+
+
 def look_closer(cli, folder, path, design, name, value, unit):
     """(outcome, note) for a change the finished solid's measures don't show: a symmetrical one, or
     one a later feature hides. The body has to move, and every feature up to there to hold."""
@@ -267,6 +293,15 @@ def look_closer(cli, folder, path, design, name, value, unit):
     before, after = outline(cli, path), outline(cli, path, change)
     if before and after and outline_moved(before, after):
         return "responds", "its corners moved, its volume and middle did not"
+    probe = unused_probe(design, name)
+    if probe is not None:
+        probed = common.write_design(folder / f"probe_{name}.solidcraft", probe)
+        try:
+            base, changed = common.evaluate(cli, probed), common.evaluate(cli, probed, change)
+        except common.CheckError:
+            return None
+        if not common.problems(base) and not common.problems(changed) and moved(fingerprint(base), fingerprint(changed)):
+            return "responds", "it moves its sketch, which no feature uses"
     found = own_body(design, name)
     if found is None:
         return None

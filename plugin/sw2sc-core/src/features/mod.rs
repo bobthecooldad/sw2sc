@@ -316,6 +316,9 @@ pub struct Sketch {
     pub shown: IndexMap<String, String>,
     /// The unit it shows lengths in, as mm.
     pub shown_unit: Option<f64>,
+    /// The sketch's further offsets as its file places them: entry number, signed distance and
+    /// a point on the source curve with the point of the offset one beside it (m).
+    pub offset_entries: Vec<(u32, f64, [(f64, f64); 2])>,
     /// Model parameters its dimensions drive (filled by the design writer).
     pub params: Vec<serde_json::Value>,
     /// Offset loops: {loop, sources, param, value} (SolidCraft ids).
@@ -516,6 +519,9 @@ pub struct Feature {
     pub alt_kind: Option<String>,
     /// A boss that doesn't join the bodies it touches.
     pub own_body: bool,
+    /// A cut limited to some of the part's bodies: per body it names, the feature whose face
+    /// names it. Empty: every body the cut reaches.
+    pub scope: Vec<u32>,
     /// An extrude of a sketch with no curves of its own: a face of the body's outline (chosen in the rebuild).
     pub from_face: bool,
     /// A mirror's (or shell's) face.

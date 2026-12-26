@@ -5028,7 +5028,10 @@ fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Pick
                         if unchanged.is_none() && nth < unflipped && can_keep_unchanged_extrude(&f.kind, op) {
                             unchanged = Some((c2.clone(), p_to.clone(), r.volume));
                         }
-                        if cuts_nothing.is_none() && nth < unflipped && may_cut_nothing(&f, op) {
+                        // (in a part of several bodies, a cut can find its material already
+                        // taken: the one before it may have reached bodies it did not there)
+                        let bodies = f.kind == "cut" && op != Some("join") && ctx.feats.iter().any(|g| g.own_body);
+                        if cuts_nothing.is_none() && nth < unflipped && (bodies || may_cut_nothing(&f, op)) {
                             cuts_nothing = Some((c2.clone(), p_to.clone(), r.volume));
                         }
                         continue;
