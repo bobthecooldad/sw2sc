@@ -6,6 +6,7 @@ Each release has a survey log in `logs/survey-<version>.md`.
 ## [Unreleased]
 - Python converter: a sketch whose origin is moved from the model's (a circle drawn on the model's
   origin) is now placed as the plugin places it.
+- Plugin: a polygon's size dimension on its inscribed construction circle now changes the polygon.
 - Lofts and cut lofts are now converted, with their guide curves. Where the guides run straight
   from profile to profile, the walls are built ruled between each two profiles.
 - Plugin: a width that equal, tangent arcs already fix is now written as a reference dimension, so
