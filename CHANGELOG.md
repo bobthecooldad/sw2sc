@@ -5,6 +5,10 @@ Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
 - The shape check no longer draws sketches in its comparison pictures, so a sketch the part shows is not counted as a shape difference.
+- Plugin: a scale keeps the factors it was given where its record lists the bodies it scales, scales every body, and an uneven scale no longer writes a file SolidCraft refuses to read.
+- Plugin: a fillet on the floor of a shelled part (a tub) is now rebuilt.
+- Combines of all the part's bodies are now rebuilt, the way they combine checked against the shape.
+- Plugin: an angle dimension on a line named only by its saved record now drives the sketch.
 - Dimension check: a note typed straight after a dimension's value (such as a fraction) is no
   longer read as part of the value.
 - Two holes in one sketch could be read round the same centre, leaving one hole out of the part.
@@ -625,6 +629,9 @@ Sketch relations whose point handles carry a tag the file gives no handle class 
   feature SolidCraft refused most often as not supported yet, and how often.
 
 ### Fixed
+- A torus whose tube crosses its axis (an apple or lemon shape, as a domed or barrelled face has) is
+  now written as that shape alone, not the whole tube, on which SolidCraft left faces out and opened
+  the stored solid as surfaces. Both converters.
 - A part of a ring whose cross-section is a spline now gets the seam edge its face needs. SolidCraft
   left such faces out and opened the stored solid as surfaces. Plugin converter.
 - An edge along a closed intersection curve whose chart ends microns from where it began no longer goes

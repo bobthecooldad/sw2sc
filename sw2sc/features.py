@@ -1372,6 +1372,8 @@ def read(sw) -> list[Feature] | None:
             f = Feature("tbd", nm, r.offset, r.cls)
             f.combine, f.combine_bodies = combines.read_combine(b, r.offset, end)
             f.reason = combines.reason(f.combine, f.combine_bodies)
+            if f.combine_bodies:       # which of the design's bodies: tried in the rebuild
+                f.kind, f.reason = "combine", ""
         elif r.cls in ("moBlend_c", "moBlendCut_c"):
             # a loft: its profile sketches in order, and the sketches of its guide curves
             f = Feature("loft" if r.cls == "moBlend_c" else "loftcut", nm, r.offset, r.cls)
