@@ -2959,11 +2959,11 @@ fn read_stream(sw: &SwFile, stream: &str) -> Option<Vec<Feature>> {
                 f.kind = "tbd".into();
                 f.reason = "sweep's profile and path not found".into();
             }
-        } else if cls == "moBlend_c" || cls == "moBlendCut_c" {
+        } else if matches!(cls, "moBlend_c" | "moBlendCut_c" | "moNetBlend_c" | "moNetBlendCut_c") {
             // a loft: its profile sketches in order, and the sketches of its guide curves
-            f = Feature::new(if cls == "moBlend_c" { "loft" } else { "loftcut" }, nm, r.offset, cls);
+            f = Feature::new(if cls.ends_with("Cut_c") { "loftcut" } else { "loft" }, nm, r.offset, cls);
             let ids: Vec<u32> = out.iter().filter(|x| x.kind == "sketch").map(|x| x.fid).collect();
-            let (sections, guides) = super::lofts::read_loft(b, &recs, r.offset, end, &ids);
+            let (sections, guides) = super::lofts::read_loft(b, &recs, r.offset, end, &ids, cls.starts_with("moNet"));
             let mut names = |ids: &[u32]| -> Vec<String> {
                 ids.iter().filter_map(|&id| {
                     let x = out.iter_mut().find(|x| x.kind == "sketch" && x.fid == id)?;
