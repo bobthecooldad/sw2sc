@@ -104,6 +104,21 @@ Every joint is checked to leave each part where SolidWorks placed it; the import
 the mates left out and why (most: mates left over in the file from an earlier state of the
 assembly).
 
+### Rounds that differ slightly
+
+Where an inside round (a fillet at the foot of a boss, say) is wider than the face it runs onto,
+SolidWorks keeps that face's edge and ends the round on it. SolidCraft carries the side face on
+up and trims the round with it. That leaves a very small step, and a volume a little different
+from the original:
+
+![A cut through the corner: SolidCraft's round ends slightly above the top edge, SolidWorks' on it](docs/images/round-past-an-edge.svg)
+
+The plugin normally rejects such a rebuild and opens the part as its solid. To keep the feature
+tree instead, tick **Keep the feature tree when a round differs slightly** in the import dialog
+(off by default). The tree is then kept when it has a fillet and is within 0.01% of the part's
+volume, and the import report says by how much it differs. The box does not change how
+SolidCraft builds the round, and it does not check that the whole difference is at the round.
+
 ## Project files
 
 * `VERSION` — current version (semantic versioning)
