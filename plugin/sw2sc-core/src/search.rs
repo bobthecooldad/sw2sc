@@ -5287,8 +5287,10 @@ fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Pick
                     return step(ctx, sh, i + 1, &c2, &p_to, v, sink);
                 }
             }
-            // (no way its profile is drawn closes, on any frame and after any other choice)
-            if seen.is_empty() && !ctx.closed.contains(&f.name) && ctx.unclosed.iter().any(|k| k.starts_with(&format!("{}:", f.name)))
+            // (no way its profile is drawn closes, on any frame and after any other choice; one
+            // that ends at the part's edges may close on another frame the file gives its sketch)
+            let by_edges = f.edge_regions.as_ref().is_some_and(|e| e.0.planes.len() > 1);
+            if seen.is_empty() && !by_edges && !ctx.closed.contains(&f.name) && ctx.unclosed.iter().any(|k| k.starts_with(&format!("{}:", f.name)))
                 && picks.get(&format!("line_regions_tried:{open_sk}")).is_none()
                 && ctx.by_fname(&open_sk).and_then(|x| x.sketch.as_ref()).is_some_and(|sk| sk.alt_centres.is_empty()) && !picks.v.contains_key(&format!("profile_lines:{open_sk}")) {
                 ctx.hopeless = Some(f.name.clone());

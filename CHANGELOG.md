@@ -4,6 +4,8 @@ Versions follow [semantic versioning](https://semver.org). The version is in `VE
 Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
+- Plugin: a cut whose outline is closed by the part's own edges is also tried on the sketch's other
+  possible planes, instead of being given up when it does not close on the first.
 - Plugin: a rebuild with the part's volume, area and box but its mass elsewhere is retried with a
   sketch turned half round in its plane, so a plane read the wrong way round no longer loses the tree.
 - A cut or boss saved ahead of the sketch drawn inside it now finds that sketch. Both converters.
