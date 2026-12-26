@@ -21,6 +21,26 @@ pub const SAME: f64 = 1e-6;
 /// are one leave nothing but rounding (a few 1e-7 of the volume at most); a small hole, slot or
 /// notch that is missing or elsewhere leaves 1e-4 and more, which [`REL`] would let through.
 pub const SHAPE_REL: f64 = 1e-5;
+/// The share allowed instead where the part's own file holds free-form approximations of surfaces
+/// the tree builds exactly (a known limitation, see the README): SolidWorks keeps the bends of a
+/// round bar swept along arcs as splines a few thousandths of a millimetre off the true tori.
+pub const APPROXIMATED_REL: f64 = 5e-5;
+
+/// [`APPROXIMATED_REL`] for a circle swept along arcs whose reference has spline surfaces,
+/// [`SHAPE_REL`] for anything else.
+pub fn shape_rel(reference: &Value, candidate: &Value) -> f64 {
+    let features = |d: &Value| d.get("features").and_then(Value::as_array).cloned().unwrap_or_default();
+    let splines = features(reference).iter().any(|f| f["step"].as_str().is_some_and(|s| s.contains("B_SPLINE_SURFACE")));
+    if !splines {
+        return SHAPE_REL;
+    }
+    let built = features(candidate);
+    let circle = |id: &Value| built.iter().any(|f| f["id"] == *id
+        && f["sketch"]["curves"].as_array().is_some_and(|c| c.len() == 1 && c[0]["type"] == "circle"));
+    let along_arcs = |path: &Value| path.as_array().is_some_and(|p| p.iter().any(|c| c.as_str().is_some_and(|c| c.starts_with('a'))));
+    let swept = built.iter().any(|f| f["type"] == "sweep" && circle(&f["sketch"]) && along_arcs(&f["path"]));
+    if swept { APPROXIMATED_REL } else { SHAPE_REL }
+}
 pub const MAX_FILLET_CHOICES: usize = 10;
 /// Seconds a part's rebuild search may take; past it the part keeps its solid.
 pub const TIME_BUDGET: f64 = 300.0;
@@ -181,9 +201,14 @@ pub fn same(a: Option<&Eval>, b: Option<&Eval>) -> bool {
 /// boolean that left the result empty) and the shape is not shown to match. An open shell has no
 /// volume: two of them agree, and `same` keeps them from matching a solid.
 pub fn same_volume(a: Option<&Eval>, b: Option<&Eval>) -> bool {
+    same_volume_within(a, b, SHAPE_REL)
+}
+
+/// [`same_volume`] with the share of the volume allowed given ([`shape_rel`]).
+pub fn same_volume_within(a: Option<&Eval>, b: Option<&Eval>, rel: f64) -> bool {
     let (Some(a), Some(b)) = (a, b) else { return false };
     let (a, b) = (a.volume.unwrap_or(0.0), b.volume.unwrap_or(0.0));
-    (a != 0.0) == (b != 0.0) && (a - b).abs() <= SHAPE_REL * b.abs().max(1.0)
+    (a != 0.0) == (b != 0.0) && (a - b).abs() <= rel * b.abs().max(1.0)
 }
 
 /// Both directions must be checked and within the same relative volume tolerance.
@@ -210,7 +235,7 @@ pub const BOUNDARY_MM: f64 = 0.01;
 /// where the part has several, which no boolean here compares.
 pub fn same_boundary<E: Evaluator + ?Sized>(ev: &mut E, reference: &Value, candidate: &Value) -> bool {
     let (Some(a), Some(b)) = (ev.evaluate(candidate), ev.evaluate(reference)) else { return false };
-    if !same(Some(&a), Some(&b)) || !same_volume(Some(&a), Some(&b)) || !b.volume.is_some_and(|v| v > 0.0) {
+    if !same(Some(&a), Some(&b)) || !same_volume_within(Some(&a), Some(&b), shape_rel(reference, candidate)) || !b.volume.is_some_and(|v| v > 0.0) {
         return false;
     }
     let (Some(lo), Some(hi)) = (b.lo, b.hi) else { return false };
@@ -299,7 +324,8 @@ fn dist3(a: &[f64; 3], b: &[f64; 3]) -> f64 {
 pub fn same_shape<E: Evaluator + ?Sized>(ev: &mut E, reference: &Value, candidate: &Value) -> bool {
     let Some(reference_eval) = ev.evaluate(reference) else { return false };
     let candidate_eval = ev.evaluate(candidate);
-    if !same_volume(candidate_eval.as_ref(), Some(&reference_eval)) {
+    let rel = shape_rel(reference, candidate);
+    if !same_volume_within(candidate_eval.as_ref(), Some(&reference_eval), rel) {
         return false;
     }
     // An open shell has no volume to difference. Exact faces are still required.
@@ -314,7 +340,7 @@ pub fn same_shape<E: Evaluator + ?Sized>(ev: &mut E, reference: &Value, candidat
     if extra.is_some_and(|v| !v.is_finite()) || missing.is_some_and(|v| !v.is_finite()) {
         return false;
     }
-    let tolerance = SHAPE_REL * volume.abs().max(1.0);
+    let tolerance = rel * volume.abs().max(1.0);
     if extra.is_some_and(|v| v.abs() > tolerance) || missing.is_some_and(|v| v.abs() > tolerance) {
         return false;   // a measured mismatch is never overridden by the inspection fallback
     }

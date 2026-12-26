@@ -66,6 +66,11 @@ models, and some feature and surface layouts. The converters retain saved placem
 a joint or pattern cannot be verified. See [ISSUES.md](ISSUES.md) and
 [ROADMAP.md](ROADMAP.md) for current work.
 
+**Known limitation: swept round bars.** SolidWorks can save the bends of a circle swept along
+arcs as spline surfaces a few thousandths of a millimetre off the true shape. The rebuilt tree
+uses the true shape, so its volume can differ from the saved solid by a few thousandths of a
+percent. The converter accepts up to 0.005% for such files (0.001% otherwise).
+
 ## SolidCraft plugin: open `.sldprt` and `.sldasm` files directly
 
 `plugin/` is the same converter in Rust, built as a SolidCraft importer plugin: File › Open

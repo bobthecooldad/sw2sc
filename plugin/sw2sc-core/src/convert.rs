@@ -13,7 +13,7 @@ use crate::features::{read, Feature};
 use crate::search::{rebuild_placed, Outcome};
 use crate::step::{part_to_step, VERSION};
 use crate::swfile::SwFile;
-use crate::verify::{fully_decoded, mismatch_signature, same, same_volume, Evaluator};
+use crate::verify::{fully_decoded, mismatch_signature, same, same_volume, same_volume_within, shape_rel, Evaluator};
 
 #[path = "standalone.rs"]
 mod standalone;
@@ -397,7 +397,7 @@ fn convert_shape(sw: &SwFile, name: &str, file_name: &str, ev: &mut dyn Evaluato
     // checked that, unless something was changed in it since)
     let checked = outcome.checked.as_ref() == Some(&final_design);
     let (a, b) = if checked { (None, None) } else { (ev.evaluate(&design), ev.evaluate(&final_design)) };
-    if !checked && (!same(b.as_ref(), a.as_ref()) || !same_volume(b.as_ref(), a.as_ref())
+    if !checked && (!same(b.as_ref(), a.as_ref()) || !same_volume_within(b.as_ref(), a.as_ref(), shape_rel(&design, &final_design))
         || !ev.shape_matches(&design, &final_design)) {
         if std::env::var_os("SW2SC_TRACE").is_some() {
             eprintln!("trace: placed in its component: {:?}, the solid {:?}", b.as_ref().map(|e| (e.volume, e.area, e.com, &e.errors)), a.as_ref().map(|e| (e.volume, e.area, e.com)));
