@@ -1678,7 +1678,7 @@ fn num_or_null(x: Option<f64>) -> Value {
 }
 
 fn is_fillet_class(cls: &str, saved_type: Option<&str>) -> bool {
-    cls == FILLET || (cls == "edgeRadiusObject_c" && saved_type == Some("Fillet"))
+    cls == FILLET || (matches!(cls, "edgeRadiusObject_c" | "suObArray") && saved_type == Some("Fillet"))
 }
 
 /// Each feature name KeyWords lists, with its type as the document names it (`Fillet1` -> `Fillet`).

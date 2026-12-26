@@ -4,6 +4,9 @@ Versions follow [semantic versioning](https://semver.org). The version is in `VE
 Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
+- Plugin: a boundary boss or cut is read as a loft between its profiles, and a loft whose second profile is
+  stored as a back reference keeps both profiles.
+- Plugin: a fillet whose record is stored under another class name, but which the part lists as a fillet, is read.
 - Plugin: a cut whose sketch repeats the part's outline round what it cuts (a lettered pocket inside a rim)
   is now tried without that outer loop.
 - Plugin: a cut up to the next face that starts off its sketch's plane is now tried that way, and a circle
