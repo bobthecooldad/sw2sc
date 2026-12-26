@@ -2844,7 +2844,10 @@ fn at(pts: &[V], s: f64) -> V {
 fn fit_between(pts: &[V], start: Option<V>, end: Option<V>) -> Result<Curve, GeomError> {
     let mut q: Vec<V> = match (start, end) {
         (Some(start), Some(end)) => {
-            let closed = dist(pts[0], pts[pts.len() - 1]) < 1e-7;
+            // A chart round a whole loop may end a little short of where it began (where two
+            // surfaces touch, they are told apart there to microns only).
+            let len: f64 = pts.windows(2).map(|w| dist(w[0], w[1])).sum();
+            let closed = dist(pts[0], pts[pts.len() - 1]) < (0.001 * len).min(2e-5).max(1e-7);
             let (s0, _) = project_param(pts, start);
             let (s1, _) = project_param(pts, end);
             let sl = |a: usize, b: usize| -> Vec<V> { if a < b && a <= pts.len() { pts[a..b.min(pts.len())].to_vec() } else { vec![] } };
@@ -3091,6 +3094,19 @@ mod tests {
         assert!(dist(kept, q) < 1e-9 && dist(solved, q) > 1e-6, "{kept:?} {solved:?}");
         // where they cross, a point goes onto the line
         assert!(dist(meet(0.5, [0.0101, 1e-4, 0.003]).0, [0.01, 0.0, 0.003]) < 1e-9);
+    }
+
+    #[test]
+    fn an_edge_ending_where_a_loop_of_a_chart_almost_closes_takes_the_short_way() {
+        // a circle charted round from angle 0 to a hair short of it, and its last quarter's edge
+        let at = |t: f64| -> V { [0.01 * t.cos(), 0.01 * t.sin(), 0.0] };
+        let pts: Vec<V> = (0..=64).map(|i| at((2.0 * PI - 4e-4) * i as f64 / 64.0)).collect();
+        let c = fit_between(&pts, Some(at(1.5 * PI)), Some(pts[0])).unwrap();
+        let (lo, hi) = c.domain();
+        assert!((0..=32).all(|i| {
+            let p = v3(&c.at(lo + (hi - lo) * i as f64 / 32.0));
+            p[0] > -1e-6 && p[1] < 1e-6
+        }));
     }
 
     #[test]

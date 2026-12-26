@@ -1622,6 +1622,15 @@ def read(sw) -> list[Feature] | None:
             if any(abs(c) > 1e-12 for c in offset):
                 origin = tuple(sum(offset[j] * axes[j][k] for j in range(3)) for k in range(3))
                 sk.add_plane((axes, origin), how + ", its offset in the plane's axes")
+    # a sketch whose own origin is not where the model's falls on its plane keeps the model's as a
+    # point of outside geometry: geometry drawn on that point also has its plane tried shifted so
+    from .design import _displaced_origin
+    for f in out:
+        if f.kind != "sketch" or (at := _displaced_origin(f.sketch)) is None:
+            continue
+        for axes, offset, how in list(f.sketch.planes):
+            origin = tuple(offset[k] - at[0] * axes[0][k] - at[1] * axes[1][k] for k in range(3))
+            f.sketch.add_plane((axes, origin), how + ", the model's origin at its outside point")
     sheetread.finalize(out)
     _apply_end_faces(edge_tags, {f.fid for f in out if f.kind in ("fillet", "chamfer") or f.cls == "VarFillet_c"},
                      {f.fid for f in out if f.kind in ("boss", "cut")}, _unread_ids(edge_tags, out))
