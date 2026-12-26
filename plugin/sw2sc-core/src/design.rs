@@ -2261,10 +2261,9 @@ fn run_dims(sk: &mut Sketch, dims: &[crate::features::Dim], index: &IndexMap<u32
             let mut r = c.get("r").and_then(Value::as_f64);
             if r.is_none() {
                 // an arc: its radius from its points
-                let ci = c["c"].as_u64().unwrap() as usize;
-                let ai = c["a"].as_u64().unwrap() as usize;
-                let ctr = index.iter().find(|(_, v)| **v == ci).map(|(k, _)| *k);
-                let st = index.iter().find(|(_, v)| **v == ai).map(|(k, _)| *k);
+                // (a curve read as something else than an arc has no centre: no radius to give)
+                let at = |key: &str| c[key].as_u64().and_then(|i| index.iter().find(|(_, v)| **v == i as usize).map(|(k, _)| *k));
+                let (ctr, st) = (at("c"), at("a"));
                 if let (Some(ctr), Some(st)) = (ctr, st) {
                     r = Some(dist(p[&st], p[&ctr]) * 1000.0);
                 }
@@ -6885,8 +6884,18 @@ fn share_sketch_params(features: &[Value], params: &mut [Value]) {
         }
     }
     for (own, theirs) in shared {
-        if let Some(p) = params.iter_mut().find(|p| p["name"] == own) {
-            p["expr"] = json!(theirs);
+        let names: HashSet<String> = params.iter().filter_map(|p| p["name"].as_str().map(String::from)).collect();
+        let expr = |n: &str| params.iter().find(|p| p["name"] == n).and_then(|p| p["expr"].as_str()).unwrap_or("").to_string();
+        // a value worked out from the dimension (the width an outside offset leaves): the two
+        // copies' dimensions are what is shared, and each value stays worked out from its own
+        let (mine, first) = (expr(&own), expr(&theirs));
+        let inner: Vec<(String, String)> = mine.split_whitespace().zip(first.split_whitespace())
+            .filter(|(a, b)| a != b && names.contains(*a) && names.contains(*b))
+            .map(|(a, b)| (a.to_string(), b.to_string())).collect();
+        for (own, theirs) in if inner.is_empty() { vec![(own, theirs)] } else { inner } {
+            if let Some(p) = params.iter_mut().find(|p| p["name"] == own) {
+                p["expr"] = json!(theirs);
+            }
         }
     }
 }

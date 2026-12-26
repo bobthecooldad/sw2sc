@@ -6,6 +6,9 @@ Each release has a survey log in `logs/survey-<version>.md`.
 ## [Unreleased]
 - Plugin: the points that hold a sketch of converted edges to the model's corners are now projected
   from those corners, so the sketch follows when an earlier dimension changes.
+- Plugin: a diameter dimension that lands on a curve without a centre no longer stops the whole
+  import.
+- A sketch used by two features keeps each copy's outline offset on that copy's own dimension, which follows the first copy's. The dimension check accepts a follower that reaches no profile when the first copy's responds.
 - Tools: the picture comparison no longer counts how dark an outline both models share is
   drawn, as where a round face's seam edge falls on the other side of it.
 - Plugin: the sketches a sweep, loft or rib is made from are now hidden, as SolidWorks shows
@@ -612,6 +615,10 @@ Sketch relations whose point handles carry a tag the file gives no handle class 
   feature SolidCraft refused most often as not supported yet, and how often.
 
 ### Fixed
+- A part of a ring whose cross-section is a spline now gets the seam edge its face needs. SolidCraft
+  left such faces out and opened the stored solid as surfaces. Plugin converter.
+- An edge along a closed intersection curve whose chart ends microns from where it began no longer goes
+  the long way round it, which left a face out and opened the stored solid as surfaces. Both converters.
 - An intersection edge whose chart is a few points far apart is now put on its surfaces. It was drawn off
   them, the face it bounded was left out and the stored solid opened as surfaces without a volume. Both converters.
 - Work with SolidCraft 0.69: it now notes that a cut removes all of a body, which the plugin took

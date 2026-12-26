@@ -22,3 +22,16 @@ def test_a_sparse_chart_of_a_long_crossing_lies_on_both_surfaces():
     worst = max(max(abs(x - c), abs((math.hypot(x, y) - r - z * math.tan(half)) * math.cos(half)))
                 for x, y, z in pts)
     assert len(pts) >= 33 and worst < 1e-8, f"{len(pts)} points: {worst:.2e}"
+
+
+def test_an_edge_ending_where_a_loop_of_a_chart_almost_closes_takes_the_short_way():
+    # a circle charted round from angle 0 to a hair short of it, and its last quarter's edge
+    def at(t):
+        return (0.01 * math.cos(t), 0.01 * math.sin(t), 0.0)
+
+    pts = [at((2 * math.pi - 4e-4) * i / 64) for i in range(65)]
+    c = xtgeom._fit_between(pts, at(1.5 * math.pi), pts[0])
+    lo, hi = c.domain
+    for i in range(33):
+        x, y, _ = c(lo + (hi - lo) * i / 32)
+        assert x > -1e-6 and y < 1e-6
