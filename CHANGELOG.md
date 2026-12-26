@@ -4,6 +4,7 @@ Versions follow [semantic versioning](https://semver.org). The version is in `VE
 Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
+- The shape check no longer draws sketches in its comparison pictures, so a sketch the part shows is not counted as a shape difference.
 - Dimension check: a note typed straight after a dimension's value (such as a fraction) is no
   longer read as part of the value.
 - Two holes in one sketch could be read round the same centre, leaving one hole out of the part.
