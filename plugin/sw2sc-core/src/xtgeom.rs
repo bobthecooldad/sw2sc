@@ -531,29 +531,57 @@ impl<'a> Converter<'a> {
         if pts.len() < 2 {
             return Ok(pts.to_vec());
         }
-        let mut dense = pts.to_vec();
-
-        // a closed chart too: an edge on a few of its points would bulge between them
-        while dense.len() < 33 {
-            let c = interp(&dense)?;
+        let double = |d: &[V]| -> Result<Vec<V>, GeomError> {
+            let c = interp(d)?;
             let (lo, hi) = c.domain();
-            let k = 2 * (dense.len() - 1);
-            dense = (0..=k).map(|i| v3(&c.at(lo + (hi - lo) * i as f64 / k as f64))).collect();
+            let k = 2 * (d.len() - 1);
+            Ok((0..=k).map(|i| v3(&c.at(lo + (hi - lo) * i as f64 / k as f64))).collect())
+        };
+        // a closed chart too: an edge on a few of its points would bulge between them
+        let mut dense = pts.to_vec();
+        while dense.len() < 33 {
+            dense = double(&dense)?;
         }
-        let step = dense.windows(2).map(|w| dist(w[0], w[1])).fold(f64::NEG_INFINITY, f64::max);
+        let (fixed, left) = self.onto_intersection(n, dense)?;
+        if left == 0 {
+            return Ok(fixed);
+        }
+        // A chart of a few points far apart strays further between them than its samples lie
+        // apart, too far to be taken onto the curve: put them on it at each doubling instead,
+        // while they are still near.
+        let mut stepwise = pts.to_vec();
+        while stepwise.len() < 33 {
+            let (on, left) = self.onto_intersection(n, double(&stepwise)?)?;
+            if left > 0 {
+                return Ok(fixed);
+            }
+            stepwise = on;
+        }
+        Ok(stepwise)
+    }
+
+    /// Each point put on an intersection curve, but one that would move further than the points
+    /// lie apart (onto another branch) stays where it is; and how many stayed.
+    fn onto_intersection(&mut self, n: &Node, pts: Vec<V>) -> Result<(Vec<V>, usize), GeomError> {
+        let step = pts.windows(2).map(|w| dist(w[0], w[1])).fold(f64::NEG_INFINITY, f64::max);
         let s = n.get("surface").map(|f| f.list().to_vec()).unwrap_or_default();
         if s.len() < 2 {
             return gerr("intersection without two surfaces");
         }
-        let mut fixed = Vec::new();
-        for q in dense {
+        let (mut fixed, mut left) = (Vec::new(), 0);
+        for q in pts {
             let was = std::mem::replace(&mut self.careful, true);
             let q2 = self.on_intersection(n, q);
             self.careful = was;
             let q2 = q2?;
-            fixed.push(if dist(q, q2) <= step { q2 } else { q });
+            if dist(q, q2) <= step {
+                fixed.push(q2);
+            } else {
+                left += 1;
+                fixed.push(q);
+            }
         }
-        Ok(fixed)
+        Ok((fixed, left))
     }
 
     /// The point of an intersection curve nearest q: on both its surfaces, or for a blend's
@@ -3063,5 +3091,24 @@ mod tests {
         assert!(dist(kept, q) < 1e-9 && dist(solved, q) > 1e-6, "{kept:?} {solved:?}");
         // where they cross, a point goes onto the line
         assert!(dist(meet(0.5, [0.0101, 1e-4, 0.003]).0, [0.01, 0.0, 0.003]) < 1e-9);
+    }
+
+    #[test]
+    fn a_sparse_chart_of_a_long_crossing_lies_on_both_surfaces() {
+        // a 75 degree cone cut by a plane beside its axis, charted by three points far apart
+        let (r, c, half) = (0.025, 0.03, 75f64.to_radians());
+        // (a negative height: the branch on the other side)
+        let at = |h: f64| -> V { [c, ((r + h.abs() * half.tan()).powi(2) - c * c).sqrt().copysign(h), h.abs()] };
+        let node = |index: i64, name: &str, f: Vec<(&str, F)>| (index, Node { ty: 0, name: name.into(), index, f: f.into_iter().map(|(k, v)| (k.to_string(), v)).collect() });
+        let nodes = [
+            node(1, "CONE", vec![("pvec", F::V3([0.0; 3])), ("axis", F::V3([0.0, 0.0, 1.0])), ("x_axis", F::V3([1.0, 0.0, 0.0])), ("radius", F::Real(r)), ("sin_half_angle", F::Real(half.sin())), ("cos_half_angle", F::Real(half.cos()))]),
+            node(2, "PLANE", vec![("pvec", F::V3([c, 0.0, 0.0])), ("normal", F::V3([1.0, 0.0, 0.0])), ("x_axis", F::V3([0.0, 1.0, 0.0]))]),
+            node(3, "CHART", vec![("hvec", F::List([0.15, 0.002, -0.05].iter().map(|h| F::V3(at(*h))).collect()))]),
+            node(4, "INTERSECTION", vec![("chart", F::Ptr(3)), ("surface", F::List(vec![F::Ptr(1), F::Ptr(2)]))]),
+        ];
+        let part = Partition { modeller: String::new(), schema: String::new(), nodes: nodes.into_iter().collect(), order: vec![1, 2, 3, 4], warnings: vec![] };
+        let pts = Converter::new(&part).refined_chart(4);
+        let worst = pts.iter().map(|p| (p[0] - c).abs().max(((p[0].hypot(p[1]) - r - p[2] * half.tan()) * half.cos()).abs())).fold(0.0, f64::max);
+        assert!(pts.len() >= 33 && worst < 1e-8, "{} points: {worst:.2e}", pts.len());
     }
 }

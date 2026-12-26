@@ -320,20 +320,39 @@ class Converter:
         out = pts
         try:
             if len(pts) >= 2:
-                dense = pts
-                # a closed chart too: an edge on a few of its points would bulge between them
-                while len(dense) < 33:
-                    c = _interp(dense)
+                def double(d):
+                    c = _interp(d)
                     lo, hi = c.domain
-                    k = 2 * (len(dense) - 1)
-                    dense = [c(lo + (hi - lo) * i / k) for i in range(k + 1)]
-                step = max(math.dist(a, b) for a, b in zip(dense, dense[1:]))
-                moved = [(q, self.on_intersection(n, q)) for q in dense]
-                out = [q2 if math.dist(q, q2) <= step else q for q, q2 in moved]
+                    k = 2 * (len(d) - 1)
+                    return [c(lo + (hi - lo) * i / k) for i in range(k + 1)]
+                # a closed chart too: an edge on a few of its points would bulge between them
+                dense = pts
+                while len(dense) < 33:
+                    dense = double(dense)
+                out, left = self.onto_intersection(n, dense)
+                if left:
+                    # A chart of a few points far apart strays further between them than its
+                    # samples lie apart, too far to be taken onto the curve: put them on it at
+                    # each doubling instead, while they are still near.
+                    stepwise = pts
+                    while len(stepwise) < 33:
+                        stepwise, left = self.onto_intersection(n, double(stepwise))
+                        if left:
+                            break
+                    else:
+                        out = stepwise
         except (GeomError, ValueError, ZeroDivisionError, AttributeError, TypeError, KeyError):
             out = pts
         self._surf_eval[key] = out
         return out
+
+    def onto_intersection(self, n: Node, pts):
+        """Each point put on an intersection curve, but one that would move further than the
+        points lie apart (onto another branch) stays where it is; and how many stayed."""
+        step = max(math.dist(a, b) for a, b in zip(pts, pts[1:]))
+        moved = [(q, self.on_intersection(n, q)) for q in pts]
+        on = [math.dist(q, q2) <= step for q, q2 in moved]
+        return [q2 if ok else q for (q, q2), ok in zip(moved, on)], on.count(False)
 
     def on_intersection(self, n: Node, q):
         """The point of an intersection curve nearest q: on both its surfaces, or for a blend's

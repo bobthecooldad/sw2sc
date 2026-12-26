@@ -603,6 +603,8 @@ Sketch relations whose point handles carry a tag the file gives no handle class 
   feature SolidCraft refused most often as not supported yet, and how often.
 
 ### Fixed
+- An intersection edge whose chart is a few points far apart is now put on its surfaces. It was drawn off
+  them, the face it bounded was left out and the stored solid opened as surfaces without a volume. Both converters.
 - Work with SolidCraft 0.69: it now notes that a cut removes all of a body, which the plugin took
   for a failed check, so every part arrived as its plain solid.
 
