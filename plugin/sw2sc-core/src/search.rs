@@ -2721,6 +2721,61 @@ fn rounds_kept(ctx: &mut Ctx, choices: &Choices, p: Picks, f: &Feature, edges: &
     (p, d, r)
 }
 
+/// The pairs of a fillet's picked edges whose rounds run into each other across the face between
+/// them: straight, parallel, on one face and nearer than their two radii. SolidCraft refuses such
+/// rounds picked with others, or rolls them off as one; in a round of their own
+/// (`design::meeting_round`) they meet in a crease, as SolidWorks builds them. None where the
+/// fillet has no such pair, or nothing but them of one size.
+fn meeting_pairs(ctx: &mut Ctx, choices: &Choices, p: &Picks, f: &Feature, edges: &[(Value, String)]) -> Option<Vec<[String; 2]>> {
+    let mut names: Vec<&String> = Vec::new();
+    for e in edges {
+        if !names.contains(&&e.1) {
+            names.push(&e.1);
+        }
+    }
+    let sizes: Vec<f64> = f.radius_mm.iter().copied().chain(f.variable_radii_mm.iter().map(|r| r.1)).collect();
+    let which = p.get(&format!("radii:{}", f.name)).and_then(Value::as_array);
+    let size = |i: usize| sizes.get(which.map_or(Some(0), |w| w.get(i)?.as_u64().map(|n| n as usize))?).copied();
+    let mut before = ctx.design(choices, p, Some(&f.name));
+    before["features"].as_array_mut()?.pop();
+    let all = ctx.ev.edges(&before)?;
+    // (each picked edge as a straight line: its start, unit direction and length, and its size)
+    let lines: Vec<(&String, [f64; 3], [f64; 3], f64, f64)> = names.iter().enumerate().filter_map(|(i, &name)| {
+        let e = all.as_array()?.iter().find(|e| e["name"] == name.as_str())?;
+        let (a, b) = (v3(&e["start"]), v3(&e["end"]));
+        let d = [0, 1, 2].map(|k| b[k] - a[k]);
+        let l = d.iter().map(|x| x * x).sum::<f64>().sqrt();
+        let straight = l > 1e-9 && e["length"].as_f64().is_some_and(|x| (x - l).abs() < 1e-6);
+        straight.then(|| Some((name, a, d.map(|x| x / l), l, size(i)?)))?
+    }).collect();
+    let mut near: Vec<(f64, usize, usize)> = Vec::new();
+    for (i, a) in lines.iter().enumerate() {
+        for (j, b) in lines.iter().enumerate().skip(i + 1) {
+            let dot = |x: [f64; 3], y: [f64; 3]| (0..3).map(|k| x[k] * y[k]).sum::<f64>();
+            let to = [0, 1, 2].map(|k| b.1[k] - a.1[k]);
+            let along = dot(to, a.2);
+            let apart = (dot(to, to) - along * along).max(0.0).sqrt();
+            // (side by side: their spans along the line overlap)
+            let other = along + b.3 * dot(b.2, a.2);
+            let beside = along.min(other) < a.3 - 1e-6 && along.max(other) > 1e-6;
+            let one_face = fillets::split(a.0).iter().any(|x| fillets::split(b.0).contains(x));
+            if dot(a.2, b.2).abs() > 1.0 - 1e-9 && beside && one_face && apart > 1e-6 && apart < a.4 + b.4 - 1e-6 {
+                near.push((apart, i, j));
+            }
+        }
+    }
+    near.sort_by(|x, y| x.0.total_cmp(&y.0));
+    let mut taken = HashSet::new();
+    let pairs: Vec<[String; 2]> = near.into_iter().filter_map(|(_, i, j)| {
+        if taken.contains(&i) || taken.contains(&j) {
+            return None;
+        }
+        taken.extend([i, j]);
+        Some([lines[i].0.clone(), lines[j].0.clone()])
+    }).collect();
+    (!pairs.is_empty() && pairs.len() * 2 < names.len()).then_some(pairs)
+}
+
 fn v3(v: &Value) -> [f64; 3] {
     [0, 1, 2].map(|i| v[i].as_f64().unwrap_or(0.0))
 }
@@ -6587,6 +6642,13 @@ fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Pick
                         let read: Vec<Picks> = tries.iter().map(|p| p.with(&format!("radii:{}", f.name), json!(which))).collect();
                         tries.splice(0..0, read);
                     }
+                }
+                // each way again, after itself, with its rounds that run into each other on their own
+                if f.kind == "fillet" && !f.full_round && edges.len() > 2 {
+                    tries = tries.into_iter().flat_map(|p| {
+                        let meet = meeting_pairs(ctx, choices, &p, &f, &edges).map(|pairs| p.with(&format!("meet:{}", f.name), json!(pairs)));
+                        std::iter::once(p).chain(meet)
+                    }).collect();
                 }
                 for p2 in tries {
                     if ctx.late() {

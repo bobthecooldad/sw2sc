@@ -6,6 +6,12 @@ Each release has a survey log in `logs/survey-<version>.md`.
 ## [Unreleased]
 - Plugin: picked slot regions that run round a full circle are now read, so their cuts keep their
   outlines.
+- Plugin: a dimension across the gap to a patterned copy now drives the pattern's spacing
+  instead of conflicting with it.
+- Plugin: two rounds that run into each other across the face between their edges are now
+  rebuilt as a fillet of their own, meeting in a crease as SolidWorks builds them. One radius of the
+  pair is written one part in a million larger, which is what makes SolidCraft keep both.
+- Plugin: every further offset dimension of a sketch is now read with its current value.
 - Plugin: a cut drawn on a face is no longer placed on the mirrored side when most of its points
   sit on the part's own corners the other way round.
 - Plugin: the shape check no longer rejects a rebuild whose faces all match but whose edges are

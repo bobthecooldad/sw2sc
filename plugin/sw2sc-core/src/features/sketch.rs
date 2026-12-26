@@ -3613,6 +3613,8 @@ fn read_dimensions(b: &[u8], raw_tags: &Tags, declared: &Tags, sk: &mut Sketch, 
                 "sgLLDist" | "sgAnglDim" => count("sgLineHandle") >= 2,
                 "sgCircleDim" => count("sgArcHandle") >= 1,
                 "sgPntLineDist" => count("sgPointHandle") >= 1 && count("sgLineHandle") >= 1,
+                // (a further offset of the class names nothing: its value alone is current)
+                "sgSkOffsetDim" | "sgOffsetDim" => handles.is_empty() && b[j - 12..j - 10] == [1, 0],
                 _ => false,
             };
             if compatible {

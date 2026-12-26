@@ -78,13 +78,14 @@ fn vertex_end(b: &[u8], p: usize) -> Option<usize> {
     if b.get(p) != Some(&2) {
         return None;
     }
-    if zeros(b, p + 1, q) && ((b.get(q + 1).is_some_and(|c| *c >= 0x80) && zeros(b, q + 2, q + 4)) || named(q)) {
-        return Some(q);
-    }
-    // (a vertex on a full circle ends `02 00*7`, a reference's two classes following)
+    (zeros(b, p + 1, q) && ((b.get(q + 1).is_some_and(|c| *c >= 0x80) && zeros(b, q + 2, q + 4)) || named(q))).then_some(q)
+}
+
+/// The same for a vertex on a full circle, which ends `02 00*7`, a reference's two classes following.
+fn round_vertex_end(b: &[u8], p: usize) -> Option<usize> {
     let q = p + 8;
-    (zeros(b, p + 1, q) && b.get(q + 1).is_some_and(|c| *c >= 0x80) && zeros(b, q + 2, q + 4) && b.get(q + 5).is_some_and(|c| *c >= 0x80))
-        .then_some(q)
+    (b.get(p) == Some(&2) && zeros(b, p + 1, q) && b.get(q + 1).is_some_and(|c| *c >= 0x80) && zeros(b, q + 2, q + 4)
+        && b.get(q + 5).is_some_and(|c| *c >= 0x80)).then_some(q)
 }
 
 /// `at` at p, or where `within` allows it at the first offset after p that it matches.
@@ -148,7 +149,8 @@ fn contour(b: &[u8], p: usize, sketches: &BTreeSet<u32>, mut known: Option<(u32,
         p = if zeros(b, p, p + 2) {
             p + 2
         } else {
-            search(b, p, 2 * WRITTEN_OUT, vertex_end).or_else(|| model_edge(b, p, sketches, known))?
+            search(b, p, 2 * WRITTEN_OUT, vertex_end).or_else(|| model_edge(b, p, sketches, known))
+                .or_else(|| search(b, p, 2 * WRITTEN_OUT, round_vertex_end))?
         };
         let mut refs = Vec::new();
         for _ in 0..4 {
