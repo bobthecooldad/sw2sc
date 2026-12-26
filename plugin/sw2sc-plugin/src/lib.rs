@@ -616,7 +616,9 @@ fn open_assembly(sw: &SwFile, name: &str, ev: &mut HostEvaluator) -> Result<(ser
 struct Importer;
 
 impl Guest for Importer {
-    fn import_file(_entry: String, file: source::FileInfo, _options: String) -> Result<String, PluginError> {
+    fn import_file(_entry: String, file: source::FileInfo, options: String) -> Result<String, PluginError> {
+        let close = serde_json::from_str::<Value>(&options).is_ok_and(|o| o["close_rounds"] == true);
+        sw2sc_core::verify::CLOSE_ROUNDS.store(close, std::sync::atomic::Ordering::Relaxed);
         let mut bytes = Vec::with_capacity(file.size as usize);
         while (bytes.len() as u64) < file.size {
             let chunk = source::read("", bytes.len() as u64, CHUNK as u32)?;

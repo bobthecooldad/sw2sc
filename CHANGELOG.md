@@ -5,6 +5,8 @@ Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
 - Plugin: a polygon's size dimension on its inscribed construction circle now changes the polygon.
+- Lofts and cut lofts are now converted, with their guide curves. Where the guides run straight
+  from profile to profile, the walls are built ruled between each two profiles.
 - Plugin: a width that equal, tangent arcs already fix is now written as a reference dimension, so
   changing the other one no longer makes SolidCraft report a conflict.
 - Plugin: sketches hidden in the active display state are now hidden, not only those hidden in
@@ -88,7 +90,11 @@ Each release has a survey log in `logs/survey-<version>.md`.
 - An open profile's last side recorded as construction is tried as a drawn line in the rebuild.
 
 ### Added
-- Sketch relations whose point handles carry a tag the file gives no handle class are now read, so those
+- - The plugin's import dialog has a tick box, "Keep the feature tree when a round differs slightly" (off by default).
+  SolidCraft trims a round that runs off a narrow face with the side face, where SolidWorks keeps the edge. Ticked,
+  such a tree is kept when it is within 0.01% of the volume, and the report says by how much it differs.
+- A fillet whose picked edges mix inside and outside corners, which SolidCraft refuses, is tried on fewer edges.
+Sketch relations whose point handles carry a tag the file gives no handle class are now read, so those
   sketches keep their coincident, midpoint, symmetric and similar relations. Both converters.
 - A picked region whose record lists an edge of the model with no curve number, between two pieces of one
   curve, is now read. Both converters.
@@ -598,6 +604,8 @@ Each release has a survey log in `logs/survey-<version>.md`.
   feature SolidCraft refused most often as not supported yet, and how often.
 
 ### Fixed
+- An intersection edge whose chart is a few points far apart is now put on its surfaces. It was drawn off
+  them, the face it bounded was left out and the stored solid opened as surfaces without a volume. Both converters.
 - Work with SolidCraft 0.69: it now notes that a cut removes all of a body, which the plugin took
   for a failed check, so every part arrived as its plain solid.
 

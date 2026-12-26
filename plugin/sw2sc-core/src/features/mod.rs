@@ -15,6 +15,7 @@ pub mod extrudeends;
 pub mod planes;
 pub mod read;
 pub mod regions;
+mod lofts;
 pub mod ribs;
 pub mod sketch;
 pub mod splines;
@@ -555,6 +556,10 @@ pub struct Feature {
     pub combine_bodies: Vec<u32>,
     /// A sweep's path sketch (its profile sketch is `profile`).
     pub path: Option<String>,
+    /// A loft's profile sketches, in the order it goes through them.
+    pub sections: Vec<String>,
+    /// The sketches a loft's guide curves are drawn in.
+    pub guides: Vec<String>,
     /// A helical sweep's recorded pitch in mm and number of turns.
     pub helix: Option<(f64, f64)>,
     /// A sweep of a circle of this diameter (mm) along its path: no profile sketch is drawn.

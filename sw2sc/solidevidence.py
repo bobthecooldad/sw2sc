@@ -19,13 +19,13 @@ def _absorb_surface_inputs(feats: list) -> list:
             continue
         for j in range(i - 1, -1, -1):
             g = feats[j]
-            if g.kind in ("boss", "cut", "revolve", "revcut", "sweep", "sweepcut", "import"):
+            if g.kind in ("boss", "cut", "revolve", "revcut", "sweep", "sweepcut", "loft", "loftcut", "import"):
                 break
             if g.kind == "tbd" and g.cls == "moNetBlend_c":
                 g.kind, g.reason = "absorbed", "its surface is the cut's sheet, imported from the solid"
                 for k in range(j - 1, -1, -1):
                     h = feats[k]
-                    if h.kind in ("boss", "cut", "revolve", "revcut", "sweep", "sweepcut", "import"):
+                    if h.kind in ("boss", "cut", "revolve", "revcut", "sweep", "sweepcut", "loft", "loftcut", "import"):
                         break
                     if h.kind == "tbd" and h.cls == "mo3DProfileFeature_c":
                         h.kind, h.reason = "absorbed", "its curves made the surface the cut uses"

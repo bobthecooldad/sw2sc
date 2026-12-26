@@ -205,6 +205,42 @@ pub fn same_volume(a: Option<&Eval>, b: Option<&Eval>) -> bool {
     same_volume_within(a, b, SHAPE_REL)
 }
 
+/// The import option "Keep the feature tree when a round differs slightly": off unless the user
+/// ticks it.
+pub static CLOSE_ROUNDS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The share of the volume a rebuilt tree with a round may differ by, each way, with the option
+/// ticked. A round that runs off a face narrower than it, which SolidCraft trims with the side
+/// face where SolidWorks keeps the face's edge, is about half of this.
+pub const CLOSE_REL: f64 = 1e-4;
+
+/// Whether the option is ticked and `design` has a round that may account for a difference.
+pub fn close_rounds_allowed(design: &Value) -> bool {
+    CLOSE_ROUNDS.load(std::sync::atomic::Ordering::Relaxed)
+        && design["features"].as_array().into_iter().flatten().any(|f| f["type"] == "fillet" && f["suppressed"] != true)
+}
+
+/// The volume (mm3, both directions together) by which `design` differs from the part, where the
+/// option is ticked and the difference is small enough to keep the tree all the same.
+pub fn close_round<E: Evaluator + ?Sized>(ev: &mut E, reference: &Value, design: &Value) -> Option<f64> {
+    if !close_rounds_allowed(design) {
+        return None;
+    }
+    let (r, d) = (ev.evaluate(reference)?, ev.evaluate(design)?);
+    let volume = r.volume.filter(|v| *v > 0.0)?;
+    if !same(Some(&d), Some(&r)) || !same_volume_within(Some(&d), Some(&r), CLOSE_REL) {
+        return None;
+    }
+    // (a round that runs off a face on both sides differs in two pieces)
+    let mut apart = |a: &Value, b: &Value| match ev.difference_pieces(a, b) {
+        Some(pieces) => Some(pieces.iter().map(|p| p.0.abs()).sum::<f64>()),
+        None => ev.difference_volume(a, b).map(f64::abs),
+    };
+    let extra = apart(design, reference)?;
+    let missing = apart(reference, design)?;
+    (extra.max(missing) <= CLOSE_REL * volume).then_some(extra + missing)
+}
+
 /// [`same_volume`] with the share of the volume allowed given ([`shape_rel`]).
 pub fn same_volume_within(a: Option<&Eval>, b: Option<&Eval>, rel: f64) -> bool {
     let (Some(a), Some(b)) = (a, b) else { return false };
@@ -523,7 +559,7 @@ pub fn fully_decoded(feats: &[Feature]) -> bool {
     if feats.iter().any(|f| f.kind == "sheetbase") && !feats.iter().any(|f| f.kind == "sheetrule") {
         return false;
     }
-    let solid = feats.iter().any(|f| ["boss", "cut", "revolve", "revcut", "sweep", "sheetbase"].contains(&f.kind.as_str()));
+    let solid = feats.iter().any(|f| ["boss", "cut", "revolve", "revcut", "sweep", "loft", "sheetbase"].contains(&f.kind.as_str()));
     // A source consisting of imported bodies and reference features is already decoded.
     solid || feats.iter().any(|f| f.kind == "import" && f.import_body.is_some())
 
