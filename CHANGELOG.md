@@ -6,6 +6,11 @@ Each release has a survey log in `logs/survey-<version>.md`.
 ## [Unreleased]
 - A second thin extrude of a part is no longer left unread, and a plain extrude drawn on a thin
   one is no longer taken for a thin one with no wall. Both converters.
+- Plugin: a cut through both halves of a circle a line runs across now cuts the whole circle, a
+  split's plane is also tried as its record gives it in the plane's own axes, a split may take any
+  of a part's bodies, and the shape check now pairs a round face SolidCraft cuts at its seam and
+  tells apart faces two bodies name alike.
+- The shape check no longer draws sketches in its comparison pictures, so a sketch the part shows is not counted as a shape difference.
 - Plugin: a scale keeps the factors it was given where its record lists the bodies it scales, scales every body, and an uneven scale no longer writes a file SolidCraft refuses to read.
 - Plugin: a fillet on the floor of a shelled part (a tub) is now rebuilt.
 - Combines of all the part's bodies are now rebuilt, the way they combine checked against the shape.
