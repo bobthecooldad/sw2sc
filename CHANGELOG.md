@@ -4,6 +4,7 @@ Versions follow [semantic versioning](https://semver.org). The version is in `VE
 Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
+- Plugin: a fillet or chamfer can find an edge on a rib's flat face, which SolidWorks numbers as a side and SolidCraft names the rib's start or end.
 - Plugin: a cut whose outline is closed by the part's own edges is also tried on the sketch's other
   possible planes, instead of being given up when it does not close on the first.
 - Plugin: a cut's points on the part's corners only choose its plane where some of its lines also lie along the part's edges (a part had stopped rebuilding).
