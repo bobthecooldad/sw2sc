@@ -5,6 +5,7 @@ use sw2sc_core::convert::convert_part;
 use sw2sc_core::swfile::SwFile;
 
 fn main() {
+    sw2sc_core::verify::CLOSE_ROUNDS.store(std::env::var_os("SW2SC_CLOSE_ROUNDS").is_some(), std::sync::atomic::Ordering::Relaxed);
     let mut args = std::env::args().skip(1);
     let p = args.next().expect("a part");
     let mut design_out = None;
