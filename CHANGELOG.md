@@ -4,6 +4,8 @@ Versions follow [semantic versioning](https://semver.org). The version is in `VE
 Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
+- Plugin: a width that equal, tangent arcs already fix is now written as a reference dimension, so
+  changing the other one no longer makes SolidCraft report a conflict.
 - Plugin: when two features use one sketch, the copy's dimensions now follow the original's, so
   changing a dimension moves both features.
 - Dimension check: a dimension of a sketch of circles that no feature uses is now tested by
