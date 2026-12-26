@@ -23,6 +23,17 @@ pub fn as_wide_as_a_face(errors: &[String]) -> bool {
     !errors.is_empty() && errors.iter().all(|m| m.contains("not supported yet") && m.contains("as wide as a face"))
 }
 
+/// Where the edge is that SolidCraft says a round takes the whole of.
+pub fn whole_edge_at(message: &str) -> Option<[f64; 3]> {
+    let (_, rest) = message.split_once("at the edge at (")?;
+    let (point, rest) = rest.split_once(')')?;
+    if !rest.starts_with(": its corners take the whole of the edge") {
+        return None;
+    }
+    let v: Vec<f64> = point.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+    <[f64; 3]>::try_from(v).ok()
+}
+
 /// Whether SolidCraft's error says it can't build a round, rather than that its edges are wrong.
 pub fn refusal(message: &str) -> bool {
     message.contains("not supported yet") || message.starts_with("SMLib ")

@@ -6,6 +6,10 @@ Each release has a survey log in `logs/survey-<version>.md`.
 ## [Unreleased]
 - Plugin: a rebuild with the part's volume, area and box but its mass elsewhere is retried with a
   sketch turned half round in its plane, so a plane read the wrong way round no longer loses the tree.
+- A cut or boss saved ahead of the sketch drawn inside it now finds that sketch. Both converters.
+- Plugin: a sketch on an offset plane goes on that plane where it was read along itself, a cut up to the next face from it is tried both ways, and a mirror about such a plane finds it.
+- A round with one edge SolidCraft says it takes the whole of is tried without that edge. Both converters.
+- A part with a long feature tree no longer runs the plugin out of stack.
 - A second thin extrude of a part is no longer left unread, and a plain extrude drawn on a thin
   one is no longer taken for a thin one with no wall. Both converters.
 - Plugin: a cut through both halves of a circle a line runs across now cuts the whole circle, a
