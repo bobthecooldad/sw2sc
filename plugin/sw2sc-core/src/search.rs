@@ -1746,7 +1746,8 @@ fn search(ctx: &mut Ctx, guided: bool) -> Option<Value> {
                 }
             };
             let center_rank = |k: usize| !sk.planes.get(k).is_some_and(|(frame, _)| first_extrude_plane_matches(ctx.feats, name, frame));
-            let unsupported = |k: usize| next_sketches.contains(name) && ctx.ref_planes.as_ref().is_some_and(|planes|
+            // (a sketch on an offset plane lies where no face need be)
+            let unsupported = |k: usize| next_sketches.contains(name) && !sk.planes[k].1.ends_with("(on the offset plane)") && ctx.ref_planes.as_ref().is_some_and(|planes|
                 !planes.is_empty() && !plane_has_reference_support(&sk.planes[k].0, planes));
             // the ends of an extrusion's own depth say which plane it starts from
             let unrecorded = |k: usize| extrudeends::depth_misfit(ctx.feats, name, &sk.planes[k].0);
@@ -2658,6 +2659,11 @@ fn mirror_planes(ctx: &mut Ctx, f: &Feature, choices: &Choices, picks: &Picks) -
         if far && !along {
             add(own, *x, *y);
         }
+        // (and the other way along them: the translation may be kept inverted, as some sketch
+        // planes' is)
+        if far {
+            add(own.map(|c| -c), *x, *y);
+        }
     }
     let d = ctx.design(choices, picks, None);
     let faces = ctx.body_faces(&d);
@@ -2716,6 +2722,22 @@ fn rounds_kept(ctx: &mut Ctx, choices: &Choices, p: Picks, f: &Feature, edges: &
         let (d2, r2) = ctx.prefix(choices, &alone, &f.name);
         if r2.as_ref().is_some_and(|e| e.errors.is_empty()) {
             return (alone, d2, r2);
+        }
+    }
+    // one picked edge SolidCraft says the round takes the whole of: the others without it (the
+    // shape check then says whether SolidWorks rounded it)
+    if f.kind == "fillet" && !f.full_round && edges.len() > 1 {
+        if let Some(at) = r.as_ref().and_then(|e| e.errors.iter().find_map(|m| crate::left_out::whole_edge_at(m))) {
+            let far = |e: &(Value, String)| (0..3).map(|k| (e.0[k].as_f64().unwrap_or(f64::MAX) - at[k]).powi(2)).sum::<f64>();
+            if let Some(worst) = (0..edges.len()).min_by(|&a, &b| far(&edges[a]).total_cmp(&far(&edges[b]))).filter(|&n| far(&edges[n]) < 1e-4) {
+                let mut rest = edges.to_vec();
+                rest.remove(worst);
+                let fewer = p.with(&f.name, edges_value(&rest));
+                let (d2, r2) = ctx.prefix(choices, &fewer, &f.name);
+                if r2.as_ref().is_some_and(|e| e.errors.is_empty()) {
+                    return (fewer, d2, r2);
+                }
+            }
         }
     }
     let mixed = |r: &Option<Eval>| r.as_ref().is_some_and(|e| e.errors.iter().any(|m| m.contains("a convex and a concave round meeting")));
@@ -4672,6 +4694,14 @@ fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Pick
                 // beyond it, that is through all (span 0)
                 end_spans.extend(["positive", "negative", "symmetric"].map(|side| (side, 0.0)));
             }
+            // (a cut up to the next face from a sketch on an offset plane, mid-part: through both
+            // ways from there first)
+            let mid_part = ctx.by_fname(f.profile.as_deref().unwrap_or("")).and_then(|g| g.sketch.as_ref())
+                .is_some_and(|sk| sk.planes.first().is_some_and(|p| p.1.ends_with("(on the offset plane)")));
+            if f.kind == "cut" && f.end_type == Some(2) && !first && mid_part {
+                end_spans.retain(|e| *e != ("symmetric", 0.0));
+                end_spans.insert(0, ("symmetric", 0.0));
+            }
             // a boss through all reaches as far as the body does: the distance from its sketch
             // plane to the body's box
             let mut spans: HashMap<&str, f64> = HashMap::new();
@@ -4901,7 +4931,10 @@ fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Pick
                     _ => ["positive", "negative", "symmetric"],
                 }
             } else { through_order(ctx, &f) };
-            let order = extrude_order(&f, order);
+            let mut order = extrude_order(&f, order);
+            if f.kind == "cut" && f.end_type == Some(2) && !first && mid_part {
+                order.sort_by_key(|side| *side != "symmetric"); // stable
+            }
             let mut attempts: Vec<Attempt> = Vec::new();
             for (side, open, long) in &ways {
                 for to in &tos {

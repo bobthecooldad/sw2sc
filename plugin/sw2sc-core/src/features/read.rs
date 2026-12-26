@@ -3526,6 +3526,7 @@ fn read_stream(sw: &SwFile, stream: &str) -> Option<Vec<Feature>> {
     own_later_sketches(&mut out, &kw);
     let mut out = place_holes(out);
     super::ribs::finish(&mut out, b);
+    planes_offset_along_themselves(&mut out);
     super::regions::read(b, &mut out);
     turn_loose_polygons(&mut out);
     // NOTE: the saved solid is used ONLY by the rebuild check, never to source feature geometry
@@ -4185,18 +4186,39 @@ fn inverse_rotation_origin(frame: &[V3; 3], translation: V3) -> V3 {
 /// Retain alternative interpretations of recorded rigid transforms for the rebuild check.
 fn rotation_planes(sk: &mut Sketch) {
     let recorded = sk.planes.clone();
+    // a frame read after a plane reference is a recorded transform too, though found by its shape
+    let turned = |how: &str| how.contains("rotation") || how.contains("frame after its plane reference");
     for (fr, how) in &recorded {
-        if how.contains("rotation") {
+        if turned(how) {
             sk.add_plane(&(transpose(&fr.0), fr.1), &format!("{how} (transposed)"), false);
         }
     }
     for (fr, how) in &recorded {
-        if !how.contains("rotation") || !fr.1.iter().any(|v| v.abs() > 1e-12) {
+        if !turned(how) || !fr.1.iter().any(|v| v.abs() > 1e-12) {
             continue;
         }
         let origin = inverse_rotation_origin(&fr.0, fr.1);
         sk.add_plane(&(fr.0, origin), &format!("{how} (inverse translation)"), false);
         sk.add_plane(&(transpose(&fr.0), origin), &format!("{how} (transposed, inverse translation)"), false);
+    }
+}
+
+/// A plane offset along itself would not have moved: a reference plane that reads that way keeps
+/// its offset inverted, and a sketch on it goes first where the offset then takes it out.
+fn planes_offset_along_themselves(features: &mut [Feature]) {
+    let along = |(r, t): &Frame| t.iter().any(|v| v.abs() > 1e-12) && (0..3).map(|k| r[2][k] * t[k]).sum::<f64>().abs() < 1e-12;
+    let wrong: Vec<Frame> = features.iter().filter(|f| f.kind == "plane").filter_map(|f| f.frame).filter(along).collect();
+    for sk in features.iter_mut().filter_map(|f| f.sketch.as_mut()) {
+        let Some(&((r, t), ref how)) = sk.planes.first() else { continue };
+        if !wrong.iter().any(|w| w.0 == r && w.1 == t) {
+            continue;
+        }
+        let how = format!("{how} (on the offset plane)");
+        let origin = inverse_rotation_origin(&r, t);
+        if let Some(at) = sk.planes.iter().position(|p| p.0 .0 == r && (0..3).all(|k| (p.0 .1[k] - origin[k]).abs() < 1e-9)) {
+            sk.planes.remove(at);
+        }
+        sk.planes.insert(0, ((r, origin), how));
     }
 }
 
