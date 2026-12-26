@@ -124,6 +124,9 @@ pub struct Outcome {
     /// The design, as it is delivered (`Placing`), that passed the whole check against the
     /// reference: that very design needs no second check.
     pub checked: Option<Value>,
+    /// The design is kept with a round that differs from the part by this volume (mm3): the user
+    /// ticked the option that allows it (`verify::close_round`).
+    pub close_round: Option<f64>,
     /// The rounds and chamfers the design keeps suppressed because SolidCraft can't build them
     /// (name, SolidCraft's message): it is the part but for those (`left_out`), never a match.
     pub left_out: Vec<(String, String)>,
@@ -543,7 +546,8 @@ impl Ctx<'_> {
             self.out.left_out = self.left_out.clone();
             return true;
         }
-        if !same(r.as_ref(), self.rf.as_ref()) || !same_volume_within(r.as_ref(), self.rf.as_ref(), shape_rel(&self.reference, d)) {
+        let rel = |of: &Value, d: &Value| if crate::verify::close_rounds_allowed(d) { shape_rel(of, d).max(crate::verify::CLOSE_REL) } else { shape_rel(of, d) };
+        if !same(r.as_ref(), self.rf.as_ref()) || !same_volume_within(r.as_ref(), self.rf.as_ref(), rel(&self.reference, d)) {
             return false;
         }
         // Totals and centres can agree for different solids. Require a geometric check after
@@ -552,11 +556,22 @@ impl Ctx<'_> {
         let reference = self.reference.clone();
         // (the design as it is delivered is the one compared: that takes as long as building a
         // large part four times, and is not done again for the same design)
-        let Some(placed) = placed else { return self.ev.shape_matches(&reference, d) || self.only_rounds_differ(d, d).is_some() };
+        let Some(placed) = placed else {
+            if self.ev.shape_matches(&reference, d) || self.only_rounds_differ(d, d).is_some() {
+                return true;
+            }
+            self.out.close_round = crate::verify::close_round(&mut *self.ev, &reference, d);
+            return self.out.close_round.is_some();
+        };
         let r = self.ev.evaluate(&placed);
-        if !same(r.as_ref(), self.rf.as_ref()) || !same_volume_within(r.as_ref(), self.rf.as_ref(), shape_rel(&self.reference, &placed)) 
-            || !self.ev.shape_matches(&reference, &placed) && self.only_rounds_differ(d, &placed).is_none() {
+        if !same(r.as_ref(), self.rf.as_ref()) || !same_volume_within(r.as_ref(), self.rf.as_ref(), rel(&self.reference, &placed)) {
             return false;
+        }
+        if !self.ev.shape_matches(&reference, &placed) && self.only_rounds_differ(d, &placed).is_none() {
+            self.out.close_round = crate::verify::close_round(&mut *self.ev, &reference, &placed);
+            if self.out.close_round.is_none() {
+                return false;
+            }
         }
         self.out.checked = Some(placed);
         true
@@ -2703,6 +2718,14 @@ fn rounds_kept(ctx: &mut Ctx, choices: &Choices, p: Picks, f: &Feature, edges: &
             return (alone, d2, r2);
         }
     }
+    let mixed = |r: &Option<Eval>| r.as_ref().is_some_and(|e| e.errors.iter().any(|m| m.contains("a convex and a concave round meeting")));
+    if f.kind == "fillet" && mixed(&r) {
+        // SolidCraft can't round the two kinds where they meet, and SolidWorks may have rounded
+        // only some of them: the edges that build the volume nearest the part's
+        if let Some(found) = fewer_edges(ctx, choices, &p, f, edges) {
+            return found;
+        }
+    }
     if f.kind != "fillet" || edges.len() < 2 || !refused(&r) {
         return (p, d, r);
     }
@@ -2719,6 +2742,37 @@ fn rounds_kept(ctx: &mut Ctx, choices: &Choices, p: Picks, f: &Feature, edges: &
     let p = p.with(&f.name, edges_value(&keep));
     let (d, r) = ctx.prefix(choices, &p, &f.name);
     (p, d, r)
+}
+
+/// Of the sets of fewer edges, at most six picked, the one SolidCraft builds with the volume
+/// nearest the part's, larger sets first where two are as near.
+fn fewer_edges(ctx: &mut Ctx, choices: &Choices, p: &Picks, f: &Feature, edges: &[(Value, String)]) -> Option<(Picks, Value, Option<Eval>)> {
+    let volume = ctx.rf.as_ref()?.volume?;
+    let mut names: Vec<&String> = Vec::new();
+    for e in edges {
+        if !names.contains(&&e.1) {
+            names.push(&e.1);
+        }
+    }
+    if !(2..=6).contains(&names.len()) {
+        return None;
+    }
+    let mut masks: Vec<u32> = (1..(1u32 << names.len()) - 1).collect();
+    masks.sort_by_key(|m| std::cmp::Reverse(m.count_ones()));
+    let mut best: Option<(f64, (Picks, Value, Option<Eval>))> = None;
+    for mask in masks {
+        if ctx.late() {
+            break;
+        }
+        let keep: Vec<(Value, String)> = edges.iter().filter(|e| names.iter().position(|n| **n == e.1).is_some_and(|i| mask & (1 << i) != 0)).cloned().collect();
+        let p2 = p.with(&f.name, edges_value(&keep));
+        let (d, r) = ctx.prefix(choices, &p2, &f.name);
+        let Some(off) = r.as_ref().filter(|e| e.errors.is_empty()).and_then(|e| e.volume).map(|v| (v - volume).abs()) else { continue };
+        if best.as_ref().is_none_or(|b| off < b.0 - 1e-6) {
+            best = Some((off, (p2, d, r)));
+        }
+    }
+    best.map(|b| b.1)
 }
 
 /// The pairs of a fillet's picked edges whose rounds run into each other across the face between

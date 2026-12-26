@@ -398,7 +398,7 @@ fn convert_shape(sw: &SwFile, name: &str, file_name: &str, ev: &mut dyn Evaluato
     let checked = outcome.checked.as_ref() == Some(&final_design);
     let (a, b) = if checked { (None, None) } else { (ev.evaluate(&design), ev.evaluate(&final_design)) };
     if !checked && (!same(b.as_ref(), a.as_ref()) || !same_volume_within(b.as_ref(), a.as_ref(), shape_rel(&design, &final_design))
-        || !ev.shape_matches(&design, &final_design)) {
+        || !ev.shape_matches(&design, &final_design) && crate::verify::close_round(ev, &design, &final_design).is_none()) {
         if std::env::var_os("SW2SC_TRACE").is_some() {
             eprintln!("trace: placed in its component: {:?}, the solid {:?}", b.as_ref().map(|e| (e.volume, e.area, e.com, &e.errors)), a.as_ref().map(|e| (e.volume, e.area, e.com)));
         }
@@ -425,6 +425,10 @@ fn convert_shape(sw: &SwFile, name: &str, file_name: &str, ev: &mut dyn Evaluato
         rep.details["shape_check"] = json!(format!("Differs from the original: {names} suppressed. The rest agrees."));
         rep.details["suppressed"] = json!(outcome.left_out.iter().map(|x| &x.0).collect::<Vec<_>>());
         rep.summary = format!("{name}: rebuilt from its {n} features, but NOT the original shape: SolidCraft can't build {names}, left suppressed. The rest agrees");
+    } else if let Some(apart) = outcome.close_round {
+        let note = format!("A round differs from the original by {apart:.2} mm3. The feature tree is kept because you ticked \"Keep the feature tree when a round differs slightly\".");
+        rep.details["shape_check"] = json!(note);
+        rep.item("degraded", "A round differs slightly", name, &note, "round_differs");
     } else if let Some(note) = ev.shape_check_note() {
         rep.details["shape_check"] = json!(note);
         rep.item("info", "Shape comparison", name, note, "shape_comparison");
@@ -436,7 +440,8 @@ fn convert_shape(sw: &SwFile, name: &str, file_name: &str, ev: &mut dyn Evaluato
         rep.item("info", "Radius made 0.0001 mm smaller", f, "It is exactly as wide as a face beside its edge, which SolidCraft can't round at the full radius. Its dimension keeps the original value.", "radius_eased");
     }
     if outcome.left_out.is_empty() {
-        rep.summary = format!("{name}: rebuilt from its {n} features (shape checked)");
+        let how = if outcome.close_round.is_some() { "a round differs slightly" } else { "shape checked" };
+        rep.summary = format!("{name}: rebuilt from its {n} features ({how})");
     }
     if missing > 0 {
         rep.item("degraded", "Sketch dimensions not retained", name,

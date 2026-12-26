@@ -77,7 +77,11 @@ Each release has a survey log in `logs/survey-<version>.md`.
 - An open profile's last side recorded as construction is tried as a drawn line in the rebuild.
 
 ### Added
-- Sketch relations whose point handles carry a tag the file gives no handle class are now read, so those
+- - The plugin's import dialog has a tick box, "Keep the feature tree when a round differs slightly" (off by default).
+  SolidCraft trims a round that runs off a narrow face with the side face, where SolidWorks keeps the edge. Ticked,
+  such a tree is kept when it is within 0.01% of the volume, and the report says by how much it differs.
+- A fillet whose picked edges mix inside and outside corners, which SolidCraft refuses, is tried on fewer edges.
+Sketch relations whose point handles carry a tag the file gives no handle class are now read, so those
   sketches keep their coincident, midpoint, symmetric and similar relations. Both converters.
 - A picked region whose record lists an edge of the model with no curve number, between two pieces of one
   curve, is now read. Both converters.
