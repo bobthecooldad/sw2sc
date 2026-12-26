@@ -4,6 +4,7 @@ Versions follow [semantic versioning](https://semver.org). The version is in `VE
 Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
+- Plugin: a polygon's size dimension on its inscribed construction circle now changes the polygon.
 - Plugin: a width that equal, tangent arcs already fix is now written as a reference dimension, so
   changing the other one no longer makes SolidCraft report a conflict.
 - Plugin: sketches hidden in the active display state are now hidden, not only those hidden in
