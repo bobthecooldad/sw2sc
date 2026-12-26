@@ -4,6 +4,7 @@ Versions follow [semantic versioning](https://semver.org). The version is in `VE
 Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
+- Plugin: an offset drawn to both sides of its lines now keeps both distances as dimensions.
 - Plugin: a dimension across the gap to a patterned copy now drives the pattern's spacing
   instead of conflicting with it.
 - Plugin: two rounds that run into each other across the face between their edges are now
