@@ -4,6 +4,7 @@ Versions follow [semantic versioning](https://semver.org). The version is in `VE
 Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
+- Plugin: a scale keeps the factors it was given where its record lists the bodies it scales, scales every body, and an uneven scale no longer writes a file SolidCraft refuses to read.
 - Dimension check: a note typed straight after a dimension's value (such as a fraction) is no
   longer read as part of the value.
 - Two holes in one sketch could be read round the same centre, leaving one hole out of the part.
