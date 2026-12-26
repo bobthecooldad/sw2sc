@@ -5744,8 +5744,8 @@ fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Pick
             false
         }
         "pattern" => {
-            let solid: Vec<&Feature> = sh.order[..i].iter().filter(|x| ["boss", "cut", "hole", "fillet", "chamfer"].contains(&x.kind.as_str())).collect();
-            let last_boss = solid.iter().enumerate().filter(|(_, x)| x.kind == "boss").map(|(k, _)| k).max().unwrap_or(0);
+            let solid: Vec<&Feature> = sh.order[..i].iter().filter(|x| ["boss", "cut", "revolve", "revcut", "hole", "fillet", "chamfer"].contains(&x.kind.as_str())).collect();
+            let last_boss = solid.iter().enumerate().filter(|(_, x)| x.kind == "boss" || x.kind == "revolve").map(|(k, _)| k).max().unwrap_or(0);
             let names = |s: &[&Feature]| s.iter().map(|x| x.name.clone()).collect::<Vec<_>>();
             let sets = [names(&solid[solid.len().saturating_sub(1)..]), names(&solid[(last_boss + 1).min(solid.len())..]), names(&solid[last_boss.min(solid.len())..])];
             let mut whats: Vec<Vec<String>> = Vec::new();
@@ -5756,7 +5756,7 @@ fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Pick
             }
             // then an earlier cut or hole of its own (two patterns, each of one of two holes), the
             // last four, and those cuts and holes without the rounds between them
-            let after: Vec<&Feature> = solid[(last_boss + 1).min(solid.len())..].iter().copied().filter(|x| x.kind == "cut" || x.kind == "hole").collect();
+            let after: Vec<&Feature> = solid[(last_boss + 1).min(solid.len())..].iter().copied().filter(|x| ["cut", "revcut", "hole"].contains(&x.kind.as_str())).collect();
             let mut more: Vec<Vec<String>> = after.iter().rev().take(4).map(|x| vec![x.name.clone()]).collect();
             if after.len() > 1 {
                 more.push(names(&after));
