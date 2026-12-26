@@ -17,7 +17,7 @@ use crate::features::{DraftRecord, Feature, Sketch};
 use crate::features::extrudeends;
 use crate::fillets::{self, Amap};
 use crate::pyfmt::{g, repr, round};
-use crate::verify::{fully_decoded, gap, same, same_volume, same_volume_within, shape_rel, Eval, Evaluator, MAX_FILLET_CHOICES, REL, SAME, TIME_BUDGET};
+use crate::verify::{fully_decoded, gap, same, same_volume_within, shape_rel, Eval, Evaluator, MAX_FILLET_CHOICES, REL, SAME, TIME_BUDGET};
 
 pub const MAX_TRIES: usize = 120;
 
