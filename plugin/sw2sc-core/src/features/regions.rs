@@ -75,8 +75,16 @@ fn vertex_end(b: &[u8], p: usize) -> Option<usize> {
     let q = p + 12;
     let named = |q: usize| b.get(q..q + 9).is_some_and(|x| x[..2] == [0xff, 0xff] && x[2] <= 0x40 && x[3] == 0
         && (4..=0x40).contains(&x[4]) && x[5] == 0 && x[6..8] == *b"mo");
-    (b.get(p) == Some(&2) && zeros(b, p + 1, q)
-        && ((b.get(q + 1).is_some_and(|c| *c >= 0x80) && zeros(b, q + 2, q + 4)) || named(q))).then_some(q)
+    if b.get(p) != Some(&2) {
+        return None;
+    }
+    if zeros(b, p + 1, q) && ((b.get(q + 1).is_some_and(|c| *c >= 0x80) && zeros(b, q + 2, q + 4)) || named(q)) {
+        return Some(q);
+    }
+    // (a vertex on a full circle ends `02 00*7`, a reference's two classes following)
+    let q = p + 8;
+    (zeros(b, p + 1, q) && b.get(q + 1).is_some_and(|c| *c >= 0x80) && zeros(b, q + 2, q + 4) && b.get(q + 5).is_some_and(|c| *c >= 0x80))
+        .then_some(q)
 }
 
 /// `at` at p, or where `within` allows it at the first offset after p that it matches.

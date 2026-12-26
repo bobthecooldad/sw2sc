@@ -4,6 +4,8 @@ Versions follow [semantic versioning](https://semver.org). The version is in `VE
 Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
+- Plugin: picked slot regions that run round a full circle are now read, so their cuts keep their
+  outlines.
 - Plugin: a cut drawn on a face is no longer placed on the mirrored side when most of its points
   sit on the part's own corners the other way round.
 - Plugin: the shape check no longer rejects a rebuild whose faces all match but whose edges are
