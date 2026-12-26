@@ -17,7 +17,7 @@ use crate::features::{DraftRecord, Feature, Sketch};
 use crate::features::extrudeends;
 use crate::fillets::{self, Amap};
 use crate::pyfmt::{g, repr, round};
-use crate::verify::{fully_decoded, gap, same, same_volume, same_volume_within, shape_rel, Eval, Evaluator, MAX_FILLET_CHOICES, REL, SAME, TIME_BUDGET};
+use crate::verify::{fully_decoded, gap, same, same_volume_within, shape_rel, Eval, Evaluator, MAX_FILLET_CHOICES, REL, SAME, TIME_BUDGET};
 
 pub const MAX_TRIES: usize = 120;
 
@@ -7819,11 +7819,11 @@ mod both_ways_spans_tests {
         assert!(!cannot_grow_back(false, 100.0, 90.0));
     }
 
-    /// The summed span is for both-ways bosses with equal decoded sides only: cuts keep the flag
-    /// but the search leaves them be, unequal sides a symmetric extent cannot place, and
+    /// The summed span is for both-ways bosses and cuts with equal decoded sides only: unequal
+    /// sides a symmetric extent cannot place, and
     /// through-all / no-flag / no-sides features get nothing.
     #[test]
-    fn doubled_span_is_for_both_ways_bosses_only() {
+    fn doubled_span_is_for_equal_both_ways_extrudes() {
         let mut f = Feature { kind: "boss".into(), both_ways: true, depth_mm: Some(10.0),
                               depth_sides_mm: vec![("D1".into(), 1, 10.0), ("D2".into(), -1, 10.0)],
                               ..Default::default() };
@@ -7834,7 +7834,7 @@ mod both_ways_spans_tests {
         assert_eq!(both_ways_spans(&f), None);       // the flag without decoded sides
         f.depth_sides_mm = vec![("D1".into(), 1, 10.0), ("D2".into(), -1, 10.0)];
         f.kind = "cut".into();
-        assert_eq!(both_ways_spans(&f), None);
+        assert_eq!(both_ways_spans(&f), Some(20.0));
         f.kind = "boss".into();
         f.through_all = true;
         assert_eq!(both_ways_spans(&f), None);

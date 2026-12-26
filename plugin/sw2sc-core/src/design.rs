@@ -6687,10 +6687,10 @@ pub fn design_tail(name: &str, feats: &[Feature], mut out: Vec<Value>, nid: i64)
 /// per-side depth each way about the sketch plane. SolidCraft's symmetric extent is the total
 /// distance, so the summed span is tried
 /// alongside the plain ones - only when the sides are equal, which a symmetric extent can
-/// represent. Unequal sides use distance2. Cuts carry the flag too, but the writer currently
-/// applies it to bosses. Mirrors sw2sc/design.py::_both_ways_spans.
+/// represent. Unequal sides use distance2. Bosses and cuts alike (the Python
+/// converter, sw2sc/design.py::_both_ways_spans, does bosses only).
 pub(crate) fn both_ways_spans(f: &Feature) -> Option<f64> {
-    if f.kind != "boss" || !f.both_ways || f.through_all || f.depth_sides_mm.len() != 2 { return None; }
+    if !["boss", "cut"].contains(&f.kind.as_str()) || !f.both_ways || f.through_all || f.depth_sides_mm.len() != 2 { return None; }
     let (_, s1, d1) = f.depth_sides_mm.iter().find(|s| s.0 == "D1")?;
     let (_, s2, d2) = f.depth_sides_mm.iter().find(|s| s.0 == "D2")?;
     if matches!(*s1, -1 | 1) && matches!(*s2, -1 | 1) && *s1 == -*s2 && d1.is_finite() && d2.is_finite() && *d1 > 0.0 && *d2 > 0.0
@@ -6699,7 +6699,7 @@ pub(crate) fn both_ways_spans(f: &Feature) -> Option<f64> {
 
 /// A second blind depth is needed when a symmetric extent cannot represent both sides.
 fn both_ways_depth2(f: &Feature) -> Option<f64> {
-    if f.kind != "boss" || !f.both_ways || f.through_all || f.mid_plane || f.depth_sides_mm.len() != 2 {
+    if !["boss", "cut"].contains(&f.kind.as_str()) || !f.both_ways || f.through_all || f.mid_plane || f.depth_sides_mm.len() != 2 {
         return None;
     }
     let (_, s1, d1) = f.depth_sides_mm.iter().find(|s| s.0 == "D1")?;
