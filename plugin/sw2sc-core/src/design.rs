@@ -6879,8 +6879,18 @@ fn share_sketch_params(features: &[Value], params: &mut [Value]) {
         }
     }
     for (own, theirs) in shared {
-        if let Some(p) = params.iter_mut().find(|p| p["name"] == own) {
-            p["expr"] = json!(theirs);
+        let names: HashSet<String> = params.iter().filter_map(|p| p["name"].as_str().map(String::from)).collect();
+        let expr = |n: &str| params.iter().find(|p| p["name"] == n).and_then(|p| p["expr"].as_str()).unwrap_or("").to_string();
+        // a value worked out from the dimension (the width an outside offset leaves): the two
+        // copies' dimensions are what is shared, and each value stays worked out from its own
+        let (mine, first) = (expr(&own), expr(&theirs));
+        let inner: Vec<(String, String)> = mine.split_whitespace().zip(first.split_whitespace())
+            .filter(|(a, b)| a != b && names.contains(*a) && names.contains(*b))
+            .map(|(a, b)| (a.to_string(), b.to_string())).collect();
+        for (own, theirs) in if inner.is_empty() { vec![(own, theirs)] } else { inner } {
+            if let Some(p) = params.iter_mut().find(|p| p["name"] == own) {
+                p["expr"] = json!(theirs);
+            }
         }
     }
 }

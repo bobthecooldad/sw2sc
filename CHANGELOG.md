@@ -4,6 +4,7 @@ Versions follow [semantic versioning](https://semver.org). The version is in `VE
 Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
+- A sketch used by two features keeps each copy's outline offset on that copy's own dimension, which follows the first copy's. The dimension check accepts a follower that reaches no profile when the first copy's responds.
 - Lofts and cut lofts are now converted, with their guide curves. Where the guides run straight
   from profile to profile, the walls are built ruled between each two profiles.
 - Plugin: a width that equal, tangent arcs already fix is now written as a reference dimension, so
