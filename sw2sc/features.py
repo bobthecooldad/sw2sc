@@ -2243,6 +2243,17 @@ def _place_holes(feats: list) -> list:
     # an extrude or revolve whose sketch wasn't found (none before it, or not a sketch read) can't
     # be built
     sketches = {f.name for f in out if f.kind == "sketch"}
+    # one written before the sketch inside it: the sketch right after it, which nothing else uses
+    used = {f.profile for f in out if f.profile}
+    i = 0
+    while i + 1 < len(out):
+        f, g = out[i], out[i + 1]
+        if f.kind in ("boss", "cut", "revolve", "revcut") and f.profile not in sketches \
+                and g.kind == "sketch" and g.name not in used:
+            out[i], out[i + 1] = g, f
+            f.profile = g.name
+            i += 1
+        i += 1
     for f in out:
         if f.kind in ("boss", "cut", "revolve", "revcut") and f.profile not in sketches:
             f.kind, f.reason = "tbd", "the sketch it uses wasn't found"

@@ -326,6 +326,9 @@ struct Ctx<'a> {
     left_out_sets: HashMap<String, Vec<Value>>,
     /// The design accepted in place of the one judged (`only_rounds_differ`).
     instead: Option<Value>,
+    /// How many designs may still be tried with a sketch turned (`turned_back`), and whether one is.
+    turns: u8,
+    turning: bool,
     /// When the search stops at a round or chamfer SolidCraft refuses every time, to leave the
     /// search without it its time.
     refused_until: f64,
@@ -352,6 +355,46 @@ fn sides_unknown(f: &Feature, r: &Eval) -> bool {
     f.regions.is_some() && r.errors.iter().any(|e| {
         ["inside", "outside", "left of", "right of", "both sides of"].iter().any(|side| e.starts_with(&format!("unknown profile {side} `")))
     })
+}
+
+/// Whether the two agree in volume, area and box but not in where their mass sits.
+fn elsewhere(a: &Eval, b: &Eval) -> bool {
+    let moved = Eval { com: b.com, ..a.clone() };
+    a.com.is_some() && b.com.is_some() && !same(Some(a), Some(b)) && same(Some(&moved), Some(b))
+}
+
+/// The design with one sketch on a plane turned half round its normal, and the same with one of
+/// the extrusions from that sketch on reversed.
+fn turns_of(d: &Value) -> Vec<Value> {
+    let Some(features) = d["features"].as_array() else { return vec![] };
+    let turned = |v: &Value| json!(v.as_array().map_or(vec![], |a| a.iter().map(|c| c.as_f64().map_or(0.0, |x| 0.0 - x)).collect::<Vec<_>>()));
+    let other = |i: usize| match features[i]["extent"]["direction"].as_str() {
+        Some("positive") => Some("negative"),
+        Some("negative") => Some("positive"),
+        _ => None,
+    };
+    let mut alone = Vec::new();
+    let mut with = Vec::new();
+    for (k, f) in features.iter().enumerate().rev() {
+        if f["type"] != "sketch" || f["plane"]["type"] != "custom" {
+            continue;
+        }
+        let mut t = d.clone();
+        let plane = &mut t["features"][k]["plane"]["plane"];
+        for axis in ["x_dir", "y_dir"] {
+            plane[axis] = turned(&plane[axis]);
+        }
+        for i in (k + 1..features.len()).rev() {
+            if let Some(way) = other(i) {
+                let mut u = t.clone();
+                u["features"][i]["extent"]["direction"] = json!(way);
+                with.push(u);
+            }
+        }
+        alone.push(t);
+    }
+    alone.extend(with);
+    alone
 }
 
 /// Python's `round(x, 6)` as a key part.
@@ -548,7 +591,7 @@ impl Ctx<'_> {
         }
         let rel = |of: &Value, d: &Value| if crate::verify::close_rounds_allowed(d) { shape_rel(of, d).max(crate::verify::CLOSE_REL) } else { shape_rel(of, d) };
         if !same(r.as_ref(), self.rf.as_ref()) || !same_volume_within(r.as_ref(), self.rf.as_ref(), rel(&self.reference, d)) {
-            return false;
+            return self.turned_back(d, r.as_ref());
         }
         // Totals and centres can agree for different solids. Require a geometric check after
         // the metric filter, including for multiple bodies and when booleans are unavailable.
@@ -575,6 +618,32 @@ impl Ctx<'_> {
         }
         self.out.checked = Some(placed);
         true
+    }
+
+    /// A design with the part's volume, area and box whose mass sits elsewhere has a feature at
+    /// the other end: a sketch read half a turn round in its plane. Each sketch of `d` is turned
+    /// in turn, alone and with one extrusion's direction reversed, and the design taken that is
+    /// the part (`instead`). Only for the first such design: the turns cost an evaluation each.
+    fn turned_back(&mut self, d: &Value, r: Option<&Eval>) -> bool {
+        let (Some(r), Some(rf)) = (r, self.rf.clone()) else { return false };
+        if self.turning || self.turns == 0 || !r.errors.is_empty() || !elsewhere(r, &rf) {
+            return false;
+        }
+        self.turns -= 1;
+        self.turning = true;
+        let found = turns_of(d).into_iter().any(|t| {
+            if self.late() {
+                return false;
+            }
+            let r = self.ev.evaluate(&t);
+            if !same(r.as_ref(), Some(&rf)) || !self.judge(&t) {
+                return false;
+            }
+            self.instead.get_or_insert(t);
+            true
+        });
+        self.turning = false;
+        found
     }
 
     /// Whether the design `d` (`placed` as it is delivered) is the part's own solid but for the
@@ -1034,7 +1103,7 @@ pub fn rebuild_placed(feats: &mut Vec<Feature>, reference: &Value, name: &str, e
         ref_planes: None, dead_ends: HashMap::new(), missed: HashMap::new(), ref_edges: None, ref_edge_lengths: Vec::new(),
         solid: false, solid_wanted: false, first_until: deadline - 0.6 * budget, deep_at: deadline - budget, patience: 0.1 * budget,
         unclosed: HashSet::new(), by_curves: HashSet::new(), closed: HashSet::new(), hopeless: None,
-        left_out: vec![], left_out_sets: HashMap::new(), instead: None, refused_until: deadline - 0.5 * budget,
+        left_out: vec![], left_out_sets: HashMap::new(), instead: None, turns: 2, turning: false, refused_until: deadline - 0.5 * budget,
     };
     // a part with a surface cut discards pieces the box check can't foresee: the relaxed pass
     // (which admits them) goes first (a body delete alone keeps the usual order: `deletebody`)
@@ -6906,7 +6975,7 @@ mod rebuild_tests {
                 reference: json!({}), ref_planes: None, dead_ends: HashMap::new(), missed: HashMap::new(), ref_edges: None, ref_edge_lengths: Vec::new(),
                 solid: false, solid_wanted: false, first_until: 0.0, deep_at: 0.0, patience: 0.0,
                 unclosed: HashSet::new(), by_curves: HashSet::new(), closed: HashSet::new(), hopeless: None,
-                left_out: vec![], left_out_sets: HashMap::new(), instead: None, refused_until: 0.0,
+                left_out: vec![], left_out_sets: HashMap::new(), instead: None, turns: 2, turning: false, refused_until: 0.0,
             };
             ctx.planes = [("Sketch2".to_string(), 0), ("Sketch3".to_string(), 0)].into();
             ctx.planes.insert(plane.0.into(), plane.1);
@@ -7413,7 +7482,7 @@ mod rebuild_tests {
             unsupported: HashMap::new(), reach: None, deepest: 0, fails: HashMap::new(),
             reference: json!({}), ref_planes: None, dead_ends: HashMap::new(), missed: HashMap::new(), ref_edges: None, ref_edge_lengths: Vec::new(),
             solid: false, solid_wanted: false, first_until: 0.0, deep_at: 0.0, patience: 0.0,
-            unclosed: HashSet::new(), by_curves: HashSet::new(), closed: HashSet::new(), hopeless: None, left_out: vec![], left_out_sets: HashMap::new(), instead: None, refused_until: 0.0,
+            unclosed: HashSet::new(), by_curves: HashSet::new(), closed: HashSet::new(), hopeless: None, left_out: vec![], left_out_sets: HashMap::new(), instead: None, turns: 2, turning: false, refused_until: 0.0,
         };
         split_face_tools(&mut ctx, &split, &Choices::new(), &Picks::new())
     }
@@ -7576,7 +7645,7 @@ mod rebuild_tests {
             unsupported: HashMap::new(), reach: None, deepest: 0, fails: HashMap::new(),
             reference, ref_planes: None, dead_ends: HashMap::new(), missed: HashMap::new(), ref_edges: None, ref_edge_lengths: Vec::new(),
             solid: false, solid_wanted: false, first_until: 0.0, deep_at: 0.0, patience: 0.0,
-            unclosed: HashSet::new(), by_curves: HashSet::new(), closed: HashSet::new(), hopeless: None, left_out: vec![], left_out_sets: HashMap::new(), instead: None, refused_until: 0.0,
+            unclosed: HashSet::new(), by_curves: HashSet::new(), closed: HashSet::new(), hopeless: None, left_out: vec![], left_out_sets: HashMap::new(), instead: None, turns: 2, turning: false, refused_until: 0.0,
         };
         let as_found = ctx.judge(&json!({"id": "candidate"}));
         // the same evidence decides where the design is placed for delivery first, and the placed
@@ -7634,6 +7703,20 @@ mod rebuild_tests {
         let mut inner = AcceptInspectedShape;
         let mut timed = Timed { inner: &mut inner, deadline: Rc::new(std::cell::Cell::new(10.0)), seen: HashMap::new(), evals: HashMap::new(), built: vec![], unlike: HashSet::new(), hits: 0, misses: 0 };
         assert!(timed.shape_matches(&json!({}), &json!({})));
+    }
+
+    #[test]
+    fn a_sketch_is_turned_alone_and_with_one_later_extrusion_reversed() {
+        let plane = json!({"type": "custom", "plane": {"origin": [0, 0, 0], "x_dir": [1.0, 0.0, 0.0], "y_dir": [0.0, 1.0, 0.0]}});
+        let d = json!({"features": [{"type": "sketch", "plane": plane}, {"type": "extrude", "extent": {"direction": "positive"}},
+                                    {"type": "extrude", "extent": {"direction": "symmetric"}}]});
+        let turns = turns_of(&d);
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0]["features"][0]["plane"]["plane"]["x_dir"], json!([-1.0, 0.0, 0.0]));
+        assert_eq!(turns[1]["features"][1]["extent"]["direction"], "negative");
+        let eval = |com: f64| Eval { volume: Some(1.0), area: Some(6.0), lo: Some([0.0; 3]), hi: Some([1.0; 3]), com: Some([0.5, 0.5, com]), ..Eval::default() };
+        assert!(elsewhere(&eval(0.4), &eval(0.6)));
+        assert!(!elsewhere(&eval(0.6), &eval(0.6)));
     }
 
     #[test]

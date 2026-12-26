@@ -5296,6 +5296,21 @@ fn place_holes(mut out: Vec<Feature>) -> Vec<Feature> {
     }
     // an extrude or revolve whose sketch wasn't found can't be built
     let sketches: HashSet<String> = out.iter().filter(|f| f.kind == "sketch").map(|f| f.name.clone()).collect();
+    // one written before the sketch inside it: the sketch right after it, which nothing else uses
+    let used: HashSet<String> = out.iter().filter_map(|f| f.profile.clone()).collect();
+    let mut i = 0;
+    while i + 1 < out.len() {
+        let f = &out[i];
+        if ["boss", "cut", "revolve", "revcut"].contains(&f.kind.as_str()) && !f.profile.as_ref().is_some_and(|p| sketches.contains(p))
+            && out[i + 1].kind == "sketch" && !used.contains(&out[i + 1].name)
+        {
+            out.swap(i, i + 1);
+            let name = out[i].name.clone();
+            out[i + 1].profile = Some(name);
+            i += 1;
+        }
+        i += 1;
+    }
     for f in out.iter_mut() {
         if ["boss", "cut", "revolve", "revcut"].contains(&f.kind.as_str()) && !f.profile.as_ref().is_some_and(|p| sketches.contains(p)) {
             f.kind = "tbd".into();
