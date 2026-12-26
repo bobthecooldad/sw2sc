@@ -512,6 +512,11 @@ pub fn renumbered_features(built: &Value, base_id: i64) -> Vec<Value> {
         if let Some(s) = g.get("points").and_then(|p| p.get("sketch")).and_then(Value::as_i64) {
             g["points"]["sketch"] = json!(remap.get(&s).copied().unwrap_or(s)); // a hole's sketch
         }
+        for link in g.pointer_mut("/sketch/links").and_then(Value::as_array_mut).into_iter().flatten() {
+            if let Some(s) = link["source"]["sketch"].as_i64() {
+                link["source"]["sketch"] = json!(remap.get(&s).copied().unwrap_or(s)); // a point projected from another sketch
+            }
+        }
         if let Some(s) = g.get("extent").and_then(|e| e.get("to_ref")).and_then(|r| r.get("sketch")).and_then(Value::as_i64) {
             g["extent"]["to_ref"]["sketch"] = json!(remap.get(&s).copied().unwrap_or(s)); // the point an extrude ends at
         }

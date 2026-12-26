@@ -6,6 +6,8 @@ Each release has a survey log in `logs/survey-<version>.md`.
 ## [Unreleased]
 - Plugin: the points that hold a sketch of converted edges to the model's corners are now projected
   from those corners, so the sketch follows when an earlier dimension changes.
+- Plugin: an offset drawn to both sides of construction lines now keeps both distances, and a
+  hole placed on a dimensioned point of a layout sketch follows that dimension.
 - Plugin: a diameter dimension that lands on a curve without a centre no longer stops the whole
   import.
 - A sketch used by two features keeps each copy's outline offset on that copy's own dimension, which follows the first copy's. The dimension check accepts a follower that reaches no profile when the first copy's responds.
