@@ -3120,7 +3120,7 @@ fn whole_numbers(b: &[u8], s: usize, e: usize) -> IndexMap<String, u32> {
 
 fn rel_head() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
-    R.get_or_init(|| Regex::new(r"(?s-u)([\x00-\xff])\x00\x00\x00\x02\x00[\x00\x01]\x00(?:\x00\x00){1,2}\xfe\xff\x00\x00").unwrap())
+    R.get_or_init(|| Regex::new(r"(?s-u)([\x00-\xff])\x00\x00\x00[\x02\x03]\x00[\x00\x01]\x00(?:\x00\x00){1,2}\xfe\xff\x00\x00").unwrap())
 }
 
 fn handle_re(short: bool) -> &'static Regex {
@@ -3949,7 +3949,7 @@ fn read_relations(b: &[u8], tags: &Tags, sk: &mut Sketch, s: usize, e: usize) {
         .collect();
     let first = sk.relations.len();
     for (n, &(st, mend, kind)) in heads.iter().enumerate() {
-        if b[st + 6] != 0 {
+        if b[st + 6] != 0 && b[st + 4] == 2 {
             continue; // no longer in force: it only ends the one before it
         }
         let end = if n + 1 < heads.len() { heads[n + 1].0 } else { e.min(mend + 200) };

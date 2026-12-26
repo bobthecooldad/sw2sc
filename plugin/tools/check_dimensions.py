@@ -8,6 +8,8 @@ without errors and move the solid. Outcomes per dimension:
 
     responds         the solid changed and rebuilt cleanly
     hidden           the body changed at the feature the dimension belongs to, and a later one hides it
+    reference        written as a reference dimension: its sketch's other dimensions and relations
+                     fix it, so it cannot be edited on its own
     missing          decoded from the source, but not a parameter of the delivery
     unlinked         a parameter that no sketch or feature uses
     wrong_value      the parameter does not hold the source value
@@ -21,7 +23,7 @@ The last two do not trust the reader: the part file lists each sketch's dimensio
 SolidWorks shows (its KeyWords stream), and every one must be read and agree as far as it is
 rounded there. Depths, radii and holes in that list are not compared.
 
-A part is verified when every dimension responds, or is hidden or reference_only, and the delivery holds no
+A part is verified when every dimension responds, or is hidden, reference or reference_only, and the delivery holds no
 import the source lacks. Agreement here says nothing about the shape: use check_shape.py for that.
 """
 from collections import Counter
@@ -40,7 +42,7 @@ import source_freedom
 from sw2sc.design import param_name
 from sw2sc.swfile import SwFile
 
-ACCEPTED = {"responds", "hidden", "reference_only"}
+ACCEPTED = {"responds", "hidden", "reference_only", "reference"}
 UNITS_MM = (1, 25.4, 10, 1000, 304.8)
 HOLE_SIZES = ("diameter", "depth", "cs_diameter", "cb_diameter", "cb_depth")
 
@@ -334,6 +336,8 @@ def check(cli, folder, source, design, jobs=3, listed=None):
         details.append("a parameter has no value")
     linked, before = users(design), fingerprint(base)
     sketches = {f.get("name"): f.get("sketch") for f in source if f.get("kind") == "sketch"}
+    held = {c.get("param") for f in design.get("features", []) if f.get("type") == "sketch"
+            for c in f["sketch"].get("constraints", []) if c.get("driven")}
     repeated = {n for n, k in Counter(e[0] for e in expected).items() if k > 1}
 
     def judge(item):
@@ -342,6 +346,8 @@ def check(cli, folder, source, design, jobs=3, listed=None):
             return name, "missing", "two source dimensions share this name"
         if name not in values:
             return name, "missing", ""
+        if name in held:
+            return name, "reference", ""
         if name not in linked:
             return name, "unlinked", ""
         now = values[name]
