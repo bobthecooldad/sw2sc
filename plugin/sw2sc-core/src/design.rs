@@ -6061,7 +6061,9 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                     return pending(name, feats, planes, choices, constraints, &selected, &face_of, loose_curves(out, &ids, &sk_of), nid, &feats[fi].name.clone());
                 };
                 let (tool, keep) = (&got[0], got[1].as_i64());
-                let body = out.iter().find_map(|x| x.get("body_names").and_then(|b| b.get(0)).and_then(Value::as_str).map(str::to_string)).unwrap_or_default();
+                // (the search names the body where the part has several)
+                let body = got.get(2).and_then(Value::as_str).map(str::to_string)
+                    .or_else(|| out.iter().find_map(|x| x.get("body_names").and_then(|b| b.get(0)).and_then(Value::as_str).map(str::to_string))).unwrap_or_default();
                 let mut g = json!({"id": nid, "name": f.name, "type": "split", "suppressed": false, "body": body,
                                    "plane": {"type": "origin", "name": "XY"}});
                 if let Some(line) = tool.get("line") {

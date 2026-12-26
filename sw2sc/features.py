@@ -1172,7 +1172,11 @@ def read(sw) -> list[Feature] | None:
             thin_record = _has_thin_extrude_record(recs, k, end, out)
             if d5 and ("Thin" in nm or "Thin" in m.group(1) or thin_record):
                 f.thin_mm = _kw_length(d5.group(1), b, r.offset, end, unit)
-            if thin_record and not f.thin_mm:
+            # (a plain extrude on a thin one's faces refers to its wall too: KeyWords gives it
+            # a depth and nothing else)
+            borrowed = m is not None and any(g.thin_mm for g in out) \
+                and re.findall(r'<Dimension Name="(D\d+)">', m.group(2)) == ["D1"]
+            if thin_record and not f.thin_mm and not borrowed:
                 f.kind, f.reason = "tbd", "thin extrude's thickness not read"
         elif r.cls in (REVOLVE, REVCUT):
             f = Feature("revolve" if r.cls == REVOLVE else "revcut", nm, r.offset, r.cls,
@@ -2239,6 +2243,17 @@ def _place_holes(feats: list) -> list:
     # an extrude or revolve whose sketch wasn't found (none before it, or not a sketch read) can't
     # be built
     sketches = {f.name for f in out if f.kind == "sketch"}
+    # one written before the sketch inside it: the sketch right after it, which nothing else uses
+    used = {f.profile for f in out if f.profile}
+    i = 0
+    while i + 1 < len(out):
+        f, g = out[i], out[i + 1]
+        if f.kind in ("boss", "cut", "revolve", "revcut") and f.profile not in sketches \
+                and g.kind == "sketch" and g.name not in used:
+            out[i], out[i + 1] = g, f
+            f.profile = g.name
+            i += 1
+        i += 1
     for f in out:
         if f.kind in ("boss", "cut", "revolve", "revcut") and f.profile not in sketches:
             f.kind, f.reason = "tbd", "the sketch it uses wasn't found"

@@ -5,6 +5,19 @@ Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
 - Plugin: a cut's points on the part's corners only choose its plane where some of its lines also lie along the part's edges (a part had stopped rebuilding).
+- Plugin: a part whose first shape is wider than the part itself, trimmed by a later cut, rebuilds: the search no longer holds it to the part's box, ends a boss up to a surface on the farthest face first, puts a row of cuts that fits the body before one that runs off it, and mirrors a pattern's original with it first.
+- Plugin: a rebuild with the part's volume, area and box but its mass elsewhere is retried with a
+  sketch turned half round in its plane, so a plane read the wrong way round no longer loses the tree.
+- A cut or boss saved ahead of the sketch drawn inside it now finds that sketch. Both converters.
+- Plugin: a sketch on an offset plane goes on that plane where it was read along itself, a cut up to the next face from it is tried both ways, and a mirror about such a plane finds it.
+- A round with one edge SolidCraft says it takes the whole of is tried without that edge. Both converters.
+- A part with a long feature tree no longer runs the plugin out of stack.
+- A second thin extrude of a part is no longer left unread, and a plain extrude drawn on a thin
+  one is no longer taken for a thin one with no wall. Both converters.
+- Plugin: a cut through both halves of a circle a line runs across now cuts the whole circle, a
+  split's plane is also tried as its record gives it in the plane's own axes, a split may take any
+  of a part's bodies, and the shape check now pairs a round face SolidCraft cuts at its seam and
+  tells apart faces two bodies name alike.
 - The shape check no longer draws sketches in its comparison pictures, so a sketch the part shows is not counted as a shape difference.
 - Plugin: a scale keeps the factors it was given where its record lists the bodies it scales, scales every body, and an uneven scale no longer writes a file SolidCraft refuses to read.
 - Plugin: a fillet on the floor of a shelled part (a tub) is now rebuilt.

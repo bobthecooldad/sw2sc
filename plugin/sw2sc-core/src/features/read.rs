@@ -497,6 +497,10 @@ fn recover(b: &[u8], named: Vec<Named>, kw: &str) -> Vec<Named> {
         }
     }
     let taken: HashSet<usize> = named.iter().map(|x| x.1.offset).collect();
+    // the one thin extrude class the file declares: a later thin extrude is a reference to it
+    let thin_classes: HashSet<&str> = named.iter().map(|x| x.1.cls.as_str()).filter(|c| matches!(*c, "moBossThin_c" | "moCutThin_c" | "moExtruThin_c")).collect();
+    let thin_class: Option<&str> = thin_classes.iter().next().copied().filter(|_| thin_classes.len() == 1);
+    let walls = walled_extrudes(kw);
     let mut extra: Vec<Named> = Vec::new();
     for (e, nm, t) in &listed {
         let units: Vec<u16> = nm.encode_utf16().collect();
@@ -529,7 +533,10 @@ fn recover(b: &[u8], named: Vec<Named>, kw: &str) -> Vec<Named> {
             // is, on SolidWorks 2014-2025 parts, more often another record named alike)
             if b[at - 1] & 0x80 != 0 && b[at - 3] & 0x80 != 0 && !taken.contains(&(at - 4)) {
                 let mut c = cls.clone().or_else(|| tag_cls.get(&u16_at(b, at - 4)).map(|s| s.to_string()));
-                if (e == "Extrusion" || e == "Cut") && !matches!(c.as_deref(), Some(BOSS) | Some(CUT) | Some("moCut_c")) {
+                if c.is_none() && e == "Extrusion" && nm.contains("Thin") && walls.contains(nm.as_str()) {
+                    c = thin_class.map(str::to_string);
+                }
+                if (e == "Extrusion" || e == "Cut") && !thin_class.is_some_and(|k| c.as_deref() == Some(k)) && !matches!(c.as_deref(), Some(BOSS) | Some(CUT) | Some("moCut_c")) {
                     // An untyped extrusion can be a boss or a cut. A name or
                     // an independently identified class must establish its kind.
                     c = if e == "Cut" || says_cut(nm) {
@@ -2574,7 +2581,11 @@ fn read_stream(sw: &SwFile, stream: &str) -> Option<Vec<Feature>> {
             // (a cut through a thin wall carries the wall's record too: one KeyWords lists with
             // no dimension at all is not thin itself)
             let bare = Regex::new(&format!(r#"<Extrusion [^>]*Name="{}"[^>]*/>"#, regex::escape(&escape(nm)))).unwrap().is_match(&kw);
-            if thin_record && !bare && f.thin_mm.is_none_or(|v| v == 0.0) {
+            // (a plain extrude on a thin one's faces refers to its wall too: KeyWords gives it
+            // a depth and nothing else)
+            let borrowed = out.iter().any(|g| g.thin_mm.is_some())
+                && re.captures(&kw).is_some_and(|c| matches!(&kw_dims(&c[2])[..], [(d, _)] if d == "D1"));
+            if thin_record && !bare && !borrowed && f.thin_mm.is_none_or(|v| v == 0.0) {
                 f.kind = "tbd".into();
                 f.reason = "thin extrude's thickness not read".into();
             }
@@ -3515,6 +3526,7 @@ fn read_stream(sw: &SwFile, stream: &str) -> Option<Vec<Feature>> {
     own_later_sketches(&mut out, &kw);
     let mut out = place_holes(out);
     super::ribs::finish(&mut out, b);
+    planes_offset_along_themselves(&mut out);
     super::regions::read(b, &mut out);
     turn_loose_polygons(&mut out);
     // NOTE: the saved solid is used ONLY by the rebuild check, never to source feature geometry
@@ -4174,18 +4186,39 @@ fn inverse_rotation_origin(frame: &[V3; 3], translation: V3) -> V3 {
 /// Retain alternative interpretations of recorded rigid transforms for the rebuild check.
 fn rotation_planes(sk: &mut Sketch) {
     let recorded = sk.planes.clone();
+    // a frame read after a plane reference is a recorded transform too, though found by its shape
+    let turned = |how: &str| how.contains("rotation") || how.contains("frame after its plane reference");
     for (fr, how) in &recorded {
-        if how.contains("rotation") {
+        if turned(how) {
             sk.add_plane(&(transpose(&fr.0), fr.1), &format!("{how} (transposed)"), false);
         }
     }
     for (fr, how) in &recorded {
-        if !how.contains("rotation") || !fr.1.iter().any(|v| v.abs() > 1e-12) {
+        if !turned(how) || !fr.1.iter().any(|v| v.abs() > 1e-12) {
             continue;
         }
         let origin = inverse_rotation_origin(&fr.0, fr.1);
         sk.add_plane(&(fr.0, origin), &format!("{how} (inverse translation)"), false);
         sk.add_plane(&(transpose(&fr.0), origin), &format!("{how} (transposed, inverse translation)"), false);
+    }
+}
+
+/// A plane offset along itself would not have moved: a reference plane that reads that way keeps
+/// its offset inverted, and a sketch on it goes first where the offset then takes it out.
+fn planes_offset_along_themselves(features: &mut [Feature]) {
+    let along = |(r, t): &Frame| t.iter().any(|v| v.abs() > 1e-12) && (0..3).map(|k| r[2][k] * t[k]).sum::<f64>().abs() < 1e-12;
+    let wrong: Vec<Frame> = features.iter().filter(|f| f.kind == "plane").filter_map(|f| f.frame).filter(along).collect();
+    for sk in features.iter_mut().filter_map(|f| f.sketch.as_mut()) {
+        let Some(&((r, t), ref how)) = sk.planes.first() else { continue };
+        if !wrong.iter().any(|w| w.0 == r && w.1 == t) {
+            continue;
+        }
+        let how = format!("{how} (on the offset plane)");
+        let origin = inverse_rotation_origin(&r, t);
+        if let Some(at) = sk.planes.iter().position(|p| p.0 .0 == r && (0..3).all(|k| (p.0 .1[k] - origin[k]).abs() < 1e-9)) {
+            sk.planes.remove(at);
+        }
+        sk.planes.insert(0, ((r, origin), how));
     }
 }
 
@@ -5263,6 +5296,21 @@ fn place_holes(mut out: Vec<Feature>) -> Vec<Feature> {
     }
     // an extrude or revolve whose sketch wasn't found can't be built
     let sketches: HashSet<String> = out.iter().filter(|f| f.kind == "sketch").map(|f| f.name.clone()).collect();
+    // one written before the sketch inside it: the sketch right after it, which nothing else uses
+    let used: HashSet<String> = out.iter().filter_map(|f| f.profile.clone()).collect();
+    let mut i = 0;
+    while i + 1 < out.len() {
+        let f = &out[i];
+        if ["boss", "cut", "revolve", "revcut"].contains(&f.kind.as_str()) && !f.profile.as_ref().is_some_and(|p| sketches.contains(p))
+            && out[i + 1].kind == "sketch" && !used.contains(&out[i + 1].name)
+        {
+            out.swap(i, i + 1);
+            let name = out[i].name.clone();
+            out[i + 1].profile = Some(name);
+            i += 1;
+        }
+        i += 1;
+    }
     for f in out.iter_mut() {
         if ["boss", "cut", "revolve", "revcut"].contains(&f.kind.as_str()) && !f.profile.as_ref().is_some_and(|p| sketches.contains(p)) {
             f.kind = "tbd".into();
