@@ -4,6 +4,9 @@ Versions follow [semantic versioning](https://semver.org). The version is in `VE
 Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
+- Plugin: a split cut by a sketch of two separate lines is now rebuilt, and older files'
+  split sketch references and hidden-sketch settings are read.
+- Plugin: a revolve drawn on both sides of its axis now turns one half of the profile.
 - Plugin: a fillet with several radii on many edges now takes each edge's radius from the round
   the part has beside it.
 - Plugin: the offset dimension of older files is now read, and an offset between two circles keeps
