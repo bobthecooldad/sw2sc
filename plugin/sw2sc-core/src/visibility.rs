@@ -4,7 +4,7 @@
 //!
 //! * class `moCompFeature_c` (its declaration, then the class number with the top bit set), a
 //!   class number, 43 zero bytes, 16 bytes of FF, 8 zero bytes;
-//!   (16 zero bytes in older files);
+//!   (16 zero bytes in older files; some files have the id straight after the 43);
 //! * u32 feature id, u32 stamp, u32 number of display states;
 //! * per display state: u32 its number from 1, u32 2, the visual properties object, the visual
 //!   state object. Each is an object number, or a class number with the top bit set and the
@@ -69,7 +69,8 @@ fn active_state(b: &[u8], config: u32) -> Option<usize> {
         }
         active.push(state);
     }
-    let mut name = at + 16 + 12 * entries;
+    // (a last u32 follows the entries)
+    let mut name = at + 20 + 12 * entries;
     if b.get(name..name + 3)? != NAME {
         return None;
     }
@@ -136,18 +137,21 @@ fn read(b: &[u8], active: Option<usize>) -> Option<HashSet<u32>> {
 
 /// A feature's id and whether it is shown in each display state, None where not such a record.
 fn record(b: &[u8], at: usize, class: u16, first_shown: bool) -> Option<(u32, Vec<bool>)> {
-    let head = b.get(at..at + 69)?;
-    if !(0x80..0xff).contains(&head[1]) || head[2..45].iter().any(|v| *v != 0)
-        || head[45..61].iter().any(|v| *v != 0xff) || head[61..].iter().any(|v| *v != 0) {
+    let head = b.get(at..at + 45)?;
+    if !(0x80..0xff).contains(&head[1]) || head[2..].iter().any(|v| *v != 0) {
         return None;
     }
+    let block = b.get(at + 45..at + 69).is_some_and(|x| x[..16].iter().all(|v| *v == 0xff) && x[16..].iter().all(|v| *v == 0));
+    let mut id_at = at + if block { 69 } else { 45 };
     // older files have 8 more zero bytes before the id
-    let at = if u32_at(b, at + 69)? == 0 && u32_at(b, at + 73)? == 0 { at + 8 } else { at };
-    let (id, count) = (u32_at(b, at + 69)?, u32_at(b, at + 77)?);
+    if block && u32_at(b, id_at)? == 0 && u32_at(b, id_at + 4)? == 0 {
+        id_at += 8;
+    }
+    let (id, count) = (u32_at(b, id_at)?, u32_at(b, id_at + 8)?);
     if id == 0 || !(1..=1024).contains(&count) {
         return None;
     }
-    let mut at = at + 81;
+    let mut at = id_at + 12;
     let mut shown = Vec::new();
     for n in 1..=count {
         if (u32_at(b, at)?, u32_at(b, at + 4)?) != (n, 2) {
@@ -247,6 +251,7 @@ mod tests {
         for s in active {
             for v in [*s, 1, *s] { b.extend(v.to_le_bytes()) }
         }
+        b.extend(1u32.to_le_bytes());
         for owner in owners {
             b.extend([0xff, 0xfe, 0xff, 1, b'A', 0]);
             for v in [*owner, 0, 0, 0] { b.extend(v.to_le_bytes()) }
