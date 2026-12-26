@@ -1402,7 +1402,10 @@ def _fit_between(pts, start, end) -> nurbs.Curve:
     if start is None or end is None:
         q = pts
     else:
-        closed = math.dist(pts[0], pts[-1]) < 1e-7
+        # A chart round a whole loop may end a little short of where it began (where two
+        # surfaces touch, they are told apart there to microns only).
+        length = sum(math.dist(a, b) for a, b in zip(pts, pts[1:]))
+        closed = math.dist(pts[0], pts[-1]) < max(min(0.001 * length, 2e-5), 1e-7)
         s0, _ = _project_param(pts, start)
         s1, _ = _project_param(pts, end)
         if math.dist(start, end) < 1e-9 and closed:

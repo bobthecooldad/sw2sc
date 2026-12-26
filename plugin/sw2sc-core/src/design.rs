@@ -2261,10 +2261,9 @@ fn run_dims(sk: &mut Sketch, dims: &[crate::features::Dim], index: &IndexMap<u32
             let mut r = c.get("r").and_then(Value::as_f64);
             if r.is_none() {
                 // an arc: its radius from its points
-                let ci = c["c"].as_u64().unwrap() as usize;
-                let ai = c["a"].as_u64().unwrap() as usize;
-                let ctr = index.iter().find(|(_, v)| **v == ci).map(|(k, _)| *k);
-                let st = index.iter().find(|(_, v)| **v == ai).map(|(k, _)| *k);
+                // (a curve read as something else than an arc has no centre: no radius to give)
+                let at = |key: &str| c[key].as_u64().and_then(|i| index.iter().find(|(_, v)| **v == i as usize).map(|(k, _)| *k));
+                let (ctr, st) = (at("c"), at("a"));
                 if let (Some(ctr), Some(st)) = (ctr, st) {
                     r = Some(dist(p[&st], p[&ctr]) * 1000.0);
                 }
