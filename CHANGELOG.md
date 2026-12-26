@@ -8,6 +8,7 @@ Each release has a survey log in `logs/survey-<version>.md`.
   now written as a reference dimension, so changing the driving one no longer conflicts with it.
 - Plugin: a slot line that only touches its end circle at the top, bottom or side is now tied there,
   and saved relations marked with the second relation form are read.
+- Plugin: an offset drawn to both sides of its lines now keeps both distances as dimensions.
 - Plugin: picked slot regions that run round a full circle are now read, so their cuts keep their
   outlines.
 - Plugin: a dimension across the gap to a patterned copy now drives the pattern's spacing
