@@ -4,6 +4,8 @@ Versions follow [semantic versioning](https://semver.org). The version is in `VE
 Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
+- A second thin extrude of a part is no longer left unread, and a plain extrude drawn on a thin
+  one is no longer taken for a thin one with no wall. Both converters.
 - Plugin: a scale keeps the factors it was given where its record lists the bodies it scales, scales every body, and an uneven scale no longer writes a file SolidCraft refuses to read.
 - Plugin: a fillet on the floor of a shelled part (a tub) is now rebuilt.
 - Combines of all the part's bodies are now rebuilt, the way they combine checked against the shape.
