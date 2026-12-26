@@ -251,6 +251,24 @@ pub fn wall_side(sides: &[V3; 2], thickness: f64, plane: &Frame, sk: &Sketch) ->
     beside(sk, p, q, thickness).map(Wall::Along)
 }
 
+/// How far a written contour stands from the line through its two ends, at its furthest point.
+pub fn rise(sketch: &Value, chain: &[String]) -> f64 {
+    let pts: Vec<Vec<f64>> = chain
+        .iter()
+        .filter_map(|id| sketch["curves"].as_array()?.iter().find(|c| c["id"] == json!(id)))
+        .flat_map(|c| ["a", "b"].map(|k| c[k].as_u64()))
+        .filter_map(|n| sketch["points"].get(n? as usize)?["pos"].as_array())
+        .map(|p| p.iter().filter_map(Value::as_f64).collect())
+        .collect();
+    let ends: Vec<&Vec<f64>> = pts.iter().filter(|p| pts.iter().filter(|q| dist(p, q) < TOL).count() == 1).collect();
+    let [a, b] = ends[..] else { return 0.0 };
+    let length = dist(a, b);
+    if length < TOL {
+        return 0.0;
+    }
+    pts.iter().map(|p| ((b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0])).abs()).fold(0.0, f64::max) / length
+}
+
 /// Adds to a written sketch its contour's lines set over to one side by half the wall (`param`,
 /// `half` mm), which SolidCraft's wall is midway on; the new lines' ids. The contour itself stays
 /// as construction. None where it isn't all lines.
@@ -370,7 +388,7 @@ fn read_rib_as(writes_walls: bool, f: &mut Feature, b: &[u8], (start, end): (usi
     });
     let chained = prof.filter(|&i| apart.is_some() || feats[i].sketch.as_ref().is_some_and(|sk| open_chain(sk).is_some()));
     let why = match (&wall, chained) {
-        _ if dims.iter().any(|k| k != "D1") => "rib: a dimension besides its thickness (a draft) isn't decoded",
+        _ if dims.iter().any(|k| k != "D1" && !(k == "D3" && f.draft_deg.is_some())) => "rib: a dimension besides its thickness (a draft) isn't decoded",
         (None, _) => NO_THICKNESS,
         _ if apart.is_some() && !writes_walls => {
             f.rib_walls = apart.unwrap_or_default();

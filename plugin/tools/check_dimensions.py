@@ -8,6 +8,9 @@ without errors and move the solid. Outcomes per dimension:
 
     responds         the solid changed and rebuilt cleanly
     hidden           the body changed at the feature the dimension belongs to, and a later one hides it
+    shared           follows the same dimension of another copy of its sketch, which responds
+    reference        written as a reference dimension: its sketch's other dimensions and relations
+                     fix it, so it cannot be edited on its own
     missing          decoded from the source, but not a parameter of the delivery
     unlinked         a parameter that no sketch or feature uses
     wrong_value      the parameter does not hold the source value
@@ -21,7 +24,7 @@ The last two do not trust the reader: the part file lists each sketch's dimensio
 SolidWorks shows (its KeyWords stream), and every one must be read and agree as far as it is
 rounded there. Depths, radii and holes in that list are not compared.
 
-A part is verified when every dimension responds, or is hidden or reference_only, and the delivery holds no
+A part is verified when every dimension responds, or is hidden, reference or reference_only, and the delivery holds no
 import the source lacks. Agreement here says nothing about the shape: use check_shape.py for that.
 """
 from collections import Counter
@@ -40,7 +43,7 @@ import source_freedom
 from sw2sc.design import param_name
 from sw2sc.swfile import SwFile
 
-ACCEPTED = {"responds", "hidden", "reference_only"}
+ACCEPTED = {"responds", "hidden", "reference_only", "reference", "shared"}
 UNITS_MM = (1, 25.4, 10, 1000, 304.8)
 HOLE_SIZES = ("diameter", "depth", "cs_diameter", "cb_diameter", "cb_depth")
 
@@ -112,7 +115,10 @@ def listed_dimensions(keywords):
 def shown_as(text, value, size):
     """Whether a value is the one shown, as far as that is rounded; size is that of its last digit's unit."""
     text = re.sub(r"<[^>]*>|[0-9]+ ?[xX] ", " ", text)
-    for number in re.findall(r"[0-9]*[.,]?[0-9]+", text):
+    numbers = re.findall(r"[0-9]*[.,]?[0-9]+", text)
+    # a note typed after the value runs into it: in `0.631/2" pipe` the value is 0.63
+    numbers += [n[:-1] for n in re.findall(r"([0-9]*[.,][0-9]{2,})/[0-9]", text)]
+    for number in numbers:
         whole, _dot, part = number.replace(",", ".").partition(".")
         if abs(abs(value) / size - float(f"{whole or 0}.{part or 0}")) <= 0.5001 * 10 ** -len(part) + 1e-9:
             return True
@@ -257,6 +263,32 @@ def own_body(design, name):
     return cut, features[holder].get("name")
 
 
+def unused_probe(design, name):
+    """The design with an extrude of the circles of the sketch holding the parameter, where no
+    feature uses that sketch: nothing else would show that the dimension drives it. None otherwise."""
+    features = design.get("features", [])
+    holder = next((f for f in features if f.get("type") == "sketch"
+                   and any(c.get("param") == name for c in f["sketch"].get("constraints", []))), None)
+    if holder is None:
+        return None
+    fid = holder.get("id")
+
+    def names(value):
+        return any(v == fid and k == "sketch" or names(v) for k, v in value.items()) if isinstance(value, dict) \
+            else any(names(v) for v in value) if isinstance(value, list) else False
+    curves = [c for c in holder["sketch"].get("curves", []) if not c.get("construction")]
+    if any(f is not holder and names(f) for f in features) or not curves \
+            or any(c.get("type") != "circle" for c in curves):
+        return None
+    probe = copy.deepcopy(design)
+    probe["features"].append({"id": 1 + max(f.get("id", 0) for f in features), "name": "unused sketch probe",
+                              "type": "extrude", "suppressed": False, "operation": "new_body", "sketch": fid,
+                              "profiles": {"type": "curves", "loops": [[c["id"]] for c in curves]},
+                              "extent": {"convention": "total_distance", "direction": "positive", "distance": "1"},
+                              "body_names": ["unused sketch probe"]})
+    return probe
+
+
 def look_closer(cli, folder, path, design, name, value, unit):
     """(outcome, note) for a change the finished solid's measures don't show: a symmetrical one, or
     one a later feature hides. The body has to move, and every feature up to there to hold."""
@@ -265,6 +297,15 @@ def look_closer(cli, folder, path, design, name, value, unit):
     before, after = outline(cli, path), outline(cli, path, change)
     if before and after and outline_moved(before, after):
         return "responds", "its corners moved, its volume and middle did not"
+    probe = unused_probe(design, name)
+    if probe is not None:
+        probed = common.write_design(folder / f"probe_{name}.solidcraft", probe)
+        try:
+            base, changed = common.evaluate(cli, probed), common.evaluate(cli, probed, change)
+        except common.CheckError:
+            return None
+        if not common.problems(base) and not common.problems(changed) and moved(fingerprint(base), fingerprint(changed)):
+            return "responds", "it moves its sketch, which no feature uses"
     found = own_body(design, name)
     if found is None:
         return None
@@ -334,6 +375,8 @@ def check(cli, folder, source, design, jobs=3, listed=None):
         details.append("a parameter has no value")
     linked, before = users(design), fingerprint(base)
     sketches = {f.get("name"): f.get("sketch") for f in source if f.get("kind") == "sketch"}
+    held = {c.get("param") for f in design.get("features", []) if f.get("type") == "sketch"
+            for c in f["sketch"].get("constraints", []) if c.get("driven")}
     repeated = {n for n, k in Counter(e[0] for e in expected).items() if k > 1}
 
     def judge(item):
@@ -342,6 +385,8 @@ def check(cli, folder, source, design, jobs=3, listed=None):
             return name, "missing", "two source dimensions share this name"
         if name not in values:
             return name, "missing", ""
+        if name in held:
+            return name, "reference", ""
         if name not in linked:
             return name, "unlinked", ""
         now = values[name]
@@ -360,6 +405,12 @@ def check(cli, folder, source, design, jobs=3, listed=None):
 
     with ThreadPoolExecutor(max(1, jobs)) as pool:
         results = list(pool.map(judge, expected))
+    # a sketch two features use has a parameter in each copy that follows the first: one dimension,
+    # which the first answers for where the copy's own profile does not reach it
+    follows = {p.get("name"): p.get("expr") for p in design.get("params", [])}
+    answers = {n for n, outcome, _t in results if outcome == "responds"}
+    results = [(n, "shared", f"follows {follows[n]}") if outcome == "no_effect" and follows.get(n) in answers
+               else (n, outcome, note) for n, outcome, note in results]
     wrong = misread(expected, listed or {})
     results = [(n, *wrong.pop(n)) if n in wrong else (n, outcome, note) for n, outcome, note in results]
     results += [(n, *found) for n, found in wrong.items()]

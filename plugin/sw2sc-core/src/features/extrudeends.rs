@@ -51,7 +51,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::{feature_stream, Feature, Frame, Sketch, V3};
+use super::{feature_stream, Feature, Frame, Sketch, GUSSET, V3};
 use crate::swfile::SwFile;
 
 const DECLARED: &[u8] = b"\x0b\x00moEndSpec_c";
@@ -193,7 +193,7 @@ fn annotate_merges(b: &[u8], feats: &mut [Feature], offsets: &BTreeSet<usize>) {
     let usual = counts.iter().min_by_key(|(tag, n)| (usize::MAX - **n, **tag)).map(|(tag, _)| *tag);
     for (i, ends) in found {
         let said = ends.iter().rfind(|e| e.0.is_none() || e.0 == usual).map(|e| e.2);
-        feats[i].own_body = feats[i].kind == "boss" && said == Some(false);
+        feats[i].own_body = feats[i].kind == "boss" && (said == Some(false) || feats[i].cls == GUSSET);
     }
 }
 
@@ -384,6 +384,10 @@ fn set_end(f: &mut Feature, kind: i32) {
     match kind {
         // up to the next face: a length parameter it carries is a leftover
         2 => {
+            // (or how far off its sketch's plane it starts: offered to the search, which checks it)
+            if let Some(d) = f.depth_mm.filter(|d| *d > 0.0) {
+                f.hole.insert("from_mm".into(), serde_json::json!(d));
+            }
             f.through_all = false;
             f.depth_mm = None;
         }

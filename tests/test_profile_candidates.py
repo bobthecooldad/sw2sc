@@ -156,3 +156,25 @@ def test_multiple_crossing_circles_remain_ambiguous():
     rims = [([20, 0, 7], [20, 0, 7], [-20, 0, 7], 40 * math.pi),
             ([21, 0, 7], [21, 0, 7], [-19, 0, 7], 40 * math.pi)]
     assert supported_circle_drop(sk, frame, rims) is None
+
+
+def test_a_construction_line_running_on_from_an_open_chain_may_be_its_last_side():
+    sk = Sketch("Profile", 0)
+    sk.points = {1: (0, 0), 2: (4, 0), 3: (16, 13), 4: (53, 16), 5: (48, 13)}
+    sk.lines = [(1, 2), (2, 3), (3, 4)]
+    sk.construction.add(2)
+    assert recoverable_profile_lines(sk) == [2]
+    # two construction lines at that end: which one is the side isn't known
+    sk.lines.append((3, 5))
+    sk.construction.add(3)
+    assert recoverable_profile_lines(sk) == []
+
+
+def test_a_cut_recorded_before_its_sketch_takes_the_sketch_keywords_names():
+    from sw2sc.features import _own_later_sketches
+    old, own = Sketch("Old", 0), Sketch("Own", 0)
+    own.points = {1: (0, 0)}
+    feats = [Feature("sketch", "Old", 0, "", fid=1, sketch=old), Feature("cut", "Cut", 1, "", profile="Old", fid=2),
+             Feature("sketch", "Own", 2, "", fid=3, sketch=own)]
+    _own_later_sketches(feats, '<Cut id="2" Name="Cut" DissectableChildren="3">')
+    assert [f.name for f in feats] == ["Old", "Own", "Cut"] and feats[2].profile == "Own"

@@ -445,6 +445,9 @@ def _renumbered_features(built: dict, base: int, cid) -> list:
         g = dict(f, id=remap[f["id"]])
         if "sketch" in g and isinstance(g["sketch"], int):
             g["sketch"] = remap[g["sketch"]]
+        for key in ("sections", "rails"):      # a loft's profiles and guide curves
+            if g.get(key):
+                g[key] = [dict(x, sketch=remap[x["sketch"]]) if x.get("sketch") in remap else x for x in g[key]]
         if g.get("path_sketch") is not None:
             g["path_sketch"] = remap[g["path_sketch"]]   # a sweep's path
         if isinstance(g.get("points"), dict) and isinstance(g["points"].get("sketch"), int):

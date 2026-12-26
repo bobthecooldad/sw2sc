@@ -12,6 +12,7 @@
 //! `evaluate` interface inside the importer.
 
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 
 use crate::features::Feature;
 
@@ -21,6 +22,26 @@ pub const SAME: f64 = 1e-6;
 /// are one leave nothing but rounding (a few 1e-7 of the volume at most); a small hole, slot or
 /// notch that is missing or elsewhere leaves 1e-4 and more, which [`REL`] would let through.
 pub const SHAPE_REL: f64 = 1e-5;
+/// The share allowed instead where the part's own file holds free-form approximations of surfaces
+/// the tree builds exactly (a known limitation, see the README): SolidWorks keeps the bends of a
+/// round bar swept along arcs as splines a few thousandths of a millimetre off the true tori.
+pub const APPROXIMATED_REL: f64 = 5e-5;
+
+/// [`APPROXIMATED_REL`] for a circle swept along arcs whose reference has spline surfaces,
+/// [`SHAPE_REL`] for anything else.
+pub fn shape_rel(reference: &Value, candidate: &Value) -> f64 {
+    let features = |d: &Value| d.get("features").and_then(Value::as_array).cloned().unwrap_or_default();
+    let splines = features(reference).iter().any(|f| f["step"].as_str().is_some_and(|s| s.contains("B_SPLINE_SURFACE")));
+    if !splines {
+        return SHAPE_REL;
+    }
+    let built = features(candidate);
+    let circle = |id: &Value| built.iter().any(|f| f["id"] == *id
+        && f["sketch"]["curves"].as_array().is_some_and(|c| c.len() == 1 && c[0]["type"] == "circle"));
+    let along_arcs = |path: &Value| path.as_array().is_some_and(|p| p.iter().any(|c| c.as_str().is_some_and(|c| c.starts_with('a'))));
+    let swept = built.iter().any(|f| f["type"] == "sweep" && circle(&f["sketch"]) && along_arcs(&f["path"]));
+    if swept { APPROXIMATED_REL } else { SHAPE_REL }
+}
 pub const MAX_FILLET_CHOICES: usize = 10;
 /// Seconds a part's rebuild search may take; past it the part keeps its solid.
 pub const TIME_BUDGET: f64 = 300.0;
@@ -46,6 +67,8 @@ pub struct Eval {
     pub coms: Vec<Option<[f64; 3]>>,
     /// Each body's box (its least and greatest corner), in the order of `names`.
     pub boxes: Vec<Option<[f64; 6]>>,
+    /// Each body's volume, in the order of `names`.
+    pub volumes: Vec<Option<f64>>,
 }
 
 /// SolidCraft, as the rebuild check uses it.
@@ -103,7 +126,8 @@ pub fn eval_from(d: &Value) -> Eval {
     let boxes = d["bodies"].as_array().map_or(vec![], |b| {
         b.iter().filter(|x| x["name"].is_string()).map(|x| Some(v3_of(&x["bbox"]["min"])?).zip(v3_of(&x["bbox"]["max"])).map(|(l, h)| [l[0], l[1], l[2], h[0], h[1], h[2]])).collect()
     });
-    Eval { volume: t["volume_mm3"].as_f64(), area: t["area_mm2"].as_f64(), lo: side("min", f64::min), hi: side("max", f64::max), errors, failed, com, bodies: names.clone(), names, coms, boxes }
+    let volumes = d["bodies"].as_array().map_or(vec![], |b| b.iter().filter(|x| x["name"].is_string()).map(|x| x["volume_mm3"].as_f64()).collect());
+    Eval { volumes, volume: t["volume_mm3"].as_f64(), area: t["area_mm2"].as_f64(), lo: side("min", f64::min), hi: side("max", f64::max), errors, failed, com, bodies: names.clone(), names, coms, boxes }
 }
 
 /// Every body of an evaluation by volume and box; None where one lacks either.
@@ -178,9 +202,50 @@ pub fn same(a: Option<&Eval>, b: Option<&Eval>) -> bool {
 /// boolean that left the result empty) and the shape is not shown to match. An open shell has no
 /// volume: two of them agree, and `same` keeps them from matching a solid.
 pub fn same_volume(a: Option<&Eval>, b: Option<&Eval>) -> bool {
+    same_volume_within(a, b, SHAPE_REL)
+}
+
+/// The import option "Keep the feature tree when a round differs slightly": off unless the user
+/// ticks it.
+pub static CLOSE_ROUNDS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The share of the volume a rebuilt tree with a round may differ by, each way, with the option
+/// ticked. A round that runs off a face narrower than it, which SolidCraft trims with the side
+/// face where SolidWorks keeps the face's edge, is about half of this.
+pub const CLOSE_REL: f64 = 1e-4;
+
+/// Whether the option is ticked and `design` has a round that may account for a difference.
+pub fn close_rounds_allowed(design: &Value) -> bool {
+    CLOSE_ROUNDS.load(std::sync::atomic::Ordering::Relaxed)
+        && design["features"].as_array().into_iter().flatten().any(|f| f["type"] == "fillet" && f["suppressed"] != true)
+}
+
+/// The volume (mm3, both directions together) by which `design` differs from the part, where the
+/// option is ticked and the difference is small enough to keep the tree all the same.
+pub fn close_round<E: Evaluator + ?Sized>(ev: &mut E, reference: &Value, design: &Value) -> Option<f64> {
+    if !close_rounds_allowed(design) {
+        return None;
+    }
+    let (r, d) = (ev.evaluate(reference)?, ev.evaluate(design)?);
+    let volume = r.volume.filter(|v| *v > 0.0)?;
+    if !same(Some(&d), Some(&r)) || !same_volume_within(Some(&d), Some(&r), CLOSE_REL) {
+        return None;
+    }
+    // (a round that runs off a face on both sides differs in two pieces)
+    let mut apart = |a: &Value, b: &Value| match ev.difference_pieces(a, b) {
+        Some(pieces) => Some(pieces.iter().map(|p| p.0.abs()).sum::<f64>()),
+        None => ev.difference_volume(a, b).map(f64::abs),
+    };
+    let extra = apart(design, reference)?;
+    let missing = apart(reference, design)?;
+    (extra.max(missing) <= CLOSE_REL * volume).then_some(extra + missing)
+}
+
+/// [`same_volume`] with the share of the volume allowed given ([`shape_rel`]).
+pub fn same_volume_within(a: Option<&Eval>, b: Option<&Eval>, rel: f64) -> bool {
     let (Some(a), Some(b)) = (a, b) else { return false };
     let (a, b) = (a.volume.unwrap_or(0.0), b.volume.unwrap_or(0.0));
-    (a != 0.0) == (b != 0.0) && (a - b).abs() <= SHAPE_REL * b.abs().max(1.0)
+    (a != 0.0) == (b != 0.0) && (a - b).abs() <= rel * b.abs().max(1.0)
 }
 
 /// Both directions must be checked and within the same relative volume tolerance.
@@ -207,7 +272,7 @@ pub const BOUNDARY_MM: f64 = 0.01;
 /// where the part has several, which no boolean here compares.
 pub fn same_boundary<E: Evaluator + ?Sized>(ev: &mut E, reference: &Value, candidate: &Value) -> bool {
     let (Some(a), Some(b)) = (ev.evaluate(candidate), ev.evaluate(reference)) else { return false };
-    if !same(Some(&a), Some(&b)) || !same_volume(Some(&a), Some(&b)) || !b.volume.is_some_and(|v| v > 0.0) {
+    if !same(Some(&a), Some(&b)) || !same_volume_within(Some(&a), Some(&b), shape_rel(reference, candidate)) || !b.volume.is_some_and(|v| v > 0.0) {
         return false;
     }
     let (Some(lo), Some(hi)) = (b.lo, b.hi) else { return false };
@@ -216,11 +281,18 @@ pub fn same_boundary<E: Evaluator + ?Sized>(ev: &mut E, reference: &Value, candi
     let (Some(rf), Some(cf)) = (ev.faces(reference), ev.faces(candidate)) else { return false };
     if !faces_pair(&rf, &cf, tol) { return false; }
     let (Some(re), Some(ce)) = (ev.edges(reference), ev.edges(candidate)) else { return false };
-    edges_pair(&re, &ce, tol)
+    edges_pair(&re, &ce, tol) || edges_total_alike(&rf, &cf, &re, &ce, tol)
 }
 
 /// Whether each face of one list is a different face of the other (`same_boundary`).
 pub fn faces_pair(reference: &Value, candidate: &Value, tol: f64) -> bool {
+    face_pairing(reference, candidate, tol).is_some()
+}
+
+/// For each face of the reference, the face of the candidate it is (`faces_pair`), and for each
+/// face of the candidate the one it counts as: itself, or the other half of a face it is part of
+/// (SolidCraft cuts a round face in two at its seam, where the part's own solid need not).
+fn face_pairing(reference: &Value, candidate: &Value, tol: f64) -> Option<(Vec<usize>, Vec<usize>)> {
     const PLAIN: [&str; 5] = ["plane", "cylinder", "cone", "sphere", "torus"];
     let list = |v: &Value| -> Option<Vec<(Value, bool, f64, [f64; 3])>> {
         v.as_array()?.iter().map(|f| {
@@ -230,22 +302,86 @@ pub fn faces_pair(reference: &Value, candidate: &Value, tol: f64) -> bool {
             Some((c, plain, area, at))
         }).collect()
     };
-    let (Some(wanted), Some(mut left)) = (list(reference), list(candidate)) else { return false };
-    if wanted.is_empty() || wanted.len() != left.len() { return false; }
+    let (wanted, candidates) = (list(reference)?, list(candidate)?);
+    if wanted.is_empty() || wanted.len() > candidates.len() { return None; }
+    let mut counts_as: Vec<usize> = (0..candidates.len()).collect();
+    let mut left: Vec<_> = candidates.into_iter().enumerate().collect();
     // (the surface's own numbers: everything but the area, the centre and how the face is named)
     let surface = |f: &Value| {
         let mut f = f.clone();
         if let Some(o) = f.as_object_mut() { ["area", "centroid", "exact"].iter().for_each(|k| { o.remove(*k); }); }
         f
     };
-    wanted.iter().all(|(f, plain, area, at)| {
-        let found = left.iter().enumerate().filter(|(_, (g, p, b, c))| {
+    let whole: Vec<Option<usize>> = wanted.iter().map(|(f, plain, area, at)| {
+        let found = left.iter().enumerate().filter(|(_, (_, (g, p, b, c)))| {
             (area - b).abs() <= 1e-4 * area.max(*b) && dist3(at, c) <= tol
                 && if *plain && *p { geometry_close(&surface(f), &surface(g), "", tol / REL) }
                    else { ![f, g].iter().any(|x| x["surface_type"] == "plane" || x["surface_type"] == "cylinder") }
-        }).min_by(|x, y| dist3(at, &x.1.3).total_cmp(&dist3(at, &y.1.3))).map(|(k, _)| k);
-        found.map(|k| left.swap_remove(k)).is_some()
-    })
+        }).min_by(|x, y| dist3(at, &x.1.1.3).total_cmp(&dist3(at, &y.1.1.3))).map(|(k, _)| k);
+        found.map(|k| left.swap_remove(k).0)
+    }).collect();
+    // a face with no like may be two of the other's on the same surface: their areas together,
+    // about the centre of both
+    let pairing = wanted.iter().zip(whole).map(|((f, plain, area, at), found)| {
+        if found.is_some() { return found; }
+        let on: Vec<usize> = (0..left.len()).filter(|&k| *plain && left[k].1.1 && geometry_close(&surface(f), &surface(&left[k].1.0), "", tol / REL)).collect();
+        let (i, j) = on.iter().flat_map(|&i| on.iter().filter(move |&&j| j > i).map(move |&j| (i, j))).find(|&(i, j)| {
+            let ((b, c), (d, e)) = ((( left[i].1.2), left[i].1.3), (left[j].1.2, left[j].1.3));
+            (area - (b + d)).abs() <= 1e-4 * area && dist3(at, &std::array::from_fn(|k| (c[k] * b + e[k] * d) / (b + d))) <= tol
+        })?;
+        let (second, first) = (left.swap_remove(j).0, left.swap_remove(i).0);
+        counts_as[second] = first;
+        Some(first)
+    }).collect::<Option<Vec<_>>>()?;
+    left.is_empty().then_some((pairing, counts_as))
+}
+
+/// Whether each two faces that pair (`faces_pair`) meet along as much edge in one solid as in the
+/// other. The two may cut the same lines into pieces at other places (a closed edge begins
+/// elsewhere, one edge is two), which `edges_pair` takes only a little of.
+pub fn edges_total_alike(reference_faces: &Value, candidate_faces: &Value, reference: &Value, candidate: &Value, tol: f64) -> bool {
+    let Some((pairing, counts_as)) = face_pairing(reference_faces, candidate_faces, tol) else { return false };
+    // (the total length, and the number of edges, between each two faces, by the candidate's numbers)
+    let totals = |faces: &Value, edges: &Value, number: &dyn Fn(usize) -> Option<usize>| -> Option<BTreeMap<(usize, usize), (f64, usize)>> {
+        let names: Vec<&str> = faces.as_array()?.iter().map(|f| f["name"].as_str().unwrap_or("")).collect();
+        // (two bodies may name their faces alike: a name is looked for in the edge's own body)
+        let (of_face, of_edge) = (body_numbers(faces), body_numbers(edges));
+        let face = |side: &str, body: usize| {
+            let found = |n: &str| {
+                let mut like = names.iter().enumerate().filter(|(k, m)| **m == n && of_face[*k] == body);
+                like.next().filter(|_| like.next().is_none()).map(|(k, _)| k)
+            };
+            // (an edge's own number follows its last face: `a|b~2`)
+            found(side).or_else(|| side.rsplit_once('~').and_then(|(n, _)| found(n))).and_then(number)
+        };
+        let mut totals = BTreeMap::new();
+        for (e, &body) in edges.as_array()?.iter().zip(&of_edge) {
+            let name = e["name"].as_str().filter(|n| !n.is_empty())?;
+            let Some((a, b)) = two_faces(name) else { continue };
+            let (a, b) = (face(a, body)?, face(b, body)?);
+            if a == b { continue; }      // a seam between two halves of one face
+            let total: &mut (f64, usize) = totals.entry((a.min(b), a.max(b))).or_default();
+            total.0 += e["length"].as_f64().filter(|l| l.is_finite())?;
+            total.1 += 1;
+        }
+        Some(totals)
+    };
+    let (Some(a), Some(b)) = (
+        totals(reference_faces, reference, &|k| pairing.get(k).copied()),
+        totals(candidate_faces, candidate, &|k| counts_as.get(k).copied()),
+    ) else { return false };
+    !a.is_empty() && a.len() == b.len()
+        && a.iter().all(|(k, (l, n))| b.get(k).is_some_and(|(m, o)| (l - m).abs() <= 2.0 * tol * (n.max(o) + 1) as f64 / 2.0))
+}
+
+/// Which body each entry of a list of faces or edges is of: each body's entries are numbered from
+/// zero, one body after another.
+fn body_numbers(list: &Value) -> Vec<usize> {
+    let mut body = 0;
+    list.as_array().map_or(vec![], |l| l.iter().enumerate().map(|(k, x)| {
+        body += usize::from(k > 0 && x["index"] == 0);
+        body
+    }).collect())
 }
 
 /// Whether the edges of the two lists are the same lines: each has its like in the other, and those
@@ -281,11 +417,17 @@ pub fn edges_pair(reference: &Value, candidate: &Value, tol: f64) -> bool {
 
 /// Whether an edge's name joins two faces. A blend's own name, `blend(a|b)`, is of one face.
 fn between_faces(name: &str) -> bool {
+    two_faces(name).is_some()
+}
+
+/// The two faces an edge's name joins.
+fn two_faces(name: &str) -> Option<(&str, &str)> {
     let mut depth = 0i32;
-    name.chars().any(|c| {
+    let at = name.char_indices().find(|&(_, c)| {
         depth += i32::from(c == '(') - i32::from(c == ')');
         c == '|' && depth == 0
-    })
+    })?.0;
+    Some((&name[..at], &name[at + 1..]))
 }
 
 fn dist3(a: &[f64; 3], b: &[f64; 3]) -> f64 {
@@ -296,7 +438,8 @@ fn dist3(a: &[f64; 3], b: &[f64; 3]) -> f64 {
 pub fn same_shape<E: Evaluator + ?Sized>(ev: &mut E, reference: &Value, candidate: &Value) -> bool {
     let Some(reference_eval) = ev.evaluate(reference) else { return false };
     let candidate_eval = ev.evaluate(candidate);
-    if !same_volume(candidate_eval.as_ref(), Some(&reference_eval)) {
+    let rel = shape_rel(reference, candidate);
+    if !same_volume_within(candidate_eval.as_ref(), Some(&reference_eval), rel) {
         return false;
     }
     // An open shell has no volume to difference. Exact faces are still required.
@@ -311,7 +454,7 @@ pub fn same_shape<E: Evaluator + ?Sized>(ev: &mut E, reference: &Value, candidat
     if extra.is_some_and(|v| !v.is_finite()) || missing.is_some_and(|v| !v.is_finite()) {
         return false;
     }
-    let tolerance = SHAPE_REL * volume.abs().max(1.0);
+    let tolerance = rel * volume.abs().max(1.0);
     if extra.is_some_and(|v| v.abs() > tolerance) || missing.is_some_and(|v| v.abs() > tolerance) {
         return false;   // a measured mismatch is never overridden by the inspection fallback
     }
@@ -446,7 +589,7 @@ pub fn fully_decoded(feats: &[Feature]) -> bool {
     if feats.iter().any(|f| f.kind == "sheetbase") && !feats.iter().any(|f| f.kind == "sheetrule") {
         return false;
     }
-    let solid = feats.iter().any(|f| ["boss", "cut", "revolve", "revcut", "sweep", "sheetbase"].contains(&f.kind.as_str()));
+    let solid = feats.iter().any(|f| ["boss", "cut", "revolve", "revcut", "sweep", "loft", "sheetbase"].contains(&f.kind.as_str()));
     // A source consisting of imported bodies and reference features is already decoded.
     solid || feats.iter().any(|f| f.kind == "import" && f.import_body.is_some())
 
@@ -524,6 +667,17 @@ mod tests {
         let multi_b = Eval { bodies: multi_a.bodies.clone(), ..b };
         assert!(same(Some(&multi_a), Some(&multi_a)));
         assert!(!same(Some(&multi_a), Some(&multi_b)));
+    }
+
+    #[test]
+    fn two_halves_of_one_round_face_pair_with_it() {
+        let face = |area: f64, x: f64| json!({"surface_type": "cylinder", "cylinder": {"axis": [0.0, 0.0, 1.0], "origin": [0.0, 0.0, 0.0], "radius": 1.0},
+                                              "area": area, "centroid": [x, 0.0, 0.0]});
+        let whole = json!([face(3.0, 1.0)]);
+        assert!(faces_pair(&whole, &json!([face(1.0, -0.5), face(2.0, 1.75)]), 0.01));
+        // not two that aren't about its centre, nor with a face over
+        assert!(!faces_pair(&whole, &json!([face(1.0, -0.5), face(2.0, 2.5)]), 0.01));
+        assert!(!faces_pair(&whole, &json!([face(3.0, 1.0), face(2.0, 1.75)]), 0.01));
     }
 
     #[test]

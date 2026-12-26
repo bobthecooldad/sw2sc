@@ -30,6 +30,20 @@ def _reference_points(sk):
     return {pid for pid in sk.raw_point_ids if pid in sk.points and pid not in sk.point_flags}
 
 
+def _displaced_origin(sk):
+    """Where the one point of outside geometry lies, when it is off the sketch's origin and a
+    circle is centred on it. (Lines ending on it are no sign: each plane tried costs the search
+    its time.)"""
+    refs = _reference_points(sk)
+    if len(refs) != 1:
+        return None
+    pid = next(iter(refs))
+    x, y = sk.points[pid]
+    on = any(c != pid and c in sk.points and max(abs(sk.points[c][0] - x), abs(sk.points[c][1] - y)) < 1e-9
+             for c, _r in sk.circles)
+    return (x, y) if max(abs(x), abs(y)) > 1e-9 and on else None
+
+
 def _settle_origin(sk):
     """Put the point standing for the model's origin at the origin. Its record can keep another
     place. It is the origin where the sketch declares it, no other point stands for outside
@@ -310,6 +324,46 @@ def _are_arc_endpoints(sk, a, b):
 
 def _construction_arc(sk, n):
     return n in sk.construction_arcs or n in getattr(sk, "arc_construction", ())
+
+
+def _ruled_loft(f, sk_of) -> bool:
+    """Whether a loft through three or more sections has guide curves that each run straight from
+    one section to the next: its walls are then ruled, one piece between each two sections."""
+    if len(f.sections) < 3 or not f.guides:
+        return False
+    for s in f.guides:
+        chains = _guide_curves(sk_of[s]) if sk_of[s].spatial_lines else []
+        if not chains or any(len(c) != len(f.sections) - 1 for c in chains):
+            return False
+    return True
+
+
+def _guide_curves(sk):
+    """The guide curves drawn in a sketch, each one's curves in order: a 3D sketch's lines end to
+    end (several guides are usually drawn in one), a 2D sketch's curves as one guide."""
+    if not sk.spatial_lines:
+        curves = _sweep_path_curves(sk)
+        return [curves] if curves else []
+    def same(a, b):
+        return all(abs(x - y) < 1e-7 for x, y in zip(a, b))
+    def ends_at(p):
+        return sum(same(a, p) or same(b, p) for _c, a, b in sk.spatial_lines)
+    left, out = list(sk.spatial_lines), []
+    while True:     # each chain from a free end (a closed one, which is no guide, is left out)
+        at = next((i for i, (_c, a, b) in enumerate(left) if ends_at(a) == 1 or ends_at(b) == 1), None)
+        if at is None:
+            return out
+        cid, a, b = left.pop(at)
+        end = b if ends_at(a) == 1 else a
+        chain = [f"w{cid + 1}"]
+        while True:
+            n = next((i for i, (_c, p, q) in enumerate(left) if same(p, end) or same(q, end)), None)
+            if n is None:
+                break
+            cid, p, q = left.pop(n)
+            end = q if same(p, end) else p
+            chain.append(f"w{cid + 1}")
+        out.append(chain)
 
 
 def _sweep_path_curves(sk):
@@ -2778,6 +2832,12 @@ def design(name: str, feats: list[Feature], choices: dict, planes: dict | None =
                 g["extent"]["taper"] = sign + param_name(f.name, "D3") if one else "0 deg"
                 if "distance2" in g["extent"]:
                     g["extent"]["taper2"] = sign + param_name(f.name, "D4") if two else "0 deg"
+            if f.kind == "cut" and f.scope:   # only the bodies its scope names, when each is one a feature here made
+                made = {x.fid: x.name for x in feats}
+                bodies = {x["name"]: x["body_names"][0] for x in out if x.get("body_names")}
+                named = [bodies[made[i]] for i in f.scope if made.get(i) in bodies]
+                if len(named) == len(f.scope):
+                    g["targets"] = named
             if f.thin_mm:   # a wall along all its sketch's curves, on the side the search chooses
                 sk = sk_of[f.profile]
                 cur = [f"l{n + 1}" for n in range(len(sk.lines)) if n not in sk.construction] + \
@@ -3003,6 +3063,29 @@ def design(name: str, feats: list[Feature], choices: dict, planes: dict | None =
                             "reverse": extent == "negative", "orientation": how[1] if len(how) > 1 else "side1",
                             "body_names": [f.name]})
             first = False
+        elif f.kind in ("loft", "loftcut"):
+            guides = [(s, curves) for s in f.guides for curves in _guide_curves(sk_of[s])]
+            # how its guides are followed: straight from section to section ("ruled"), as guide
+            # rails ("rails") or not at all ("plain")
+            way = (fillets or {}).get("loft:" + f.name) or ("ruled" if _ruled_loft(f, sk_of) else "rails")
+            sections = []
+            for s in f.sections:
+                loops = profile_loops(sk_of[s])
+                sections.append({"sketch": ids[s], "profiles": {"type": "curves", "loops": loops} if loops else {"type": "all"}})
+            # ruled: a loft of its own between each two sections, joined
+            pieces = [sections[n:n + 2] for n in range(len(sections) - 1)] if way == "ruled" else [sections]
+            for n, piece in enumerate(pieces):
+                op = "new_body" if first else ("cut" if f.kind == "loftcut" else "join")
+                title = f.name if n + 1 == len(pieces) else f"{f.name} part {n + 1}"
+                g = {"id": nid, "name": title, "type": "loft", "suppressed": False, "sections": piece, "operation": op}
+                if way == "rails" and guides:
+                    g["rails"] = [{"sketch": ids[s], "curves": curves} for s, curves in guides]
+                if first:
+                    g["body_names"] = [f.name]
+                out.append(g)
+                first = False
+                if n + 1 < len(pieces):
+                    nid += 1
         elif f.kind in ("sweep", "sweepcut"):
             if f.helix:
                 chosen = (fillets or {}).get("helix:" + f.name)
@@ -3128,7 +3211,7 @@ def design(name: str, feats: list[Feature], choices: dict, planes: dict | None =
             # a wall from its sketch's open chain to the body. Its side of the sketch is recorded
             # (tried in the rebuild where it isn't); which way it fills, and whether its ends run
             # on, is chosen in the rebuild (verify)
-            flip, extend, tried = (fillets or {}).get("rib:" + f.name, (False, True, None))
+            flip, extend, tried, *lean = (fillets or {}).get("rib:" + f.name, (False, True, None))
             sk = sk_of[f.profile]
             how = (("across", tried or 0) if tried is not None or not f.rib else
                    ribs.wall_side(f.rib["sides"], f.thin_mm, sk.plane, sk))
@@ -3168,6 +3251,13 @@ def design(name: str, feats: list[Feature], choices: dict, planes: dict | None =
                 g["flip"] = True
             if extend:
                 g["extend"] = True
+            if f.draft_deg:
+                sign = "-" if lean and lean[0] else ""
+                g["draft"] = sign + param_name(f.name, "D3")
+                # SolidWorks sizes a drafted wall at its sketch line, SolidCraft midway between the
+                # contour's ends: an in-plane wall is widened by what the draft takes over that rise
+                if how == ("across", 0) and (h := ribs.rise(next(x for x in out if x["id"] == sid)["sketch"], chain)) > 0:
+                    g["thickness"] = f"{pname} {'-' if sign else '+'} {round(2 * h, 9)} mm * tan({param_name(f.name, 'D3')})"
             out.append(g)
         elif f.kind == "pattern":
             got = (fillets or {}).get("pattern:" + f.name)
@@ -3271,6 +3361,16 @@ def design(name: str, feats: list[Feature], choices: dict, planes: dict | None =
             nid += 1
             out.append({"id": nid, "name": f.name, "type": "combine", "suppressed": False,
                         "target": got["target"], "tools": [got["tool"]], "operation": got["op"],
+                        "keep_tools": False})
+        elif f.kind == "combine":
+            got = (fillets or {}).get("combine:" + f.name)
+            if got is None:       # the bodies it takes are chosen in the design so far (verify)
+                d = pend_tail(out, nid)
+                skip(f.name, "a combine: its bodies are picked in the rebuild")
+                d["pending"] = f.name
+                return d
+            out.append({"id": nid, "name": f.name, "type": "combine", "suppressed": False,
+                        "target": got["target"], "tools": got["tools"], "operation": got["op"],
                         "keep_tools": False})
         elif f.kind == "deletebody":
             gone = (fillets or {}).get("deletebody:" + f.name)
@@ -3446,6 +3546,8 @@ def design_tail(name: str, feats: list[Feature], out: list, nid: int, fillets: d
                for f in feats if f.kind == "moveface" and f.name in written]
     params += [{"name": param_name(f.name, "D1"), "expr": repr(round(f.thin_mm, 9)), "model": True, "unit": "mm"}
                for f in feats if f.kind == "rib" and f.name in written]
+    params += [{"name": param_name(f.name, "D3"), "expr": f"{round(f.draft_deg, 9)} deg", "model": True, "unit": "deg"}
+               for f in feats if f.kind == "rib" and f.draft_deg and f.name in written]
     halves = {c.get("param") for g in out if g.get("type") == "sketch" for c in g["sketch"]["constraints"]}
     params += [{"name": half, "expr": param_name(f.name, "D1") + " / 2", "model": True, "unit": "mm"}
                for f in feats if f.kind == "rib" and (half := param_name(f.name, "D1") + "_half") in halves]

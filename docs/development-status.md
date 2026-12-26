@@ -5,6 +5,24 @@ lists open work and [clean-room notes](clean-room.md) describe the format eviden
 Keep detailed local diagnostics in the ignored working log. Describe inputs by their
 record structure and behavior. Avoid file-specific tests, identifiers and expectations.
 
+## 2026-12-25 — Old files: faces written outside a round
+
+- Public test part from issue 20: 0 of 7 fillets read before, 6 now. Three layout causes (longer save record,
+  a second end mark, longer lists) and faces numbered by the stream's records for those written before the first
+  round. The seventh has one face no reading names.
+- A second part from the issue (3 chamfers, 2 face fillets) is unchanged: the records' numbering drifts inside
+  its stream, so the numbers of its faces cannot be told yet.
+
+## 2026-12-25: relations lost with their point handles
+
+- Some files number the point handles in sketch relations by a tag their class numbering gives no handle class
+  (none, or another class's), so every relation naming a point was dropped. The tag is now read as a point
+  where a relation of that sketch needs a point there (two points made level or upright, a midpoint, a
+  symmetry) and no relation uses it as a curve. Each relation's geometry is still checked before it is written.
+- Looked at for dimensions that change nothing: the other cases seen are sketches whose own records leave the
+  geometry free of the dimension, features that remove no material, and single losses not fixed here (a
+  curve handle numbered apart from the lines', an offset relation, an undecoded relation kind 32).
+
 ## 2026-12-24: a circle stored twice
 
 - A cut over a whole sketch made one hole more than its solid has. That circle alone had two whole-circle
@@ -1214,3 +1232,24 @@ record structure and behavior. Avoid file-specific tests, identifiers and expect
   before the last seconds were trimmed as well.
 - The comparison by faces and edges was checked on generated right and wrong solids and on that one part. A
   boolean comparison that starts late can still run past the limit, where faces or edges don't pair up.
+
+## 2026-12-25: issue #20, a fillet with one unnamed face
+
+- One of 22 edges' face numbers names a face that no reader finds (6 edges mention it, 2 of them as
+  a side). Accepting edges with all four faces known left too few (16). Now an unknown face at an
+  edge's end is stood in for by a side, and only the 2 edges with it as a side are dropped. The
+  plugin then reads every feature. The rebuild still does not finish: the delivery is the imported
+  solid. Both converters.
+- Checked: Python reads of 387 public sample parts are unchanged, round for round. Rust library
+  tests 487 pass; 438 Python tests run, 29 skipped. One test fails in each language on the SolidCraft
+  nightly: the hair-smaller fillet workaround is no longer needed there.
+
+## 2026-12-25: issue #20, why the fully read part did not rebuild
+
+- A cut recorded before its own sketch was given the previous sketch. KeyWords names the sketch;
+  it is now used and moved ahead of the cut. Among public sample parts one changes (three gussets).
+- An open profile's last side carried the construction flag although the part has a face on it. The
+  rebuild now also tries it as drawn; the volume comparison decides. The second cut then matches.
+- Still not rebuilt: two rounds of the same radius share a face narrower than twice the radius, and
+  SolidCraft refuses the second ("larger than the faces beside its edges allow"). One fillet of
+  both edges builds but removes far too much. Not worked around.

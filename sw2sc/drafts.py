@@ -214,7 +214,8 @@ def recorded_draft(b, start, end):
         return None
     sources = []
     for i, h in enumerate(headers[1:], 1):
-        m = _FACE_REF.search(b, h.end(), min(headers[i + 1].start() if i < count else end, h.start() + 140))
+        # (a face named from a cylinder starts 120 bytes in, so its 24 bytes end past 140)
+        m = _FACE_REF.search(b, h.end(), min(headers[i + 1].start() if i < count else end, h.start() + 160))
         if m is None:
             return None
         sources.append(struct.unpack("<I", m.group(3))[0])

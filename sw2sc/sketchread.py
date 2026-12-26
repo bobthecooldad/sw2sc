@@ -990,6 +990,21 @@ def _recorded_arc_centres(sk: Sketch) -> None:
     endpoints themselves and require the segment's centre to be a counted point.
     """
     P = sk.points
+    # a circle round a point nothing counts as a centre, or one more curves claim than it counts,
+    # takes the centre the segment record from a point on its rim round to itself names
+    claims = Counter([a[2] for a in sk.arcs] + [c[0] for c in sk.circles])
+    for n, (centre, radius) in enumerate(sk.circles):
+        count = sk.centre_of.get(centre)
+        if centre not in P or not (count == 0 or count is not None and claims[centre] > count):
+            continue
+        found = [(x, q) for x, y, q in (g for (kind, _h), g in sk.srec_geom.items() if kind == "arc" and len(g) == 3)
+                 if x == y and x in sk.circle_markers and q in P and 0 < sk.centre_of.get(q, 0) < 1000
+                 and abs(math.dist(P[centre], P[x]) - radius) < TOL]
+        if len(found) == 1:
+            x, q = found[0]
+            if q != centre and math.dist(P[q], P[x]) > TOL:
+                claims[centre] -= 1
+                sk.circles[n] = (q, math.dist(P[q], P[x]))
     for n, (a, b, centre) in enumerate(sk.arcs):
         if centre not in P or sk.centre_of.get(centre) != 0:
             continue
@@ -3393,6 +3408,7 @@ def _read_relations(b: bytes, tags: dict, sk: Sketch, s: int, e: int) -> None:
     line / arc and the handle's own id. A 1 marks a relation no longer in force: it only ends the
     one before it."""
     heads = list(_REL_HEAD.finditer(b, s, e))
+    first = len(sk.relations)
     for n, m in enumerate(heads):
         if b[m.start() + 6]:
             continue
@@ -3411,6 +3427,33 @@ def _read_relations(b: bytes, tags: dict, sk: Sketch, s: int, e: int) -> None:
         if cur:
             groups.append(cur)
         sk.relations.append((m.group(1)[0], groups))
+    _name_point_handles(sk.relations[first:])
+
+
+def _name_point_handles(relations: list) -> None:
+    """A file can number its point handles by a tag its class numbering gives no handle class
+    (none at all, or another class's). Where a relation of the sketch settles that such a tag
+    names a point (horizontal or vertical points are two, a midpoint is one and a curve, a
+    symmetry is two and the line between), and no relation uses it as a curve, its handles are
+    read as points. The relation's own geometry is still checked before it is written."""
+    known = ("point", "line", "arc")
+    as_point, as_curve = set(), set()
+    for kind, groups in relations:
+        for g in groups:
+            other = [k for k, _h in g if k not in known]
+            if not other:
+                continue
+            rest = [k for k, _h in g if k in known]
+            if (kind in (25, 26) and len(g) == 2 and len(other) == 2
+                    or kind == 12 and len(g) == 2 and rest in (["line"], ["arc"])
+                    or kind == 11 and len(g) == 3 and len(other) == 2 and rest == ["line"]):
+                as_point.update(other)
+            elif kind in (4, 5, 7, 8, 27) or kind == 6 and len(g) == 2 and len(other) == 2:
+                as_curve.update(other)
+    as_point -= as_curve
+    for _kind, groups in relations:
+        for g in groups:
+            g[:] = [("point" if k in as_point else k, h) for k, h in g]
 
 
 # KeyWords' feature types (SolidWorks localizes them) for classes a feature can be recovered as
@@ -3522,6 +3565,10 @@ def _recover(b: bytes, named: list, kw: str) -> list:
             tag_cls.setdefault(struct.unpack_from("<H", b, r.offset)[0], r.cls)
     taken = {r.offset for _k, r, _nm in named}
     extra = []
+    # the one thin extrude class the file declares: a later thin extrude is a reference to it
+    thin_classes = {r.cls for _k, r, _nm in named if r.cls in ("moBossThin_c", "moCutThin_c", "moExtruThin_c")}
+    thin_class = next(iter(thin_classes)) if len(thin_classes) == 1 else None
+    walls = walled_extrudes(kw)
     for e, nm, t in listed:
         if nm in found or len(nm) > 255:
             continue
@@ -3545,7 +3592,9 @@ def _recover(b: bytes, named: list, kw: str) -> list:
                 c = cls or tag_cls.get(struct.unpack_from("<H", b, i - 4)[0])
                 if not b[i - 3] & 0x80 and (c == "moRefPlane_c" or t == "Plane"):
                     break
-                if e in ("Extrusion", "Cut") and c not in (BOSS, CUT, "moCut_c"):
+                if c is None and e == "Extrusion" and "Thin" in nm and nm in walls:
+                    c = thin_class
+                if e in ("Extrusion", "Cut") and c not in (BOSS, CUT, "moCut_c") and not (thin_class and c == thin_class):
                     # an extrude is a boss or a cut, whatever a drifted tag says
                     c = CUT if e == "Cut" or re.search(r"cut|вырез|enl|corte|cortar|schnitt|taglio|řez", nm, re.I) else BOSS if re.search(r"boss|бобышка|ressalto|saliente|aufsatz|estrusione|bossage|výstupek", nm, re.I) else None
                 if c and is_feature_class(c):

@@ -66,6 +66,11 @@ models, and some feature and surface layouts. The converters retain saved placem
 a joint or pattern cannot be verified. See [ISSUES.md](ISSUES.md) and
 [ROADMAP.md](ROADMAP.md) for current work.
 
+**Known limitation: swept round bars.** SolidWorks can save the bends of a circle swept along
+arcs as spline surfaces a few thousandths of a millimetre off the true shape. The rebuilt tree
+uses the true shape, so its volume can differ from the saved solid by a few thousandths of a
+percent. The converter accepts up to 0.005% for such files (0.001% otherwise).
+
 ## SolidCraft plugin: open `.sldprt` and `.sldasm` files directly
 
 `plugin/` is the same converter in Rust, built as a SolidCraft importer plugin: File › Open
@@ -98,6 +103,21 @@ SolidCraft component patterns.
 Every joint is checked to leave each part where SolidWorks placed it; the import report lists
 the mates left out and why (most: mates left over in the file from an earlier state of the
 assembly).
+
+### Rounds that differ slightly
+
+Where an inside round (a fillet at the foot of a boss, say) is wider than the face it runs onto,
+SolidWorks keeps that face's edge and ends the round on it. SolidCraft carries the side face on
+up and trims the round with it. That leaves a very small step, and a volume a little different
+from the original:
+
+![A cut through the corner: SolidCraft's round ends slightly above the top edge, SolidWorks' on it](docs/images/round-past-an-edge.svg)
+
+The plugin normally rejects such a rebuild and opens the part as its solid. To keep the feature
+tree instead, tick **Keep the feature tree when a round differs slightly** in the import dialog
+(off by default). The tree is then kept when it has a fillet and is within 0.01% of the part's
+volume, and the import report says by how much it differs. The box does not change how
+SolidCraft builds the round, and it does not check that the whole difference is at the round.
 
 ## Project files
 

@@ -4,8 +4,146 @@ Versions follow [semantic versioning](https://semver.org). The version is in `VE
 Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
+- Plugin: the search gets further with cuts whose flip side to cut is taken: that way is tried early
+  when the solid sticks out of the part's box, a recorded through-all cut may take nothing, and it
+  is no longer tried up to faces.
+- Plugin: a cut whose sketch repeats the part's outline round what it cuts (a lettered pocket inside a rim)
+  is now tried without that outer loop.
+- Plugin: a cut up to the next face that starts off its sketch's plane is now tried that way, and a circle
+  inscribed in its sketch's square can be the profile alone.
+- Plugin: a cut whose outline is closed by the part's own edges is also tried on the sketch's other
+  possible planes, instead of being given up when it does not close on the first.
+- Plugin: a cut's points on the part's corners only choose its plane where some of its lines also lie along the part's edges (a part had stopped rebuilding).
+- Plugin: a part whose first shape is wider than the part itself, trimmed by a later cut, rebuilds: the search no longer holds it to the part's box, ends a boss up to a surface on the farthest face first, puts a row of cuts that fits the body before one that runs off it, and mirrors a pattern's original with it first.
+- Plugin: a rebuild with the part's volume, area and box but its mass elsewhere is retried with a
+  sketch turned half round in its plane, so a plane read the wrong way round no longer loses the tree.
+- A cut or boss saved ahead of the sketch drawn inside it now finds that sketch. Both converters.
+- Plugin: a sketch on an offset plane goes on that plane where it was read along itself, a cut up to the next face from it is tried both ways, and a mirror about such a plane finds it.
+- A round with one edge SolidCraft says it takes the whole of is tried without that edge. Both converters.
+- A part with a long feature tree no longer runs the plugin out of stack.
+- A second thin extrude of a part is no longer left unread, and a plain extrude drawn on a thin
+  one is no longer taken for a thin one with no wall. Both converters.
+- Plugin: a cut through both halves of a circle a line runs across now cuts the whole circle, a
+  split's plane is also tried as its record gives it in the plane's own axes, a split may take any
+  of a part's bodies, and the shape check now pairs a round face SolidCraft cuts at its seam and
+  tells apart faces two bodies name alike.
+- The shape check no longer draws sketches in its comparison pictures, so a sketch the part shows is not counted as a shape difference.
+- Plugin: a scale keeps the factors it was given where its record lists the bodies it scales, scales every body, and an uneven scale no longer writes a file SolidCraft refuses to read.
+- Plugin: a fillet on the floor of a shelled part (a tub) is now rebuilt.
+- Combines of all the part's bodies are now rebuilt, the way they combine checked against the shape.
+- Plugin: an angle dimension on a line named only by its saved record now drives the sketch.
+- Dimension check: a note typed straight after a dimension's value (such as a fraction) is no
+  longer read as part of the value.
+- Two holes in one sketch could be read round the same centre, leaving one hole out of the part.
+- Gussets are now converted: the profile the gusset draws, extruded by its thickness both ways,
+  as a body of its own.
+- A draft of a round face is now read: its face record runs longer than the reader looked, and a
+  following feature's sketch stored next to it no longer gets in the way. Both converters.
+- Plugin: the points that hold a sketch of converted edges to the model's corners are now projected
+  from those corners, so the sketch follows when an earlier dimension changes.
+- Plugin: an offset drawn to both sides of construction lines now keeps both distances, and a
+  hole placed on a dimensioned point of a layout sketch follows that dimension.
+- Plugin: a diameter dimension that lands on a curve without a centre no longer stops the whole
+  import.
+- A sketch used by two features keeps each copy's outline offset on that copy's own dimension, which follows the first copy's. The dimension check accepts a follower that reaches no profile when the first copy's responds.
+- Tools: the picture comparison no longer counts how dark an outline both models share is
+  drawn, as where a round face's seam edge falls on the other side of it.
+- Plugin: the sketches a sweep, loft or rib is made from are now hidden, as SolidWorks shows
+  them, instead of being drawn over the part.
+- Python converter: a sketch whose origin is moved from the model's (a circle drawn on the model's
+  origin) is now placed as the plugin places it.
+- Plugin: a polygon's size dimension on its inscribed construction circle now changes the polygon.
+- Lofts and cut lofts are now converted, with their guide curves. Where the guides run straight
+  from profile to profile, the walls are built ruled between each two profiles.
+- Plugin: a width that equal, tangent arcs already fix is now written as a reference dimension, so
+  changing the other one no longer makes SolidCraft report a conflict.
+- Plugin: sketches hidden in the active display state are now hidden, not only those hidden in
+  every display state.
+- Plugin: when two features use one sketch, the copy's dimensions now follow the original's, so
+  changing a dimension moves both features.
+- Dimension check: a dimension of a sketch of circles that no feature uses is now tested by
+  extruding that sketch in a copy of the design, instead of counting as having no effect.
+- A cut limited to some of the part's bodies (its feature scope) now cuts only those. Both
+  converters.
+- Plugin: in a part of several bodies, a cut whose material an earlier cut has already taken no
+  longer stops the rebuild.
+- Plugin: offset dimensions that name no curve are now placed by the file's own record of each
+  offset.
+- Plugin: a blind cut that runs both ways from its sketch now cuts both ways.
+- Plugin: a sketch dimension the others already fix (a slot width its end circle already sets) is
+  now written as a reference dimension, so changing the driving one no longer conflicts with it.
+- Plugin: a slot line that only touches its end circle at the top, bottom or side is now tied there,
+  and saved relations marked with the second relation form are read.
+- Plugin: an offset drawn to both sides of its lines now keeps both distances as dimensions.
+- Plugin: picked slot regions that run round a full circle are now read, so their cuts keep their
+  outlines.
+- Plugin: a dimension across the gap to a patterned copy now drives the pattern's spacing
+  instead of conflicting with it.
+- Plugin: two rounds that run into each other across the face between their edges are now
+  rebuilt as a fillet of their own, meeting in a crease as SolidWorks builds them. One radius of the
+  pair is written one part in a million larger, which is what makes SolidCraft keep both.
+- Plugin: every further offset dimension of a sketch is now read with its current value.
+- Plugin: a cut drawn on a face is no longer placed on the mirrored side when most of its points
+  sit on the part's own corners the other way round.
+- Plugin: the shape check no longer rejects a rebuild whose faces all match but whose edges are
+  cut into pieces at other places.
+- Plugin: cuts whose sketch region record names only part of what bounds them keep their curves,
+  and stray lines lying along a longer line are set aside.
+- Plugin: a split cut by a sketch of two separate lines is now rebuilt, and older files'
+  split sketch references and hidden-sketch settings are read.
+- Plugin: a revolve drawn on both sides of its axis now turns one half of the profile.
+- Plugin: a fillet with several radii on many edges now takes each edge's radius from the round
+  the part has beside it.
+- Plugin: the offset dimension of older files is now read, and an offset between two circles keeps
+  its distance as an editable dimension.
+- Plugin: a base revolve and fillets kept in the configuration's own stream are now read, and a
+  pattern can repeat a revolved cut.
+- Plugin: a blind cut whose depth was renamed now keeps its depth.
+- Plugin: features a Toolbox part switches off in the configuration shown (a screw's thread) are
+  left out of the rebuild.
+- Plugin: a hexagon socket or other regular polygon can now be tried a quarter turn round.
+- Plugin: a picked region whose record leaves out its last piece is now read, and a copy of that
+  sketch keeps reading its own regions.
+- Plugin: a sweep with a circular profile is rebuilt, its diameter a parameter. Where the part's
+  file keeps the swept bends as spline approximations, up to 0.005% of volume is accepted (see the
+  README).
+- Plugin: old files that keep several sketches in the configuration's own stream now have each
+  one read, and a linear pattern whose two dimensions were renamed gets its count and spacing.
+- An imported body that features are built on is now found in the import's own records, so the
+  features after it can be rebuilt. Both converters.
+- Plugin: straight sketch patterns keep their numbers of copies and spacings as parameters, and two
+  patterns with the same number of copies are written instead of skipped.
+- Old files: fillets and chamfers whose face numbers lie close together where the file's own count
+  drifts are now read. Both converters.
+- A rib with a draft angle is now read, and written with its draft as a parameter. Both converters. An in-plane rib keeps SolidWorks' thickness at its sketch line, and the rebuild tries the draft leaning each way.
+- Plugin: a sweep whose path sketch writes its plane after its curves is rebuilt.
+- Plugin: in an inch file, a one-figure dimension such as a 1 inch diameter now tells the unit.
+- Plugin: an offset between two circles that names neither is kept.
+- Plugin: a last boss that only touches the part is tried unmerged, as a body of its own.
+- Plugin: a cut through a thin wall is no longer taken for a thin cut itself.
+- Plugin: diameters measured across a horizontal centreline that reads no curve are kept.
+- Plugin: a dimension from a line to the edge of an arc or circle is kept.
+- Plugin: a sweep that only touches the part is tried as a body of its own.
+- Plugin: a contour picked by its outline is filled, loops inside it included.
+- Plugin: a sketch whose own origin is away from the model's is also tried placed by the model's.
+- Plugin: an extrusion ending up to a face is also tried from the plane of the extrusion before it.
+- Plugin: a cut or boss ending a distance off a face is rebuilt with that face and offset.
+- Plugin: a fillet with several radii gives each edge its own.
+- Old files: more fillets and chamfers that name faces by number are read, including faces first written
+  by the feature that made them.
+- Old files: a fillet or chamfer where one face number names nothing is now read. The edges with that
+  face as a side are left out, when three in four remain; the rebuild still has to match the part.
+- A cut or boss recorded before its sketch now takes the sketch KeyWords names for it, not the one
+  before it. Both converters.
+- An open profile's last side recorded as construction is tried as a drawn line in the rebuild.
 
 ### Added
+- - The plugin's import dialog has a tick box, "Keep the feature tree when a round differs slightly" (off by default).
+  SolidCraft trims a round that runs off a narrow face with the side face, where SolidWorks keeps the edge. Ticked,
+  such a tree is kept when it is within 0.01% of the volume, and the report says by how much it differs.
+- A fillet whose picked edges mix inside and outside corners, which SolidCraft refuses, is tried on fewer edges.
+Sketch relations whose point handles carry a tag the file gives no handle class are now read, so those
+  sketches keep their coincident, midpoint, symmetric and similar relations. Both converters.
 - A picked region whose record lists an edge of the model with no curve number, between two pieces of one
   curve, is now read. Both converters.
 - A chamfer that is refused with its edges' tangent chain is tried without it, on every piece of each circle's
@@ -514,6 +652,15 @@ Each release has a survey log in `logs/survey-<version>.md`.
   feature SolidCraft refused most often as not supported yet, and how often.
 
 ### Fixed
+- A torus whose tube crosses its axis (an apple or lemon shape, as a domed or barrelled face has) is
+  now written as that shape alone, not the whole tube, on which SolidCraft left faces out and opened
+  the stored solid as surfaces. Both converters.
+- A part of a ring whose cross-section is a spline now gets the seam edge its face needs. SolidCraft
+  left such faces out and opened the stored solid as surfaces. Plugin converter.
+- An edge along a closed intersection curve whose chart ends microns from where it began no longer goes
+  the long way round it, which left a face out and opened the stored solid as surfaces. Both converters.
+- An intersection edge whose chart is a few points far apart is now put on its surfaces. It was drawn off
+  them, the face it bounded was left out and the stored solid opened as surfaces without a volume. Both converters.
 - Work with SolidCraft 0.69: it now notes that a cut removes all of a body, which the plugin took
   for a failed check, so every part arrived as its plain solid.
 

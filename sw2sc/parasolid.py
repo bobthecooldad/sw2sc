@@ -93,6 +93,7 @@ _BASE_SPEC = {
     141: ("GEOMETRIC_OWNER", "owner:p next:p previous:p shared_geometry:p"),
     # The reference lists 163 as the curve form and 184 as the surface form, but sample files
     # show node 163 with the surface layout (no `point`, has `gap`), referenced from SURFACE_DATA.
+    150: ("ANALYTIC_AXIS_FORM", "point:v axis:v"),
     163: ("HELIX_SU_FORM", "axis_pt:v axis_dir:v hand:c turns:i pitch:f gap:f tol:f"),
     184: ("HELIX_CU_FORM", "axis_pt:v axis_dir:v point:v hand:c turns:i pitch:f tol:f"),
 }

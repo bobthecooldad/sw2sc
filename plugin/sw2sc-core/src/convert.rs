@@ -13,7 +13,7 @@ use crate::features::{read, Feature};
 use crate::search::{rebuild_placed, Outcome};
 use crate::step::{part_to_step, VERSION};
 use crate::swfile::SwFile;
-use crate::verify::{fully_decoded, mismatch_signature, same, same_volume, Evaluator};
+use crate::verify::{fully_decoded, mismatch_signature, same, same_volume, same_volume_within, shape_rel, Evaluator};
 
 #[path = "standalone.rs"]
 mod standalone;
@@ -172,6 +172,29 @@ pub fn convert_part(sw: &SwFile, name: &str, file_name: &str, ev: &mut dyn Evalu
 /// How far (a fraction of the volume) recognising sheet metal may change the solid.
 const RECOGNISE_TOL: f64 = 0.01;
 
+/// How far (mm, and as a fraction of a body's longest side) recognising sheet metal may move a side
+/// of any body's box.
+const RECOGNISE_BOX_MM: f64 = 0.05;
+const RECOGNISE_BOX_REL: f64 = 0.001;
+
+/// Whether every body of `before` is still there with the same box and, within RECOGNISE_TOL, its
+/// own volume. The whole part's volume can't tell: one body of many may be remade far thinner and
+/// hardly move it.
+fn bodies_kept(before: &crate::verify::Eval, after: &crate::verify::Eval) -> bool {
+    before.names.iter().enumerate().all(|(i, name)| {
+        let j = after.names.iter().position(|n| n == name);
+        let boxed = before.boxes.get(i).copied().flatten().is_none_or(|b| {
+            let side = (0..3).map(|k| b[k + 3] - b[k]).fold(0.0, f64::max);
+            let tol = RECOGNISE_BOX_MM.max(RECOGNISE_BOX_REL * side);
+            j.and_then(|j| after.boxes.get(j).copied().flatten()).is_some_and(|a| (0..6).all(|k| (a[k] - b[k]).abs() <= tol))
+        });
+        let filled = before.volumes.get(i).copied().flatten().is_none_or(|v| {
+            j.and_then(|j| after.volumes.get(j).copied().flatten()).is_some_and(|a| (a - v).abs() <= RECOGNISE_TOL * v.abs())
+        });
+        boxed && filled
+    })
+}
+
 /// Preserve readable sketch geometry when no saved solid can be decoded.
 /// Without a reference solid this is always a partial, unverified delivery.
 fn sketches_without_solid(name: &str, file_name: &str, mut feats: Vec<Feature>) -> Option<(Value, Report)> {
@@ -222,12 +245,14 @@ fn sketches_without_solid(name: &str, file_name: &str, mut feats: Vec<Feature>) 
 /// Adds SolidCraft's "recognise sheet metal" for each body, with the part's own sheet metal rule
 /// (its thickness, bend radius and K-factor, so the flat pattern comes out as SolidWorks'); a
 /// body SolidCraft can't take as sheet metal (two thicknesses, …) is left as it is, and so is
-/// one the rule would change by more than RECOGNISE_TOL (SolidCraft remakes the body at the
+/// one the rule would change by more than RECOGNISE_TOL, in the part or in any body, or would move
+/// a side of a body's box (SolidCraft remakes the body at the
 /// rule's thickness: a rule whose thickness isn't the body's would change the part). `rules` are
 /// the candidates; the one changing the volume least is kept. Returns the bodies recognised.
 fn recognise_sheet(design: &mut Value, bodies: &[String], rules: &[Value], ev: &mut dyn Evaluator) -> Vec<String> {
     let mut kept: Vec<String> = Vec::new();
-    let Some(before) = ev.evaluate(design).and_then(|e| e.volume).filter(|v| *v > 0.0) else { return kept };
+    let Some(solid) = ev.evaluate(design) else { return kept };
+    let Some(before) = solid.volume.filter(|v| *v > 0.0) else { return kept };
     // SolidCraft remakes the bends as it takes them (a few tenths of a percent of the volume on
     // the parts tried); a rule of the wrong thickness changes it by far more
     let off = |v: f64| (v - before).abs() / before.abs().max(1.0);
@@ -252,7 +277,7 @@ fn recognise_sheet(design: &mut Value, bodies: &[String], rules: &[Value], ev: &
                 let t = rules["rules"][0]["thickness"].clone();
                 eprintln!("trace: recognise {b} at {t}: volume {:?} (solid {before}), errors {:?}", got.as_ref().and_then(|e| e.volume), got.as_ref().map(|e| &e.errors));
             }
-            if let Some(o) = got.filter(|e| e.errors.is_empty()).and_then(|e| e.volume).map(off).filter(|o| *o <= RECOGNISE_TOL) {
+            if let Some(o) = got.filter(|e| e.errors.is_empty() && bodies_kept(&solid, e)).and_then(|e| e.volume).map(off).filter(|o| *o <= RECOGNISE_TOL) {
                 if best.as_ref().is_none_or(|(bo, _)| o < *bo) {
                     best = Some((o, trial));
                 }
@@ -372,8 +397,8 @@ fn convert_shape(sw: &SwFile, name: &str, file_name: &str, ev: &mut dyn Evaluato
     // checked that, unless something was changed in it since)
     let checked = outcome.checked.as_ref() == Some(&final_design);
     let (a, b) = if checked { (None, None) } else { (ev.evaluate(&design), ev.evaluate(&final_design)) };
-    if !checked && (!same(b.as_ref(), a.as_ref()) || !same_volume(b.as_ref(), a.as_ref())
-        || !ev.shape_matches(&design, &final_design)) {
+    if !checked && (!same(b.as_ref(), a.as_ref()) || !same_volume_within(b.as_ref(), a.as_ref(), shape_rel(&design, &final_design))
+        || !ev.shape_matches(&design, &final_design) && crate::verify::close_round(ev, &design, &final_design).is_none()) {
         if std::env::var_os("SW2SC_TRACE").is_some() {
             eprintln!("trace: placed in its component: {:?}, the solid {:?}", b.as_ref().map(|e| (e.volume, e.area, e.com, &e.errors)), a.as_ref().map(|e| (e.volume, e.area, e.com)));
         }
@@ -400,6 +425,10 @@ fn convert_shape(sw: &SwFile, name: &str, file_name: &str, ev: &mut dyn Evaluato
         rep.details["shape_check"] = json!(format!("Differs from the original: {names} suppressed. The rest agrees."));
         rep.details["suppressed"] = json!(outcome.left_out.iter().map(|x| &x.0).collect::<Vec<_>>());
         rep.summary = format!("{name}: rebuilt from its {n} features, but NOT the original shape: SolidCraft can't build {names}, left suppressed. The rest agrees");
+    } else if let Some(apart) = outcome.close_round {
+        let note = format!("A round differs from the original by {apart:.2} mm3. The feature tree is kept because you ticked \"Keep the feature tree when a round differs slightly\".");
+        rep.details["shape_check"] = json!(note);
+        rep.item("degraded", "A round differs slightly", name, &note, "round_differs");
     } else if let Some(note) = ev.shape_check_note() {
         rep.details["shape_check"] = json!(note);
         rep.item("info", "Shape comparison", name, note, "shape_comparison");
@@ -411,7 +440,8 @@ fn convert_shape(sw: &SwFile, name: &str, file_name: &str, ev: &mut dyn Evaluato
         rep.item("info", "Radius made 0.0001 mm smaller", f, "It is exactly as wide as a face beside its edge, which SolidCraft can't round at the full radius. Its dimension keeps the original value.", "radius_eased");
     }
     if outcome.left_out.is_empty() {
-        rep.summary = format!("{name}: rebuilt from its {n} features (shape checked)");
+        let how = if outcome.close_round.is_some() { "a round differs slightly" } else { "shape checked" };
+        rep.summary = format!("{name}: rebuilt from its {n} features ({how})");
     }
     if missing > 0 {
         rep.item("degraded", "Sketch dimensions not retained", name,
@@ -420,6 +450,7 @@ fn convert_shape(sw: &SwFile, name: &str, file_name: &str, ev: &mut dyn Evaluato
     // (after what the comparison had to say is reported: this compares again)
     if outcome.left_out.is_empty() {
         if let Some(attached) = crate::on_face::attach(&design, &final_design, &feats, ev) { final_design = attached; }
+        if let Some(linked) = crate::link_points::link(&final_design, ev) { final_design = linked; }
     }
     // the part's colours, which the imported solid carried in its STEP styles (F-014)
     let bodies: Vec<String> = final_design["features"].as_array().into_iter().flatten()
@@ -470,8 +501,21 @@ pub fn renumbered_features(built: &Value, base_id: i64) -> Vec<Value> {
                 g[key] = json!(remap.get(&s).copied().unwrap_or(s));
             }
         }
+        for key in ["sections", "rails"] {
+            // a loft's profiles and guide curves
+            for item in g.get_mut(key).and_then(Value::as_array_mut).into_iter().flatten() {
+                if let Some(s) = item.get("sketch").and_then(Value::as_i64) {
+                    item["sketch"] = json!(remap.get(&s).copied().unwrap_or(s));
+                }
+            }
+        }
         if let Some(s) = g.get("points").and_then(|p| p.get("sketch")).and_then(Value::as_i64) {
             g["points"]["sketch"] = json!(remap.get(&s).copied().unwrap_or(s)); // a hole's sketch
+        }
+        for link in g.pointer_mut("/sketch/links").and_then(Value::as_array_mut).into_iter().flatten() {
+            if let Some(s) = link["source"]["sketch"].as_i64() {
+                link["source"]["sketch"] = json!(remap.get(&s).copied().unwrap_or(s)); // a point projected from another sketch
+            }
         }
         if let Some(s) = g.get("extent").and_then(|e| e.get("to_ref")).and_then(|r| r.get("sketch")).and_then(Value::as_i64) {
             g["extent"]["to_ref"]["sketch"] = json!(remap.get(&s).copied().unwrap_or(s)); // the point an extrude ends at
@@ -560,6 +604,20 @@ mod sketch_only_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_body_that_moves_is_not_kept_as_recognised() {
+        let eval = |top: f64, volume: f64| crate::verify::Eval {
+            volumes: vec![Some(10000.0), Some(volume)],
+            names: vec!["a".into(), "b".into()],
+            boxes: vec![Some([0.0, 0.0, 0.0, 100.0, 50.0, 2.0]), Some([0.0, 0.0, 10.0, 100.0, 50.0, top])],
+            ..Default::default()
+        };
+        assert!(super::bodies_kept(&eval(12.0, 10000.0), &eval(12.001, 10020.0)));
+        assert!(!super::bodies_kept(&eval(12.0, 10000.0), &eval(15.0, 10000.0)));
+        assert!(!super::bodies_kept(&eval(12.0, 10000.0), &eval(12.0, 2500.0)));
+        assert!(!super::bodies_kept(&eval(12.0, 10000.0), &crate::verify::Eval::default()));
+    }
+
     use super::*;
 
     #[test]

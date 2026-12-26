@@ -511,6 +511,7 @@ fn read_sketch_once(
         sk.problems.push("sketch text: SolidWorks keeps the words, size and place but not the letters' shapes, so SolidCraft's own lettering can't be matched to the solid exactly".into());
     }
     read_dimensions(b, &tags, base, sk, s, e);
+    sk.offset_entries = offset_entries(b, s, e);
     dimensioned_circles(sk);
     read_relations(b, &tags, sk, s, e);
     complete_one_ended(sk, &partial, &segs, shift);
@@ -1343,6 +1344,31 @@ fn dedup(ps: &[u32]) -> Vec<u32> {
 fn recorded_arc_centres(sk: &mut Sketch) {
     let p = &sk.points;
     let d = |a: u32, b: u32| (p[&a].0 - p[&b].0).hypot(p[&a].1 - p[&b].1);
+    // a circle round a point nothing counts as a centre, where the one segment record from a point
+    // on its rim round to itself names a centre that is counted. The same for a circle round a
+    // point more curves claim than it counts (a hole read round the centre of another)
+    let mut claims = HashMap::<u32, usize>::new();
+    for c in sk.arcs.iter().map(|a| a.2).chain(sk.circles.iter().map(|c| c.0)) {
+        *claims.entry(c).or_default() += 1;
+    }
+    for (centre, radius) in sk.circles.iter_mut() {
+        let over = sk.centre_of.get(centre).is_some_and(|n| claims[centre] > *n as usize);
+        if !p.contains_key(centre) || !(sk.centre_of.get(centre) == Some(&0) || over) {
+            continue;
+        }
+        let found: Vec<(u32, u32)> = sk.srec_geom.iter().filter_map(|((kind, _), &(x, y, q))| {
+            let q = q?;
+            (kind == "arc" && x == y && sk.circle_markers.contains(&x) && p.contains_key(&q)
+                && sk.centre_of.get(&q).is_some_and(|n| *n > 0 && *n < 1000)
+                && (d(*centre, x) - *radius).abs() < TOL).then_some((x, q))
+        }).collect();
+        if let [(x, q)] = found[..] {
+            if d(q, x) > TOL && q != *centre {
+                if let Some(n) = claims.get_mut(centre) { *n -= 1; }
+                (*centre, *radius) = (q, d(q, x));
+            }
+        }
+    }
     for (index, (a, b, centre)) in sk.arcs.iter_mut().enumerate() {
         if !p.contains_key(centre) || sk.centre_of.get(centre) != Some(&0) ||
             sk.centre_of.iter().any(|(q, n)| *n > 0 && p.contains_key(q) && d(*q, *centre) < TOL) {
@@ -1463,6 +1489,31 @@ fn recorded_arc_centres(sk: &mut Sketch) {
 #[cfg(test)]
 mod recorded_arc_tests {
     use super::*;
+
+    #[test]
+    fn a_circle_takes_the_centre_its_record_names_over_an_uncounted_point() {
+        let mut sk = Sketch::new("synthetic", 0);
+        sk.points.extend([(1, (0.0, 0.0)), (2, (5.0, 0.0)), (3, (6.0, 0.0))]);
+        sk.centre_of = [(1, 0), (2, 1), (3, 0)].into_iter().collect();
+        sk.circle_markers.insert(3);
+        sk.circles = vec![(1, 6.0)];
+        sk.srec_geom.insert(("arc".into(), 1), (3, 3, Some(2)));
+        recorded_arc_centres(&mut sk);
+        assert_eq!(sk.circles, [(2, 1.0)]);
+    }
+
+    #[test]
+    fn a_circle_round_an_overclaimed_point_takes_the_centre_its_record_names() {
+        let mut sk = Sketch::new("synthetic", 0);
+        sk.points.extend([(1, (0.0, 0.0)), (2, (5.0, 0.0)), (3, (6.0, 0.0)), (4, (1.0, 0.0))]);
+        sk.centre_of = [(1, 1), (2, 1)].into_iter().collect();
+        sk.circle_markers.extend([3, 4]);
+        sk.circles = vec![(1, 6.0), (1, 1.0)];
+        sk.srec_geom.insert(("arc".into(), 1), (3, 3, Some(2)));
+        sk.srec_geom.insert(("arc".into(), 2), (4, 4, Some(1)));
+        recorded_arc_centres(&mut sk);
+        assert_eq!(sk.circles, [(2, 1.0), (1, 1.0)]);
+    }
 
     fn sketch() -> Sketch {
         let mut sk = Sketch::new("synthetic", 0);
@@ -3026,9 +3077,11 @@ fn read_segments(b: &[u8], sk: &mut Sketch, s: usize, e: usize, partial: &IndexM
     (segs, 0)
 }
 
-const DIM_CLASSES: [&str; 8] = [
+const DIM_CLASSES: [&str; 9] = [
     "sgPntPntDist", "sgPntPntHorDist", "sgPntPntVertDist", "sgCircleDim", "sgPntLineDist", "sgLLDist", "sgAnglDim",
     "sgSkOffsetDim",
+    // the offset dimension's name in older files (kept as `sgSkOffsetDim`)
+    "sgOffsetDim",
 ];
 
 /// The value of a dimension's parameter record starting at s (see the Python for the layout), in
@@ -3087,7 +3140,7 @@ fn whole_numbers(b: &[u8], s: usize, e: usize) -> IndexMap<String, u32> {
 
 fn rel_head() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
-    R.get_or_init(|| Regex::new(r"(?s-u)([\x00-\xff])\x00\x00\x00\x02\x00[\x00\x01]\x00(?:\x00\x00){1,2}\xfe\xff\x00\x00").unwrap())
+    R.get_or_init(|| Regex::new(r"(?s-u)([\x00-\xff])\x00\x00\x00[\x02\x03]\x00[\x00\x01]\x00(?:\x00\x00){1,2}\xfe\xff\x00\x00").unwrap())
 }
 
 fn handle_re(short: bool) -> &'static Regex {
@@ -3508,6 +3561,64 @@ pub(super) fn settle_axes(b: &[u8], mut sketches: Vec<&mut Sketch>) {
     }
 }
 
+/// The entries of a sketch's loop offsets (`sgPGMLoopOffsetEdgeData_c`): the signed distance, 8
+/// zero bytes, the source curves (count and numbers), the entry's number, 0, the distance again and
+/// two 3D points in the sketch's plane that far apart. Told by all of that agreeing.
+fn offset_entries(b: &[u8], s: usize, e: usize) -> Vec<(u32, f64, [(f64, f64); 2])> {
+    let e = e.min(b.len());
+    if find_in(b, b"sgPGMLoopOffset", s, e).is_none() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let points = |at: usize, v: f64| -> Option<[(f64, f64); 2]> {
+        if at + 48 > e {
+            return None;
+        }
+        let x: Vec<f64> = (0..6).map(|i| f64_at(b, at + 8 * i)).collect();
+        (x[2] == 0.0 && x[5] == 0.0 && ((x[3] - x[0]).hypot(x[4] - x[1]) - v.abs()).abs() <= 1e-9)
+            .then(|| [(x[0], x[1]), (x[3], x[4])])
+    };
+    let sized = |v: f64| v.abs() > 1e-5 && v.abs() < 10.0;
+    for p in s..e.saturating_sub(72) {
+        // the first entry's curves are listed apart: its number, 0, the distance and the points
+        if u32_at(b, p) == 1 && u32_at(b, p + 4) == 0 && sized(f64_at(b, p + 8)) {
+            let v = f64_at(b, p + 8);
+            if let Some(x) = points(p + 16, v) {
+                out.push((1, v, x));
+            }
+        }
+        // an offset of edges from outside the sketch: the distance, 1, 0, 1, their count, 1, 0
+        // and the points
+        if sized(f64_at(b, p)) && p + 32 <= e && [1, 0, 1].iter().enumerate().all(|(i, x)| u32_at(b, p + 8 + 4 * i) == *x)
+            && u32_at(b, p + 24) == 1 && u32_at(b, p + 28) == 0
+        {
+            let v = f64_at(b, p);
+            if let Some(x) = points(p + 32, v) {
+                out.push((0, v, x));
+            }
+        }
+        if p + 84 > e {
+            continue;
+        }
+        let v = f64_at(b, p);
+        if !(v.abs() > 1e-5 && v.abs() < 10.0) || b[p + 8..p + 16] != [0; 8] {
+            continue;
+        }
+        let n = u32_at(b, p + 16) as usize;
+        let q = p + 20 + 4 * n.min(8);
+        if !(1..=8).contains(&n) || q + 64 > e || u32_at(b, q + 4) != 0 || (f64_at(b, q + 8).abs() - v.abs()).abs() > 1e-12 {
+            continue;
+        }
+        if let Some(x) = points(q + 16, v) {
+            if u32_at(b, q) > 1 {
+                out.push((u32_at(b, q), v, x));
+            }
+        }
+    }
+    out.sort_by_key(|x| x.0);
+    out
+}
+
 /// Read each dimension class's current parameter and only the handles before the next parameter.
 fn read_dimensions(b: &[u8], raw_tags: &Tags, declared: &Tags, sk: &mut Sketch, s: usize, e: usize) {
     let e = e.min(b.len());
@@ -3581,6 +3692,8 @@ fn read_dimensions(b: &[u8], raw_tags: &Tags, declared: &Tags, sk: &mut Sketch, 
                 "sgLLDist" | "sgAnglDim" => count("sgLineHandle") >= 2,
                 "sgCircleDim" => count("sgArcHandle") >= 1,
                 "sgPntLineDist" => count("sgPointHandle") >= 1 && count("sgLineHandle") >= 1,
+                // (a further offset of the class names nothing: its value alone is current)
+                "sgSkOffsetDim" | "sgOffsetDim" => handles.is_empty() && b[j - 12..j - 10] == [1, 0],
                 _ => false,
             };
             if compatible {
@@ -3602,7 +3715,12 @@ fn read_dimensions(b: &[u8], raw_tags: &Tags, declared: &Tags, sk: &mut Sketch, 
             continue;
         }
         let handles = dimension_handles(b, tags, j, end, &parameters, sk.short_handles);
-        found.insert(nm, (cls.clone(), v, handles));
+        let cls = if cls == "sgOffsetDim" { "sgSkOffsetDim" } else { cls.as_str() };
+        // offsets are kept in the order of their current records, the order they were made in
+        if cls == "sgSkOffsetDim" {
+            found.shift_remove(&nm);
+        }
+        found.insert(nm, (cls.to_string(), v, handles));
     }
     let order = if sk.point_order.is_empty() { sk.points.keys().copied().collect::<Vec<_>>() } else { sk.point_order.clone() };
     let mut raw_points: Vec<(u32, f64, f64, bool)> = entities(b, s, e).iter().filter_map(|x| {
@@ -3849,8 +3967,9 @@ fn read_relations(b: &[u8], tags: &Tags, sk: &mut Sketch, s: usize, e: usize) {
             (s + m.start(), s + m.end(), c.get(1).unwrap().as_bytes()[0])
         })
         .collect();
+    let first = sk.relations.len();
     for (n, &(st, mend, kind)) in heads.iter().enumerate() {
-        if b[st + 6] != 0 {
+        if b[st + 6] != 0 && b[st + 4] == 2 {
             continue; // no longer in force: it only ends the one before it
         }
         let end = if n + 1 < heads.len() { heads[n + 1].0 } else { e.min(mend + 200) };
@@ -3879,6 +3998,36 @@ fn read_relations(b: &[u8], tags: &Tags, sk: &mut Sketch, s: usize, e: usize) {
             groups.push(cur);
         }
         sk.relations.push(Relation { kind: kind as u32, groups });
+    }
+    name_point_handles(&mut sk.relations[first..]);
+}
+
+/// As `_name_point_handles`: a point handle tag the class numbering gives no handle class, settled
+/// by a relation that needs a point there, with no relation using it as a curve.
+fn name_point_handles(relations: &mut [Relation]) {
+    let known = |k: &str| matches!(k, "point" | "line" | "arc");
+    let (mut as_point, mut as_curve) = (HashSet::new(), HashSet::new());
+    for r in relations.iter() {
+        for g in &r.groups {
+            let other: Vec<&String> = g.iter().map(|h| &h.cls).filter(|k| !known(k)).collect();
+            if other.is_empty() {
+                continue;
+            }
+            let rest: Vec<&str> = g.iter().map(|h| h.cls.as_str()).filter(|k| known(k)).collect();
+            if (matches!(r.kind, 25 | 26) && g.len() == 2 && other.len() == 2)
+                || (r.kind == 12 && g.len() == 2 && matches!(rest[..], ["line"] | ["arc"]))
+                || (r.kind == 11 && g.len() == 3 && other.len() == 2 && matches!(rest[..], ["line"]))
+            {
+                as_point.extend(other.into_iter().cloned());
+            } else if matches!(r.kind, 4 | 5 | 7 | 8 | 27) || (r.kind == 6 && g.len() == 2 && other.len() == 2) {
+                as_curve.extend(other.into_iter().cloned());
+            }
+        }
+    }
+    for h in relations.iter_mut().flat_map(|r| r.groups.iter_mut()).flatten() {
+        if as_point.contains(&h.cls) && !as_curve.contains(&h.cls) {
+            h.cls = "point".into();
+        }
     }
 }
 
@@ -4738,6 +4887,34 @@ mod tests {
         let got: Vec<(u32, Vec<Vec<u32>>)> = sk.relations.iter()
             .map(|r| (r.kind, r.groups.iter().map(|g| g.iter().map(|h| h.id).collect()).collect())).collect();
         assert_eq!(got, [(13, vec![vec![3, 2, 0]]), (9, vec![vec![1, 2]])]);
+    }
+
+    #[test]
+    fn a_point_handle_tag_without_a_handle_class_is_read_as_points_where_a_relation_needs_points() {
+        let relation = |kind: u32, handles: &[(u16, u16)]| {
+            let mut r = kind.to_le_bytes().to_vec();
+            r.extend([2, 0, 0, 0, 0, 0, 0, 0, 0xfe, 0xff, 0, 0]);
+            for (tag, id) in handles {
+                r.extend(tag.to_le_bytes());
+                r.extend(id.to_le_bytes());
+                r.extend([0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0]);
+            }
+            r
+        };
+        let tags: Tags = [(0x80b4, "sgLineHandle".to_string()), (0x80aa, "moOriginProfileFeature_c".to_string())].into();
+        let kinds = |raw: Vec<u8>| {
+            let mut sk = Sketch::new("S", 0);
+            read_relations(&raw, &tags, &mut sk, 0, raw.len());
+            sk.relations.iter().map(|r| r.groups[0].iter().map(|h| h.cls.clone()).collect::<Vec<_>>()).collect::<Vec<_>>()
+        };
+        for tag in [0x80aa, 0x8099] {
+            let got = kinds([relation(26, &[(tag, 1), (tag, 2)]), relation(9, &[(0x80b4, 0), (tag, 3)])].concat());
+            assert_eq!(got, [["point", "point"], ["line", "point"]]);
+        }
+        // nothing that needs a point there, or a use as a curve: left as it was read
+        assert_eq!(kinds(relation(9, &[(0x80b4, 0), (0x8099, 3)])), [["line", "?"]]);
+        let got = kinds([relation(12, &[(0x8099, 1), (0x80b4, 0)]), relation(4, &[(0x8099, 2)])].concat());
+        assert_eq!(got[1], ["?"]);
     }
 
     #[test]

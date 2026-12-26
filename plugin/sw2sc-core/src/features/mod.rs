@@ -15,6 +15,7 @@ pub mod extrudeends;
 pub mod planes;
 pub mod read;
 pub mod regions;
+mod lofts;
 pub mod ribs;
 pub mod sketch;
 pub mod splines;
@@ -62,6 +63,7 @@ pub const FILLET: &str = "Fillet_c";
 pub const CHAMFER: &str = "Chamfer_c";
 pub const HOLE: &str = "moHoleWzd_c";
 pub const MIRRORS: [&str; 2] = ["moMirrorPattern_c", "moMirrorSolid_c"];
+pub const GUSSET: &str = "moGusset_c";
 pub const THREAD: &str = "moSweepThread_c";
 pub const CUT: &str = "moICE_c";
 /// Sheet metal: the part's sheet metal settings (thickness, bend radius, K-factor) and its first
@@ -316,6 +318,9 @@ pub struct Sketch {
     pub shown: IndexMap<String, String>,
     /// The unit it shows lengths in, as mm.
     pub shown_unit: Option<f64>,
+    /// The sketch's further offsets as its file places them: entry number, signed distance and
+    /// a point on the source curve with the point of the offset one beside it (m).
+    pub offset_entries: Vec<(u32, f64, [(f64, f64); 2])>,
     /// Model parameters its dimensions drive (filled by the design writer).
     pub params: Vec<serde_json::Value>,
     /// Offset loops: {loop, sources, param, value} (SolidCraft ids).
@@ -516,6 +521,9 @@ pub struct Feature {
     pub alt_kind: Option<String>,
     /// A boss that doesn't join the bodies it touches.
     pub own_body: bool,
+    /// A cut limited to some of the part's bodies: per body it names, the feature whose face
+    /// names it. Empty: every body the cut reaches.
+    pub scope: Vec<u32>,
     /// An extrude of a sketch with no curves of its own: a face of the body's outline (chosen in the rebuild).
     pub from_face: bool,
     /// A mirror's (or shell's) face.
@@ -549,8 +557,14 @@ pub struct Feature {
     pub combine_bodies: Vec<u32>,
     /// A sweep's path sketch (its profile sketch is `profile`).
     pub path: Option<String>,
+    /// A loft's profile sketches, in the order it goes through them.
+    pub sections: Vec<String>,
+    /// The sketches a loft's guide curves are drawn in.
+    pub guides: Vec<String>,
     /// A helical sweep's recorded pitch in mm and number of turns.
     pub helix: Option<(f64, f64)>,
+    /// A sweep of a circle of this diameter (mm) along its path: no profile sketch is drawn.
+    pub circle_mm: Option<f64>,
     /// A scale's factors (x, y, z).
     pub scale: Option<[f64; 3]>,
     /// A body move's translation (mm).

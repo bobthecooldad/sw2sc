@@ -538,8 +538,8 @@ def _read_regions(b: bytes, feats: list) -> None:
     sketches = {f.name: f for f in feats if f.kind == "sketch" and f.sketch}
     by_id = {f.fid: f for f in feats if f.kind == "sketch" and f.sketch}
     for f in feats:
-        if f.kind in ("sweep", "sweepcut"):
-            for g in (sketches.get(f.profile), sketches.get(f.path)):
+        if f.kind in ("sweep", "sweepcut", "loft", "loftcut"):
+            for g in (sketches.get(n) for n in (f.profile, f.path, *f.sections)):
                 if g is not None:
                     g.sketch.chain_curves = chain_curves(b, g.sketch, g.offset)
             continue

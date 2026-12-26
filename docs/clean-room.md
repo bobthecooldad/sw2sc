@@ -193,7 +193,10 @@ Record each new finding here.
 - **Faces named by number in old files:** each object is written in full once, and later uses give only its
   number: a u16 below 0x8000. Each class name written and each object takes the next number of the stream. A
   selection is the round's own faces, a u16 count, then that many lists of four words, each a face or a number.
-  Between the class tag and the feature reference stands a number too, where newer files have two zero bytes.
+  A face first written by the feature that made it takes its number from the records before it; this is exact
+  before the first fillet or chamfer and close after it. From our own comparison: a save record kept from an
+  older save has 5 more bytes before its last text, a face reference can end `FE FF FF FF`, and a list can hold
+  more before the next one. Between the class tag and the feature reference stands a number too, where newer files have two zero bytes.
   A feature reference can hold a save record with the folder and name of a file; later ones give its number.
   The edges the round made follow, each with the number of its list. From our own byte comparison: in one
   file with 28 fillets the numbers resolve in 24, and two stay out because the faces they name are first
