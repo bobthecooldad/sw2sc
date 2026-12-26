@@ -4192,7 +4192,59 @@ pub fn revolve_axis_options(sk: &Sketch) -> Vec<Value> {
 /// A construction line on a sketch axis can close an otherwise open revolved profile.
 /// Only offer a unique connected path on one side of the axis. The caller verifies the solid.
 pub fn revolve_closures(sk: &Sketch) -> Vec<(usize, &'static str, Vec<String>)> {
-    if sk.lines.len() + sk.arcs.len() > 128 || !profile_loops(sk).is_empty() { return vec![]; }
+    if !profile_loops(sk).is_empty() { return vec![]; }
+    axis_paths(sk, false)
+}
+
+/// A profile drawn on both sides of a line on a sketch axis, with that line's ends part way along
+/// other lines: those lines split there, and the outline on one side (either turns into the same
+/// solid). Returns the axis line, the sketch axis, the splits and the half's curves.
+pub fn revolve_halves(sk: &Sketch) -> Vec<(usize, &'static str, crate::line_regions::Splits, Vec<String>)> {
+    let mut out = Vec::new();
+    for line in 0..sk.lines.len() {
+        let (a, b) = sk.lines[line];
+        let (Some(&pa), Some(&pb)) = (sk.points.get(&a), sk.points.get(&b)) else { continue };
+        let Some(coord) = [1usize, 0].into_iter().find(|&c| {
+            let v = |p: (f64, f64)| if c == 0 { p.0 } else { p.1 };
+            v(pa).abs() <= 1e-9 && v(pb).abs() <= 1e-9
+        }) else { continue };
+        let mut splits = Vec::new();
+        for (i, &(p, q)) in sk.lines.iter().enumerate().filter(|(i, _)| *i != line && !sk.construction.contains(i)) {
+            let (Some(&u), Some(&v)) = (sk.points.get(&p), sk.points.get(&q)) else { continue };
+            let d = (v.0 - u.0, v.1 - u.1);
+            let len2 = d.0 * d.0 + d.1 * d.1;
+            if len2 <= 1e-18 { continue; }
+            let mut on: Vec<_> = [(a, pa), (b, pb)].into_iter().filter_map(|(id, at)| {
+                let w = (at.0 - u.0, at.1 - u.1);
+                let t = (w.0 * d.0 + w.1 * d.1) / len2;
+                ((w.0 * d.1 - w.1 * d.0).abs() <= 1e-9 * len2.sqrt() && t > 1e-6 && t < 1.0 - 1e-6).then_some((t, id))
+            }).collect();
+            if on.is_empty() { continue; }
+            on.sort_by(|x, y| x.0.total_cmp(&y.0));
+            let mut pts = vec![p];
+            pts.extend(on.into_iter().map(|x| x.1));
+            pts.push(q);
+            splits.push((i, pts));
+        }
+        if splits.is_empty() { continue; }
+        let mut cut = sk.clone();
+        cut.construction.insert(line);
+        for (i, pts) in &splits {
+            cut.construction.insert(*i);
+            for pair in pts.windows(2) { cut.lines.push((pair[0], pair[1])); }
+        }
+        let axis = if coord == 1 { "x" } else { "y" };
+        if let Some((_, _, curves)) = axis_paths(&cut, true).into_iter().find(|x| x.0 == line && x.1 == axis) {
+            out.push((line, axis, splits, curves));
+        }
+    }
+    out
+}
+
+/// The paths that close along a construction line on a sketch axis: a unique one, or with
+/// `either`, the first of one on each side.
+fn axis_paths(sk: &Sketch, either: bool) -> Vec<(usize, &'static str, Vec<String>)> {
+    if sk.lines.len() + sk.arcs.len() > 128 { return vec![]; }
     type K = (i64, i64);
     #[derive(Clone)]
     struct Edge { id: String, a: K, b: K, side: i8 }
@@ -4242,8 +4294,8 @@ pub fn revolve_closures(sk: &Sketch) -> Vec<(usize, &'static str, Vec<String>)> 
                 let mut visited = HashSet::from([ka]);
                 paths(ka, kb, side, &edges, &mut visited, &mut Vec::new(), &mut found, &mut budget);
             }
-            if budget > 0 && found.len() == 1 {
-                let mut path = found.pop().unwrap();
+            if budget > 0 && (found.len() == 1 || (either && found.len() == 2)) {
+                let mut path = found.swap_remove(0);
                 path.push(format!("l{}", line + 1));
                 out.push((line, axis, path));
             }
@@ -4403,6 +4455,23 @@ mod profile_line_tests {
         assert!(recoverable_profile_lines(&sk).is_empty());
     }
 
+    #[test]
+    fn a_profile_on_both_sides_of_a_line_on_the_axis_gives_one_half() {
+        let mut sk = Sketch::new("Profile", 0);
+        sk.points.extend([(1,(0.,0.)),(2,(0.,4.)),(3,(1.,-2.)),(4,(1.,2.)),(5,(0.,2.)),(6,(0.,-2.))]);
+        sk.points.insert(1, (1., 0.));
+        sk.points.insert(2, (3., 0.));
+        // a square astride the x axis, and a line along the axis from one side to the other
+        sk.points.extend([(7,(1.,2.)),(8,(3.,2.)),(9,(3.,-2.)),(10,(1.,-2.))]);
+        sk.lines = vec![(7,8),(8,9),(9,10),(10,7),(1,2)];
+        let got = revolve_halves(&sk);
+        assert_eq!(got.len(), 1);
+        let (line, axis, splits, curves) = &got[0];
+        assert_eq!((*line, *axis, curves.len()), (4, "x", 4));
+        assert_eq!(splits, &vec![(1, vec![8, 2, 9]), (3, vec![10, 1, 7])]);
+        sk.lines.pop();
+        assert!(revolve_halves(&sk).is_empty());
+    }
     #[test]
     fn revolve_closes_only_a_unique_path_on_one_side_of_the_axis() {
         let mut sk = Sketch::new("Profile", 0);
@@ -4958,6 +5027,11 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                 if let Some(p) = pick(&format!("revolve_profile:{}", f.name)) {
                     g["profiles"] = json!({"type": "curves", "loops": [p["loop"]]});
                     g["axis"] = json!({"type": "sketch_axis", "axis": p["axis"]});
+                    if let Ok(splits) = serde_json::from_value::<crate::line_regions::Splits>(p["splits"].clone()) {
+                        if let Some(sketch) = out.iter_mut().find(|x| x["id"] == json!(ids[&prof])) {
+                            crate::line_regions::apply_line_regions(sketch, sk, &splits, constraints);
+                        }
+                    }
                 }
                 if op == "new_body" {
                     g["body_names"] = json!([f.name]);
@@ -5603,6 +5677,26 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                     g["tool"] = face.clone();
                 } else {
                     g["plane"] = json!({"type": "custom", "plane": tool["plane"]});
+                }
+                let mut body = body;
+                if let Some(then) = tool.get("then") {
+                    // the first of two separate lines: its other piece removed, the second line
+                    // then splitting the piece left
+                    let k = tool["first_keep"].as_i64().unwrap_or(0);
+                    let other = format!("{body} (1)");
+                    let (left, gone) = if k == 0 { (body, other) } else { (other, body) };
+                    g["name"] = json!(format!("{} (first line)", f.name));
+                    let mut second = g.clone();
+                    out.push(g);
+                    nid += 1;
+                    out.push(json!({"id": nid, "name": format!("{} (first removed)", f.name), "type": "remove", "suppressed": false, "bodies": [gone]}));
+                    nid += 1;
+                    second["id"] = json!(nid);
+                    second["name"] = json!(f.name);
+                    second["body"] = json!(left);
+                    second["line"] = then.clone();
+                    body = left;
+                    g = second;
                 }
                 out.push(g);
                 if let Some(k) = keep {
