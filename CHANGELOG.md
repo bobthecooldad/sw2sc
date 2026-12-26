@@ -4,6 +4,12 @@ Versions follow [semantic versioning](https://semver.org). The version is in `VE
 Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
+- Plugin: a rebuild near the part in volume and area has its sketches turned or mirrored one at a
+  time, keeping what puts the most of the part's surfaces where the part has them, so holes read
+  mirrored or half turned no longer lose the tree. A cut to the next face that the part shows running
+  through a later boss is made after that boss.
+- Plugin: a sketch point is no longer projected from a corner where a dimension edit would then fail
+  the sketch.
 - Plugin: the search gets further with cuts whose flip side to cut is taken: that way is tried early
   when the solid sticks out of the part's box, a recorded through-all cut may take nothing, and it
   is no longer tried up to faces.
