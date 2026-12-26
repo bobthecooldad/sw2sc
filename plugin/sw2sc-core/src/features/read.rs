@@ -802,7 +802,8 @@ fn recorded_draft(b: &[u8], start: usize, end: usize) -> Option<DraftRecord> {
     }
     let mut sources = Vec::new();
     for (i, h) in headers.iter().enumerate().skip(1) {
-        let hi = headers.get(i + 1).map_or(end, |n| n.0).min(h.0 + 140);
+        // (a face named from a cylinder starts 120 bytes in, so its 24 bytes end past 140)
+        let hi = headers.get(i + 1).map_or(end, |n| n.0).min(h.0 + 160);
         sources.push(face_ref_at(b, hi, h.1)?.1);
     }
     let mut lists: Vec<Vec<[f64; 3]>> = Vec::new();
@@ -2812,7 +2813,9 @@ fn read_stream(sw: &SwFile, stream: &str) -> Option<Vec<Feature>> {
             f.angle_deg = deg.map_or(0.0, |a| py_round(a, 9));
             f.draft_deg = deg.filter(|&a| a != 0.0);
             f.mirror_face = neutral;
-            f.draft_record = f.draft_deg.and_then(|_| recorded_draft(b, r.offset, end));
+            // (a later feature's sketch, kept just before it, brings face wrappers of its own)
+            let own = recs.iter().find(|x| x.offset > r.offset && x.offset < end && x.cls == "moProfileFeature_c").map_or(end, |x| x.offset);
+            f.draft_record = f.draft_deg.and_then(|_| recorded_draft(b, r.offset, own));
             if f.draft_record.is_some() {
                 // the record gives the neutral plane, the pull and a point on each face
             } else if deg.is_none_or(|a| a == 0.0) || neutral.is_none() || faces.is_empty() {
@@ -2887,6 +2890,10 @@ fn read_stream(sw: &SwFile, stream: &str) -> Option<Vec<Feature>> {
             f = Feature::new("tbd", nm, r.offset, cls);
             (f.combine, f.combine_bodies) = super::combines::read_combine(b, r.offset, end);
             f.reason = super::combines::reason(f.combine, &f.combine_bodies);
+            if !f.combine_bodies.is_empty() {
+                f.kind = "combine".into(); // (which of the design's bodies: tried in the rebuild)
+                f.reason = String::new();
+            }
         } else if cls == "moSweep_c" || cls == "moSweepCut_c" {
             // a sweep: a profile and a path, the two sketches before it (the profile the one
             // with a closed loop; the search tries them the other way round too)
@@ -2994,6 +3001,22 @@ fn read_stream(sw: &SwFile, stream: &str) -> Option<Vec<Feature>> {
                     f.rotation = Some(rot);
                     f.translate = Some(t.map(|x| x * 1000.0));
                 }
+            }
+        } else if cls == GUSSET {
+            // a gusset: the profile it draws for itself (the sketch recorded right after it),
+            // extruded by its thickness, D1
+            f = Feature::new("boss", nm, r.offset, cls);
+            let own = named.get(n + 1).filter(|x| x.1.cls == SKETCH);
+            let stop = named.get(n + 2).map_or(b.len(), |x| x.1.offset);
+            let d1 = kw_element(&kw, nm).map(|i| kw_dims(&i)).unwrap_or_default().into_iter().find(|d| d.0 == "D1").map(|d| d.1);
+            f.depth_mm = d1.and_then(|t| kw_length(Some(&t), b, r.offset, stop, &mut unit)).filter(|&v| v > 0.0);
+            f.end_type = Some(0);
+            f.mid_plane = true;
+            f.own_body = true; // (SolidWorks keeps a gusset a body of its own)
+            f.profile = own.map(|x| x.2.clone());
+            if f.depth_mm.is_none() || f.profile.is_none() {
+                f.kind = "tbd".into();
+                f.reason = "gusset's thickness or profile not read".into();
             }
         } else if cls == "moRib_c" {
             // its thickness, the side of its sketch the wall lies on and the sketch (ribs.rs)
@@ -3302,6 +3325,13 @@ fn read_stream(sw: &SwFile, stream: &str) -> Option<Vec<Feature>> {
         out.push(f);
         if is_sketch {
             last_sketch = Some(out.len() - 1);
+        }
+    }
+    // a gusset's profile is recorded after it: put before it, as the sketch an extrude takes is
+    for k in 0..out.len().saturating_sub(1) {
+        if out[k].cls == GUSSET && out[k + 1].kind == "sketch" && out[k].profile.as_ref() == Some(&out[k + 1].name) {
+            out[k + 1].sketch.as_mut().unwrap().used = true;
+            out.swap(k, k + 1);
         }
     }
     let config = stream.strip_prefix("Contents/Config-").and_then(|s| s.strip_suffix("-ResolvedFeatures")).and_then(|s| s.parse().ok()).unwrap_or(0);
@@ -6005,6 +6035,12 @@ mod tests {
         let read = |b: Vec<u8>| recorded_draft(&b, 1, b.len());
         let d = read(record(0, 3, 2, &pts)).unwrap();
         assert_eq!(read(spaced(0, 3, 2, &pts, 12)).as_ref(), Some(&d)); // the older form
+        // a face named 120 bytes into its wrapper, as from a cylinder
+        let mut far = record(0, 3, 2, &pts);
+        let first = wrapper(7, 3, u32::MAX);
+        let at = far.windows(first.len()).position(|w| w == first).unwrap() + 19;
+        far.splice(at..at, [0u8; 101]);
+        assert_eq!(read(far).as_ref(), Some(&d));
         assert_eq!((d.points, d.origin, d.pull, d.sources),
                    (vec![[10.0, 0.0, 5.0], [0.0, 10.0, 5.0]], [0.0, 0.0, 2.0], [0.0, 0.0, 1.0], vec![7, 7]));
         assert_eq!(read(record(1, 3, 2, &pts)).unwrap().pull, [0.0, 0.0, -1.0]);

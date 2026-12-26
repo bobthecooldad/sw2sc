@@ -115,7 +115,10 @@ def listed_dimensions(keywords):
 def shown_as(text, value, size):
     """Whether a value is the one shown, as far as that is rounded; size is that of its last digit's unit."""
     text = re.sub(r"<[^>]*>|[0-9]+ ?[xX] ", " ", text)
-    for number in re.findall(r"[0-9]*[.,]?[0-9]+", text):
+    numbers = re.findall(r"[0-9]*[.,]?[0-9]+", text)
+    # a note typed after the value runs into it: in `0.631/2" pipe` the value is 0.63
+    numbers += [n[:-1] for n in re.findall(r"([0-9]*[.,][0-9]{2,})/[0-9]", text)]
+    for number in numbers:
         whole, _dot, part = number.replace(",", ".").partition(".")
         if abs(abs(value) / size - float(f"{whole or 0}.{part or 0}")) <= 0.5001 * 10 ** -len(part) + 1e-9:
             return True

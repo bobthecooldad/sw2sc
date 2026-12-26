@@ -3360,7 +3360,7 @@ fn sequential(ctx: &mut Ctx, choices: &Choices, sink: &mut Sink) -> bool {
         .filter(|f| {
             [
                 "boss", "cut", "revolve", "revcut", "fillet", "chamfer", "hole", "mirror", "thread", "pattern", "dome", "rib", "split", "sweep", "sweepcut", "loft", "loftcut", "shell", "draft", "moveface", "scale",
-                "sheetbase", "sheetconvert", "sheettab", "sheetedge", "sheetcorner", "sheetclose", "sheetfold", "surfcut", "deletebody", "thicken",
+                "sheetbase", "sheetconvert", "sheettab", "sheetedge", "sheetcorner", "sheetclose", "sheetfold", "surfcut", "deletebody", "thicken", "combine",
             ]
             .contains(&f.kind.as_str())
         })
@@ -3444,7 +3444,7 @@ fn sequential(ctx: &mut Ctx, choices: &Choices, sink: &mut Sink) -> bool {
         .map(|f| {
             let at = ctx.feats.iter().position(|x| x.name == f.name).unwrap_or(0);
             ctx.feats[at + 1..].iter().any(|x| {
-                ["cut", "hole", "revcut", "sweepcut", "loftcut", "fillet", "chamfer", "draft", "sheetconvert", "deletebody", "thicken", "split", "surfcut"].contains(&x.kind.as_str())
+                ["cut", "hole", "revcut", "sweepcut", "loftcut", "fillet", "chamfer", "draft", "sheetconvert", "deletebody", "thicken", "split", "surfcut", "combine"].contains(&x.kind.as_str())
                     || x.alt_kind.as_deref() == Some("cut")
                     || (["pattern", "mirror"].contains(&x.kind.as_str()) && ctx.feats[..=at].iter().any(|y| ["cut", "hole"].contains(&y.kind.as_str())))
             })
@@ -5802,6 +5802,27 @@ fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Pick
                 let p2 = picks.with(&format!("delete:{}", f.name), json!(s));
                 if try_pick(ctx, sh, i, choices, p2, &mut seen, true, sink) {
                     return true;
+                }
+            }
+            false
+        }
+        "combine" => {
+            // as many bodies as there are so far: all of them, joined, or all the others cut from
+            // one (as SolidWorks said, where that is read)
+            let Some(prev) = i.checked_sub(1).map(|k| sh.order[k].name.clone()) else { return false };
+            let (_d, r0) = ctx.prefix(choices, picks, &prev);
+            let names: Vec<String> = r0.map(|e| e.names).unwrap_or_default();
+            if names.len() < 2 || names.len() != f.combine_bodies.len() {
+                return false;
+            }
+            let mut seen = Vec::new();
+            for op in ["join", "cut"].into_iter().filter(|op| f.combine.is_none_or(|said| said == *op)) {
+                for target in names.iter().take(if op == "join" { 1 } else { names.len() }) {
+                    let tools: Vec<&String> = names.iter().filter(|n| *n != target).collect();
+                    let p2 = picks.with(&format!("combine:{}", f.name), json!({"target": target, "tools": tools, "op": op}));
+                    if try_pick(ctx, sh, i, choices, p2, &mut seen, true, sink) {
+                        return true;
+                    }
                 }
             }
             false

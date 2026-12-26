@@ -990,6 +990,21 @@ def _recorded_arc_centres(sk: Sketch) -> None:
     endpoints themselves and require the segment's centre to be a counted point.
     """
     P = sk.points
+    # a circle round a point nothing counts as a centre, or one more curves claim than it counts,
+    # takes the centre the segment record from a point on its rim round to itself names
+    claims = Counter([a[2] for a in sk.arcs] + [c[0] for c in sk.circles])
+    for n, (centre, radius) in enumerate(sk.circles):
+        count = sk.centre_of.get(centre)
+        if centre not in P or not (count == 0 or count is not None and claims[centre] > count):
+            continue
+        found = [(x, q) for x, y, q in (g for (kind, _h), g in sk.srec_geom.items() if kind == "arc" and len(g) == 3)
+                 if x == y and x in sk.circle_markers and q in P and 0 < sk.centre_of.get(q, 0) < 1000
+                 and abs(math.dist(P[centre], P[x]) - radius) < TOL]
+        if len(found) == 1:
+            x, q = found[0]
+            if q != centre and math.dist(P[q], P[x]) > TOL:
+                claims[centre] -= 1
+                sk.circles[n] = (q, math.dist(P[q], P[x]))
     for n, (a, b, centre) in enumerate(sk.arcs):
         if centre not in P or sk.centre_of.get(centre) != 0:
             continue
