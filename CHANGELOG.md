@@ -4,6 +4,7 @@ Versions follow [semantic versioning](https://semver.org). The version is in `VE
 Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
+- Plugin: a fillet on the floor of a shelled part (a tub) is now rebuilt.
 - Plugin: the points that hold a sketch of converted edges to the model's corners are now projected
   from those corners, so the sketch follows when an earlier dimension changes.
 - Plugin: an offset drawn to both sides of construction lines now keeps both distances, and a

@@ -10,6 +10,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::OnceLock;
 
 use regex::Regex;
+use indexmap::IndexMap;
 use serde_json::Value;
 
 use crate::features::{Edge, FaceRef, Feature};
@@ -168,6 +169,14 @@ fn faces_typed(name: &str, type_of: &dyn Fn(i64) -> Option<String>) -> Option<Sc
         if let Some(m) = numbered.captures(&part) {
             // a sheet metal plate's faces that no curve names (its arcs, its holes): numbered
             out.push(("side", m[1].parse().ok()?, format!("face:{}", &m[2])));
+            continue;
+        }
+        static INNER: OnceLock<Regex> = OnceLock::new();
+        let inner = INNER.get_or_init(|| Regex::new(r"^F(\d+):(inner\([^|]*\))(?:#\d+)?$").unwrap());
+        if let Some(m) = inner.captures(&part) {
+            // a shell's inside faces (`F3:inner(F2:side:l4)`): SolidWorks names each as a side of the
+            // shell
+            out.push(("side", m[1].parse().ok()?, m[2].to_string()));
             continue;
         }
         static PAST: OnceLock<Regex> = OnceLock::new();
@@ -1266,12 +1275,12 @@ fn candidates_with(prefix: &Value, fillet: &Feature, feats: &[Feature], ev: &mut
     }
     // a sheet metal plate's numbered faces stand for curves of its sketch too, and an imported
     // body's, and a mirror's or pattern's copies, for the curves they have none of
-    for f in feats_json.iter().filter(|f| f["type"].as_str().is_some_and(|t| t.starts_with("sheet_") || matches!(t, "import" | "mirror" | "pattern"))) {
+    for f in feats_json.iter().filter(|f| f["type"].as_str().is_some_and(|t| t.starts_with("sheet_") || matches!(t, "import" | "mirror" | "pattern" | "shell"))) {
         let id = f["id"].as_i64().unwrap_or(0);
         let mut extra: Vec<String> = Vec::new();
         for e in &sc {
             for fc in [&e.0 .0, &e.0 .1] {
-                let own = fc.2.starts_with("face:") || (matches!(f["type"].as_str(), Some("sheet_flange" | "sheet_tab")) && fc.0 == "side") || fc.2.starts_with("far:") || fc.2.starts_with("near:") || fc.2.contains('@');
+                let own = fc.2.starts_with("face:") || (matches!(f["type"].as_str(), Some("sheet_flange" | "sheet_tab")) && fc.0 == "side") || fc.2.starts_with("far:") || fc.2.starts_with("near:") || fc.2.starts_with("inner(") || fc.2.contains('@');
                 if fc.1 == id && own && !extra.contains(&fc.2) {
                     extra.push(fc.2.clone());
                 }
@@ -1316,7 +1325,8 @@ fn candidates_with(prefix: &Value, fillet: &Feature, feats: &[Feature], ev: &mut
             }
         }
         let out = prefer_own_faces(out, fillet, &raw, &every);
-        let out = include_inherited_edges(out, fillet, &design_id, &sc, prefix, ev);
+        let mut out = include_inherited_edges(out, fillet, &design_id, &sc, prefix, ev);
+        out.splice(0..0, shell_loops(fillet, feats, &every));
         return rank_by_edge_ends(out, fillet, &design_id, &every, &records);
     }
     let mut more: Vec<Solution> = Vec::new();
@@ -1367,6 +1377,24 @@ fn candidates_with(prefix: &Value, fillet: &Feature, feats: &[Feature], ev: &mut
     };
     more.sort_by_key(|s| clashes(s)); // stable
     include_inherited_edges(more, fillet, &design_id, &sc, prefix, ev)
+}
+
+/// The edge loops round a shell's inside faces that have as many edges as a fillet or chamfer on
+/// the shell's faces names (a tub's floor): SolidWorks can give every inside face one number, so
+/// those numbers don't tell its edges apart.
+fn shell_loops(fillet: &Feature, feats: &[Feature], every: &[ScEdge]) -> Vec<Solution> {
+    let on_shell = |r: &FaceRef| r.side && feats.iter().any(|f| f.fid == r.fid && f.kind == "shell");
+    if !fillet.edges.iter().all(|e| on_shell(&e.0) || on_shell(&e.1)) {
+        return vec![];
+    }
+    let inner = |f: &ScFace| f.2.starts_with("inner(");
+    let mut loops: IndexMap<&ScFace, Vec<(Value, String)>> = IndexMap::new();
+    for ((a, b), mid, name) in every.iter().filter(|e| inner(&e.0 .0) && inner(&e.0 .1)) {
+        for face in [a, b] {
+            loops.entry(face).or_default().push((mid.clone(), name.clone()));
+        }
+    }
+    loops.into_values().filter(|l| l.len() == fillet.edges.len()).map(|l| (l, vec![])).collect()
 }
 
 fn include_inherited_edges(
@@ -1523,6 +1551,22 @@ fn smooth_pairs(design: &Value) -> HashSet<(i64, (String, String))> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_round_on_a_shells_faces_is_offered_each_inside_loop_of_as_many_edges() {
+        let mut shell = crate::features::Feature::new("shell", "Shell1", 0, "");
+        shell.fid = 48;
+        let face = super::FaceRef { side: true, fid: 48, v: 7 };
+        let mut fillet = crate::features::Feature::new("fillet", "Fillet1", 0, "");
+        fillet.edges = vec![(face, face); 3];
+        // a three sided tub: the floor's three edges, and each wall's two beside its neighbours
+        let edge = |a: &str, b: &str| ((("side", 3, format!("inner({a})")), ("side", 3, format!("inner({b})"))), serde_json::json!([0, 0, 0]), format!("{a}|{b}"));
+        let every: Vec<_> = [("w1", "floor"), ("w2", "floor"), ("w3", "floor"), ("w1", "w2"), ("w2", "w3")].iter().map(|(a, b)| edge(a, b)).collect();
+        let out = super::shell_loops(&fillet, &[shell, fillet.clone()], &every);
+        assert_eq!(out.len(), 2); // the floor, and the middle wall's loop
+        assert!(out.iter().any(|s| s.0.iter().all(|x| x.1.ends_with("|floor"))));
+        assert!(super::shell_loops(&fillet, &[fillet.clone()], &every).is_empty());
+    }
+
     #[test]
     fn a_full_rounds_radius_is_half_the_distance_between_its_edges() {
         let line = |name: &str, y: f64| json!({"name": name, "start": [0.0, y, 20.0], "end": [40.0, y, 20.0], "mid": [20.0, y, 20.0], "length": 40.0});
