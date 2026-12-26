@@ -4,6 +4,7 @@ Versions follow [semantic versioning](https://semver.org). The version is in `VE
 Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
+- Plugin: a blind cut that runs both ways from its sketch now cuts both ways.
 - Plugin: picked slot regions that run round a full circle are now read, so their cuts keep their
   outlines.
 - Plugin: a dimension across the gap to a patterned copy now drives the pattern's spacing
