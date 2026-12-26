@@ -613,6 +613,8 @@ Sketch relations whose point handles carry a tag the file gives no handle class 
   feature SolidCraft refused most often as not supported yet, and how often.
 
 ### Fixed
+- A part of a ring whose cross-section is a spline now gets the seam edge its face needs. SolidCraft
+  left such faces out and opened the stored solid as surfaces. Plugin converter.
 - An edge along a closed intersection curve whose chart ends microns from where it began no longer goes
   the long way round it, which left a face out and opened the stored solid as surfaces. Both converters.
 - An intersection edge whose chart is a few points far apart is now put on its surfaces. It was drawn off
