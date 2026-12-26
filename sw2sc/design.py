@@ -30,6 +30,20 @@ def _reference_points(sk):
     return {pid for pid in sk.raw_point_ids if pid in sk.points and pid not in sk.point_flags}
 
 
+def _displaced_origin(sk):
+    """Where the one point of outside geometry lies, when it is off the sketch's origin and a
+    circle is centred on it. (Lines ending on it are no sign: each plane tried costs the search
+    its time.)"""
+    refs = _reference_points(sk)
+    if len(refs) != 1:
+        return None
+    pid = next(iter(refs))
+    x, y = sk.points[pid]
+    on = any(c != pid and c in sk.points and max(abs(sk.points[c][0] - x), abs(sk.points[c][1] - y)) < 1e-9
+             for c, _r in sk.circles)
+    return (x, y) if max(abs(x), abs(y)) > 1e-9 and on else None
+
+
 def _settle_origin(sk):
     """Put the point standing for the model's origin at the origin. Its record can keep another
     place. It is the origin where the sketch declares it, no other point stands for outside
