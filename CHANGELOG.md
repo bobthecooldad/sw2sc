@@ -4,6 +4,10 @@ Versions follow [semantic versioning](https://semver.org). The version is in `VE
 Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
+- Plugin: a fillet with several radii on many edges now takes each edge's radius from the round
+  the part has beside it.
+- Plugin: the offset dimension of older files is now read, and an offset between two circles keeps
+  its distance as an editable dimension.
 - Plugin: a base revolve and fillets kept in the configuration's own stream are now read, and a
   pattern can repeat a revolved cut.
 - Plugin: a blind cut whose depth was renamed now keeps its depth.

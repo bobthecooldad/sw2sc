@@ -2917,6 +2917,13 @@ fn offset_constraints(
             if matches.len() != 1 { return (vec![], vec![], vec![]); }
             let partner = matches[0].clone();
             out.push(obj(json!({"type": "concentric", "a": cindex[k], "b": cindex[&partner]})));
+            // between two circles the gap is the offset's own value (between lines it is the
+            // point-line distance above; concentric alone holds no value)
+            if k.starts_with('c') && partner.starts_with('c') && !out.iter().any(|o| o.contains_key("param")) {
+                let (inner, outer) = if r < arcs[&partner].1 { (k, &partner) } else { (&partner, k) };
+                out.push(obj(json!({"type": "circle_circle_distance", "a": cindex[inner], "b": cindex[outer], "circles": "nested",
+                    "param": pname, "value": round(val * 1000.0, 9)})));
+            }
             sources.push(partner);
             if let Some(n) = k.strip_prefix('a') {
                 let n: usize = n.parse::<usize>().unwrap() - 1;

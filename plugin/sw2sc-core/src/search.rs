@@ -3522,6 +3522,35 @@ fn rounds_fill(f: &Feature, across: f64) -> Option<f64> {
     Some(f.edges.len() as f64 * std::f64::consts::PI * across * size * size / 2.0)
 }
 
+/// For a fillet of several sizes, which size each of its edges takes (0 the fillet's own, then
+/// `variable_radii_mm` in order): that of the part's cylinder of one of those radii nearest the edge.
+fn sizes_beside(ctx: &mut Ctx, f: &Feature, edges: &[(Value, String)]) -> Option<Vec<usize>> {
+    let sizes: Vec<f64> = f.radius_mm.iter().copied().chain(f.variable_radii_mm.iter().map(|r| r.1)).collect();
+    if sizes.len() != f.variable_radii_mm.len() + 1 {
+        return None;
+    }
+    let reference = ctx.reference.clone();
+    let cylinders: Vec<(f64, [f64; 3], [f64; 3])> = ctx.ev.faces(&reference)?.as_array()?.iter()
+        .filter_map(|c| c.get("cylinder").filter(|v| !v.is_null()))
+        .filter_map(|cy| Some((cy["radius"].as_f64()?, v3(&cy["origin"]), v3(&cy["axis"]))))
+        .collect();
+    edges.iter().map(|(at, _)| {
+        at.as_array()?;
+        let m = v3(at);
+        cylinders.iter()
+            .filter_map(|&(radius, origin, axis)| {
+                let size = sizes.iter().position(|s| (s - radius).abs() < 1e-6)?;
+                let d = [0, 1, 2].map(|k| m[k] - origin[k]);
+                let along: f64 = (0..3).map(|k| d[k] * axis[k]).sum();
+                let off = (0..3).map(|k| (d[k] - along * axis[k]).powi(2)).sum::<f64>().sqrt();
+                // (the edge lay outside the round: no nearer its axis than the radius)
+                (off > radius * 1.01 && off < radius * 4.0).then_some((off - radius, size))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|x| x.1)
+    }).collect()
+}
+
 /// The size a round's or chamfer's record gives it: the largest where it has more than one.
 fn round_size(f: &Feature) -> Option<f64> {
     let mut sizes: Vec<f64> = f.radius_mm.iter().chain(&f.chamfer_mm2).copied().chain(f.variable_radii_mm.iter().map(|r| r.1)).collect();
@@ -6532,6 +6561,13 @@ fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Pick
                         p.with(&format!("radii:{}", f.name), json!(which))
                     })).collect();
                     tries.extend(mixed);
+                }
+                // and first of all, each edge the size of the round the part has beside it
+                if f.kind == "fillet" && sizes > 1 {
+                    if let Some(which) = sizes_beside(ctx, &f, &edges) {
+                        let read: Vec<Picks> = tries.iter().map(|p| p.with(&format!("radii:{}", f.name), json!(which))).collect();
+                        tries.splice(0..0, read);
+                    }
                 }
                 for p2 in tries {
                     if ctx.late() {
