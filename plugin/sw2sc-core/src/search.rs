@@ -2008,6 +2008,16 @@ fn nested_loop_drops(sk: &Sketch) -> Vec<Vec<String>> {
         .filter(|(i, _)| *i != keep).flat_map(|(_, (curves, _))| curves.iter().cloned()).collect()).collect()
 }
 
+/// The loop around all the others, to be left out: a sketch that repeats the part's own outline
+/// round what it cuts (a plate's lettered pocket, leaving its rim).
+fn outer_loop_drop(sk: &Sketch) -> Option<Vec<String>> {
+    let loops = design::loops(sk);
+    if loops.len() < 3 { return None; }
+    let holds = |q: &[(f64, f64)], p: &[(f64, f64)]| p.iter().filter(|&&v| design::inside(v, q)).count() * 2 > p.len();
+    let outer = (0..loops.len()).find(|&i| (0..loops.len()).all(|j| i == j || holds(&loops[i].1, &loops[j].1)))?;
+    Some(loops[outer].0.clone())
+}
+
 /// Disks crossing separate straight-line contours. Such contours cannot be
 /// classified as nested from a single test point.
 fn overlapping_circle_drops(sk: &Sketch) -> Vec<(usize, Vec<String>)> {
@@ -4933,7 +4943,7 @@ fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Pick
                     load_ref_edges(ctx);
                 }
                 if let Some(sk) = ctx.by_fname(f.profile.as_deref().unwrap_or("")).and_then(|g| g.sketch.as_ref()) {
-                    for ids in nested_circle_drops(sk).into_iter().chain(nested_loop_drops(sk)) {
+                    for ids in nested_circle_drops(sk).into_iter().chain(nested_loop_drops(sk)).chain(outer_loop_drop(sk)) {
                         if !drops.iter().any(|d| d.as_ref() == Some(&ids)) {
                             drops.push(Some(ids));
                         }

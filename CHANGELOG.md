@@ -4,6 +4,8 @@ Versions follow [semantic versioning](https://semver.org). The version is in `VE
 Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
+- Plugin: a cut whose sketch repeats the part's outline round what it cuts (a lettered pocket inside a rim)
+  is now tried without that outer loop.
 - Plugin: a cut up to the next face that starts off its sketch's plane is now tried that way, and a circle
   inscribed in its sketch's square can be the profile alone.
 - Plugin: a cut whose outline is closed by the part's own edges is also tried on the sketch's other
