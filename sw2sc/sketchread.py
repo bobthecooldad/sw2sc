@@ -3565,6 +3565,10 @@ def _recover(b: bytes, named: list, kw: str) -> list:
             tag_cls.setdefault(struct.unpack_from("<H", b, r.offset)[0], r.cls)
     taken = {r.offset for _k, r, _nm in named}
     extra = []
+    # the one thin extrude class the file declares: a later thin extrude is a reference to it
+    thin_classes = {r.cls for _k, r, _nm in named if r.cls in ("moBossThin_c", "moCutThin_c", "moExtruThin_c")}
+    thin_class = next(iter(thin_classes)) if len(thin_classes) == 1 else None
+    walls = walled_extrudes(kw)
     for e, nm, t in listed:
         if nm in found or len(nm) > 255:
             continue
@@ -3588,7 +3592,9 @@ def _recover(b: bytes, named: list, kw: str) -> list:
                 c = cls or tag_cls.get(struct.unpack_from("<H", b, i - 4)[0])
                 if not b[i - 3] & 0x80 and (c == "moRefPlane_c" or t == "Plane"):
                     break
-                if e in ("Extrusion", "Cut") and c not in (BOSS, CUT, "moCut_c"):
+                if c is None and e == "Extrusion" and "Thin" in nm and nm in walls:
+                    c = thin_class
+                if e in ("Extrusion", "Cut") and c not in (BOSS, CUT, "moCut_c") and not (thin_class and c == thin_class):
                     # an extrude is a boss or a cut, whatever a drifted tag says
                     c = CUT if e == "Cut" or re.search(r"cut|вырез|enl|corte|cortar|schnitt|taglio|řez", nm, re.I) else BOSS if re.search(r"boss|бобышка|ressalto|saliente|aufsatz|estrusione|bossage|výstupek", nm, re.I) else None
                 if c and is_feature_class(c):

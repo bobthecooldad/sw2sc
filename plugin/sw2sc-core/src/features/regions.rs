@@ -929,6 +929,7 @@ fn read_regions(b: &[u8], feats: &mut [Feature]) {
             }
             Ok((mut sk, mut regions)) => {
                 drop_crossed_circles(&sk, &mut regions);
+                join_cut_circles(&sk, &mut regions);
                 // (not where another feature takes its profile from the sketch as it is)
                 if feats.iter().filter(|g| g.profile == feats[k].profile).count() == 1 {
                     let mut aside = sk.clone();
@@ -970,6 +971,40 @@ fn drop_crossed_circles(sk: &Sketch, regions: &mut Vec<Region>) {
     };
     let all = regions.clone();
     regions.retain(|x| !crossed(x, &all));
+}
+
+/// A circle and one line bound nothing outside the circle: the two pieces it is cut into are inside
+/// it, whichever way round the record has the circle running. Where both pieces are picked they are
+/// the whole circle, which is picked instead (else its face would be in two halves). Not where the
+/// line runs from another circle's centre: it is a centre line, and the record names only a part.
+fn join_cut_circles(sk: &Sketch, regions: &mut Vec<Region>) {
+    let halved = |r: &Region| -> Option<(String, String, &'static str)> {
+        let of = |kind: char| {
+            let mut found = r.iter().filter(|(c, _)| c.starts_with(kind));
+            let one = found.next()?;
+            found.all(|x| x.0 == one.0).then_some(one)
+        };
+        let (circle, line) = (of('c')?, of('l')?);
+        r.iter().all(|(c, _)| *c == circle.0 || *c == line.0).then_some((circle.0.clone(), line.0.clone(), line.1?))
+    };
+    for region in regions.iter_mut() {
+        if halved(region).is_some() {
+            region.iter_mut().filter(|(c, s)| c.starts_with('c') && *s == Some("outside")).for_each(|x| x.1 = Some("inside"));
+        }
+    }
+    let all: Vec<_> = regions.iter().map(halved).collect();
+    let centre_line = |id: &str| matches!(edge_regions::drawn(sk, id), Some(edge_regions::Curve::Line(a, b))
+        if sk.circles.iter().filter_map(|c| sk.points.get(&c.0)).any(|m| dist(*m, a) < 1e-7 || dist(*m, b) < 1e-7));
+    let both = |x: &(String, String, &str)| !centre_line(&x.1) && all.iter().flatten().any(|y| (&y.0, &y.1) == (&x.0, &x.1) && y.2 != x.2);
+    let mut whole: BTreeSet<String> = BTreeSet::new();
+    let mut out = Vec::new();
+    for (region, half) in std::mem::take(regions).into_iter().zip(&all) {
+        match half.as_ref().filter(|x| both(x)) {
+            Some(x) => if whole.insert(x.0.clone()) { out.push(vec![(x.0.clone(), Some("inside"))]) },
+            None => out.push(region),
+        }
+    }
+    *regions = out;
 }
 
 /// Whether a curve of the region stops short: one of its ends is on no other curve of the region,
@@ -1081,6 +1116,30 @@ mod tests {
         drop_crossed_circles(&sk, &mut picked);
         assert_eq!((picked.len(), picked.contains(&one("c1"))), (2, true));
         assert!(!picked.contains(&one("c2")) && !picked.contains(&one("c3")));
+    }
+
+    #[test]
+    fn a_circle_cut_by_one_line_has_its_pieces_inside() {
+        let item = |c: &str, s: &'static str| (c.to_string(), Some(s));
+        let mut sk = Sketch::default();
+        for (n, p) in [(0.0, 0.0), (4.0, 0.0), (2.0, 0.0)].into_iter().enumerate() {
+            sk.points.insert(n as u32 + 1, (p.0 * 1e-3, p.1 * 1e-3));
+        }
+        sk.lines = vec![(1, 2)];
+        sk.circles = vec![(3, 1e-3)];
+        let ring = vec![item("c2", "outside"), item("c3", "inside")];
+        let mut regions = vec![vec![item("c1", "outside"), item("l1", "left")], ring.clone()];
+        join_cut_circles(&sk, &mut regions);
+        assert_eq!(regions, [vec![item("c1", "inside"), item("l1", "left")], ring.clone()]);
+        // both pieces picked: the whole circle
+        regions.push(vec![item("c1", "outside"), item("l1", "right")]);
+        let mut centred = regions.clone();
+        join_cut_circles(&sk, &mut regions);
+        assert_eq!(regions, [vec![item("c1", "inside")], ring]);
+        // not where the line runs from another circle's centre
+        sk.circles.push((1, 0.2e-3));
+        join_cut_circles(&sk, &mut centred);
+        assert_eq!(centred.len(), 3);
     }
 
     #[test]

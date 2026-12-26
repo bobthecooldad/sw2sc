@@ -4574,8 +4574,10 @@ fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Pick
             let mut ops = extrude_ops(&f, first);
             // the last solid feature may be left unmerged, where the two only touch: same volume,
             // told apart by area
+            // (so may one a later split takes apart: the bodies it splits are kept apart)
             if f.kind == "boss" && !first && ops == [None]
-                && !sh.order[i + 1..].iter().any(|x| !["sketch", "plane", "absorbed"].contains(&x.kind.as_str())) {
+                && (sh.order[i + 1..].iter().any(|x| x.kind == "split")
+                    || !sh.order[i + 1..].iter().any(|x| !["sketch", "plane", "absorbed"].contains(&x.kind.as_str()))) {
                 ops.push(Some("new_body"));
             }
             if f.from_face {
@@ -6286,12 +6288,16 @@ fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Pick
             // each tool it may be (the planes its record names, else each straight line of its
             // sketch), keeping both pieces, the first or the second
             let mut tools: Vec<Value> = Vec::new();
-            for ([x, y, _n], t) in &f.mirror_planes {
-                let o = [t[0] * 1000.0, t[1] * 1000.0, t[2] * 1000.0].map(|c| round(c, 9));
-                let pl = json!({"origin": o, "x_dir": x.map(|c| round(c, 12)), "y_dir": y.map(|c| round(c, 12))});
-                let tl = json!({"plane": pl});
-                if !tools.contains(&tl) {
-                    tools.push(tl);
+            // (a record's origin may be given in the model's axes or in the plane's own)
+            for ([x, y, n], t) in &f.mirror_planes {
+                let turned = [0, 1, 2].map(|i| t[0] * x[i] + t[1] * y[i] + t[2] * n[i]);
+                for o in [*t, turned] {
+                    let o = o.map(|c| round(c * 1000.0, 9) + 0.0);
+                    let pl = json!({"origin": o, "x_dir": x.map(|c| round(c, 12)), "y_dir": y.map(|c| round(c, 12))});
+                    let tl = json!({"plane": pl});
+                    if !tools.contains(&tl) {
+                        tools.push(tl);
+                    }
                 }
             }
             if f.mirror_face.is_some() {
@@ -6314,12 +6320,22 @@ fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Pick
                     }
                 }
             }
+            // the first body, or where bosses were kept apart, each of theirs
+            let mut bodies: Vec<Option<String>> = vec![None];
+            if let Some(prev) = i.checked_sub(1).map(|k| sh.order[k].name.clone()) {
+                let d = ctx.design(choices, picks, Some(&prev));
+                let named = d["features"].as_array().into_iter().flatten().filter_map(|g| g["body_names"][0].as_str());
+                bodies.extend(named.skip(1).map(|n| Some(n.to_string())));
+            }
             let mut seen = Vec::new();
-            for tool in &tools {
-                for keep in [Value::Null, json!(0), json!(1)] {
-                    let p2 = picks.with(&format!("split:{}", f.name), json!([tool, keep]));
-                    if try_pick(ctx, sh, i, choices, p2, &mut seen, true, sink) {
-                        return true;
+            for body in &bodies {
+                for tool in &tools {
+                    for keep in [Value::Null, json!(0), json!(1)] {
+                        let pick = match body { Some(b) => json!([tool, keep, b]), None => json!([tool, keep]) };
+                        let p2 = picks.with(&format!("split:{}", f.name), pick);
+                        if try_pick(ctx, sh, i, choices, p2, &mut seen, true, sink) {
+                            return true;
+                        }
                     }
                 }
             }
