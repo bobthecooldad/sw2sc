@@ -6,6 +6,10 @@ Each release has a survey log in `logs/survey-<version>.md`.
 ## [Unreleased]
 - Plugin: a cut up to the next face that starts off its sketch's plane is now tried that way, and a circle
   inscribed in its sketch's square can be the profile alone.
+- Plugin: a cut whose outline is closed by the part's own edges is also tried on the sketch's other
+  possible planes, instead of being given up when it does not close on the first.
+- Plugin: a cut's points on the part's corners only choose its plane where some of its lines also lie along the part's edges (a part had stopped rebuilding).
+- Plugin: a part whose first shape is wider than the part itself, trimmed by a later cut, rebuilds: the search no longer holds it to the part's box, ends a boss up to a surface on the farthest face first, puts a row of cuts that fits the body before one that runs off it, and mirrors a pattern's original with it first.
 - Plugin: a rebuild with the part's volume, area and box but its mass elsewhere is retried with a
   sketch turned half round in its plane, so a plane read the wrong way round no longer loses the tree.
 - A cut or boss saved ahead of the sketch drawn inside it now finds that sketch. Both converters.

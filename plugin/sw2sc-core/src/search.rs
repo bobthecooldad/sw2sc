@@ -1009,6 +1009,21 @@ fn temporary_box_matches_record(feats: &[Feature], planes: &HashMap<String, usiz
     first_extrude_plane_matches(feats, profile, frame)
 }
 
+/// Whether the first extrusion's outline is longer than the part's box from corner to corner,
+/// with a cut to come that can trim it.
+fn first_outline_outgrows(feats: &[Feature], rf: Option<&Eval>) -> bool {
+    let Some((lo, hi)) = rf.and_then(|r| r.lo.zip(r.hi)) else { return false };
+    let mut solid = feats.iter().filter(|f| !matches!(f.kind.as_str(), "sketch" | "plane" | "absorbed"));
+    let Some(first) = solid.next().filter(|f| f.kind == "boss") else { return false };
+    let Some(sk) = feats.iter().find(|x| Some(&x.name) == first.profile.as_ref()).and_then(|x| x.sketch.as_ref()) else { return false };
+    if !solid.any(|f| f.kind == "cut") || feats.iter().any(|f| f.kind == "scale") {
+        return false;
+    }
+    let points = drawn_points(sk);
+    let across = (0..3).map(|k| (hi[k] - lo[k]).powi(2)).sum::<f64>().sqrt();
+    points.iter().enumerate().any(|(k, a)| points[..k].iter().any(|b| (a.0 - b.0).hypot(a.1 - b.1) * 1000.0 > across * (1.0 + REL)))
+}
+
 fn helix_needs_solid_reference(feats: &[Feature], rf: &Eval) -> bool {
     // A coil is a solid. An open reference cannot pass the solid/volume gate.
     let sketch = |name: &Option<String>| name.as_ref().and_then(|n| feats.iter()
@@ -1092,7 +1107,9 @@ pub fn rebuild_placed(feats: &mut Vec<Feature>, reference: &Value, name: &str, e
     };
     // a part with a surface cut discards pieces the box check can't foresee: the relaxed pass
     // (which admits them) goes first (a body delete alone keeps the usual order: `deletebody`)
-    let relax_first = ctx.feats.iter().any(|f| f.kind == "surfcut");
+    // (and so does a first extrusion wider than the part itself: only a later cut can bring it
+    // back inside the part's box, so no way of the features before that cut passes the box check)
+    let relax_first = ctx.feats.iter().any(|f| f.kind == "surfcut") || first_outline_outgrows(ctx.feats, ctx.rf.as_ref());
     let conflicting_extrude = ctx.feats.iter().any(|f| ["boss", "cut"].contains(&f.kind.as_str()) && f.alt_kind.is_some());
     for solid in [false, true] {
         if solid {
@@ -1809,7 +1826,7 @@ fn search(ctx: &mut Ctx, guided: bool) -> Option<Value> {
                 match (sk.planes.get(k), &ctx.ref_edges) {
                     (Some((p, _)), Some(e)) if cut_only => {
                         let hits = corner_hits(&pts, p, e);
-                        if hits >= 4 && 2 * hits >= pts.len() { -(hits as i64) } else { 0 }
+                        if hits >= 4 && 2 * hits >= pts.len() && along_edges(sk, &sk.planes[k].0, e) > 0.0 { -(hits as i64) } else { 0 }
                     }
                     _ => 0,
                 }
@@ -4061,6 +4078,17 @@ fn reach_past(rf: Option<&Eval>, r: Option<&Eval>) -> i64 {
     (past * 100.0).round() as i64
 }
 
+/// Whether a linear pattern's row, either way it goes, is longer than the body is along it.
+fn row_outgrows(p: &Value, body: Option<&Eval>) -> bool {
+    let Some((lo, hi)) = body.and_then(|e| e.lo.zip(e.hi)) else { return false };
+    ["1", "2"].iter().any(|n| {
+        let num = |k: &str| p[format!("{k}{n}")].as_str().and_then(|v| v.parse::<f64>().ok());
+        let (Some(count), Some(spacing)) = (num("count"), num("spacing")) else { return false };
+        let along = |k: usize| p[format!("dir{n}")][k].as_f64().unwrap_or(0.0).abs() * (hi[k] - lo[k]);
+        (count - 1.0) * spacing.abs() > (0..3).map(along).sum::<f64>() * (1.0 + REL)
+    })
+}
+
 fn box_sides_shared(rf: Option<&Eval>, r: Option<&Eval>) -> usize {
     let (Some(rf), Some(r)) = (rf, r) else { return 0 };
     let (Some(rlo), Some(rhi), Some(lo), Some(hi)) = (rf.lo, rf.hi, r.lo, r.hi) else { return 0 };
@@ -4322,13 +4350,14 @@ fn mirror_targets(f: &Feature, built: &[Feature]) -> Vec<Value> {
     }
     whats.push(json!("body"));
     if let Some(s) = sources(f, built) {
-        // (with what a mirror or pattern among them copies second: no example shows which it is)
+        // (first with what a mirror or pattern among them copies, as for patterns: a part was seen
+        // whose mirrored pattern has its original mirrored too, though only the pattern is named)
         let all = with_originals(&s, built);
         whats.retain(|w| *w != json!(s) && *w != json!(all));
+        whats.insert(0, json!(s));
         if all != s {
             whats.insert(0, json!(all));
         }
-        whats.insert(0, json!(s));
     }
     if f.cls == "moMirrorSolid_c" {
         if let Some(i) = whats.iter().position(|w| w == "body") {
@@ -4745,7 +4774,22 @@ fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Pick
                 }
                 tos.extend(named_end_faces(&f, ctx.feats, &d0, &faces).into_iter().take(8).map(|face| Some(face["point"].clone())));
                 tos.push(None);
-                for point in faces.iter().filter(|x| x.get("plane_normal").is_some_and(|n| !n.is_null())).take(16).map(|x| x["point"].clone())
+                // (a flat face the extrusion runs along can't end it: those last; a boss up to a
+                // surface, the farthest face first)
+                let frame = ctx.by_fname(f.profile.as_deref().unwrap_or("")).and_then(|g| {
+                    let sk = g.sketch.as_ref()?;
+                    sk.planes.get(ctx.planes.get(&g.name).copied().unwrap_or(0).min(sk.planes.len().saturating_sub(1))).map(|p| p.0)
+                });
+                let mut flat: Vec<&Value> = faces.iter().filter(|x| x.get("plane_normal").is_some_and(|n| !n.is_null())).collect();
+                if let Some(([_, _, n], t)) = frame {
+                    let far = f.kind == "boss" && f.end_type == Some(4);
+                    flat.sort_by_cached_key(|x| {
+                        let along = (0..3).map(|k| x["plane_normal"][k].as_f64().unwrap_or(0.0) * n[k]).sum::<f64>().abs() < 1e-6;
+                        let away = (0..3).map(|k| (x["point"][k].as_f64().unwrap_or(0.0) - t[k] * 1000.0) * n[k]).sum::<f64>().abs();
+                        (along, if far { -(away * 1000.0) as i64 } else { 0 })
+                    });
+                }
+                for point in flat.into_iter().take(16).map(|x| x["point"].clone())
                     .chain(crate::features::endrefs::curved_face_points(&f, &faces)) {
                     if !tos.contains(&Some(point.clone())) { tos.push(Some(point)); }
                 }
@@ -5295,8 +5339,10 @@ fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Pick
                     return step(ctx, sh, i + 1, &c2, &p_to, v, sink);
                 }
             }
-            // (no way its profile is drawn closes, on any frame and after any other choice)
-            if seen.is_empty() && !ctx.closed.contains(&f.name) && ctx.unclosed.iter().any(|k| k.starts_with(&format!("{}:", f.name)))
+            // (no way its profile is drawn closes, on any frame and after any other choice; one
+            // that ends at the part's edges may close on another frame the file gives its sketch)
+            let by_edges = f.edge_regions.as_ref().is_some_and(|e| e.0.planes.len() > 1);
+            if seen.is_empty() && !by_edges && !ctx.closed.contains(&f.name) && ctx.unclosed.iter().any(|k| k.starts_with(&format!("{}:", f.name)))
                 && picks.get(&format!("line_regions_tried:{open_sk}")).is_none()
                 && ctx.by_fname(&open_sk).and_then(|x| x.sketch.as_ref()).is_some_and(|sk| sk.alt_centres.is_empty()) && !picks.v.contains_key(&format!("profile_lines:{open_sk}")) {
                 ctx.hopeless = Some(f.name.clone());
@@ -6232,7 +6278,10 @@ fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Pick
             let recorded = recorded_patterns(&f);
             let tiers = [&recorded, &pats];
             for (pats, what) in tiers.iter().filter(|t| !t.is_empty()).flat_map(|t| whats.iter().map(move |w| (*t, w))) {
-                let mut built: Vec<(f64, Picks, Option<Eval>)> = Vec::new();
+                let mut built: Vec<(f64, Picks, Option<Eval>, bool)> = Vec::new();
+                // (a row of cuts longer than the body it cuts has most of its copies off it)
+                let cuts = what.iter().all(|w| sh.order[..i].iter().any(|x| x.name == *w && ["cut", "revcut", "hole"].contains(&x.kind.as_str())));
+                let body = if cuts && i > 0 { ctx.prefix(choices, picks, &sh.order[i - 1].name).1 } else { None };
                 // (rounds repeated with the rest take long, most of all where they fail: the rows
                 // told apart without them)
                 let round = |w: &String| sh.order[..i].iter().any(|x| x.name == *w && (x.kind == "fillet" || x.kind == "chamfer"));
@@ -6263,10 +6312,10 @@ fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Pick
                         }
                         continue;
                     }
-                    built.push((change, p2, r));
+                    built.push((change, p2, r, row_outgrows(p, body.as_ref())));
                 }
                 // (copies past the part's box after all that stay within it)
-                built.sort_by_cached_key(|b| (reach_past(rf.as_ref(), b.2.as_ref()) > 50, std::cmp::Reverse((b.0.min(1e12) * 1e3) as i64)));
+                built.sort_by_cached_key(|b| (b.3, reach_past(rf.as_ref(), b.2.as_ref()) > 50, std::cmp::Reverse((b.0.min(1e12) * 1e3) as i64)));
                 // of the ways a record leaves open (which way round), the one whose copies have
                 // the most edges the part itself has, first
                 if std::ptr::eq(pats, &recorded) && built.len() > 1 {
@@ -6279,7 +6328,7 @@ fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Pick
                         std::cmp::Reverse(edges_in_common(&edge_places(&edges, &lengths), &own))
                     });
                 }
-                for (_, p2, r) in built {
+                for (_, p2, r, _) in built {
                     if !rounds {
                         if go_on(ctx, sh, i, choices, p2, r, &mut seen, true, sink) {
                             return true;
@@ -7784,7 +7833,7 @@ mod both_ways_spans_tests {
         };
         let built = [f("boss", "base", &[]), f("hole", "hole", &[]), f("pattern", "row", &["hole"]), f("cut", "other", &[]), f("pattern", "grid", &["row"])];
         assert_eq!(with_originals(&["grid".to_string()], &built), ["hole", "row", "grid"]);
-        assert_eq!(mirror_targets(&f("mirror", "last", &["row"]), &built)[..2], [json!(["row"]), json!(["hole", "row"])]);
+        assert_eq!(mirror_targets(&f("mirror", "last", &["row"]), &built)[..2], [json!(["hole", "row"]), json!(["row"])]);
     }
 
     #[test]
