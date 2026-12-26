@@ -51,7 +51,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::{feature_stream, Feature, Frame, Sketch, V3};
+use super::{feature_stream, Feature, Frame, Sketch, GUSSET, V3};
 use crate::swfile::SwFile;
 
 const DECLARED: &[u8] = b"\x0b\x00moEndSpec_c";
@@ -193,7 +193,7 @@ fn annotate_merges(b: &[u8], feats: &mut [Feature], offsets: &BTreeSet<usize>) {
     let usual = counts.iter().min_by_key(|(tag, n)| (usize::MAX - **n, **tag)).map(|(tag, _)| *tag);
     for (i, ends) in found {
         let said = ends.iter().rfind(|e| e.0.is_none() || e.0 == usual).map(|e| e.2);
-        feats[i].own_body = feats[i].kind == "boss" && said == Some(false);
+        feats[i].own_body = feats[i].kind == "boss" && (said == Some(false) || feats[i].cls == GUSSET);
     }
 }
 

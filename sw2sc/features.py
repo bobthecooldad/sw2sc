@@ -250,6 +250,7 @@ def _is_fillet_class(cls: str, saved_type: str | None) -> bool:
     return cls == FILLET or (cls == "edgeRadiusObject_c" and saved_type == "Fillet")
 HOLE = "moHoleWzd_c"
 MIRRORS = {"moMirrorPattern_c", "moMirrorSolid_c"}
+GUSSET = "moGusset_c"
 THREAD = "moSweepThread_c"
 PATTERNS = {"moLPattern_c": "linear", "moCirPattern_c": "circular", "moCurvePattern_c": "curve"}
 
@@ -1418,6 +1419,20 @@ def read(sw) -> list[Feature] | None:
                 f.kind, f.reason = "tbd", "body move's transform not read"
             else:
                 f.rotation, f.translate = mv[0], tuple(x * 1000 for x in mv[1])
+        elif r.cls == GUSSET:
+            # a gusset: the profile it draws for itself (the sketch recorded right after it),
+            # extruded by its thickness, D1
+            f = Feature("boss", nm, r.offset, r.cls)
+            own = named[n + 1] if n + 1 < len(named) and named[n + 1][1].cls == SKETCH else None
+            stop = named[n + 2][1].offset if n + 2 < len(named) else len(b)
+            m = re.search(r'<Extrusion [^>]*Name="%s"[^>/]*>(.*?)</Extrusion>' % re.escape(html.escape(nm)), kw, re.S)
+            d1 = re.search(r'<Dimension Name="D1">([^<]*)</Dimension>', m.group(1)) if m else None
+            mm = _kw_length(d1.group(1), b, r.offset, stop, unit) if d1 else None
+            f.depth_mm, f.end_type, f.mid_plane = mm if mm and mm > 0 else None, 0, True
+            f.own_body = True       # (SolidWorks keeps a gusset a body of its own)
+            f.profile = own[2] if own else None
+            if not f.depth_mm or not f.profile:
+                f.kind, f.reason = "tbd", "gusset's thickness or profile not read"
         elif r.cls == "moRib_c":
             # its thickness, the side of its sketch the wall lies on and the sketch (ribs.py)
             f = Feature("rib", nm, r.offset, r.cls)
@@ -1605,6 +1620,11 @@ def read(sw) -> list[Feature] | None:
         f.bbox_center_mm = _bbox_center_mm(b, recs, rec_offsets, r.offset, end)
         f.fid = _fid(b, r)
         out.append(f)
+    # a gusset's profile is recorded after it: put before it, as the sketch an extrude takes is
+    for k in range(len(out) - 1):
+        if out[k].cls == GUSSET and out[k + 1].kind == "sketch" and out[k].profile == out[k + 1].name:
+            out[k + 1].sketch.used = True
+            out[k], out[k + 1] = out[k + 1], out[k]
     from .visibility import STREAM as display_states, hidden_features
     hidden = hidden_features(sw.streams.get(display_states) or b"")
     for f in out:

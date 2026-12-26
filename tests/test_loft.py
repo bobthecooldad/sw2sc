@@ -38,3 +38,11 @@ def test_a_circle_on_the_models_origin_kept_as_outside_geometry_names_the_displa
     assert design._displaced_origin(Sketch) == (-2.0, 0.0)
     Sketch.circles = []
     assert design._displaced_origin(Sketch) is None
+
+
+def test_a_gusset_keeps_a_body_of_its_own():
+    from sw2sc import extrudeends
+    from sw2sc.features import GUSSET, Feature
+    f = Feature("boss", "Gusset1", 0, GUSSET)
+    extrudeends._annotate_merges(b"", [f], [0])
+    assert f.own_body

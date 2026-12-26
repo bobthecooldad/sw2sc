@@ -6,6 +6,9 @@ Each release has a survey log in `logs/survey-<version>.md`.
 ## [Unreleased]
 - Dimension check: a note typed straight after a dimension's value (such as a fraction) is no
   longer read as part of the value.
+- Two holes in one sketch could be read round the same centre, leaving one hole out of the part.
+- Gussets are now converted: the profile the gusset draws, extruded by its thickness both ways,
+  as a body of its own.
 - A draft of a round face is now read: its face record runs longer than the reader looked, and a
   following feature's sketch stored next to it no longer gets in the way. Both converters.
 - Plugin: the points that hold a sketch of converted edges to the model's corners are now projected
