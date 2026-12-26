@@ -1343,6 +1343,24 @@ fn dedup(ps: &[u32]) -> Vec<u32> {
 fn recorded_arc_centres(sk: &mut Sketch) {
     let p = &sk.points;
     let d = |a: u32, b: u32| (p[&a].0 - p[&b].0).hypot(p[&a].1 - p[&b].1);
+    // a circle round a point nothing counts as a centre, where the one segment record from a point
+    // on its rim round to itself names a centre that is counted
+    for (centre, radius) in sk.circles.iter_mut() {
+        if !p.contains_key(centre) || sk.centre_of.get(centre) != Some(&0) {
+            continue;
+        }
+        let found: Vec<(u32, u32)> = sk.srec_geom.iter().filter_map(|((kind, _), &(x, y, q))| {
+            let q = q?;
+            (kind == "arc" && x == y && sk.circle_markers.contains(&x) && p.contains_key(&q)
+                && sk.centre_of.get(&q).is_some_and(|n| *n > 0 && *n < 1000)
+                && (d(*centre, x) - *radius).abs() < TOL).then_some((x, q))
+        }).collect();
+        if let [(x, q)] = found[..] {
+            if d(q, x) > TOL {
+                (*centre, *radius) = (q, d(q, x));
+            }
+        }
+    }
     for (index, (a, b, centre)) in sk.arcs.iter_mut().enumerate() {
         if !p.contains_key(centre) || sk.centre_of.get(centre) != Some(&0) ||
             sk.centre_of.iter().any(|(q, n)| *n > 0 && p.contains_key(q) && d(*q, *centre) < TOL) {
@@ -1463,6 +1481,18 @@ fn recorded_arc_centres(sk: &mut Sketch) {
 #[cfg(test)]
 mod recorded_arc_tests {
     use super::*;
+
+    #[test]
+    fn a_circle_takes_the_centre_its_record_names_over_an_uncounted_point() {
+        let mut sk = Sketch::new("synthetic", 0);
+        sk.points.extend([(1, (0.0, 0.0)), (2, (5.0, 0.0)), (3, (6.0, 0.0))]);
+        sk.centre_of = [(1, 0), (2, 1), (3, 0)].into_iter().collect();
+        sk.circle_markers.insert(3);
+        sk.circles = vec![(1, 6.0)];
+        sk.srec_geom.insert(("arc".into(), 1), (3, 3, Some(2)));
+        recorded_arc_centres(&mut sk);
+        assert_eq!(sk.circles, [(2, 1.0)]);
+    }
 
     fn sketch() -> Sketch {
         let mut sk = Sketch::new("synthetic", 0);

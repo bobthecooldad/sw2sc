@@ -202,6 +202,18 @@ def wall_side(sides, thickness: float, plane, sk) -> tuple[str, int] | None:
     return None
 
 
+def rise(sketch: dict, chain: list[str]) -> float:
+    """How far a written contour stands from the line through its two ends, at its furthest point."""
+    curves = {c["id"]: c for c in sketch["curves"]}
+    pos = [p["pos"] for p in sketch["points"]]
+    pts = [pos[curves[cid][k]] for cid in chain if cid in curves for k in ("a", "b")]
+    ends = [p for p in pts if sum(math.dist(p, q) < TOL for q in pts) == 1]
+    if len(ends) != 2 or (length := math.dist(*ends)) < TOL:
+        return 0.0
+    (ax, ay), (bx, by) = ends
+    return max(abs((bx - ax) * (p[1] - ay) - (by - ay) * (p[0] - ax)) for p in pts) / length
+
+
 def write_beside(sketch: dict, chain: list[str], side: int, half: float, param: str, tag: str) -> list[str] | None:
     """Adds to a written sketch its contour's lines set over to one side by half the wall
     (`param`, `half` mm), which SolidCraft's wall is midway on; the new lines' ids. The contour
