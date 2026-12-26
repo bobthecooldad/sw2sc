@@ -4079,48 +4079,67 @@ fn try_pick(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, p2: Picks, 
     go_on(ctx, sh, i, choices, p2, r, seen, reach, sink)
 }
 
-/// A thread that adds material: its profile sketch (x out from the face, y along the helix's
-/// axis) swept round a cylinder of about its size. Of the frames the sketch's record may mean,
-/// the one that stands on such a face's end says where the helix starts and which way it runs.
-fn added_thread(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, faces: &[Value], seen: &mut Vec<GeoKey>, sink: &mut Sink) -> bool {
+/// A thread with its own profile sketch (x out from the face, y along the helix's axis): that
+/// section swept round a cylinder of about its size, joined where the part has more material
+/// than the body so far and cut where it has less. Of the frames the sketch's record may mean,
+/// the one standing on such a face says where the helix starts and which way it runs.
+fn added_thread(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, faces: &[Value], adds: bool, seen: &mut Vec<GeoKey>, sink: &mut Sink) -> bool {
     let f = &sh.order[i];
     let num = |k: &str| f.thread.get(k).and_then(Value::as_f64).unwrap_or(0.0);
     let (r_major, pitch, length) = (num("diameter") / 2.0, num("pitch"), num("length"));
     let Some(at) = ctx.feats.iter().position(|x| x.name == f.name) else { return false };
     let Some(section) = design::thread_profile(ctx.feats, at).and_then(|p| ctx.feats[p].sketch.clone()) else { return false };
-    if !(pitch > 0.0 && length > 0.0) {
+    if !(pitch > 0.0) {
         return false;
     }
+    // where the record names no length, the depth of an earlier feature that drew such a circle
+    let mut lengths = vec![length];
+    if !(length > 0.0) {
+        lengths = ctx.feats[..at].iter().filter(|g| {
+            let sk = g.profile.as_ref().and_then(|n| ctx.by_fname(n)).and_then(|p| p.sketch.as_ref());
+            sk.is_some_and(|sk| sk.circles.iter().any(|c| 0.7 * r_major <= c.1 * 1000.0 && c.1 * 1000.0 <= 1.05 * r_major))
+        }).filter_map(|g| g.depth_mm).filter(|d| *d > 0.0).collect();
+        lengths.reverse();
+        lengths.dedup();
+    }
     let loops = design::profile_loops(&section);
+    let mut tried: Vec<String> = Vec::new();
     for face in faces {
         let Some(cyl) = face.get("cylinder").filter(|c| !c.is_null()) else { continue };
         let rad = cyl["radius"].as_f64().unwrap_or(0.0);
         if !(0.7 * r_major <= rad && rad <= 1.05 * r_major) {
             continue;
         }
-        let (ax, c) = (v3(&cyl["axis"]), v3(&face["centroid"]));
-        let h = face["area"].as_f64().unwrap_or(0.0) / (2.0 * std::f64::consts::PI * rad);
+        let (ax, c) = (v3(&cyl["axis"]), v3(&cyl["origin"]));
         for (n, ([x, y, _], t)) in section.planes.iter().map(|p| p.0).enumerate() {
             let origin = t.map(|v| v * 1000.0);
             let from = [0, 1, 2].map(|k| origin[k] - c[k]);
             let along = dot(&from, &ax);
             let out = [0, 1, 2].map(|k| from[k] - along * ax[k]);
-            // x straight out from the axis at the face's radius, y along it, at an end
+            // on the face, x straight out from the axis (a hole) or in (a shaft), y along it
             let tol = 1e-6 * rad.max(1.0);
-            if dot(&y, &ax).abs() < 1.0 - 1e-9 || (along.abs() - h / 2.0).abs() > 1e-3 || (dot(&out, &x) - rad).abs() > tol || (dot(&out, &out).sqrt() - rad).abs() > tol {
+            if dot(&y, &ax).abs() < 1.0 - 1e-9 || (dot(&out, &x).abs() - rad).abs() > tol || (dot(&out, &out).sqrt() - rad).abs() > tol {
                 continue;
             }
-            let base = [0, 1, 2].map(|k| round(origin[k] - rad * x[k], 9));
+            let base = [0, 1, 2].map(|k| round(origin[k] - out[k], 9));
             let mut with_plane = section.clone();
             with_plane.planes.swap(0, n);
             let sketch = design::sketch_feature(&mut with_plane, 0, false);
-            for clockwise in [false, true] {
-                let swept = json!({"sketch": sketch, "loops": loops,
-                    "plane": {"origin": origin.map(|v| round(v, 9)), "x_dir": x.map(|v| round(v, 12)), "y_dir": y.map(|v| round(v, 12))},
-                    "base": base, "axis": y.map(|v| round(v, 12)), "pitch": repr(round(pitch, 9)),
-                    "turns": repr(round(length / pitch, 9)), "clockwise": clockwise});
-                if try_pick(ctx, sh, i, choices, picks.with(&format!("thread:{}", f.name), swept), seen, true, sink) {
-                    return true;
+            for length in &lengths {
+                for clockwise in [false, true] {
+                    let swept = json!({"sketch": sketch, "loops": loops,
+                        "plane": {"origin": origin.map(|v| round(v, 9)), "x_dir": x.map(|v| round(v, 12)), "y_dir": y.map(|v| round(v, 12))},
+                        "base": base, "axis": y.map(|v| round(v, 12)), "pitch": repr(round(pitch, 9)),
+                        "turns": repr(round(length / pitch, 9)), "clockwise": clockwise,
+                        "operation": if adds { "join" } else { "cut" }});
+                    let key = swept.to_string();
+                    if tried.contains(&key) {
+                        continue;
+                    }
+                    tried.push(key);
+                    if try_pick(ctx, sh, i, choices, picks.with(&format!("thread:{}", f.name), swept), seen, true, sink) {
+                        return true;
+                    }
                 }
             }
         }
@@ -6241,7 +6260,7 @@ fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Pick
             let mut seen = Vec::new();
             // a part bigger than the body so far was given material: try the added thread first
             let adds = matches!((vol, ctx.rf.as_ref().and_then(|r| r.volume)), (Some(v), Some(want)) if want > v);
-            if adds && added_thread(ctx, sh, i, choices, picks, &faces, &mut seen, sink) {
+            if added_thread(ctx, sh, i, choices, picks, &faces, adds, &mut seen, sink) {
                 return true;
             }
             for face in &faces {
@@ -6262,7 +6281,7 @@ fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Pick
                     }
                 }
             }
-            !adds && added_thread(ctx, sh, i, choices, picks, &faces, &mut seen, sink)
+            false
         }
         "mirror" => {
             let whats = mirror_targets(&f, &sh.order[..i]);

@@ -6015,7 +6015,7 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                     out.push(sketch);
                     out.push(json!({"id": nid + 1, "name": f.name, "type": "coil", "suppressed": false, "sketch": nid,
                         "profiles": {"type": "curves", "loops": swept["loops"]}, "base": swept["base"], "axis": swept["axis"],
-                        "pitch": swept["pitch"], "turns": swept["turns"], "clockwise": swept["clockwise"], "operation": "join"}));
+                        "pitch": swept["pitch"], "turns": swept["turns"], "clockwise": swept["clockwise"], "operation": swept["operation"]}));
                     nid += 2;
                     if Some(f.name.as_str()) == upto { break; }
                     continue;
