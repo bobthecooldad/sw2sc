@@ -6,6 +6,13 @@ Each release has a survey log in `logs/survey-<version>.md`.
 ## [Unreleased]
 - Plugin: an offset drawn to both sides of construction lines now keeps both distances, and a
   hole placed on a dimensioned point of a layout sketch follows that dimension.
+- Tools: the picture comparison no longer counts how dark an outline both models share is
+  drawn, as where a round face's seam edge falls on the other side of it.
+- Plugin: the sketches a sweep, loft or rib is made from are now hidden, as SolidWorks shows
+  them, instead of being drawn over the part.
+- Python converter: a sketch whose origin is moved from the model's (a circle drawn on the model's
+  origin) is now placed as the plugin places it.
+- Plugin: a polygon's size dimension on its inscribed construction circle now changes the polygon.
 - Lofts and cut lofts are now converted, with their guide curves. Where the guides run straight
   from profile to profile, the walls are built ruled between each two profiles.
 - Plugin: a width that equal, tangent arcs already fix is now written as a reference dimension, so

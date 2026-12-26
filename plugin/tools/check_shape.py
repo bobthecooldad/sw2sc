@@ -147,16 +147,38 @@ def draw(cli, model, image, lo, hi, view):
         raise common.CheckError(f"the {view} picture could not be drawn: {proc.stderr[-300:].strip()}")
 
 
+def covered(picture):
+    """Mask of the pixels drawn on: those unlike the background, which changes only downwards."""
+    from PIL import Image, ImageChops
+    picture = picture.convert("L")
+    background = picture.crop((0, 0, 1, picture.height)).resize(picture.size, Image.NEAREST)
+    return ImageChops.difference(picture, background).point(lambda v: 255 if v > 6 else 0)
+
+
+def shared_outline(first, second):
+    """Mask of the outline both pictures share to the pixel: what is drawn on is the same there.
+    A round face's seam edge falls on one side of it in one model and on the other side in
+    another, and two meshes of one curve shade a line's pixels unlike, so the outline may be
+    darker or lighter in one. Where the outline itself has moved, what is drawn on differs."""
+    from PIL import ImageChops, ImageFilter
+    drawn = [covered(picture) for picture in (first, second)]
+    edge = ImageChops.darker(*[ImageChops.subtract(d.filter(ImageFilter.MaxFilter(3)), d.filter(ImageFilter.MinFilter(5)))
+                               for d in drawn])
+    return ImageChops.subtract(edge, ImageChops.difference(*drawn).filter(ImageFilter.MaxFilter(3)))
+
+
 def differing(first, second):
-    """Mask of the pixels of either picture that the other has nowhere within one pixel. Edge
-    smoothing passes, and an outline that has moved shows even between faces of one shade."""
+    """Mask of the pixels of either picture that the other has nowhere within one pixel, apart from
+    how dark an outline both share is drawn. Edge smoothing passes, and an outline that has moved
+    shows even between faces of one shade."""
     from PIL import ImageChops, ImageFilter
     first, second = first.convert("L"), second.convert("L")
 
     def beyond(one, other):
         return ImageChops.lighter(ImageChops.subtract(one, other.filter(ImageFilter.MaxFilter(3))),
                                   ImageChops.subtract(other.filter(ImageFilter.MinFilter(3)), one))
-    return ImageChops.lighter(beyond(first, second), beyond(second, first)).point(lambda v: 255 if v > 24 else 0)
+    mask = ImageChops.lighter(beyond(first, second), beyond(second, first)).point(lambda v: 255 if v > 24 else 0)
+    return ImageChops.subtract(mask, shared_outline(first, second))
 
 
 def pictures(cli, folder, design, reference, bodies, jobs=3, keep=None):

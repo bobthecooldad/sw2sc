@@ -3919,7 +3919,13 @@ fn relation_constraints(sk: &mut Sketch, index: &IndexMap<u32, usize>, curves: &
     let own = support.get(&0).copied().unwrap_or(0);
     let mut out = Vec::new();
     for (cons, shift, _) in found {
-        if shift != 0 && own >= (4 * support.get(&shift).copied().unwrap_or(0)).max(5) {
+        // (a tangent to a construction circle moves no curve of the profile: it sizes a polygon's
+        // inscribed circle, and holds whichever side is named)
+        let sizes_guide = cons.iter().all(|c| c.get("type").is_some_and(|t| t == "tangent")
+            && ["a", "b"].iter().any(|k| c.get(*k).and_then(Value::as_u64)
+                .and_then(|i| curves.get(i as usize))
+                .is_some_and(|curve| curve["type"] == "circle" && curve["construction"] == true)));
+        if shift != 0 && !sizes_guide && own >= (4 * support.get(&shift).copied().unwrap_or(0)).max(5) {
             sk.relations_written -= 1;
             skipped += 1;
             continue;
