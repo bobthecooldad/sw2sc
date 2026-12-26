@@ -5,6 +5,14 @@ Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
 - Plugin: a fillet or chamfer can find an edge on a rib's flat face, which SolidWorks numbers as a side and SolidCraft names the rib's start or end.
+- Plugin: an offset dimension with no named edges now drives both sides of an offset outline, told by the corner arcs that differ in radius by its value.
+- Plugin: the search gets further with cuts whose flip side to cut is taken: that way is tried early
+  when the solid sticks out of the part's box, a recorded through-all cut may take nothing, and it
+  is no longer tried up to faces.
+- Plugin: a cut whose sketch repeats the part's outline round what it cuts (a lettered pocket inside a rim)
+  is now tried without that outer loop.
+- Plugin: a cut up to the next face that starts off its sketch's plane is now tried that way, and a circle
+  inscribed in its sketch's square can be the profile alone.
 - Plugin: a cut whose outline is closed by the part's own edges is also tried on the sketch's other
   possible planes, instead of being given up when it does not close on the first.
 - Plugin: a cut's points on the part's corners only choose its plane where some of its lines also lie along the part's edges (a part had stopped rebuilding).
