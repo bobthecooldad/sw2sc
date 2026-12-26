@@ -2715,6 +2715,16 @@ fn sketch_constraints(sk: &mut Sketch, index: &IndexMap<u32, usize>, curves: &mu
                 }
             }
         }
+        // an angle on a line only its record names (as dimensions count them), where the two
+        // records' lines do stand at that angle
+        if con.is_none() && d.cls == "sgAnglDim" && d.handles.len() == 2 && d.handles.iter().all(|h| h.cls == "sgLineHandle")
+            && d.handles.iter().any(|h| !sk.curve_of.contains_key(&curve_key("line", h.id)))
+        {
+            let line = |n: usize| sk.record_lines.get(d.handles[n].id as usize).copied().flatten();
+            if let (Some(a), Some(b)) = (line(0), line(1)) {
+                if write_turn(sk, &d.name, d.value, &[a, b], &p, index, curves, &mut cons, &mut params) { continue; }
+            }
+        }
         let mut many = Vec::new();
         if con.is_none() && d.cls == "sgSkOffsetDim" && d.handles.is_empty() {
             many = unnamed_offset(sk, index, curves, &cons, d.value);
@@ -5826,6 +5836,14 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                 out.push(json!({"id": nid, "name": f.name, "type": "combine", "suppressed": false, "target": got["target"],
                                 "tools": [got["tool"]], "operation": got["op"], "keep_tools": false}));
             }
+            "combine" => {
+                // the bodies the rebuild found it takes, and how
+                let Some(got) = pick(&format!("combine:{}", f.name)).cloned() else {
+                    return pending(name, feats, planes, choices, constraints, &selected, &face_of, loose_curves(out, &ids, &sk_of), nid, &feats[fi].name.clone());
+                };
+                out.push(json!({"id": nid, "name": f.name, "type": "combine", "suppressed": false, "target": got["target"],
+                                "tools": got["tools"], "operation": got["op"], "keep_tools": false}));
+            }
             "deletebody" => {
                 // the bodies the rebuild found it removes (either search pick: `delete:` or
                 // `deletebody:`)
@@ -5839,10 +5857,14 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                 let Some(got) = pick(&format!("scale:{}", f.name)).cloned() else {
                     return pending(name, feats, planes, choices, constraints, &selected, &face_of, loose_curves(out, &ids, &sk_of), nid, &feats[fi].name.clone());
                 };
-                let body = out.iter().find_map(|x| x.get("body_names").and_then(|b| b.get(0)).cloned());
+                let bodies = pick(&format!("scalebodies:{}", f.name)).filter(|b| b.as_array().is_some_and(|b| !b.is_empty())).cloned().unwrap_or_else(|| {
+                    let body = out.iter().find_map(|x| x.get("body_names").and_then(|b| b.get(0)).cloned());
+                    json!(body.map_or(vec![], |b| vec![b]))
+                });
                 let [sx, sy, sz] = f.scale.unwrap_or([1.0; 3]);
+                // (`factor` is read even where `factors` gives one for each axis)
                 let mut g = json!({"id": nid, "name": f.name, "type": "scale", "suppressed": false,
-                                   "bodies": body.map_or(vec![], |b| vec![b]), "origin": got});
+                                   "bodies": bodies, "factor": "1", "origin": got});
                 if (sx - sy).abs() < 1e-12 && (sx - sz).abs() < 1e-12 {
                     g["factor"] = json!(repr(sx));
                 } else {

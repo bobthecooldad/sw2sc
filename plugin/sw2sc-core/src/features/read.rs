@@ -2890,6 +2890,10 @@ fn read_stream(sw: &SwFile, stream: &str) -> Option<Vec<Feature>> {
             f = Feature::new("tbd", nm, r.offset, cls);
             (f.combine, f.combine_bodies) = super::combines::read_combine(b, r.offset, end);
             f.reason = super::combines::reason(f.combine, &f.combine_bodies);
+            if !f.combine_bodies.is_empty() {
+                f.kind = "combine".into(); // (which of the design's bodies: tried in the rebuild)
+                f.reason = String::new();
+            }
         } else if cls == "moSweep_c" || cls == "moSweepCut_c" {
             // a sweep: a profile and a path, the two sketches before it (the profile the one
             // with a closed loop; the search tries them the other way round too)
@@ -3623,7 +3627,39 @@ fn scale_factors(b: &[u8], s: usize, e: usize) -> Option<[f64; 3]> {
         None => s,
     };
     let stop = e.min(b.len()).saturating_sub(24);
-    (start..stop).map(|k| f64s::<3>(b, k)).find(|v| v.iter().all(|x| 1e-3 < *x && *x < 1e3))
+    let sizes = |k: usize| Some(f64s::<3>(b, k)).filter(|v| v.iter().all(|x| 1e-3 < *x && *x < 1e3));
+    // (a record that lists the bodies it scales holds their centres before the factors, metres
+    // that read as sizes too: there the factors are the last three, ahead of the body it makes)
+    if find_in(b, b"moBBoxCenterData_c", start, stop).is_some() {
+        let made = find_in(b, b"moCompSolidBody_c", start, stop).unwrap_or(stop);
+        return (start..made).rev().find_map(sizes);
+    }
+    (start..stop).find_map(sizes)
+}
+
+#[cfg(test)]
+mod scale_factor_tests {
+    use super::scale_factors;
+
+    fn put(b: &mut Vec<u8>, v: [f64; 3]) {
+        v.iter().for_each(|x| b.extend(x.to_le_bytes()));
+    }
+
+    #[test]
+    fn a_scales_factors_stand_after_the_centres_of_the_bodies_it_lists() {
+        let mut plain = vec![0u8; 8];
+        put(&mut plain, [2.0, 3.0, 4.0]);
+        plain.extend([0u8; 32]);
+        assert_eq!(scale_factors(&plain, 0, plain.len()), Some([2.0, 3.0, 4.0]));
+        let mut listed = b"moBBoxCenterData_c".to_vec();
+        put(&mut listed, [0.026, 0.092, 0.07]);
+        listed.extend([0u8; 16]);
+        put(&mut listed, [3.0, 3.0, 3.0]);
+        listed.extend([1, 0, 0, 0, 0, 0]);
+        listed.extend(b"moCompSolidBody_c");
+        put(&mut listed, [0.5, 0.5, 0.5]);
+        assert_eq!(scale_factors(&listed, 0, listed.len()), Some([3.0, 3.0, 3.0]));
+    }
 }
 
 /// A boss or cut whose record stands before its sketch's: it was given the sketch before it, while
