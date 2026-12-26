@@ -6,6 +6,7 @@ pub mod cfb;
 pub mod swfile;
 pub mod archive;
 pub mod design;
+mod redundant;
 pub mod left_out;
 pub mod on_face;
 pub mod edge_regions;
