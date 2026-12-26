@@ -51,7 +51,8 @@ fn profile_plane_alternatives(feats: &[Feature], f: &Feature, planes: &HashMap<S
 /// A Hole Wizard slot can lie outside the body and cut nothing. Its other ways go first: one that cuts
 /// nothing may be on the wrong plane.
 fn may_cut_nothing(f: &Feature, operation: Option<&str>) -> bool {
-    f.kind == "cut" && f.cls == "moHoleWzd_c" && operation != Some("join")
+    // (and a cut through all the file records, which later features may have left nothing to take)
+    f.kind == "cut" && (f.cls == "moHoleWzd_c" || f.end_type == Some(1)) && operation != Some("join")
 }
 
 fn extrude_unchanged(before: f64, after: f64, kind: &str, operation: Option<&str>) -> bool {
@@ -4759,7 +4760,8 @@ fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Pick
             let mut named_pairs = Vec::new();
             let mut anchor = None;
             let mut tos: Vec<Option<Value>> = Vec::new();
-            if (f.through_all || matches!(f.end_type, Some(4 | 5))) && !first {
+            // (an end the file records as through all is no face)
+            if (f.through_all && f.end_type != Some(1) || matches!(f.end_type, Some(4 | 5))) && !first {
                 let d0 = design_before(ctx, sh, i, choices, picks);
                 let faces = ctx.body_faces(&d0);
                 named_spans = named_end_spans(&f, ctx.feats, &d0, &faces, &ctx.planes);
@@ -5148,6 +5150,38 @@ fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Pick
             if f.kind == "cut" && !first && !open_chain && !f.thin_mm.is_some_and(|t| t != 0.0) {
                 let flipped: Vec<Attempt> = attempts.iter().filter(|a| a.3.is_none() && a.8.is_none()).cloned().collect();
                 attempts.extend(flipped);
+            }
+            // a solid that sticks out of the part's box, which a cut's flipped way brings inside:
+            // that way first, not after every other
+            let part = rf.as_ref().and_then(|r| r.lo.zip(r.hi));
+            let within = |lo: [f64; 3], hi: [f64; 3]| part.is_some_and(|(plo, phi)| (0..3).all(|k| lo[k] >= plo[k] - box_tol && hi[k] <= phi[k] + box_tol));
+            if attempts.len() > unflipped && prev_box.is_some_and(|(lo, hi)| !within(lo, hi)) {
+                let mut tried: Vec<GeoKey> = Vec::new();
+                for (_, _, _, _, op, opt, sp, st, _) in attempts[unflipped..].to_vec() {
+                    if ctx.late() { return false; }
+                    let mut c2 = choices.clone();
+                    c2.insert(f.name.clone(), json!([opt, op]));
+                    let mut p_to = picks.with(&format!("flipside:{}", f.name), json!(true));
+                    if let Some(sp) = sp {
+                        p_to = p_to.with(&format!("span:{}", f.name), json!(sp));
+                    }
+                    if let Some(st) = st {
+                        p_to = p_to.with(&format!("start:{}", f.name), json!(st));
+                    }
+                    let (_d, r) = ctx.prefix(&c2, &p_to, &f.name);
+                    if !ok_at(ctx, sh, &r, i) {
+                        continue;
+                    }
+                    let r = r.unwrap();
+                    let key = geometry_key(&r);
+                    if !r.lo.zip(r.hi).is_some_and(|(lo, hi)| within(lo, hi)) || !sh.reachable(rf.as_ref(), &r, i) || tried.contains(&key) {
+                        continue;
+                    }
+                    tried.push(key);
+                    if step(ctx, sh, i + 1, &c2, &p_to, r.volume, sink) {
+                        return true;
+                    }
+                }
             }
             let mut mirrored: Vec<(Choices, Picks, Option<f64>, GeoKey)> = Vec::new();
             let mut center_later: Vec<(Choices, Picks, Option<f64>)> = Vec::new();

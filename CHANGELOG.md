@@ -4,6 +4,9 @@ Versions follow [semantic versioning](https://semver.org). The version is in `VE
 Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
+- Plugin: the search gets further with cuts whose flip side to cut is taken: that way is tried early
+  when the solid sticks out of the part's box, a recorded through-all cut may take nothing, and it
+  is no longer tried up to faces.
 - Plugin: a cut whose outline is closed by the part's own edges is also tried on the sketch's other
   possible planes, instead of being given up when it does not close on the first.
 - Plugin: a cut's points on the part's corners only choose its plane where some of its lines also lie along the part's edges (a part had stopped rebuilding).
