@@ -4,6 +4,10 @@ Versions follow [semantic versioning](https://semver.org). The version is in `VE
 Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
+- Tools: the picture comparison no longer counts how dark an outline both models share is
+  drawn, as where a round face's seam edge falls on the other side of it.
+- Plugin: the sketches a sweep, loft or rib is made from are now hidden, as SolidWorks shows
+  them, instead of being drawn over the part.
 - Lofts and cut lofts are now converted, with their guide curves. Where the guides run straight
   from profile to profile, the walls are built ruled between each two profiles.
 - Plugin: a width that equal, tangent arcs already fix is now written as a reference dimension, so
