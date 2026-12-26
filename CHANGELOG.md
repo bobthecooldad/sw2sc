@@ -6,6 +6,8 @@ Each release has a survey log in `logs/survey-<version>.md`.
 ## [Unreleased]
 - Plugin: sketches hidden in the active display state are now hidden, not only those hidden in
   every display state.
+- Plugin: when two features use one sketch, the copy's dimensions now follow the original's, so
+  changing a dimension moves both features.
 - Dimension check: a dimension of a sketch of circles that no feature uses is now tested by
   extruding that sketch in a copy of the design, instead of counting as having no effect.
 - A cut limited to some of the part's bodies (its feature scope) now cuts only those. Both
