@@ -26,3 +26,15 @@ def test_guides_drawn_in_one_3d_sketch_are_chained_one_by_one():
     a, b, c, d, e, f = (0, 0, 0), (1, 1, 0), (0, 2, 0), (5, 0, 0), (6, 1, 0), (5, 2, 0)
     sk = _Sketch([(0, a, b), (3, f, e), (1, c, b), (2, d, e)])
     assert design._guide_curves(sk) == [["w1", "w2"], ["w4", "w3"]]
+
+
+def test_a_circle_on_the_models_origin_kept_as_outside_geometry_names_the_displaced_origin():
+    class Sketch:
+        points = {1: (0.0, 0.0), 2: (-2.0, 0.0)}
+        raw_point_ids = [2, 1]
+        point_flags = {1: 0}
+        circles = [(1, 0.07)]
+    Sketch.points[1] = (-2.0, 0.0)
+    assert design._displaced_origin(Sketch) == (-2.0, 0.0)
+    Sketch.circles = []
+    assert design._displaced_origin(Sketch) is None
