@@ -4,6 +4,7 @@ Versions follow [semantic versioning](https://semver.org). The version is in `VE
 Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
+- A cut or boss saved ahead of the sketch drawn inside it now finds that sketch. Both converters.
 - A second thin extrude of a part is no longer left unread, and a plain extrude drawn on a thin
   one is no longer taken for a thin one with no wall. Both converters.
 - Plugin: a cut through both halves of a circle a line runs across now cuts the whole circle, a
