@@ -4,6 +4,8 @@ Versions follow [semantic versioning](https://semver.org). The version is in `VE
 Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
+- Plugin: the points that hold a sketch of converted edges to the model's corners are now projected
+  from those corners, so the sketch follows when an earlier dimension changes.
 - Tools: the picture comparison no longer counts how dark an outline both models share is
   drawn, as where a round face's seam edge falls on the other side of it.
 - Plugin: the sketches a sweep, loft or rib is made from are now hidden, as SolidWorks shows

@@ -450,6 +450,7 @@ fn convert_shape(sw: &SwFile, name: &str, file_name: &str, ev: &mut dyn Evaluato
     // (after what the comparison had to say is reported: this compares again)
     if outcome.left_out.is_empty() {
         if let Some(attached) = crate::on_face::attach(&design, &final_design, &feats, ev) { final_design = attached; }
+        if let Some(linked) = crate::link_points::link(&final_design, ev) { final_design = linked; }
     }
     // the part's colours, which the imported solid carried in its STEP styles (F-014)
     let bodies: Vec<String> = final_design["features"].as_array().into_iter().flatten()
