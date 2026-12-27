@@ -5,6 +5,16 @@ lists open work and [clean-room notes](clean-room.md) describe the format eviden
 Keep detailed local diagnostics in the ignored working log. Describe inputs by their
 record structure and behavior. Avoid file-specific tests, identifiers and expectations.
 
+## 2026-12-27: chamfer directions per edge, thin extrudes with no depth
+
+- SolidWorks' chamfer direction goes with each edge's own faces; SolidCraft has one for a whole feature. Where
+  chamfering each edge alone shows some lie on the part's surfaces only the other way round, those are written as
+  a second feature. The part tried with it gets two split chamfers and still does not rebuild: a hole's sketch
+  plane, other chamfer edges and a boss face also differ, and the search runs out of time.
+- A thin extrude whose KeyWords element lists only its thickness was left unread. It is now read as ending at a
+  face. Two parts with such features now read them all; neither rebuilds, for other features, so that end is
+  not yet confirmed against a part.
+
 ## 2026-12-25 — Old files: faces written outside a round
 
 - Public test part from issue 20: 0 of 7 fillets read before, 6 now. Three layout causes (longer save record,

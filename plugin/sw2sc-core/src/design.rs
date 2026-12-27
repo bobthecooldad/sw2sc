@@ -5397,6 +5397,29 @@ fn meeting_round(g: &Value, pairs: &[Value]) -> Option<(Value, Value)> {
     Some((rest, meeting))
 }
 
+/// A chamfer `g` with the edges named in `turned` taken into one of their own, its sides the other
+/// way round: (what is left of it, if anything, that chamfer). None where it has none of them.
+fn turned_chamfer(g: &Value, turned: &[Value]) -> Option<(Option<Value>, Value)> {
+    let names = g["edge_names"].as_array()?;
+    let edges = g["edges"].as_array()?;
+    let second: HashSet<&str> = turned.iter().filter_map(Value::as_str).collect();
+    let part = |theirs: bool| {
+        let at: Vec<usize> = (0..names.len().min(edges.len())).filter(|&i| names[i].as_str().is_some_and(|n| second.contains(n)) == theirs).collect();
+        (!at.is_empty()).then(|| {
+            let mut part = g.clone();
+            part["edges"] = json!(at.iter().map(|&i| edges[i].clone()).collect::<Vec<_>>());
+            part["edge_names"] = json!(at.iter().map(|&i| names[i].clone()).collect::<Vec<_>>());
+            part
+        })
+    };
+    let (rest, mut other) = (part(false), part(true)?);
+    other["flip"] = json!(true);
+    if rest.is_some() {
+        other["name"] = json!(format!("{} turned", g["name"].as_str().unwrap_or("")));
+    }
+    Some((rest, other))
+}
+
 /// mm: half the side of the square a flipped cut takes from (past any part).
 pub const FLIP_SQUARE: f64 = 10000.0;
 
@@ -5752,6 +5775,16 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                     }
                 }
                 // two rounds that meet in a crease across the face between them: a round of their own
+                // a chamfer some of whose edges take its two sides the other way round: theirs is
+                // a chamfer of its own (SolidCraft has one direction for a feature)
+                if let Some((rest, turned)) = pick(&format!("flip:{}", f.name)).and_then(Value::as_array).and_then(|a| turned_chamfer(&g, a)) {
+                    if let Some(rest) = rest {
+                        out.push(rest);
+                        nid += 1;
+                    }
+                    g = turned;
+                    g["id"] = json!(nid);
+                }
                 let pairs = pick(&format!("meet:{}", f.name)).and_then(Value::as_array).cloned().unwrap_or_default();
                 match meeting_round(&g, &pairs) {
                     Some((rest, mut meeting)) => {
@@ -8561,6 +8594,16 @@ mod tests {
         ].to_vec();
         super::before_solid(&mut out, &mut [], 4);
         assert_eq!(out.iter().map(|g| g["id"].as_i64().unwrap()).collect::<Vec<_>>(), vec![1, 4, 5, 2, 3]);
+    }
+
+    #[test]
+    fn a_chamfer_turned_on_some_edges_becomes_two() {
+        let g = json!({"name": "Chamfer1", "edges": [[1], [2]], "edge_names": ["a", "b"]});
+        let (rest, turned) = turned_chamfer(&g, &[json!("b")]).unwrap();
+        assert_eq!(rest.unwrap()["edge_names"], json!(["a"]));
+        assert_eq!((turned["edge_names"].clone(), turned["flip"].clone(), turned["name"].clone()),
+                   (json!(["b"]), json!(true), json!("Chamfer1 turned")));
+        assert!(turned_chamfer(&g, &[json!("c")]).is_none());
     }
 
     #[test]
