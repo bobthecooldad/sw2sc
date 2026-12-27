@@ -1221,10 +1221,22 @@ fn numbered_faces(fillet: &Feature, feats: &[Feature], design_id: &HashMap<u32, 
     out
 }
 
+/// Marks a rib's flat face among its sides (see `candidates_with`).
+const RIB_FLAT: &str = "rib:";
+
 fn candidates_with(prefix: &Value, fillet: &Feature, feats: &[Feature], ev: &mut dyn Evaluator, known: Option<&[Amap]>, less_one: bool, part: &[PartEdge]) -> Vec<Solution> {
     // (a solid's bends: each SolidWorks edge a SolidCraft edge of its own)
     let distinct = fillet.kind == "sheetconvert";
-    let Some((every, raw, records)) = body_edges_records(prefix, ev) else { return vec![] };
+    let Some((mut every, raw, records)) = body_edges_records(prefix, ev) else { return vec![] };
+    // SolidWorks numbers a rib's two flat faces as sides; SolidCraft calls them its start and end
+    let ribs: HashSet<i64> = prefix["features"].as_array().into_iter().flatten().filter(|f| f["type"] == "rib").filter_map(|f| f["id"].as_i64()).collect();
+    for e in &mut every {
+        for face in [&mut e.0 .0, &mut e.0 .1] {
+            if face.0 == "end" && ribs.contains(&face.1) {
+                *face = ("side", face.1, format!("{RIB_FLAT}{}", face.2));
+            }
+        }
+    }
     if every.is_empty() {
         return vec![];
     }
@@ -1272,6 +1284,9 @@ fn candidates_with(prefix: &Value, fillet: &Feature, feats: &[Feature], ev: &mut
             });
             curves.insert(f["id"].as_i64().unwrap_or(0), ids);
         }
+    }
+    for id in &ribs {
+        curves.entry(*id).or_default().extend([format!("{RIB_FLAT}start"), format!("{RIB_FLAT}end")]);
     }
     // a sheet metal plate's numbered faces stand for curves of its sketch too, and an imported
     // body's, and a mirror's or pattern's copies, for the curves they have none of

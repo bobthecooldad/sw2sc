@@ -7,12 +7,15 @@ use super::Feature;
 /// it goes through them, and those its guide curves are drawn in. Each profile and guide record
 /// (`moCompProfile_c`) holds its sketch's id after 12 zero bytes; the guides follow the first
 /// `moWireContact_c`.
-pub fn read_loft(b: &[u8], recs: &[Record], start: usize, end: usize, sketches: &[u32]) -> (Vec<u32>, Vec<u32>) {
+///
+/// A boundary boss or cut (`boundary`) is read as a loft between its profiles: its records name a
+/// sketch after four 0xFF and eight zero bytes, and a contact record comes before the first.
+pub fn read_loft(b: &[u8], recs: &[Record], start: usize, end: usize, sketches: &[u32], boundary: bool) -> (Vec<u32>, Vec<u32>) {
     let (mut sections, mut guides) = (Vec::new(), Vec::new());
     let own: Vec<&Record> = recs.iter().filter(|r| r.offset > start && r.offset < end).collect();
     let mut wired = false;
     for (i, r) in own.iter().enumerate() {
-        wired |= r.cls == "moWireContact_c";
+        wired |= r.cls == "moWireContact_c" && !boundary;
         if r.cls != "moCompProfile_c" {
             continue;
         }
@@ -21,15 +24,16 @@ pub fn read_loft(b: &[u8], recs: &[Record], start: usize, end: usize, sketches: 
             .find(|x| matches!(x.cls.as_str(), "moCompProfile_c" | "moGeneralCurveRef_w" | "moWireContact_c"))
             .map_or(end, |x| x.offset)
             .min(b.len());
-        let named = b[r.offset.min(stop)..stop].windows(16).find_map(|w| {
+        // (a later profile may follow as a back reference, so one record can name several)
+        let named = b[r.offset.min(stop)..stop].windows(16).filter_map(|w| {
             let id = u32::from_le_bytes([w[12], w[13], w[14], w[15]]);
-            (w[..12].iter().all(|&x| x == 0) && sketches.contains(&id)).then_some(id)
+            let lead = if boundary { w[..4].iter().all(|&x| x == 0xFF) } else { w[..4].iter().all(|&x| x == 0) };
+            (lead && w[4..12].iter().all(|&x| x == 0) && sketches.contains(&id)).then_some(id)
         });
-        let Some(id) = named else { continue };
-        if !wired {
-            sections.push(id);
-        } else if !guides.contains(&id) && !sections.contains(&id) {
-            guides.push(id);
+        for id in named {
+            if !sections.contains(&id) && !guides.contains(&id) {
+                if wired { guides.push(id) } else { sections.push(id) }
+            }
         }
     }
     (sections, guides)
@@ -76,6 +80,17 @@ mod tests {
         }
         let recs = [rec(40, "moCompProfile_c"), rec(100, "moCompProfile_c"), rec(160, "moWireContact_c"),
                     rec(200, "moCompProfile_c"), rec(260, "moCompProfile_c")];
-        assert_eq!(read_loft(&b, &recs, 0, 400, &[7, 9, 11]), (vec![7, 9], vec![11]));
+        assert_eq!(read_loft(&b, &recs, 0, 400, &[7, 9, 11], false), (vec![7, 9], vec![11]));
+    }
+
+    #[test]
+    fn a_boundary_feature_names_its_profiles_after_a_contact_record() {
+        let mut b = vec![0u8; 300];
+        for (at, sketch) in [(100, 9u32), (160, 7)] {
+            b[at..at + 4].copy_from_slice(&[0xFF; 4]);
+            b[at + 12..at + 16].copy_from_slice(&sketch.to_le_bytes());
+        }
+        let recs = [rec(40, "moWireContact_c"), rec(100, "moCompProfile_c"), rec(160, "moCompProfile_c")];
+        assert_eq!(read_loft(&b, &recs, 0, 300, &[7, 9], true), (vec![9, 7], vec![]));
     }
 }
