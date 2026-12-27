@@ -4,6 +4,7 @@ Versions follow [semantic versioning](https://semver.org). The version is in `VE
 Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
+- A sketch used by two features keeps its dimensions shared when the copy leaves out a line.
 - A sketch pattern running two ways keeps both counts and spacings.
 - The dimension check tries larger changes before calling a dimension without effect, for values that already reach past the material.
 - An offset outline with mitred corners keeps its offset dimension when one side of it is construction.
