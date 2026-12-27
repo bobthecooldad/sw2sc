@@ -243,7 +243,7 @@ def shapes_nothing(sketch, name, change=0.01):
             eq.dimension(cls, value, handles)
             if dim == name:
                 mine = len(eq.rows) - 1, abs(value) * change
-    except (Unknown, KeyError, IndexError, TypeError, StopIteration):
+    except (Unknown, KeyError, IndexError, TypeError, ValueError, StopIteration):
         return False
     if mine is None or any(p not in eq.at for points, _f, _m in eq.rows for p in points) \
             or any(abs(f(*(eq.at[p] for p in points))) > HOLDS for points, f, _m in eq.rows):

@@ -279,20 +279,31 @@ pub fn same_boundary<E: Evaluator + ?Sized>(ev: &mut E, reference: &Value, candi
     let size = (0..3).map(|k| hi[k] - lo[k]).fold(f64::NEG_INFINITY, f64::max);
     let tol = BOUNDARY_MM.min(5e-4 * size);
     let (Some(rf), Some(cf)) = (ev.faces(reference), ev.faces(candidate)) else { return false };
-    if !faces_pair(&rf, &cf, tol) { return false; }
+    if !faces_pair(&rf, &cf, tol) { return pairs_but_slivers(&rf, &cf, tol); }
     let (Some(re), Some(ce)) = (ev.edges(reference), ev.edges(candidate)) else { return false };
     edges_pair(&re, &ce, tol) || edges_total_alike(&rf, &cf, &re, &ce, tol)
 }
 
 /// Whether each face of one list is a different face of the other (`same_boundary`).
 pub fn faces_pair(reference: &Value, candidate: &Value, tol: f64) -> bool {
-    face_pairing(reference, candidate, tol).is_some()
+    face_pairing(reference, candidate, tol, 0.0).is_some()
+}
+
+/// Whether every face of the reference is one of the candidate's, and what is left of the
+/// candidate's are slivers: together no more than [`SHAPE_REL`] of the solid's surface. A part's
+/// own solid can leave out a face thousandths of a millimetre wide (between an arc and a chord a
+/// sketch draws almost on it), its neighbours meeting in one loose edge instead; its edges then
+/// can't be paired with those of the exact solid.
+fn pairs_but_slivers(reference: &Value, candidate: &Value, tol: f64) -> bool {
+    let total: f64 = reference.as_array().map_or(0.0, |a| a.iter().filter_map(|f| f["area"].as_f64()).sum());
+    face_pairing(reference, candidate, tol, SHAPE_REL * total).is_some()
 }
 
 /// For each face of the reference, the face of the candidate it is (`faces_pair`), and for each
 /// face of the candidate the one it counts as: itself, or the other half of a face it is part of
 /// (SolidCraft cuts a round face in two at its seam, where the part's own solid need not).
-fn face_pairing(reference: &Value, candidate: &Value, tol: f64) -> Option<(Vec<usize>, Vec<usize>)> {
+/// `slivers` is the area the candidate may have left over.
+fn face_pairing(reference: &Value, candidate: &Value, tol: f64, slivers: f64) -> Option<(Vec<usize>, Vec<usize>)> {
     const PLAIN: [&str; 5] = ["plane", "cylinder", "cone", "sphere", "torus"];
     let list = |v: &Value| -> Option<Vec<(Value, bool, f64, [f64; 3])>> {
         v.as_array()?.iter().map(|f| {
@@ -333,14 +344,14 @@ fn face_pairing(reference: &Value, candidate: &Value, tol: f64) -> Option<(Vec<u
         counts_as[second] = first;
         Some(first)
     }).collect::<Option<Vec<_>>>()?;
-    left.is_empty().then_some((pairing, counts_as))
+    (left.iter().map(|(_, f)| f.2).sum::<f64>() <= slivers).then_some((pairing, counts_as))
 }
 
 /// Whether each two faces that pair (`faces_pair`) meet along as much edge in one solid as in the
 /// other. The two may cut the same lines into pieces at other places (a closed edge begins
 /// elsewhere, one edge is two), which `edges_pair` takes only a little of.
 pub fn edges_total_alike(reference_faces: &Value, candidate_faces: &Value, reference: &Value, candidate: &Value, tol: f64) -> bool {
-    let Some((pairing, counts_as)) = face_pairing(reference_faces, candidate_faces, tol) else { return false };
+    let Some((pairing, counts_as)) = face_pairing(reference_faces, candidate_faces, tol, 0.0) else { return false };
     // (the total length, and the number of edges, between each two faces, by the candidate's numbers)
     let totals = |faces: &Value, edges: &Value, number: &dyn Fn(usize) -> Option<usize>| -> Option<BTreeMap<(usize, usize), (f64, usize)>> {
         let names: Vec<&str> = faces.as_array()?.iter().map(|f| f["name"].as_str().unwrap_or("")).collect();
@@ -678,6 +689,15 @@ mod tests {
         // not two that aren't about its centre, nor with a face over
         assert!(!faces_pair(&whole, &json!([face(1.0, -0.5), face(2.0, 2.5)]), 0.01));
         assert!(!faces_pair(&whole, &json!([face(3.0, 1.0), face(2.0, 1.75)]), 0.01));
+    }
+
+    #[test]
+    fn a_sliver_the_reference_lacks_is_allowed_but_a_small_face_is_not() {
+        let face = |area: f64, x: f64| json!({"surface_type": "plane", "area": area, "centroid": [x, 0.0, 0.0],
+            "plane": {"normal": [0.0, 0.0, 1.0], "origin": [0.0, 0.0, 0.0]}});
+        let reference = json!([face(600.0, 0.0)]);
+        assert!(pairs_but_slivers(&reference, &json!([face(600.0, 0.0), face(0.0025, 5.0)]), 0.01));
+        assert!(!pairs_but_slivers(&reference, &json!([face(600.0, 0.0), face(0.5, 5.0)]), 0.01));
     }
 
     #[test]

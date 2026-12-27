@@ -5,6 +5,12 @@ Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
 - A zero offset dimension (stored when edges are taken onto a sketch) is now kept as a driving dimension.
+- Plugin: a chamfer given as a distance and 45 degrees is also tried that way, which differs from two
+  equal distances on a curved face.
+- Plugin: the shape check allows a face thousandths of a millimetre wide that the part's own solid
+  leaves out.
+- Plugin: a sketch with several offsets to both sides of a line writes each one's dimensions.
+- Tools: the dimension check no longer stops on a relation it cannot solve.
 - Plugin: a rebuild near the part in volume and area has its sketches turned or mirrored one at a
   time, keeping what puts the most of the part's surfaces where the part has them, so holes read
   mirrored or half turned no longer lose the tree. A cut to the next face that the part shows running

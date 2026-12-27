@@ -12,6 +12,7 @@ use serde_json::{json, Value};
 
 use crate::design::{self, design, Choices, Picks};
 use crate::features::planes::{cross, dot};
+use crate::features::read::ANGLE_RECORDED;
 use crate::features::{DraftRecord, Feature, Sketch};
 
 use crate::features::extrudeends;
@@ -2387,6 +2388,19 @@ fn flips_for(f: &Feature, tol: f64) -> Vec<bool> {
     }
 }
 
+/// The ways a round or chamfer is written on the edges found, as (flipped, by its angle). A
+/// chamfer SolidWorks gives as a distance and 45 degrees is the same as two equal distances
+/// between flat faces at right angles, and not on a curved face: there the distance and angle are
+/// tried too, from either face.
+fn ways_for(f: &Feature, tol: f64) -> Vec<(bool, bool)> {
+    let mut ways: Vec<(bool, bool)> = flips_for(f, tol).into_iter().map(|flip| (flip, false)).collect();
+    if f.kind == "chamfer" && f.chamfer_dim2 == ANGLE_RECORDED && f.chamfer_deg.is_some_and(|a| (a - 45.0).abs() <= 1e-9) {
+        // (first: it is what SolidWorks was given)
+        ways.splice(0..0, [(false, true), (true, true)]);
+    }
+    ways
+}
+
 /// The edges an edge flange may stand on, in the design built up to it: edges between a sheet
 /// face (top or bottom) of the flange SolidWorks names and the face at the edge it names (an open
 /// contour's closing face, `far`/`near`, or the flange's end, `end0`/`end1`), each one edge.
@@ -2844,8 +2858,11 @@ fn with_fillets(ctx: &mut Ctx, choices: &Choices, picks: &Picks, sink: &mut Sink
             return false;
         }
         let amaps: Rc<Vec<Amap>> = Rc::new(amaps);
-        for flip in flips_for(&f, 1e-9) {
+        for (flip, angled) in ways_for(&f, 1e-9) {
             let mut p2 = picks.with(&pending, edges_value(&edges)).with(&format!("flip:{pending}"), json!(flip));
+            if angled {
+                p2 = p2.with(&format!("angled:{pending}"), json!(true));
+            }
             p2.known = Some(amaps.clone());
             if with_fillets(ctx, choices, &p2, sink) {
                 return true;
@@ -7058,11 +7075,14 @@ fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Pick
                             .collect();
                     }
                 }
-                let mut tries: Vec<Picks> = flips_for(&f, 1e-6)
+                let mut tries: Vec<Picks> = ways_for(&f, 1e-6)
                     .into_iter()
-                    .flat_map(|fl| opts.iter().map(move |o| (fl, o.clone())))
-                    .map(|(flip, opt)| {
+                    .flat_map(|way| opts.iter().map(move |o| (way, o.clone())))
+                    .map(|((flip, angled), opt)| {
                         let mut p2 = picks.with(&f.name, edges_value(&edges)).with(&format!("flip:{}", f.name), json!(flip));
+                        if angled {
+                            p2 = p2.with(&format!("angled:{}", f.name), json!(true));
+                        }
                         if let Some(half) = half {
                             p2 = p2.with(&format!("round:{}", f.name), json!(half));
                         }
