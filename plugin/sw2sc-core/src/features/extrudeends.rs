@@ -46,6 +46,10 @@
 //! +0   the class declaration, or its class tag, then twenty zero bytes
 //! ```
 //!
+//! The same object holds the extrusion's "From" condition. A u32 follows its class tag: 0 for the
+//! sketch's plane (the twenty zero bytes), 1 for a surface, face or plane and 2 for a vertex, each
+//! followed by the reference it names.
+//!
 //! That object is the extrusion's last. All of a file's later ones carry the same tag, which is
 //! told from other tags by what follows such a record: the start of another named object.
 
@@ -180,6 +184,30 @@ fn from_ends(b: &[u8], start: usize, end: usize) -> Vec<(Option<u16>, bool, bool
     out
 }
 
+/// The "From" settings other than the sketch plane in the range: each `moFromEndSpec_c` object
+/// with `usual` tag or declared there, after the merge setting's layout, whose u32 is 1 or 2 and is
+/// followed by a class (the reference it names).
+fn starts(b: &[u8], start: usize, end: usize, usual: Option<u16>) -> Vec<(u8, bool)> {
+    let one = |x: &[u8]| x[0] == 1 && x[1..].iter().all(|v| *v == 0);
+    let mut out = Vec::new();
+    for at in start + 12..end.min(b.len().saturating_sub(8)) {
+        let after = if b[at..].starts_with(FROM_END) {
+            at + FROM_END.len()
+        } else if usual.is_some_and(|t| b[at..at + 2] == t.to_le_bytes()) {
+            at + 2
+        } else {
+            continue;
+        };
+        let Some(&[kind @ (1 | 2), 0, 0, 0, x, y, z, _]) = b.get(after..after + 8) else { continue };
+        let head = &b[at - 12..at];
+        let merged = one(&head[4..]) || one(head);
+        if (merged || head.iter().all(|v| *v == 0)) && (y & 0x80 != 0 && x != 0xff || [x, y, z] == [0xff, 0xff, 1]) {
+            out.push((kind, merged));
+        }
+    }
+    out
+}
+
 /// Mark the bosses that don't join the bodies they touch.
 fn annotate_merges(b: &[u8], feats: &mut [Feature], offsets: &BTreeSet<usize>) {
     let found: Vec<(usize, Vec<(Option<u16>, bool, bool)>)> = feats.iter().enumerate()
@@ -192,7 +220,12 @@ fn annotate_merges(b: &[u8], feats: &mut [Feature], offsets: &BTreeSet<usize>) {
     }
     let usual = counts.iter().min_by_key(|(tag, n)| (usize::MAX - **n, **tag)).map(|(tag, _)| *tag);
     for (i, ends) in found {
-        let said = ends.iter().rfind(|e| e.0.is_none() || e.0 == usual).map(|e| e.2);
+        let mut said = ends.iter().rfind(|e| e.0.is_none() || e.0 == usual).map(|e| e.2);
+        let end = offsets.range(feats[i].offset + 1..).next().copied().unwrap_or(b.len());
+        if let Some(&(kind, merged)) = starts(b, feats[i].offset, end, usual).last() {
+            feats[i].start_from = Some(kind);
+            said = Some(merged);
+        }
         feats[i].own_body = feats[i].kind == "boss" && (said == Some(false) || feats[i].cls == GUSSET);
     }
 }
@@ -448,6 +481,24 @@ mod tests {
         b.extend([0; 4]);
         b.extend(next);
         b
+    }
+
+    #[test]
+    fn a_from_condition_is_read_after_the_from_end_tag() {
+        let of = |tag: Option<u16>, kind: u8| {
+            let mut b = vec![7; 16];
+            b.extend([0; 12]);
+            b.extend(tag.map_or(FROM_END.to_vec(), |t| t.to_le_bytes().to_vec()));
+            b.extend([kind, 0, 0, 0, 0x18, 0x87, 0x29, 0x85]);
+            b.extend([0; 16]);
+            b
+        };
+        let (declared, later) = (of(None, 1), of(Some(0x831f), 2));
+        assert_eq!(starts(&declared, 0, declared.len(), None), vec![(1, false)]);
+        assert_eq!(starts(&later, 0, later.len(), Some(0x831f)), vec![(2, false)]);
+        assert!(starts(&later, 0, later.len(), Some(0x8586)).is_empty());
+        let plane = of(Some(0x831f), 0);
+        assert!(starts(&plane, 0, plane.len(), Some(0x831f)).is_empty());
     }
 
     #[test]

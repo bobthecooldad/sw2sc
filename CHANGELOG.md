@@ -6,6 +6,11 @@ Each release has a survey log in `logs/survey-<version>.md`.
 ## [Unreleased]
 - Plugin: an arc with no line along it at either end is first tried the way round its own record
   draws it, so a boss round a shaft reaches it and the rib and rounds after it build.
+- Plugin: a reused sketch closes its region with the model edge it took the first time.
+- Plugin: a zero offset of an edge arc is kept as a reference dimension.
+- Plugin: an extrusion's "From" condition (a face, plane or vertex instead of the sketch's plane) is
+  read from the file, and the extrusion is tried from the body's faces parallel to its sketch,
+  including spans from one face to another where it has no depth of its own.
 - Plugin: a cut that removes nothing as drawn tries its sketch's other planes before keeping the other side.
 - Plugin: a round on the mouth of a through cut, named by the cut's end, is found.
 - Plugin: a two-direction extrusion with unequal depths tries the recorded way round first.
