@@ -6,6 +6,10 @@ Each release has a survey log in `logs/survey-<version>.md`.
 ## [Unreleased]
 - Plugin: a circle no whole-circle record draws takes the centre and radius of the one record that
   starts at its point, and a sketch on a plane offset along itself is put on the offset plane first.
+- Plugin: a round between a mirror's face and a side is tried on the seams where that feature's faces
+  meet their mirror images.
+- Plugin: a 3D sketch whose lines close into loops on a plane across a model axis is read as a
+  sketch on that plane, and the feature after it can take it as its profile.
 - Plugin: a cut's second direction is read from its depth points, as a boss's is.
 - Plugin: an arc with no line along it at either end is first tried the way round its own record
   draws it, so a boss round a shaft reaches it and the rib and rounds after it build.
@@ -25,7 +29,8 @@ Each release has a survey log in `logs/survey-<version>.md`.
 - A sketch pattern running two ways keeps both counts and spacings.
 - The dimension check tries larger changes before calling a dimension without effect, for values that already reach past the material.
 - An offset outline with mitred corners keeps its offset dimension when one side of it is construction.
-- Plugin: a sketch is placed by the transform it keeps, so one turned in its plane, or whose origin is off the model's on its face, lands where it was drawn.
+- Plugin: where no other placing rebuilds a part, its sketches are placed by the transforms they keep, so one turned in its plane, or whose origin is off the model's on its face, lands where it was drawn.
+- Plugin: a sketch keeps its projections where editing a dimension loses them one way only.
 - Sketch relations naming lines past a hidden line are no longer dropped or put on the wrong line.
 - Plugin: a line along an ellipse's axis that closes half an ellipse stays part of the profile.
 - Plugin: an extrusion that reuses an earlier sketch reads its exact depth, not the rounded one shown.

@@ -1348,35 +1348,76 @@ pub fn rebuild_placed(feats: &mut Vec<Feature>, reference: &Value, name: &str, e
         let Some(round) = refused_round(&ctx) else { break };
         ctx.left_out.push(round);
         ctx.out.gave_up = None;
-        ctx.solid = false;
-        ctx.solid_wanted = false;
-        ctx.dead_ends.clear();
-        ctx.deepest = 0;
-        ctx.deep_at = ctx.ev.now();
-        for (constraints, dimensions_only) in [(true, false), (true, true), (false, false)] {
-            ctx.constraints = constraints;
-            ctx.dimensions_only = dimensions_only;
-            ctx.unclosed.clear();
-            ctx.closed.clear();
-            ctx.hopeless = None;
-            // (with the box check first, then without it where that check stopped something, as above)
-            ctx.box_blocked = false;
-            for relaxed in if relax_first { &[true][..] } else { &[false, true] } {
-                if *relaxed && !relax_first && (!ctx.box_blocked || ctx.hopeless.is_some()) {
-                    break;
-                }
-                ctx.relax_box = *relaxed;
-                let found = search(&mut ctx, false);
-                ctx.relax_box = false;
-                if let Some(d) = found {
-                    return (Some(d), ctx.out);
-                }
-            }
+        if let Some(d) = search_again(&mut ctx, relax_first) {
+            return (Some(d), ctx.out);
         }
+    }
+    if let Some(d) = by_kept_planes(&mut ctx, relax_first) {
+        return (Some(sheet_again(&mut ctx, d)), ctx.out);
     }
     ctx.out.gave_up = gave_up;
     ctx.out.timed_out |= timed_out;
     (None, ctx.out)
+}
+
+/// The ways of constraining the sketches tried once more, after what they are tried with changed.
+fn search_again(ctx: &mut Ctx, relax_first: bool) -> Option<Value> {
+    ctx.solid = false;
+    ctx.solid_wanted = false;
+    ctx.dead_ends.clear();
+    ctx.deepest = 0;
+    ctx.deep_at = ctx.ev.now();
+    for (constraints, dimensions_only) in [(true, false), (true, true), (false, false)] {
+        ctx.constraints = constraints;
+        ctx.dimensions_only = dimensions_only;
+        ctx.unclosed.clear();
+        ctx.closed.clear();
+        ctx.hopeless = None;
+        // (with the box check first, then without it where that check stopped something, as above)
+        ctx.box_blocked = false;
+        for relaxed in if relax_first { &[true][..] } else { &[false, true] } {
+            if *relaxed && !relax_first && (!ctx.box_blocked || ctx.hopeless.is_some()) {
+                break;
+            }
+            ctx.relax_box = *relaxed;
+            let found = search(ctx, false);
+            ctx.relax_box = false;
+            if found.is_some() {
+                return found;
+            }
+        }
+    }
+    None
+}
+
+/// The rebuild with each sketch placed by the transform it keeps (`Sketch::kept_plane`), where no
+/// other way matched. Tried from the start, those planes are one more choice for every sketch, and
+/// searches that matched in seconds ran out of time.
+fn by_kept_planes(ctx: &mut Ctx, relax_first: bool) -> Option<Value> {
+    let new = |f: &Feature| f.sketch.as_ref().is_some_and(|sk| sk.kept_plane.is_some_and(|k| !sk.planes.first().is_some_and(|(p, _)| same_frame(p, &k))));
+    if ctx.ev.now() > ctx.deadline.get() || !ctx.feats.iter().any(new) {
+        return None;
+    }
+    let mut before = Vec::new();
+    for (i, f) in ctx.feats.iter_mut().enumerate() {
+        let Some(sk) = f.sketch.as_mut() else { continue };
+        let Some(frame) = sk.kept_plane else { continue };
+        before.push((i, sk.planes.clone()));
+        sk.planes.retain(|(p, _)| !same_frame(p, &frame));
+        sk.planes.insert(0, (frame, SKETCH_TRANSFORM.to_string()));
+    }
+    let gave_up = ctx.out.gave_up.take();
+    ctx.left_out.clear();
+    let found = search_again(ctx, relax_first);
+    if found.is_none() {
+        for (i, planes) in before {
+            if let Some(sk) = ctx.feats[i].sketch.as_mut() {
+                sk.planes = planes;
+            }
+        }
+        ctx.out.gave_up = gave_up;
+    }
+    found
 }
 
 /// A matching design that ends on a solid copy of the sheet (`on_solid`), that body made sheet
@@ -1405,7 +1446,7 @@ fn sheet_again(ctx: &mut Ctx, d: Value) -> Value {
 }
 
 /// How a plane `half_turned_planes` adds is described (after how the plane it turns was read).
-use crate::features::SKETCH_TRANSFORM;
+use crate::features::{same_frame, SKETCH_TRANSFORM};
 const TURNED: &str = ", turned half round its normal";
 
 /// A sketch every plane of which puts some of its points outside the part's box, where the same

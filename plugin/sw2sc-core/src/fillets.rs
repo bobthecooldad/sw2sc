@@ -1250,6 +1250,30 @@ fn numbered_faces(fillet: &Feature, feats: &[Feature], design_id: &HashMap<u32, 
     out
 }
 
+/// Each edge of the round between a mirror's face and a side: the seams where faces of that
+/// feature meet their own images on the mirror plane, where there are as many as the round's
+/// edges. SolidWorks numbers a mirror's faces apart, so which image it means isn't said.
+fn mirror_seams(fillet: &Feature, design_id: &HashMap<u32, Vec<i64>>, features: &[Value], sc: &[ScEdge]) -> Option<Solution> {
+    let mirrors: HashSet<i64> = features.iter().filter(|f| f["type"] == "mirror").filter_map(|f| f["id"].as_i64()).collect();
+    let mirror_of = |r: &FaceRef| design_id.get(&r.fid)?.iter().copied().find(|d| mirrors.contains(d));
+    let mut wanted = HashSet::new();
+    for (a, b) in &fillet.edges {
+        let (m, side) = match (mirror_of(a), mirror_of(b)) {
+            (Some(m), None) => (m, b),
+            (None, Some(m)) => (m, a),
+            _ => return None,
+        };
+        wanted.insert((m, *design_id.get(&side.fid)?.first()?));
+    }
+    let seams: Vec<(Value, String)> = sc.iter().filter(|((a, b), _, _)| {
+        wanted.iter().any(|&(m, id)| a.0 == "side" && b.0 == "side" && [(a, b), (b, a)].iter().any(|(x, y)| {
+            // a mirrored face is the mirror's own, named for the face it copied
+            x.1 == id && y.1 == m && y.2.starts_with(&format!("F{id}:side:{}@", x.2))
+        }))
+    }).map(|(_, mid, name)| (mid.clone(), name.clone())).collect();
+    (!seams.is_empty() && seams.len() == fillet.edges.len()).then(|| (seams, vec![]))
+}
+
 /// Marks a rib's flat face among its sides (see `candidates_with`).
 const RIB_FLAT: &str = "rib:";
 
@@ -1371,7 +1395,12 @@ fn candidates_with(prefix: &Value, fillet: &Feature, feats: &[Feature], ev: &mut
         let out = prefer_own_faces(out, fillet, &raw, &every);
         let mut out = include_inherited_edges(out, fillet, &design_id, &sc, prefix, ev);
         out.splice(0..0, shell_loops(fillet, feats, &every));
-        return rank_by_edge_ends(out, fillet, &design_id, &every, &records);
+        let mut out = rank_by_edge_ends(out, fillet, &design_id, &every, &records);
+        for s in mirror_seams(fillet, &design_id, &feats_json, &sc) {
+            out.retain(|o| o.0 != s.0);
+            out.insert(0, s);
+        }
+        return out;
     }
     let mut more: Vec<Solution> = Vec::new();
     for k in 0..fillet.edges.len() {
