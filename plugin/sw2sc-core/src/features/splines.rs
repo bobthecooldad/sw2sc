@@ -119,6 +119,54 @@ pub fn curve(sk: &Sketch, n: usize) -> Option<Curve> {
     cubic(&q).map(|(poles, knots)| (3, knots, poles))
 }
 
+/// Whether spline n is a closed cubic through its points, smooth where it closes too (SolidCraft's
+/// periodic fit spline, which the points then drive): the stored curve runs where that one does.
+pub fn closed_fit(sk: &Sketch, n: usize) -> bool {
+    let Some(q) = sk.splines[n].iter().map(|id| sk.points.get(id).copied()).collect::<Option<Vec<P>>>() else { return false };
+    let Some(Some((degree, knots, poles))) = sk.spline_curves.get(n) else { return false };
+    let m = q.len().saturating_sub(1);
+    if m < 3 || dist(q[0], q[m]) > NEAR { return false; }
+    let h: Vec<f64> = (0..m).map(|i| dist(q[i], q[i + 1])).collect();
+    if h.iter().any(|h| *h <= NEAR) { return false; }
+    let total: f64 = h.iter().sum();
+    // the slopes at the points: a cyclic system, one row for each
+    let mut a = vec![vec![0.0; m + 2]; m];
+    for i in 0..m {
+        let (before, after, from, to) = (h[(i + m - 1) % m], h[i], q[(i + m - 1) % m], q[i + 1]);
+        a[i][(i + m - 1) % m] += after;
+        a[i][i] += 2.0 * (before + after);
+        a[i][(i + 1) % m] += before;
+        a[i][m] = 3.0 * (after / before * (q[i].0 - from.0) + before / after * (to.0 - q[i].0));
+        a[i][m + 1] = 3.0 * (after / before * (q[i].1 - from.1) + before / after * (to.1 - q[i].1));
+    }
+    for i in 0..m {
+        for k in i + 1..m {
+            let f = a[k][i] / a[i][i];
+            for j in i..m + 2 { a[k][j] -= f * a[i][j]; }
+        }
+    }
+    let mut d = vec![(0.0, 0.0); m];
+    for i in (0..m).rev() {
+        let rest = (i + 1..m).fold((a[i][m], a[i][m + 1]), |r, j| (r.0 - a[i][j] * d[j].0, r.1 - a[i][j] * d[j].1));
+        d[i] = (rest.0 / a[i][i], rest.1 / a[i][i]);
+    }
+    let mut start = 0.0;
+    (0..m).all(|i| {
+        let from = start;
+        start += h[i];
+        (1..8).all(|k| {
+            let s = k as f64 / 8.0;
+            let (s2, s3) = (s * s, s * s * s);
+            let w = [2.0 * s3 - 3.0 * s2 + 1.0, (s3 - 2.0 * s2 + s) * h[i], -2.0 * s3 + 3.0 * s2, (s3 - s2) * h[i]];
+            let v = [q[i], d[i], q[i + 1], d[(i + 1) % m]];
+            let here = (0..4).fold((0.0, 0.0), |p, j| (p.0 + w[j] * v[j].0, p.1 + w[j] * v[j].1));
+            let u = (from + s * h[i]) / total;
+            (*degree..poles.len()).find(|&k| knots[k] <= u && u < knots[k + 1])
+                .is_some_and(|k| dist(here, polar(*degree, knots, poles, k, &vec![u; *degree])) < 1e-8)
+        })
+    })
+}
+
 /// Places along spline n from its first end to its last, empty where it is not known.
 pub fn outline(sk: &Sketch, n: usize) -> Vec<P> {
     const STEPS: usize = 32;
@@ -302,6 +350,20 @@ pub fn cubic(q: &[(f64, f64)]) -> Option<(Vec<(f64, f64)>, Vec<f64>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_closed_spline_smooth_where_it_closes_keeps_its_points() {
+        let mut sk = Sketch::new("S", 0);
+        for (id, x, y) in [(1, 1.0, 0.0), (2, 0.0, 1.0), (3, -1.0, 0.0), (4, 0.0, -1.0)] { sk.points.insert(id, (0.01 * x, 0.01 * y)); }
+        sk.splines = vec![vec![1, 2, 3, 4, 1]];
+        let poles = [(1.0, 0.0), (1.0, 0.5), (0.0, 1.5), (-1.5, 0.0), (0.0, -1.5), (1.0, -0.5), (1.0, 0.0)];
+        let knots = vec![0.0, 0.0, 0.0, 0.0, 0.25, 0.5, 0.75, 1.0, 1.0, 1.0, 1.0];
+        sk.spline_curves = vec![Some((3, knots.clone(), poles.iter().map(|p| (0.01 * p.0, 0.01 * p.1)).collect()))];
+        assert!(closed_fit(&sk, 0));
+        // another curve through the same points is left as its poles
+        if let Some(Some(c)) = sk.spline_curves.get_mut(0) { c.2[2].1 += 0.001; }
+        assert!(!closed_fit(&sk, 0));
+    }
 
     #[test]
     fn interpolant_uses_shared_endpoints_and_not_a_knot() {

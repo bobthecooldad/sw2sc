@@ -96,6 +96,9 @@ pub trait Evaluator {
     fn has_evaluated(&self, _design: &Value) -> bool { false }
     /// Describes the geometric evidence used by the host, when available.
     fn shape_check_note(&self) -> Option<&'static str> { None }
+    /// Whether a last pass may take time past the search's own: not where the host stops a run
+    /// that goes on too long, and nothing at all then comes of it.
+    fn may_overrun(&self) -> bool { true }
     /// Seconds since some fixed start (for the time budget).
     fn now(&self) -> f64;
     /// Whether the search's time is up (`Timed` in search.rs), for work that asks SolidCraft nothing.

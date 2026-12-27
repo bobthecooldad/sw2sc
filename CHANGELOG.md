@@ -7,14 +7,22 @@ Each release has a survey log in `logs/survey-<version>.md`.
 - Rebuild: a chamfer's edges and directions are checked against the chamfer's own faces in the
   part's solid. Edges that fit them are offered, an edge a later chamfer's face shows was given to
   that one is dropped, and a branch where none of a chamfer's edges are left is given up.
+- A closed spline that is smooth where it closes is written as SolidCraft's periodic spline through its
+  points, so dimensions on those points drive it.
+- Fixed: a sketch with a picture in it takes its dimensions' listed values too, so an older record
+  under the same name no longer wins.
+- Fixed: a sketch pattern of spokes meeting at its centre, or one whose curves the file numbers from
+  another start, keeps its number of copies.
+- Holes placed on points held to a dimensioned layout sketch (a bolt circle, also one on a parallel face) now follow its dimensions.
+- The dimension check counts a depth that runs well past the material as driving its feature when a much smaller value moves that feature's body, though a later feature then loses an edge.
 - Plugin: a sketch with circles or arcs tries first the plane that puts them about round faces of
   the part's own solid.
 - Fixed: an extrusion ending a distance off a face keeps that distance as its dimension where loops
   of its sketch are left out, instead of a plain depth.
 - Plugin: a point at the intersection of two lines (a virtual sharp) is tied to both.
-- Fixed: the pass that ranks ways by the part's surfaces runs only in what is left of the search's time.
-  In time of its own it ran some parts past the plugin's limit, and they came in as nothing rather
-  than as their solid.
+- Fixed: in the plugin, the pass that ranks ways by the part's surfaces runs only in what is left of
+  the search's time. In time of its own it ran some parts past the plugin's limit, and they came in
+  as nothing rather than as their solid.
 - Fixed: a rebuild with a flat face on a plane the part's solid has no face on is rejected without
   cutting the two from each other, which SolidCraft could take many minutes over.
 - Fixed: a dimension of no length, written as several constraints, no longer makes its parameter

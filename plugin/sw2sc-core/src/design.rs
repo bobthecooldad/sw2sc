@@ -504,6 +504,24 @@ mod record_position_tests {
         }
     }
 
+    /// Spokes about one point, with the file numbering its lines from 0 and the sketch from 1.
+    #[test]
+    fn a_sketch_pattern_of_spokes_keeps_its_number_of_copies() {
+        let turn = std::f64::consts::PI / 3.0;
+        let mut points = vec![(1, (0.0, 0.0))];
+        points.extend((0..6).map(|i| (i + 2, (0.02 * (i as f64 * turn).cos(), 0.02 * (i as f64 * turn).sin()))));
+        let mut sk = sketch(&points, &[], &points.iter().map(|p| p.0).collect::<Vec<_>>());
+        sk.lines = (0..6).map(|i| (1, i + 2)).collect();
+        sk.construction = (0..6).collect();
+        for n in 1..=6u16 { sk.curve_of.insert(("line".into(), n), format!("l{n}")); }
+        for i in 1..6 { sk.relations.push(relation(57, &[("line", 0), ("line", i)])); }
+        sk.counts.insert("D2".into(), 6);
+        let doc = written(&mut sk).0;
+        assert_eq!(doc["patterns"][0]["kind"]["count"], 6);
+        assert_eq!(doc["patterns"][0]["instances"].as_array().unwrap().len(), 5);
+        assert_eq!(types(&doc).iter().filter(|t| **t == "pattern_point").count(), 5);
+    }
+
     /// Two curves that share no point, each with a number of its own, make two patterns.
     #[test]
     fn patterns_with_the_same_number_are_told_apart_by_their_curves() {
@@ -844,6 +862,15 @@ pub fn sketch_feature(sk: &mut Sketch, fid: i64, constraints: bool) -> Value {
     let mut spline_samples = Vec::new();
     for (n, fit) in sk.splines.iter().enumerate() {
         let Some((degree, knots, controls)) = crate::features::splines::curve(sk, n) else { continue };
+        if crate::features::splines::closed_fit(sk, n) {
+            let ids: Vec<usize> = fit.iter().map(|&p| pt(p, &mut pts, &mut index)).collect();
+            let mut curve = json!({"id": format!("s{}", n+1), "type": "spline", "pts": ids, "degree": 3, "periodic": true});
+            if sk.construction_splines.contains(&n) {
+                curve["construction"] = json!(true);
+            }
+            curves.push(curve);
+            continue;
+        }
         spline_samples.extend(fit.iter().skip(1).take(fit.len()-2).copied());
         let mut ids = vec![pt(fit[0], &mut pts, &mut index)];
         for (k, &(x, y)) in controls.iter().enumerate().skip(1).take(controls.len()-2) {
@@ -1633,6 +1660,7 @@ fn write_patterns(sk: &mut Sketch, p: &IndexMap<u32, (f64, f64)>, index: &IndexM
     for (count, mut names) in counts {
         names.sort();
         let mine = patterns_of(sk, p, index, curves, &copies, count as usize, names.len(), cons, &found);
+        eprintln!("DBG {} count {} names {:?} mine {} copies {:?} curveof {:?}", sk.name, count, names, mine.len(), copies, sk.curve_of);
         if mine.len() != names.len() { continue; }
         let mut mine = mine;
         // a spacing's dimension is numbered right after its count
@@ -1801,12 +1829,23 @@ fn number(name: &str) -> u32 {
     name.trim_start_matches(|c: char| !c.is_ascii_digit()).parse().unwrap_or(0)
 }
 
-/// The patterns made by the rows of `count` curves; empty where any row is neither turned nor
-/// shifted by equal steps, or shares curves or corners.
+/// `patterns_at` with the curve handles as the file numbers them, then shifted to where the
+/// sketch's curve ids start: the rows must still turn or shift onto each other.
 #[allow(clippy::too_many_arguments)]
 fn patterns_of(sk: &Sketch, p: &IndexMap<u32, (f64, f64)>, index: &IndexMap<u32, usize>, curves: &[Value],
                copies: &IndexMap<Handle, Vec<Handle>>, count: usize, names: usize, cons: &[Value], others: &[Copies]) -> Vec<Copies> {
-    let id = |h: &Handle| sk.curve_of.get(&curve_key(&h.cls, h.id)).cloned();
+    std::iter::once(0).chain(curve_shifts(sk))
+        .map(|shift| patterns_at(sk, p, index, curves, copies, shift, count, names, cons, others))
+        .find(|found| !found.is_empty()).unwrap_or_default()
+}
+
+/// The patterns made by the rows of `count` curves; empty where any row is neither turned nor
+/// shifted by equal steps, or shares curves or corners.
+#[allow(clippy::too_many_arguments)]
+fn patterns_at(sk: &Sketch, p: &IndexMap<u32, (f64, f64)>, index: &IndexMap<u32, usize>, curves: &[Value],
+               copies: &IndexMap<Handle, Vec<Handle>>, shift: i64, count: usize, names: usize, cons: &[Value],
+               others: &[Copies]) -> Vec<Copies> {
+    let id = |h: &Handle| sk.curve_of.get(&curve_key(&h.cls, u32::try_from(h.id as i64 + shift).ok()?)).cloned();
     let Some(mut rows) = copies.iter().filter(|(_, v)| v.len() == count - 1)
         .map(|(a, v)| std::iter::once(a).chain(v).map(id).collect::<Option<Vec<String>>>())
         .collect::<Option<Vec<_>>>() else { return Vec::new() };
@@ -1884,8 +1923,10 @@ fn patterns_of(sk: &Sketch, p: &IndexMap<u32, (f64, f64)>, index: &IndexMap<u32,
         let own: Vec<Vec<String>> = set.iter().map(|&r| rows[r].clone()).collect();
         let all: Vec<_> = own.iter().map(drawn).collect();
         let (turn, shift, pairs) = if turned {
-            let Some((step, centre, pairs)) = full_turn(p, &all, count) else { return Vec::new() };
+            let Some((step, centre, mut pairs)) = full_turn(p, &all, count) else { return Vec::new() };
             let Some(middle) = middle(centre) else { return Vec::new() };
+            // spokes meet at the centre: it stays where it is in every copy
+            pairs.retain(|x| x.1 != x.2 || (p[&x.1].0 - centre.0).hypot(p[&x.1].1 - centre.1) > 1e-8);
             (Some((step, middle)), (0.0, 0.0), pairs)
         } else {
             let Some((shift, pairs)) = straight(p, &all) else { return Vec::new() };
@@ -7275,6 +7316,12 @@ fn link_hole_points(features: &mut [Value]) {
         let (u, v) = (p["pos"][0].as_f64()?, p["pos"][1].as_f64()?);
         Some(std::array::from_fn(|k| o[k] + u * x[k] + v * y[k]))
     }
+    // a projected point falls onto the sketch's plane, so a layout on a parallel plane serves
+    fn projects_to(sketch: &Value, from: [f64; 3], to: [f64; 3]) -> bool {
+        let axis = |key: &str| -> [f64; 3] { std::array::from_fn(|k| sketch["plane"]["plane"][key][k].as_f64().unwrap_or(0.0)) };
+        let d: [f64; 3] = std::array::from_fn(|k| from[k] - to[k]);
+        [axis("x_dir"), axis("y_dir")].iter().all(|a| (0..3).map(|k| a[k] * d[k]).sum::<f64>().abs() < 1e-6)
+    }
     let used: Vec<Value> = features.iter()
         .flat_map(|f| [f["sketch"].clone(), f["points"]["sketch"].clone()])
         .filter(Value::is_number).collect();
@@ -7282,27 +7329,39 @@ fn link_hole_points(features: &mut [Value]) {
     for hole in features.iter().filter(|f| f["type"] == "hole") {
         let Some(at) = features.iter().position(|f| f["type"] == "sketch" && f["id"] == hole["points"]["sketch"]) else { continue };
         let own = &features[at];
-        if own["sketch"]["constraints"].as_array().is_some_and(|c| !c.is_empty()) || own["sketch"].get("links").is_some() {
+        let constraints = own["sketch"]["constraints"].as_array();
+        // nothing but points held onto copies of the places the holes come from
+        if constraints.is_some_and(|c| c.iter().any(|c| c["type"] != "coincident")) || own["sketch"].get("links").is_some() {
             continue;
         }
+        let points: &[Value] = own["sketch"]["points"].as_array().map_or(&[], Vec::as_slice);
         let mut here = Vec::new();
         for id in hole["points"]["ids"].as_array().into_iter().flatten() {
-            let Some(point) = own["sketch"]["points"].as_array().into_iter().flatten()
-                .find(|p| p["id"] == *id && p["fixed"] != true) else { continue };
+            let Some(k) = points.iter().position(|p| p["id"] == *id && p["fixed"] != true) else { continue };
+            // the hole's own point, or the fixed one it is coincident with
+            let held = constraints.into_iter().flatten().find_map(|c| {
+                let (p, q) = (c["p"].as_u64()? as usize, c["q"].as_u64()? as usize);
+                (p == k).then_some(q).or((q == k).then_some(p))
+            });
+            let point = match held {
+                Some(other) if points.get(other).is_some_and(|p| p["fixed"] == true) => &points[other],
+                Some(_) => continue,
+                None => &points[k],
+            };
             let Some(here_at) = world(own, point) else { continue };
             let mut found = Vec::new();
             for source in features[..at].iter().filter(|f| f["type"] == "sketch" && !used.contains(&f["id"])) {
-                let cons = source["sketch"]["constraints"].as_array();
-                for (k, p) in source["sketch"]["points"].as_array().into_iter().flatten().enumerate().skip(1) {
-                    let dimensioned = cons.into_iter().flatten()
-                        .any(|c| c.get("param").is_some() && (c["p"] == k || c["q"] == k));
-                    if dimensioned && world(source, p).is_some_and(|w| (0..3).all(|i| (w[i] - here_at[i]).abs() < 1e-6)) {
-                        found.push((source["id"].clone(), p["id"].clone()));
-                    }
+                if !source["sketch"]["constraints"].as_array().is_some_and(|c| c.iter().any(|c| c.get("param").is_some())) {
+                    continue;
+                }
+                // the first of a sketch's points at the place: any others there are coincident with it
+                if let Some(p) = source["sketch"]["points"].as_array().into_iter().flatten().skip(1)
+                    .find(|p| world(source, p).is_some_and(|w| projects_to(own, w, here_at))) {
+                    found.push((source["id"].clone(), p["id"].clone()));
                 }
             }
             if let [one] = found.as_slice() {
-                here.push((id.clone(), one.clone()));
+                here.push((point["id"].clone(), one.clone()));
             }
         }
         if !here.is_empty() {
@@ -7609,6 +7668,21 @@ mod tests {
         link_hole_points(&mut fs);
         assert_eq!(fs[1]["sketch"]["points"][1]["link"], "j1");
         assert_eq!(fs[1]["sketch"]["links"][0]["source"], json!({"type": "sketch_point", "sketch": 1, "point": "p2"}));
+    }
+
+    #[test]
+    fn a_hole_held_to_a_fixed_copy_follows_a_layout_on_a_parallel_face() {
+        let plane = |y: f64| json!({"type": "face", "plane": {"origin": [0.0, y, 0.0], "x_dir": [1.0, 0.0, 0.0], "y_dir": [0.0, 0.0, -1.0]}});
+        let mut fs = vec![
+            json!({"id": 1, "type": "sketch", "plane": plane(2.0), "sketch": {"constraints": [{"type": "diameter", "c": 0, "param": "L_D1"}],
+                   "points": [{"id": "origin", "pos": [0.0, 0.0]}, {"id": "p2", "pos": [15.0, 0.0]}]}}),
+            json!({"id": 2, "type": "sketch", "plane": plane(0.0), "sketch": {"constraints": [{"type": "coincident", "p": 2, "q": 1}], "counters": {},
+                   "points": [{"id": "origin", "pos": [0.0, 0.0]}, {"id": "p1", "pos": [15.0, 0.0], "fixed": false},
+                              {"id": "p2", "pos": [15.0, 0.0], "fixed": true}]}}),
+            json!({"id": 3, "type": "hole", "points": {"sketch": 2, "ids": ["p1"]}}),
+        ];
+        link_hole_points(&mut fs);
+        assert_eq!(fs[1]["sketch"]["points"][2]["link"], "j1");
     }
 
     #[test]

@@ -95,6 +95,12 @@ pub fn kw_element(kw: &str, nm: &str) -> Option<String> {
     None
 }
 
+/// Where the sketch record `named[n]` ends. A bitmap is embedded in its sketch's records and
+/// doesn't end them.
+fn sketch_end(named: &[Named], n: usize, len: usize) -> usize {
+    named.iter().skip(n + 1).find(|(_, x, _)| x.cls != "moSketchBitmap_c").map_or(len, |(_, x, _)| x.offset)
+}
+
 /// KeyWords' `<Dimension Name="Dn">value</Dimension>` inside `inner`, in order.
 pub fn kw_dims(inner: &str) -> Vec<(String, String)> {
     static R: OnceLock<Regex> = OnceLock::new();
@@ -2082,7 +2088,7 @@ fn read_stream(sw: &SwFile, stream: &str) -> Option<Vec<Feature>> {
         .collect();
     let old_edges = super::written_faces::edges(b, &spans, &fids, &tags, || archive::records(b, start, outside.as_ref(), false));
     let shown: Vec<(usize, usize, &[(String, String)])> = named.iter().enumerate().filter(|(_, x)| x.1.cls == SKETCH)
-        .map(|(n, (_, r, nm))| (r.offset, named.get(n + 1).map_or(b.len(), |x| x.1.offset), kw_sk_shown.get(nm).map_or(&[][..], |v| v)))
+        .map(|(n, (_, r, nm))| (r.offset, sketch_end(&named, n, b.len()), kw_sk_shown.get(nm).map_or(&[][..], |v| v)))
         .collect();
     let shown_unit = shown_unit(b, &shown, &UNITS);
     for n in 0..named.len() {
@@ -2090,8 +2096,7 @@ fn read_stream(sw: &SwFile, stream: &str) -> Option<Vec<Feature>> {
         // A bitmap is embedded in its sketch's records. It can precede the
         // sketch's actual sgSketch and curve handles in the stream.
         let end = if r.cls == SKETCH {
-            named.iter().skip(n + 1).find(|(_, x, _)| x.cls != "moSketchBitmap_c")
-                .map_or(b.len(), |(_, x, _)| x.offset)
+            sketch_end(&named, n, b.len())
         } else if n + 1 < named.len() { named[n + 1].1.offset } else { b.len() };
         let mut k = k0;
         if k.is_none() && r.cls != FILLET && r.cls != CHAMFER {
