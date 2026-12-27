@@ -4,6 +4,7 @@ Versions follow [semantic versioning](https://semver.org). The version is in `VE
 Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
+- The dimension check tries larger changes before calling a dimension without effect, for values that already reach past the material.
 - An offset outline with mitred corners keeps its offset dimension when one side of it is construction.
 - Plugin: a sketch is placed by the transform it keeps, so one turned in its plane, or whose origin is off the model's on its face, lands where it was drawn.
 - Sketch relations naming lines past a hidden line are no longer dropped or put on the wrong line.
