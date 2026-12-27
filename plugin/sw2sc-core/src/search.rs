@@ -2398,6 +2398,14 @@ fn outline_on_edges(sk: &Sketch, plane: &crate::features::Frame, height: f64, ed
 /// How far (mm) the loops of a sketch reach past the part's box at most (0 inside it).
 /// Try the recorded short arcs before the alternative long sweeps. The caller may further
 /// demote a sweep that extends beyond the reference's box.
+/// Of the arcs whose way round is open, those their records draw the long way.
+fn recorded_long(sk: &Sketch, short: &[usize]) -> Vec<usize> {
+    short.iter().copied().filter(|&n| {
+        let (from, to) = design::arc_ends_at(sk, n);
+        sk.arc_senses.contains(&(to, from, sk.arcs[n].2))
+    }).collect()
+}
+
 fn arc_orders(short: &[usize]) -> Vec<Option<Vec<usize>>> {
     let mut out = vec![None];
     if !short.is_empty() {
@@ -5332,6 +5340,16 @@ fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Pick
                     longs.retain(|l| *l != turned);
                     longs.insert(0, turned);
                 }
+                // before those, the way round the arcs' own records say, with what the edges show
+                let said = sk_f.as_ref().and_then(|f| f.sketch.as_ref()).map(|sk| recorded_long(sk, &short)).unwrap_or_default();
+                if !said.is_empty() {
+                    let mut all = said;
+                    all.extend(longs.first().cloned().flatten().unwrap_or_default());
+                    all.sort_unstable();
+                    all.dedup();
+                    longs.retain(|l| l.as_ref() != Some(&all));
+                    longs.insert(0, Some(all));
+                }
             }
             let mut unchanged: Option<(Choices, Picks, Option<f64>)> = None;
             let mut cuts_nothing: Option<(Choices, Picks, Option<f64>)> = None;
@@ -6307,11 +6325,34 @@ fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Pick
         "loft" | "loftcut" => {
             // (ruled from section to section where the guides run so, following the guides as
             // rails, then without them)
+            let mut built = false;
             for way in ["ruled", "rails", "plain"] {
                 if way != "plain" && f.guides.is_empty() { continue; }
                 if way == "ruled" && f.sections.len() < 3 { continue; }
                 let p2 = picks.with(&format!("loft:{}", f.name), json!(way));
-                if try_pick(ctx, sh, i, choices, p2, &mut Vec::new(), true, sink) { return true; }
+                let mut seen = Vec::new();
+                if try_pick(ctx, sh, i, choices, p2, &mut seen, true, sink) { return true; }
+                built |= !seen.is_empty();
+            }
+            // it never built: its sections may be on other frames the file gives their
+            // sketches, tried together here before the outer search gets to them
+            let retry = format!("plane_retry:{}", f.name);
+            if built || picks.get(&retry).is_some() { return false; }
+            let own: Vec<(String, usize)> = f.sections.iter()
+                .filter(|s| !sh.order[..i].iter().any(|x| x.profile.as_ref() == Some(*s)))
+                .filter_map(|s| ctx.by_fname(s).and_then(|x| x.sketch.as_ref()).map(|sk| (s.clone(), sk.planes.len().max(1))))
+                .collect();
+            let before: Vec<Option<usize>> = own.iter().map(|(s, _)| ctx.planes.get(s).copied()).collect();
+            for set in Product::new(own.iter().map(|x| x.1).collect()).take(64) {
+                if ctx.late() { break; }
+                for ((s, _), &k) in own.iter().zip(&set) { ctx.planes.insert(s.clone(), k); }
+                let way = if f.guides.is_empty() { "plain" } else { "rails" };
+                let p2 = picks.with(&retry, json!(set.clone())).with(&format!("loft:{}", f.name), json!(way));
+                let found = try_pick(ctx, sh, i, choices, p2, &mut Vec::new(), true, sink);
+                for ((s, _), old) in own.iter().zip(&before) {
+                    if let Some(old) = old { ctx.planes.insert(s.clone(), *old); } else { ctx.planes.remove(s); }
+                }
+                if found { return true; }
             }
             false
         }
@@ -8183,6 +8224,16 @@ mod both_ways_spans_tests {
     fn short_arcs_are_tried_before_unresolved_long_sweeps() {
         assert_eq!(arc_orders(&[]), vec![None]);
         assert_eq!(arc_orders(&[1, 3]), vec![None, Some(vec![1, 3]), Some(vec![1]), Some(vec![3])]);
+    }
+
+    #[test]
+    fn an_arcs_record_says_which_way_to_try_first() {
+        let mut sk = half_round();
+        let (from, to) = design::arc_ends_at(&sk, 0);
+        sk.arc_senses.insert((from, to, 5));
+        assert!(recorded_long(&sk, &[0]).is_empty());
+        sk.arc_senses = [(to, from, 5)].into_iter().collect();
+        assert_eq!(recorded_long(&sk, &[0]), [0]);
     }
 
     /// A 20 x 20 mm window with a half-round of 5 mm radius in the middle of its right side.

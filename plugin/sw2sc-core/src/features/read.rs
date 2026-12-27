@@ -2136,6 +2136,12 @@ fn read_stream(sw: &SwFile, stream: &str) -> Option<Vec<Feature>> {
             let placement = out.last().is_some_and(|x| x.cls == HOLE);
             if pl.is_some() {
                 add_got(&mut sk, pl, &how, false);
+                // the reference before it may be the last sketch's, written after that one's
+                // own records; then this sketch's may follow it the same way: tried too
+                if n > 0 && named[n - 1].1.cls == SKETCH {
+                    let (pl2, how2) = plane_inside(b, &recs, r.offset, end, &by_id, &by_off, placement);
+                    add_got(&mut sk, pl2, &format!("plane reference after it: {how2}"), false);
+                }
             } else {
                 let prev = if n > 0 { named[n - 1].1.offset } else { 0 };
                 let refs = plane_refs(b, &recs, prev, r.offset);
