@@ -2725,6 +2725,15 @@ fn sketch_constraints(sk: &mut Sketch, index: &IndexMap<u32, usize>, curves: &mu
                 if write_turn(sk, &d.name, d.value, &[a, b], &p, index, curves, &mut cons, &mut params) { continue; }
             }
         }
+        if con.is_none() && d.cls == "sgSkOffsetDim" && d.value.abs() <= 1e-10 {
+            let pname = param_name(&sk.name, &d.name);
+            let cindex: HashMap<String, usize> = curves.iter().enumerate()
+                .filter_map(|(i, c)| Some((c["id"].as_str()?.to_string(), i))).collect();
+            if zero_offset(sk, index, &cindex, &pname, pts, &mut cons) {
+                params.push(json!({"name": pname, "expr": repr(0.0), "model": true, "unit": "mm"}));
+                continue;
+            }
+        }
         let mut many = Vec::new();
         if con.is_none() && d.cls == "sgSkOffsetDim" && d.handles.is_empty() {
             many = unnamed_offset(sk, index, curves, &cons, d.value);
@@ -2921,6 +2930,31 @@ fn ring_offset(sk: &Sketch, cindex: &HashMap<String, usize>, val: f64, cons: &[V
     let sized = |c: usize| cons.iter().any(|k| ["diameter", "radius"].contains(&k["type"].as_str().unwrap_or("")) && k["c"] == json!(c));
     (pairs.next().is_none() && !(sized(a) && sized(b)))
         .then(|| obj(json!({"type": "circle_circle_distance", "a": a, "b": b, "circles": "nested"})))
+}
+
+/// An offset of nothing: lines lying on what they were taken from. Each line the offset relations
+/// name keeps both ends at the dimension's distance from where they are.
+fn zero_offset(
+    sk: &Sketch, index: &IndexMap<u32, usize>, cindex: &HashMap<String, usize>, pname: &str, pts: &mut Vec<Value>, cons: &mut Vec<Value>,
+) -> bool {
+    let lines: Vec<(usize, usize)> = sk.relations.iter().filter(|r| r.kind == 16).flat_map(|r| &r.groups).filter_map(|g| {
+        let [_, to] = &g[..] else { return None };
+        let cid = sk.curve_of.get(&curve_key("line", to.id))?;
+        let n = cid.strip_prefix('l')?.parse::<usize>().ok()?.checked_sub(1)?;
+        Some((n, *cindex.get(cid)?))
+    }).collect();
+    let mut any = false;
+    for (n, line) in lines {
+        let (a, b) = sk.lines[n];
+        for (end, pid) in [a, b].into_iter().enumerate() {
+            let Some(at) = index.get(&pid).map(|&i| pts[i]["pos"].clone()) else { continue };
+            pts.push(json!({"fixed": true, "id": format!("{pname}_{n}_{end}"), "pos": at}));
+            cons.push(json!({"type": "point_line_distance", "p": pts.len() - 1, "l": line, "param": pname, "value": 0.0,
+                             "id": format!("k{}", cons.len() + 1)}));
+            any = true;
+        }
+    }
+    any
 }
 
 /// An offset (`sgSkOffsetDim`) as SolidCraft constraints: parallel + point-line distance for
