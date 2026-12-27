@@ -4,6 +4,8 @@ Versions follow [semantic versioning](https://semver.org). The version is in `VE
 Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
+- Plugin: a sketch whose plane reference could be the last sketch's also tries the one written after
+  it, and a loft that never builds tries the other planes its sections could be on.
 - Plugin: a 3D sketch that is not read whole no longer stops the feature tree being rebuilt; the
   shape check still refuses a build where a feature needed it.
 - A sketch used by two features keeps its dimensions shared when the copy leaves out a line.
