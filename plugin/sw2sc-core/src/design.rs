@@ -4029,9 +4029,10 @@ fn points_by_place(sk: &Sketch, mode: &str) -> bool {
 }
 
 /// `curves_by_place` where the sketch's relations number curves that way: at least two more of
-/// those that name a curve hold exactly than with the usual numbers. `mode`: how they number points.
-fn placed_curves(sk: &mut Sketch, index: &IndexMap<u32, usize>, curves: &mut Vec<Value>, mode: &str) -> Option<CurveTable> {
-    let count = |sk: &Sketch, drawn: &[Value], table: CurveTable| {
+/// those that name a curve hold exactly than with the usual numbers. `mode`: how they number points;
+/// `usual`: how the usual curve numbers have them numbered.
+fn placed_curves(sk: &mut Sketch, index: &IndexMap<u32, usize>, curves: &mut Vec<Value>, mode: &str, usual: &str) -> Option<CurveTable> {
+    let count = |sk: &Sketch, drawn: &[Value], table: CurveTable, mode: &str| {
         let mut trial = sk.clone();
         trial.curve_of = table;
         let mut n = 0;
@@ -4049,7 +4050,7 @@ fn placed_curves(sk: &mut Sketch, index: &IndexMap<u32, usize>, curves: &mut Vec
     };
     let (mut trial, mut drawn) = (sk.clone(), curves.clone());
     let table = curves_by_place(&mut trial, index, &mut drawn);
-    if table.is_empty() || count(&trial, &drawn, table) < count(sk, curves, sk.curve_of.clone()) + 2 { return None; }
+    if table.is_empty() || count(&trial, &drawn, table, mode) < count(sk, curves, sk.curve_of.clone(), usual) + 2 { return None; }
     Some(curves_by_place(sk, index, curves))
 }
 
@@ -4058,8 +4059,13 @@ fn relation_constraints(sk: &mut Sketch, index: &IndexMap<u32, usize>, curves: &
     let mut found: Vec<(Vec<Map<String, Value>>, i64, bool)> = Vec::new();
     let mut skipped = 0;
     sk.relations_written = 0;
-    let modes = relation_point_modes(sk, index, curves);
-    let placed = if points_by_place(sk, modes[0]) { placed_curves(sk, index, curves, modes[0]) } else { None };
+    let mut modes = relation_point_modes(sk, index, curves);
+    let mut placed = if points_by_place(sk, modes[0]) { placed_curves(sk, index, curves, modes[0], modes[0]) } else { None };
+    // curves numbered by place name their points by place too
+    if placed.is_none() && !points_by_place(sk, modes[0]) {
+        placed = placed_curves(sk, index, curves, "rawpos", modes[0]);
+        if placed.is_some() { modes[0] = "rawpos"; }
+    }
     if placed.is_none() {
         number_lines_by_record(sk);
     }
