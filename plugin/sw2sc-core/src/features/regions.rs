@@ -874,7 +874,29 @@ pub(super) fn read(b: &[u8], feats: &mut [Feature]) {
         let start = f.offset;
         let sk = f.sketch.as_mut().unwrap();
         sk.numbered = numbered_curves(b, sk, start);
+        sk.arc_senses = arc_senses(b, sk, start);
     }
+}
+
+/// `Sketch::arc_senses`: of each arc one curve record draws.
+fn arc_senses(b: &[u8], sk: &Sketch, start: usize) -> BTreeSet<(u32, u32, u32)> {
+    if sk.arcs.is_empty() {
+        return BTreeSet::new();
+    }
+    let (points, by_number) = numbered(b, start, sk.end);
+    let at = |n: u16| points.get(n as usize).filter(|x| x.3).map(|x| (x.1, x.2));
+    let records: Vec<&Record> = by_number.values().flatten().filter(|r| r.2[1] == 0xFFFE).collect();
+    sk.arcs.iter().enumerate().filter_map(|(n, &(u, v, w))| {
+        let (pu, pv, pw) = (*sk.points.get(&u)?, *sk.points.get(&v)?, *sk.points.get(&w)?);
+        let same = |p, q| dist(p, q) < 1e-7;
+        let mut here = records.iter().filter(|r| match (at(r.0), at(r.1), at(r.2[0])) {
+            (Some(a), Some(c), Some(m)) => same(m, pw) && (same(a, pu) && same(c, pv) || same(a, pv) && same(c, pu)),
+            _ => false,
+        });
+        let record = here.next().filter(|_| here.next().is_none())?;
+        let first = arc_start(sk, n, record, &points);
+        Some((first, if first == u { v } else { u }, w))
+    }).collect()
 }
 
 fn read_regions(b: &[u8], feats: &mut [Feature]) {

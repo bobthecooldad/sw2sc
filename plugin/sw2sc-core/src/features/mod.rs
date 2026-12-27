@@ -337,6 +337,9 @@ pub struct Sketch {
     pub long_arcs: BTreeSet<usize>,
     /// Arc index -> the end its record starts at, going anticlockwise.
     pub arc_starts: BTreeMap<usize, u32>,
+    /// (start, end, centre) of arcs as their curve records say they are drawn anticlockwise:
+    /// only the way the search tries first.
+    pub arc_senses: BTreeSet<(u32, u32, u32)>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

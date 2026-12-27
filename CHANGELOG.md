@@ -4,6 +4,8 @@ Versions follow [semantic versioning](https://semver.org). The version is in `VE
 Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
+- Plugin: an arc with no line along it at either end is first tried the way round its own record
+  draws it, so a boss round a shaft reaches it and the rib and rounds after it build.
 - Plugin: a cut that removes nothing as drawn tries its sketch's other planes before keeping the other side.
 - Plugin: a round on the mouth of a through cut, named by the cut's end, is found.
 - Plugin: a two-direction extrusion with unequal depths tries the recorded way round first.

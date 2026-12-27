@@ -2357,6 +2357,14 @@ fn outline_on_edges(sk: &Sketch, plane: &crate::features::Frame, height: f64, ed
 /// How far (mm) the loops of a sketch reach past the part's box at most (0 inside it).
 /// Try the recorded short arcs before the alternative long sweeps. The caller may further
 /// demote a sweep that extends beyond the reference's box.
+/// Of the arcs whose way round is open, those their records draw the long way.
+fn recorded_long(sk: &Sketch, short: &[usize]) -> Vec<usize> {
+    short.iter().copied().filter(|&n| {
+        let (from, to) = design::arc_ends_at(sk, n);
+        sk.arc_senses.contains(&(to, from, sk.arcs[n].2))
+    }).collect()
+}
+
 fn arc_orders(short: &[usize]) -> Vec<Option<Vec<usize>>> {
     let mut out = vec![None];
     if !short.is_empty() {
@@ -5248,6 +5256,16 @@ fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Pick
                     longs.retain(|l| *l != turned);
                     longs.insert(0, turned);
                 }
+                // before those, the way round the arcs' own records say, with what the edges show
+                let said = sk_f.as_ref().and_then(|f| f.sketch.as_ref()).map(|sk| recorded_long(sk, &short)).unwrap_or_default();
+                if !said.is_empty() {
+                    let mut all = said;
+                    all.extend(longs.first().cloned().flatten().unwrap_or_default());
+                    all.sort_unstable();
+                    all.dedup();
+                    longs.retain(|l| l.as_ref() != Some(&all));
+                    longs.insert(0, Some(all));
+                }
             }
             let mut unchanged: Option<(Choices, Picks, Option<f64>)> = None;
             let mut cuts_nothing: Option<(Choices, Picks, Option<f64>)> = None;
@@ -8066,6 +8084,16 @@ mod both_ways_spans_tests {
     fn short_arcs_are_tried_before_unresolved_long_sweeps() {
         assert_eq!(arc_orders(&[]), vec![None]);
         assert_eq!(arc_orders(&[1, 3]), vec![None, Some(vec![1, 3]), Some(vec![1]), Some(vec![3])]);
+    }
+
+    #[test]
+    fn an_arcs_record_says_which_way_to_try_first() {
+        let mut sk = half_round();
+        let (from, to) = design::arc_ends_at(&sk, 0);
+        sk.arc_senses.insert((from, to, 5));
+        assert!(recorded_long(&sk, &[0]).is_empty());
+        sk.arc_senses = [(to, from, 5)].into_iter().collect();
+        assert_eq!(recorded_long(&sk, &[0]), [0]);
     }
 
     /// A 20 x 20 mm window with a half-round of 5 mm radius in the middle of its right side.
