@@ -13,9 +13,28 @@ use std::collections::{BTreeMap, HashMap};
 use super::{u16_at, u32_at, Feature};
 use crate::archive::Record;
 
-/// Kinds whose class number tells where the numbering stands (their class is brought in by a
-/// feature of the same kind).
-const BRINGS: &[&str] = &["mirror", "pattern", "fillet", "sheetfold", "sheetedge", "cut", "boss", "chamfer", "hole", "sheettab"];
+/// Kinds a mirror or pattern never names.
+const UNLISTED: &[&str] = &["absorbed", "sketch", "plane", "sheetrule"];
+
+/// How much likelier a listed number is the feature just before its pattern than another place
+/// that fits the numbering equally well: twice the log of odds of four to one.
+const JUST_BEFORE: f64 = 2.772588722239781;
+
+/// The class an anchor is matched by. An extrude's class may have been corrected from KeyWords
+/// after its tag was read, so all extrude classes are one family and the numbering decides which
+/// of their introducing records a tag belongs to.
+fn class_family(cls: &str) -> &str {
+    match cls {
+        "moExtrusion_c" | "moICE_c" | "moCut_c" => "extrude",
+        _ => cls,
+    }
+}
+
+/// Whether a mirror or pattern can name this feature: a sketch, on one plane or in space, only
+/// marks a place in the numbering.
+fn listable(f: &Feature) -> bool {
+    !UNLISTED.contains(&f.kind.as_str()) && !f.cls.contains("ProfileFeature")
+}
 
 /// The object numbers a mirror's or pattern's record lists, from `at` up to `end`.
 fn listed(b: &[u8], at: usize, end: usize) -> Vec<u32> {
@@ -42,23 +61,32 @@ fn listed(b: &[u8], at: usize, end: usize) -> Vec<u32> {
 struct Wanted<'a> {
     /// It lies before this place in the stream.
     before: usize,
-    /// It is the feature of this kind that brought its class in.
+    /// It is the feature that brought in this class family.
     brings: Option<&'a str>,
     /// A mirror or pattern lists it (a class's number can go without a feature).
     listed: bool,
 }
 
-/// A feature a number can stand for: its place, the number counted for it, its kind, and whether
-/// it brought in its class.
+/// A feature a number can stand for: its place, the number counted for it, its class family,
+/// whether it brought in its class, and whether a mirror or pattern can list it.
 struct Place<'a> {
     offset: usize,
     counted: i64,
-    kind: &'a str,
+    family: &'a str,
     new_class: bool,
+    listable: bool,
 }
 
-/// For each number (ascending), the place it stands for.
+/// For each number, the place it stands for: aligned once, then again preferring the feature just
+/// before each mirror or pattern where the numbering cannot tell two neighbours apart. How far the
+/// preference reaches is set by how evenly the numbering ran the first time.
 fn assign(wanted: &BTreeMap<u32, Wanted>, places: &[Place]) -> Option<HashMap<u32, usize>> {
+    let (_, cost) = align(wanted, places, 0.0)?;
+    align(wanted, places, JUST_BEFORE * cost / wanted.len() as f64).map(|x| x.0)
+}
+
+/// The place of each number (ascending), and the cost of the alignment.
+fn align(wanted: &BTreeMap<u32, Wanted>, places: &[Place], preference: f64) -> Option<(HashMap<u32, usize>, f64)> {
     #[derive(Clone)]
     struct Way {
         last: Option<usize>,
@@ -70,8 +98,9 @@ fn assign(wanted: &BTreeMap<u32, Wanted>, places: &[Place]) -> Option<HashMap<u3
     let mut ways = vec![Way { last: None, lead: 0.0, offset: 0.0, cost: 0.0, at: vec![] }];
     for (&num, w) in wanted {
         let mut next: Vec<Way> = Vec::new();
+        let just_before = if w.listed { places.iter().rposition(|p| p.offset < w.before && p.listable) } else { None };
         for (i, p) in places.iter().enumerate() {
-            if p.offset >= w.before || w.brings.is_some_and(|k| !(p.new_class && p.kind == k)) {
+            if p.offset >= w.before || w.brings.is_some_and(|k| !(p.new_class && p.family == k)) || w.listed && !p.listable {
                 continue;
             }
             let lead = (num as i64 - p.counted) as f64;
@@ -88,6 +117,7 @@ fn assign(wanted: &BTreeMap<u32, Wanted>, places: &[Place]) -> Option<HashMap<u3
             if let Some((cost, s)) = best {
                 let mut at = s.at.clone();
                 at.push((num, i));
+                let cost = if just_before == Some(i) { cost - preference } else { cost };
                 next.push(Way { last: Some(i), lead, offset: p.offset as f64, cost, at });
             }
         }
@@ -97,7 +127,7 @@ fn assign(wanted: &BTreeMap<u32, Wanted>, places: &[Place]) -> Option<HashMap<u3
             return None;
         }
     }
-    ways.into_iter().min_by(|a, b| a.cost.total_cmp(&b.cost)).map(|w| w.at.into_iter().collect())
+    ways.into_iter().min_by(|a, b| a.cost.total_cmp(&b.cost)).map(|w| (w.at.into_iter().collect(), w.cost))
 }
 
 /// Fills in `sources` of every mirror and pattern whose record lists them.
@@ -123,31 +153,39 @@ pub(crate) fn read_sources(b: &[u8], recs: &[Record], feats: &mut [Feature]) {
         }
     }
     let known = |o: usize| recs.binary_search_by(|r| r.offset.cmp(&o));
-    let mut order: Vec<&Feature> = feats.iter().collect();
+    // Every feature that repeats an already introduced class carries that class's number in its
+    // tag, and the object that introduced the class has the next number.
+    let mut order: Vec<&Feature> = feats.iter().filter(|f| f.offset + 2 <= b.len()).collect();
     order.sort_by_key(|f| f.offset);
     for f in &order {
         let tag = u16_at(b, f.offset);
-        if !BRINGS.contains(&f.kind.as_str()) || known(f.offset).is_ok() || tag & 0x8000 == 0 || tag == 0xFFFF {
+        if f.cls.is_empty() || tag & 0x8000 == 0 || tag == 0xFFFF {
             continue;
         }
         // (the object that brought the class in has the number after it)
         let n = (tag & 0x7FFF) as u32 + 1;
         let w = wanted.entry(n).or_insert(Wanted { before: usize::MAX, brings: None, listed: false });
         if w.brings.is_none() {
-            w.brings = Some(&f.kind);
+            w.brings = Some(class_family(&f.cls));
         }
         w.before = w.before.min(f.offset);
     }
     let places: Vec<(Place, String)> = order
         .iter()
-        .filter(|f| !["absorbed", "sketch", "plane", "sheetrule"].contains(&f.kind.as_str()))
         .filter_map(|f| {
             let counted = match known(f.offset) {
                 Ok(k) => recs[k].number,
                 Err(0) => return None,
                 Err(k) => recs[k - 1].number + 1,
             };
-            Some((Place { offset: f.offset, counted, kind: &f.kind, new_class: u16_at(b, f.offset) == 0xFFFF }, f.name.clone()))
+            let place = Place {
+                offset: f.offset,
+                counted,
+                family: class_family(&f.cls),
+                new_class: u16_at(b, f.offset) == 0xFFFF,
+                listable: listable(f),
+            };
+            Some((place, f.name.clone()))
         })
         .collect();
     let (places, names): (Vec<Place>, Vec<String>) = places.into_iter().unzip();
@@ -176,7 +214,7 @@ mod tests {
 
     #[test]
     fn numbers_ahead_of_the_count() {
-        let place = |offset, counted, kind, new_class| Place { offset, counted, kind, new_class };
+        let place = |offset, counted, family, new_class| Place { offset, counted, family, new_class, listable: true };
         // the count falls behind by more and more; the tag of a later mirror says by how much at
         // the one that brought the class in
         let places = [
@@ -194,5 +232,49 @@ mod tests {
         w.insert(3530, l(320_000));
         let at = assign(&w, &places).unwrap();
         assert_eq!((at[&2390], at[&2460], at[&3500], at[&3530]), (1, 2, 3, 4));
+    }
+
+    #[test]
+    fn a_near_tie_goes_to_the_feature_just_before_the_pattern() {
+        let place = |offset, counted, family, listable| Place { offset, counted, family, new_class: false, listable };
+        let places = [
+            place(0, 0, "a", false),
+            place(131_000, 2066, "hole", true),
+            place(169_000, 2707, "pattern", true),
+            place(177_000, 2732, "hole", true),
+            place(283_000, 3828, "hole", true),
+        ];
+        let l = |before| Wanted { before, brings: None, listed: true };
+        let w = BTreeMap::from([(2913, l(169_000)), (3829, l(212_000)), (6139, l(318_000))]);
+        assert_eq!(align(&w, &places, 0.0).unwrap().0[&3829], 2);
+        let at = assign(&w, &places).unwrap();
+        assert_eq!((at[&2913], at[&3829], at[&6139]), (1, 3, 4));
+        // a number that clearly belongs further back is not pulled forward
+        assert_eq!(assign(&BTreeMap::from([(2100, l(400_000))]), &places).unwrap()[&2100], 1);
+    }
+
+    #[test]
+    fn an_extrudes_anchor_is_the_class_the_numbering_fits() {
+        // KeyWords corrects an extrude's class to boss or cut, so its tag can name either class
+        let place = |offset, counted, cls, new_class, listable| Place { offset, counted, family: class_family(cls), new_class, listable };
+        let places = [
+            place(87_000, 600, "moProfileFeature_c", true, false),
+            place(102_000, 640, "moExtrusion_c", true, true),
+            place(121_000, 700, "moICE_c", true, true),
+            place(149_000, 770, "moExtrusion_c", false, true),
+            place(160_500, 803, "moRevolution_c", true, true),
+            place(175_000, 841, "moRevolution_c", false, true),
+        ];
+        let l = |before| Wanted { before, brings: None, listed: true };
+        let a = |before, brings| Wanted { before, brings: Some(brings), listed: false };
+        let w = BTreeMap::from([
+            (1325, a(124_000, "moProfileFeature_c")),
+            (1903, a(149_000, "extrude")),
+            (2275, l(190_000)),
+            (2431, a(175_000, "moRevolution_c")),
+            (2588, l(190_000)),
+        ]);
+        let at = assign(&w, &places).unwrap();
+        assert_eq!((at[&1325], at[&1903], at[&2275], at[&2431], at[&2588]), (0, 2, 3, 4, 5));
     }
 }

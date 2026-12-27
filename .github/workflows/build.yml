@@ -47,7 +47,9 @@ jobs:
 
       - name: Rust tests
         working-directory: plugin
-        run: cargo test --release -p sw2sc-core
+        run: |
+          cargo test --release -p sw2sc-core
+          cargo test --release -p sw2sc-plugin --lib
 
       - name: Build the plugin
         working-directory: plugin

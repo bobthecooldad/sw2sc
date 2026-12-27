@@ -8,6 +8,64 @@ import math
 import struct
 
 
+def read_end_face(b, records, k, end, features):
+    """Read the first surface of a single-face end reference, excluding its boundary."""
+    from .features import _data_start
+
+    start = next((i for i in range(k + 1, len(records))
+                  if records[i].offset < end and records[i].cls == "moEndSpec_c"), None)
+    if start is None:
+        return None
+    limit = next((i for i in range(start + 1, len(records))
+                  if records[i].offset >= end or records[i].cls in ("moEndSpec_c", "moFromEndSpec_c")),
+                 len(records))
+    inside = records[start + 1:limit]
+    face_index = next((i for i, r in enumerate(inside) if r.cls == "moFaceRef_c"), None)
+    declared = next((r for r in records if r.cls == "moSingleFaceRef_w"), None)
+    if face_index is None or declared is None or face_index + 2 >= len(inside):
+        return None
+    p = _data_start(b, declared)
+    signature = b[p:p + 6]
+    if len(signature) != 6:
+        return None
+    face = inside[face_index]
+    found = False
+    for r in inside[:face_index]:
+        if r.cls == "moSingleFaceRef_w":
+            p = _data_start(b, r)
+        elif r.cls.startswith("pre"):
+            p = r.offset - 2
+        else:
+            continue
+        if (p < 0 or p + 72 != face.offset or b[p:p + 6] != signature or b[p + 4:p + 6] != b"\x02\x00"
+                or b[p + 6:p + 11] != bytes(5) or p + 19 > len(b)):
+            continue
+        ident, repeated = struct.unpack_from("<II", b, p + 11)
+        if ident and ident == repeated:
+            found = True
+            break
+    if not found:
+        return None
+    rep, fr = inside[face_index + 1:face_index + 3]
+    if rep.cls in ("moFromSktEntSurfIdRep_c", "moFromSktEnt3IntSurfIdRep_c"):
+        side = True
+    elif rep.cls in ("moEndFaceSurfIdRep_c", "moEndFace3IntSurfIdRep_c"):
+        side = False
+    else:
+        return None
+    if fr.cls != "moFR_c" or fr.offset != _data_start(b, rep) + 2:
+        return None
+    p = _data_start(b, fr)
+    if p + 18 > len(b) or b[p:p + 2] != b"\x27\x01":
+        return None
+    fid = struct.unpack_from("<I", b, p + 2)[0]
+    v, tail = struct.unpack_from("<II", b, p + 10)
+    if (not 0 < fid < 65536 or v >= 65536 or (not side and (v > 1 or not (tail < 16 or tail == 100000)))
+            or sum(f.fid == fid and f.kind in ("boss", "cut") for f in features) != 1):
+        return None
+    return ("side" if side else "end", fid, v)
+
+
 def read_end_reference(b, records, k, end, by_id):
     from .features import _data_start
     from .planes import _plane_record

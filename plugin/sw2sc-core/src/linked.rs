@@ -490,7 +490,7 @@ struct Joints {
     left_out: Vec<(String, String)>,
 }
 
-fn joints_of(source: &Path, name: &str, cli: &Path) -> Joints {
+fn joints_of(source: &Path, name: &str, cli: &Path, part: &dyn Fn(&str) -> Option<PathBuf>) -> Joints {
     let mut out = Joints::default();
     let Ok(sw) = SwFile::open(source) else { return out };
     if crate::mates::read(&sw).is_empty() {
@@ -509,7 +509,7 @@ fn joints_of(source: &Path, name: &str, cli: &Path) -> Joints {
     design["features"] = json!(feats);
     design["next_id"] = json!(next);
     let mut ev = CliEvaluator::new(cli);
-    let (_, left_out) = add_joints_on_frames(&sw, &mut design, &mut ev);
+    let (_, left_out) = add_joints_on_frames(&sw, &mut design, &mut ev, &mut |f| SwFile::open(&part(f)?).ok());
     out.left_out = left_out;
     let names: HashMap<i64, String> = design["occurrences"].as_array().into_iter().flatten().filter(|o| o["parent"] == 0).filter_map(|o| Some((o["id"].as_i64()?, o["name"].as_str()?.to_string()))).collect();
     out.loose = design["occurrences"].as_array().into_iter().flatten().filter(|o| o["parent"] == 0 && o["grounded"] == false).filter_map(|o| o["name"].as_str().map(String::from)).collect();
@@ -577,6 +577,20 @@ impl Writer<'_> {
         a.children.iter().filter(|c| match c.target { Target::Part(i) => self.parts[i].bodies > 0, Target::Assembly(i) => full[i] }).collect()
     }
 
+    /// The file of a part placed in the assembly, by the path SolidWorks saved. None where
+    /// parts of that name come from different files.
+    fn source_of(&self, a: &Assembly, saved: &str) -> Option<PathBuf> {
+        let wanted = basename(saved).to_lowercase();
+        let mut found: Vec<&PathBuf> = a.children.iter()
+            .filter_map(|c| match c.target { Target::Part(i) => Some(&self.plan.parts[i]), _ => None })
+            .filter(|d| basename(&d.file).to_lowercase() == wanted)
+            .filter_map(|d| d.source.as_ref())
+            .collect();
+        found.sort();
+        found.dedup();
+        if let [one] = found.as_slice() { Some(one.to_path_buf()) } else { None }
+    }
+
     fn write(&self, index: usize, full: &[bool]) -> AssemblyDone {
         let a = &self.plan.assemblies[index];
         let mut done = AssemblyDone::default();
@@ -610,7 +624,7 @@ impl Writer<'_> {
         };
         let ids: Vec<i64> = replies.iter().take(children.len()).map(|r| r["occurrence"].as_i64().unwrap_or(0)).collect();
         let joints = match &a.doc.source {
-            Some(s) if self.options.joints => joints_of(s, &a.doc.name, &self.runner.cli),
+            Some(s) if self.options.joints => joints_of(s, &a.doc.name, &self.runner.cli, &|f| self.source_of(a, f)),
             _ => Joints::default(),
         };
         for (m, why) in &joints.left_out {

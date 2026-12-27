@@ -229,6 +229,7 @@ def make_joint(m, occs, next_id, faces_of, edges_of, renamed=None):
     if axis_plane and ents[0].kind == "cylinder":
         ents.reverse()
     mapping = {("Coincident", "plane"): ("", "planar", 3), ("Distance", "plane"): ("distance", "planar", 3),
+               ("Coincident", "cylinder"): ("concentric", "cylindrical", 2),
                ("Parallel", "plane"): ("parallel", "parallel", 4), ("Concentric", "cylinder"): ("concentric", "cylindrical", 2),
                ("PlanarAngle", "plane"): ("angle", "angle", 5), ("Perpendicular", "plane"): ("perpendicular", "perpendicular", 5)}
     spec = (("distance" if kind == "Distance" else ""), "line_on_plane", 4) if axis_plane else mapping.get((kind, ents[0].kind if ents else ""))
@@ -244,6 +245,9 @@ def make_joint(m, occs, next_id, faces_of, edges_of, renamed=None):
         off = abs(_offset(a, b))
         holds = abs(c) < 1e-6 and (kind != "Coincident" or off < 1e-3) and (
             kind != "Tangent" or b.radius is not None and abs(off-b.radius) < 1e-3)
+    elif kind == "Coincident" and a.kind == b.kind == "cylinder":
+        holds = a.radius is not None and b.radius is not None and _coaxial(
+            (a.point, a.dir, a.radius), (b.point, b.dir, b.radius))
     elif kind == "Coincident":
         holds = par and abs(_offset(a, b)) < 1e-3
     elif kind == "Concentric":
@@ -431,11 +435,295 @@ def _culprits(indices, cap, stays):
     return good, moving, unchecked
 
 
-def add_joints(mates, design, ev):
+def _saved_planes(sw, keys, expired):
+    """Read plane geometry only from faces carrying the requested source identities."""
+    from . import geometry, parasolid
+    import struct
+    out, seen, ambiguous = {}, set(), set()
+    prefixes = {struct.pack(">II", *k[:2]) for k in keys}
+    for _name, data in geometry.parasolid_sources(sw):
+        if expired():
+            return {}, set()
+        if not any(p in data for p in prefixes):
+            continue
+        try:
+            part = parasolid.read(data)
+        except (parasolid.XtError, ValueError, OverflowError):
+            continue
+        nodes, names = part.nodes, {}
+        for face in part.of_type("FACE"):
+            if expired():
+                return {}, set()
+            surface = nodes.get(face.f.get("surface"))
+            face_keys = set()
+            a = face.f.get("attributes_groups")
+            for _ in range(64):
+                attr = nodes.get(a)
+                if not attr or attr.name != "ATTRIBUTE":
+                    break
+                d = attr.f.get("definition")
+                if d not in names:
+                    definition = nodes.get(d)
+                    ident = nodes.get(definition.f.get("identifier")) if definition else None
+                    value = ident.f.get("string") if ident else None
+                    names[d] = "".join(value) if isinstance(value, list) else value
+                if names[d] == "FACE_ID_2001":
+                    vals = []
+                    for p in attr.f.get("fields") or []:
+                        nv = nodes.get(p)
+                        if nv and nv.name == "INT_VALUES":
+                            vals.extend(nv.f.get("values") or [])
+                    if len(vals) >= 5:
+                        key = (vals[1], vals[2], vals[4])
+                        if key not in keys or key in face_keys:
+                            a = attr.f.get("next")
+                            continue
+                        face_keys.add(key)
+                        if key in seen:
+                            ambiguous.add(key)
+                        seen.add(key)
+                        out.setdefault(key, [])
+                        p, n = (surface.f.get("pvec"), surface.f.get("normal")) if surface and surface.name == "PLANE" else (None, None)
+                        if p and n and all(math.isfinite(v) for v in (*p, *n)) and abs(dot(n, n)-1.) < 1e-6:
+                            sign = -1 if face.f.get("sense") == "-" else 1
+                            out.setdefault(key, []).append((scale(p, 1000.), scale(n, sign)))
+                a = attr.f.get("next")
+    return out, ambiguous
+
+
+def _coaxial(a, b):
+    p, d, r = a
+    q, e, s = b
+    w = sub(q, p)
+    return abs(dot(d, e)) > 1.-1e-6 and abs(r-s) < 1e-3 and math.sqrt(max(0., dot(w, w)-dot(w, d)**2)) < 1e-3
+
+
+def _round_surface(p, d, r):
+    if p is None or d is None or r is None or not all(math.isfinite(v) for v in (*p, *d, r)):
+        return None
+    return (scale(p, 1000.), d, r*1000.) if abs(dot(d, d)-1.) < 1e-6 and r > 1e-7 else None
+
+
+def _saved_rounds(sw, keys, circles, expired):
+    """Identify complete circular edges from their planar and cylindrical faces."""
+    from . import geometry, parasolid
+    import struct
+    cylinders, edges = {}, {}
+    prefixes = {struct.pack(">II", *k[:2]) for k in keys}
+    for _name, data in geometry.parasolid_sources(sw):
+        if expired():
+            return {}, {}
+        if not any(p in data for p in prefixes):
+            continue
+        try:
+            part = parasolid.read(data)
+        except (parasolid.XtError, ValueError, OverflowError):
+            continue
+        nodes, names, tagged = part.nodes, {}, {}
+        for face in part.of_type("FACE"):
+            if expired():
+                return {}, {}
+            a = face.f.get("attributes_groups")
+            for _ in range(64):
+                attr = nodes.get(a)
+                if not attr or attr.name != "ATTRIBUTE":
+                    break
+                d = attr.f.get("definition")
+                if d not in names:
+                    definition = nodes.get(d)
+                    ident = nodes.get(definition.f.get("identifier")) if definition else None
+                    value = ident.f.get("string") if ident else None
+                    names[d] = "".join(value) if isinstance(value, list) else value
+                if names[d] == "FACE_ID_2001":
+                    vals = []
+                    for p in attr.f.get("fields") or []:
+                        nv = nodes.get(p)
+                        if nv and nv.name == "INT_VALUES":
+                            vals.extend(nv.f.get("values") or [])
+                    if len(vals) >= 5:
+                        key = (vals[1], vals[2], vals[4])
+                        if key in keys:
+                            tagged.setdefault(face.index, []).append(key)
+                            surf = nodes.get(face.f.get("surface"))
+                            if surf and surf.name == "CYLINDER":
+                                r = _round_surface(surf.f.get("pvec"), surf.f.get("axis"), surf.f.get("radius"))
+                                if r:
+                                    cylinders.setdefault(key, []).append(r)
+                a = attr.f.get("next")
+        if not circles:
+            continue
+        for edge in part.of_type("EDGE"):
+            if expired():
+                return {}, {}
+            curve = nodes.get(edge.f.get("curve"))
+            fin = nodes.get(edge.f.get("fin"))
+            other = nodes.get(fin.f.get("other")) if fin else None
+            if not curve or curve.name != "CIRCLE" or not fin or not other:
+                continue
+            if fin.f.get("forward") != fin.index or other.f.get("forward") != other.index:
+                continue
+            l, r = nodes.get(fin.f.get("loop")), nodes.get(other.f.get("loop"))
+            lf, rf = (nodes.get(l.f.get("face")) if l else None), (nodes.get(r.f.get("face")) if r else None)
+            ls, rs = (nodes.get(lf.f.get("surface")) if lf else None), (nodes.get(rf.f.get("surface")) if rf else None)
+            if not ls or not rs or {ls.name, rs.name} != {"PLANE", "CYLINDER"}:
+                continue
+            cy = ls if ls.name == "CYLINDER" else rs
+            circle = _round_surface(curve.f.get("centre"), curve.f.get("normal"), curve.f.get("radius"))
+            cylinder = _round_surface(cy.f.get("pvec"), cy.f.get("axis"), cy.f.get("radius"))
+            if not circle or not cylinder or not _coaxial(circle, cylinder):
+                continue
+            for a in tagged.get(l.f.get("face"), []):
+                for b in tagged.get(r.f.get("face"), []):
+                    pair = tuple(sorted((a, b)))
+                    if pair in circles:
+                        edges.setdefault(pair, []).append(circle)
+    return cylinders, edges
+
+
+def _recover_legacy_planes(mates, occs, part_files, expired, model_paths=None):
+    """Resolve saved plane identities only for unique top-level occurrences and a unique pair."""
+    from .swfile import SwFile, SwFormatError
+    from .mates import provenance_alias, saved_path
+    placed = {}
+    for occ in occs:
+        if occ.get("parent") == 0 and occ.get("component") in (model_paths or {}):
+            path = saved_path(model_paths[occ["component"]])
+            if path:
+                placed.setdefault(path, []).append(occ["id"])
+    needed = {path for m in mates for path in m.legacy_owners.values() if path not in placed}
+    if needed:
+        aliases, complete, cache = {}, True, {}
+        for occ in occs:
+            if expired():
+                complete = False
+                break
+            cid = occ.get("component")
+            if occ.get("parent") != 0 or cid not in (model_paths or {}):
+                continue
+            current = saved_path(model_paths[cid])
+            if not current or not current.endswith(".sldprt") or cid not in (part_files or {}):
+                complete = False
+                continue
+            if cid not in cache:
+                try:
+                    cache[cid] = provenance_alias(SwFile(part_files[cid][0]), current)
+                except (OSError, SwFormatError, ValueError, OverflowError):
+                    complete = False
+                    cache[cid] = None
+            old = cache[cid]
+            if old in needed:
+                aliases.setdefault(old, []).append(occ["id"])
+        if complete and not expired():
+            for old, ids in aliases.items():
+                if old not in placed:
+                    placed[old] = ids
+    valid = []
+    for m in mates:
+        m.legacy_owner_error = None
+        keys = list(m.legacy_planes) or (list((*m.legacy_circle_cylinder[0], m.legacy_circle_cylinder[1])) if m.legacy_circle_cylinder else [])
+        if not keys:
+            continue
+        if any(k in m.legacy_owners and len(placed.get(m.legacy_owners[k], [])) != 1 for k in keys):
+            m.legacy_owner_error = "the saved external part is absent or has multiple placements"
+        elif any(k not in m.legacy_owners for k in keys):
+            m.legacy_owner_error = "the saved external part reference could not be resolved safely"
+        else:
+            valid.append(m)
+    mates = valid
+    keys = {key for m in mates if len(m.legacy_planes) == 2 for key in m.legacy_planes}
+    circles = {tuple(sorted(m.legacy_circle_cylinder[0])) for m in mates if m.legacy_circle_cylinder}
+    round_keys = {key for m in mates if m.legacy_circle_cylinder for key in (*m.legacy_circle_cylinder[0], m.legacy_circle_cylinder[1])}
+    if not (keys or circles) or not part_files:
+        return
+    candidates, cylinders, edges, owners, ambiguous, cache = {}, {}, {}, {}, set(), {}
+    for occ in occs:
+        if expired():
+            return
+        if occ.get("parent") != 0 or occ.get("component") not in part_files:
+            continue
+        stem, sep, number = occ.get("name", "").rpartition(":")
+        if not sep or not number.isdigit():
+            continue
+        cid = occ["component"]
+        path = part_files[cid][0]
+        if path not in cache:
+            try:
+                part = SwFile(path)
+                planes, collisions = _saved_planes(part, keys | round_keys, expired)
+                rounds = _saved_rounds(part, round_keys, circles, expired) if round_keys and not expired() else ({}, {})
+                cache[path] = planes, collisions, rounds
+            except (OSError, SwFormatError, ValueError, OverflowError):
+                cache[path] = {}, set(), ({}, {})
+        component = f"{stem}-{number}@assembly"
+        planes, collisions, (saved_cylinders, saved_edges) = cache[path]
+        ambiguous.update(collisions)
+        for key, items in planes.items():
+            if key in owners and owners[key] != occ["id"]:
+                ambiguous.add(key)
+            owners[key] = occ["id"]
+            for p, n in items:
+                t = occ["transform"]
+                candidates.setdefault(key, []).append(records.Entity("plane", component,
+                    f"feature:{key[0]},face:{key[2]}", world(t, p, True), world(t, n)))
+        t = occ["transform"]
+        def mark(key):
+            if key in owners and owners[key] != occ["id"]:
+                ambiguous.add(key)
+            owners[key] = occ["id"]
+        def round_entity(key, item):
+            p, d, r = item
+            return records.Entity("cylinder", component, f"feature:{key[0]},face:{key[2]}", world(t, p, True), world(t, d), r)
+        for key, items in saved_cylinders.items():
+            mark(key)
+            cylinders.setdefault(key, []).extend(round_entity(key, item) for item in items)
+        for pair, items in saved_edges.items():
+            for key in pair:
+                mark(key)
+            edges.setdefault(pair, []).extend(round_entity(pair[0], item) for item in items)
+    if expired():
+        return
+    for m in mates:
+        if m.entities or len(m.legacy_planes) != 2:
+            continue
+        a, b = m.legacy_planes
+        if owners.get(a) != placed[m.legacy_owners[a]][0] or owners.get(b) != placed[m.legacy_owners[b]][0]:
+            continue
+        if a in ambiguous or b in ambiguous or owners.get(a) == owners.get(b):
+            continue
+        aa, bb = candidates.get(a, []), candidates.get(b, [])
+        # Saved placement cannot disambiguate which of several faces was selected.
+        if len(aa) != 1 or len(bb) != 1:
+            continue
+        pairs = [(x, y) for x in aa for y in bb
+                 if _meets(x, y, "Coincident", None)]
+        if len(pairs) == 1:
+            m.entities = list(pairs[0])
+    for m in mates:
+        if m.entities or not m.legacy_circle_cylinder:
+            continue
+        pair, key = m.legacy_circle_cylinder
+        pair = tuple(sorted(pair))
+        if any(owners.get(k) != placed[m.legacy_owners[k]][0] for k in (*pair, key)):
+            continue
+        if any(k in ambiguous for k in (*pair, key)) or owners.get(pair[0]) != owners.get(pair[1]) or owners.get(pair[0]) == owners.get(key):
+            continue
+        aa, bb = edges.get(pair, []), cylinders.get(key, [])
+        if len(aa) != 1 or len(bb) != 1:
+            continue
+        matches = [(x, y) for x in aa for y in bb
+                   if _coaxial((x.point, x.dir, x.radius), (y.point, y.dir, y.radius))]
+        if len(matches) == 1:
+            m.entities = list(matches[0])
+
+
+def add_joints(mates, design, ev, part_files=None, model_paths=None):
     """Add joints only when their evaluated placements remain where they were saved."""
     if not mates:
         return 0, []
     occs = design.get("occurrences", [])
+    import time
+    deadline = min(getattr(ev, "deadline", float("inf")), time.monotonic() + 240.)
+    _recover_legacy_planes(mates, occs, part_files, lambda: time.monotonic() >= deadline, model_paths)
     features = design.get("features", [])
     face_cache, edge_cache = {}, {}
     def geometry(cid, kind, cache):
@@ -455,6 +743,9 @@ def add_joints(mates, design, ev):
     candidates, skipped = [], []
     next_id = design.get("next_id", 1)
     for m in mates:
+        if m.legacy_owner_error and not m.entities:
+            skipped.append((m.name, m.legacy_owner_error))
+            continue
         candidate, why = make_joint(m, occs, next_id, faces, edges, renamed)
         if candidate is None:
             skipped.append((m.name, why))

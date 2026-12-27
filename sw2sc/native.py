@@ -133,6 +133,7 @@ def _one(doc: dict, sketch: str, off: dict, cli: str, tmp: str) -> dict | None:
         new = json.loads(raw) if raw[:1] == b"{" else json.loads(zipfile.ZipFile(io.BytesIO(raw)).read("document.json"))
         for f in new["features"]:   # extrudes and revolves that used the loop now use the outputs
             for loop in (f.get("profiles") or {}).get("loops", []) or []:
-                loop[:] = [rename.get(c, c) for c in loop]
+                loop[:] = [dict(c, curve=rename.get(c["curve"], c["curve"])) if isinstance(c, dict)
+                           else rename.get(c, c) for c in loop]
         return new
     return None

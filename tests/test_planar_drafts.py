@@ -4,7 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from sw2sc import features  # initialise the reader modules
-from sw2sc.drafts import _extrude_end_planes, planar_candidates, planar_selection, move_candidates, move_selection
+from sw2sc.drafts import _extrude_end_planes, planar_candidates, planar_selection, move_candidates, move_selection, recorded_draft, recorded_faces
 
 
 def test_prefix_excludes_later_sketches_when_a_feature_is_pending():
@@ -165,3 +165,48 @@ def test_consumed_mixed_neutral_also_tries_the_sides_extrusion_ends():
     candidates = planar_candidates(draft, features, prefix, faces)
     assert {round(c[1][2], 5) for c in candidates} == {127, 279.4, 25.4, -76.2}
     assert len(candidates) == 8
+
+
+def draft_record(reverse=0, form=3, count=2, points=((0.01, 0.0, 0.005), (0.0, 0.01, 0.005)), zeros=20):
+    b = b"\x09" + header() + ref(8, 1, 0)
+    b += struct.pack("<10d", -1, 1, 1, -1, 0, 0, 0.002, 0, 0, 1) + bytes(58)
+    b += struct.pack("<IBIHIH", reverse, 0, form, 0, 1, count)
+    b += header() + ref(7, 3, 0xffffffff) + header() + ref(7, 4, 0xffffffff)
+    return b + bytes(zeros) + struct.pack("<I", 2) + b"".join(struct.pack("<3d", *p) for p in points)
+
+
+def test_recorded_draft_reads_plane_direction_and_points():
+    def read(**kw):
+        b = draft_record(**kw)
+        return recorded_draft(b, 1, len(b))
+    assert read() == ([[10, 0, 5], [0, 10, 5]], [0, 0, 2], [0, 0, 1], [7, 7])
+    assert read(zeros=12) == read()                     # the older form
+    assert read(reverse=1)[2] == [0, 0, -1]
+    assert read(reverse=2) is None                      # unknown direction word
+    assert read(form=1) is None                         # another form of draft
+    assert read(count=3) is None                        # count disagrees with the wrappers
+    assert read(points=((0.01, 0.0, 0.005),) * 2) is None  # the same face twice
+    assert read(points=((0.01, 0.0, 0.005),)) is None   # a point missing
+
+
+def test_recorded_faces_stay_on_the_recorded_plane_and_source():
+    draft = SimpleNamespace(draft_record=([[30, 1, 0]], [-5, 0, 0], [-1, 0, 0], [8]))
+    prefix = {"features": [{"id": 11, "name": "Boss"}]}
+    faces = [{"name": n, "point": p, "centroid": p, "plane_normal": [0, 0, 1]} for n, p in
+             (("F11:start#1", [-1, 0, 0]), ("F11:start#2", [-4, 0, 0]),
+              ("F11:end", [-4, 0, 9]), ("F12:start", [-5, 0, 0]))]
+    sources = [SimpleNamespace(fid=8, name="Boss")]
+    assert recorded_faces(draft, sources, prefix, faces) == [
+        ([[-4, 0, 0]], [-5, 0, 0], [-1, 0, 0]), ([[-1, 0, 0]], [-5, 0, 0], [-1, 0, 0])]
+    draft.draft_record = ([[30, 1, 0], [0, 0, 0]], *draft.draft_record[1:])
+    assert recorded_faces(draft, sources, prefix, faces) == []
+
+
+def test_recorded_draft_is_written_with_its_angle_as_a_parameter():
+    f = features.Feature("draft", "Draft1", 0, "moDraft_c", draft_deg=5.0)
+    pick = ([[10, 0, 5], [0, 10, 5]], [0, 0, 2], [0, 0, -1])
+    result = features.design("Part", [f], {}, None, False, {"draft:Draft1": pick})
+    draft = result["features"][0]
+    assert draft["faces"] == pick[0] and draft["pull"] == [0, 0, -1]
+    assert draft["angle"] == "Draft1_D1" and draft["neutral"]["plane"]["origin"] == [0, 0, 2]
+    assert [p["expr"] for p in result["params"] if p["name"] == "Draft1_D1"] == ["5.0 deg"]

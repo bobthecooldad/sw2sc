@@ -76,100 +76,6 @@ def _cut_sheet(sw, fid: int, name: str) -> list:
     return geometry.cut_sheets(part, ids, name)
 
 
-def _ribs(sw, feats) -> None:
-    """Each rib's wall from its own faces in the part's solid. Ported from cadkit-kernel
-    crates/ck-swedit/src/rib.rs (`rebuild`), MIT OR Apache-2.0: the faces are planes; two parallel
-    ones (the pair reaching farthest) are the wall's sides, its thickness apart, the sketch plane
-    midway; the others stand square to them along the wall's free edge, and their traces in the mid
-    plane, chained end to end, are the rib's open profile. The faces are found by their tags
-    (feature id; as read on FTC 06, kind 77 the sides, 74 the free edge)."""
-    ribs = [f for f in feats if f.kind == "rib"]
-    if not ribs:
-        return
-    tagged = _tagged_faces(sw)
-    for f in ribs:
-        why = _rib_from_faces(f, [s for (_k, fid, _l), v in sorted(tagged.items()) if fid == f.fid for s in v])
-        if why:
-            f.kind, f.reason = "tbd", "rib: " + why
-
-
-def _rib_from_faces(f: Feature, faces: list) -> str | None:
-    """Fills `f.rib` and `f.thin_mm` from the rib's faces [(surface type, fields)]; else says why not."""
-    dot = lambda a, c: sum(p * q for p, q in zip(a, c))  # noqa: E731
-    sub = lambda a, c: [p - q for p, q in zip(a, c)]  # noqa: E731
-    cross = lambda a, c: [a[1] * c[2] - a[2] * c[1], a[2] * c[0] - a[0] * c[2], a[0] * c[1] - a[1] * c[0]]  # noqa: E731
-    if not faces:
-        return "its faces aren't in the part's solid"
-    if any(nm != "PLANE" for nm, _fl in faces):
-        return "a curved face"
-    planes = [([c * 1000 for c in fl["pvec"]], list(fl["normal"]), [[c * 1000 for c in p] for p in fl.get("face_points") or []])
-              for _nm, fl in faces]
-    best = None
-    for i in range(len(planes)):
-        for j in range(i + 1, len(planes)):
-            (pi, ni, qi), (pj, nj, qj) = planes[i], planes[j]
-            if abs(abs(dot(ni, nj)) - 1) > 1e-7 or abs(dot(ni, sub(pj, pi))) < 1e-3:
-                continue
-            pts = qi + qj
-            if not pts:
-                continue
-            ext = math.dist([min(p[k] for p in pts) for k in range(3)], [max(p[k] for p in pts) for k in range(3)])
-            if best is None or ext > best[0]:
-                best = (ext, i, j)
-    if best is None:
-        return "no two parallel side faces"
-    _e, i, j = best
-    nc, pi, pj = planes[i][1], planes[i][0], planes[j][0]
-    t = abs(dot(nc, sub(pj, pi)))
-    o = [(a + c) / 2 for a, c in zip(pi, pj)]   # a point of the mid plane
-    # the mid plane's axes: x the world axis least along its normal, made square to it
-    ax = min(([1, 0, 0], [0, 1, 0], [0, 0, 1]), key=lambda a: abs(dot(a, nc)))
-    x = sub(ax, [dot(ax, nc) * c for c in nc])
-    lx = math.sqrt(dot(x, x))
-    x = [c / lx for c in x]
-    y = cross(nc, x)
-    xy = lambda p: (dot(sub(p, o), x), dot(sub(p, o), y))  # noqa: E731
-    segs = []
-    for k in range(len(planes)):
-        if k in (i, j):
-            continue
-        _p, nk, pts = planes[k]
-        if abs(dot(nk, nc)) > 1e-7:
-            return "a face neither a side nor on the free edge"
-        if not pts:
-            return "a free-edge face without vertices"
-        n2 = (dot(nk, x), dot(nk, y))
-        ln = math.hypot(*n2)
-        d = (-n2[1] / ln, n2[0] / ln)
-        q = [xy(p) for p in pts]
-        q0 = q[0]
-        tt = [(a - q0[0]) * d[0] + (c - q0[1]) * d[1] for a, c in q]
-        lo, hi = min(tt), max(tt)
-        segs.append(((q0[0] + lo * d[0], q0[1] + lo * d[1]), (q0[0] + hi * d[0], q0[1] + hi * d[1])))
-    if not segs:
-        return "no free-edge face"
-    scale = max(math.dist(a, c) for a, c in segs)
-    near = lambda a, c: math.dist(a, c) < 1e-4 * (1 + scale)  # noqa: E731
-    chain = [segs.pop(0)]
-    while segs:
-        head, tail = chain[0][0], chain[-1][1]
-        k = next((k for k, s in enumerate(segs) if near(s[0], tail) or near(s[1], tail) or near(s[0], head) or near(s[1], head)), None)
-        if k is None:
-            return "its free-edge faces don't form one chain"
-        s = segs.pop(k)
-        if near(s[0], tail):
-            chain.append(s)
-        elif near(s[1], tail):
-            chain.append((s[1], s[0]))
-        elif near(s[1], head):
-            chain.insert(0, s)
-        else:
-            chain.insert(0, (s[1], s[0]))
-    f.thin_mm = t
-    f.rib = {"origin": o, "x": x, "y": y, "chain": [list(chain[0][0])] + [list(s[1]) for s in chain]}
-    return None
-
-
 def _face_points(N: dict, face) -> list:
     """The points of a face's vertices (metres), loop by loop, fin by fin."""
     out = []
@@ -451,10 +357,27 @@ def _correct_repeated_sketches(sw, feats: list) -> None:
 def _shared_sketches(out: list) -> None:
     """A sketch used by a second feature is written again as `SketchN<k>`: no points and no plane
     reference of its own, only which of SketchN's contours it takes (moContourChooser_c, not
-    read). It is given SketchN's geometry and planes; the rebuild check says if that holds."""
+    read). It is given SketchN's geometry and planes; the rebuild check says if that holds.
+    SolidWorks makes it as the feature is made, so its id is the feature's and one, and its record
+    comes after the feature's: the sketch before that one in the records is another feature's."""
     import copy
+    solid = ("boss", "cut", "revolve", "revcut")
+    copies = {f.name for f in out if f.kind == "sketch" and re.match(r"^.*<\d+>$", f.name)}
+    by_id = {f.fid: f for f in out if f.fid and f.kind != "sketch"}
+    owner = {f.name: by_id.get(f.fid - 1) for f in out if f.kind == "sketch" and f.name in copies and f.fid}
+    real = None
+    for f in out:
+        if f.kind == "sketch" and f.name not in copies:
+            real = f.name
+        elif f.kind in solid and real and owner.get(f.profile) not in (None, f):
+            f.profile = real
     base = {f.name: f.sketch for f in out if f.sketch and f.sketch.points}
     moves = []
+    for f in out:
+        made = owner.get(f.name) if f.kind == "sketch" else None
+        if made is not None and made.kind in solid and f.name.rsplit("<", 1)[0] in base:
+            made.profile = f.name
+            moves.append((f, made))
     for f in out:
         s = f.sketch
         m = re.match(r"^(.*)<\d+>$", f.name)
@@ -465,6 +388,8 @@ def _shared_sketches(out: list) -> None:
         new.name, new.offset, new.end, new.used = s.name, s.offset, s.end, False
         new.planes = [(x, t, f"shared sketch: {src.name}'s {how}") for x, t, how in src.planes]
         f.sketch = new
+        if owner.get(f.name) is not None:
+            continue
         index = out.index(f)
         for previous in reversed(out[:index]):
             if previous.kind in ("boss", "cut") and previous.profile == m.group(1):

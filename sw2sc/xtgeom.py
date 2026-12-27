@@ -38,8 +38,28 @@ def is_null(x) -> bool:
     return isinstance(x, float) and abs(x - NULL_DOUBLE) < 1e3
 
 
+SNAP_TOL = 1e-8  # metres: how near its curve a fitted edge's samples must lie
+FIT_TOL = 1e-9   # metres: how near it they are put. A curve only just within SNAP_TOL at its samples is past it between them
+TOUCHING = 200.0  # a point moving this many times its distance from two surfaces: they touch there
+
+
 class GeomError(Exception):
     pass
+
+
+def torus_surface(center, axis, x_axis, major, minor):
+    """Exact rational surface for a torus whose tube reaches the axis."""
+    axis = unit(axis)
+    x = unit(sub(x_axis, mul(axis, dot(x_axis, axis))))
+    y = cross(axis, x)
+    if norm(axis) < 0.5 or norm(x) < 0.5 or not math.isfinite(major) or not math.isfinite(minor) or minor <= 0:
+        raise GeomError("invalid torus frame or radii")
+    circle = [(1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1), (0, -1), (1, -1), (1, 0)]
+    weights = [1.0 if i % 2 == 0 else math.sqrt(0.5) for i in range(9)]
+    knots = [0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 4]
+    grid = [[add(center, add(mul(add(mul(x, cu), mul(y, su)), major + minor * cv), mul(axis, minor * sv)))
+             for cv, sv in circle] for cu, su in circle]
+    return nurbs.Surface(2, 2, knots, knots, grid, [[a * b for b in weights] for a in weights])
 
 
 # --- neutral B-rep ------------------------------------------------------------------------
@@ -164,7 +184,12 @@ def _bsurface(part: Partition, node: Node) -> nurbs.Surface:
                 row.append(tuple(v[:3]))
         grid.append(row)
         wgrid.append(wrow)
-    return nurbs.Surface(ns.f["u_degree"], ns.f["v_degree"], U, V, grid, wgrid if rational else None)
+    s = nurbs.Surface(ns.f["u_degree"], ns.f["v_degree"], U, V, grid, wgrid if rational else None)
+    s.periodic = (bool(ns.f.get("u_periodic")), bool(ns.f.get("v_periodic")))
+    try:
+        return s.clamped()  # a periodic surface's knots run past its domain; STEP readers take clamped ones
+    except (ValueError, IndexError):
+        return s
 
 
 class Converter:
@@ -296,32 +321,82 @@ class Converter:
         try:
             if len(pts) >= 2:
                 dense = pts
-                closed = math.dist(pts[0], pts[-1]) < 1e-9
-                while len(dense) < 33 and not closed:
-                    c = nurbs.interpolate(dense, 3)
+                # a closed chart too: an edge on a few of its points would bulge between them
+                while len(dense) < 33:
+                    c = _interp(dense)
                     lo, hi = c.domain
                     k = 2 * (len(dense) - 1)
                     dense = [c(lo + (hi - lo) * i / k) for i in range(k + 1)]
                 step = max(math.dist(a, b) for a, b in zip(dense, dense[1:]))
-                s0, s1 = n.f["surface"]
-                n0, n1 = self.p.get(s0), self.p.get(s1)
-                bb = n0 if (n0 is not None and n0.name == "BLEND_BOUND") else (
-                    n1 if (n1 is not None and n1.name == "BLEND_BOUND") else None)
-                fixed = []
-                for q in dense:
-                    if bb is not None:
-                        blend = self.p.get(bb.f["blend"])
-                        c = self.spine_point(blend.index, q)
-                        cands = [self.foot(si, c)[0] for si in blend.f["surface"]]
-                        q2 = min(cands, key=lambda x: math.dist(x, q))
-                    else:
-                        q2 = self.solve_two(q, s0, 0.0, s1, 0.0, 12)
-                    fixed.append(q2 if math.dist(q, q2) <= step else q)
-                out = fixed
+                moved = [(q, self.on_intersection(n, q)) for q in dense]
+                out = [q2 if math.dist(q, q2) <= step else q for q, q2 in moved]
         except (GeomError, ValueError, ZeroDivisionError, AttributeError, TypeError, KeyError):
             out = pts
         self._surf_eval[key] = out
         return out
+
+    def on_intersection(self, n: Node, q):
+        """The point of an intersection curve nearest q: on both its surfaces, or for a blend's
+        boundary, the foot of the blend's cross-section on its support."""
+        s0, s1 = n.f["surface"]
+        n0, n1 = self.p.get(s0), self.p.get(s1)
+        bb = n0 if (n0 is not None and n0.name == "BLEND_BOUND") else (
+            n1 if (n1 is not None and n1.name == "BLEND_BOUND") else None)
+        if bb is None:
+            return self.meeting_point(q, s0, s1)
+        blend = self.p.get(bb.f["blend"])
+        c = self.spine_point(blend.index, q)
+        return min((self.foot(si, c)[0] for si in blend.f["surface"]), key=lambda x: math.dist(x, q))
+
+    def meeting_point(self, q, s0: int, s1: int):
+        """The point nearest q that lies on both surfaces. Where they all but touch along their
+        meeting line (a fillet running out), the least error in either surface sends that point
+        far along them: a q that would move hundreds of times its distance from them is as good a
+        point of the line as can be told, and only goes onto the surfaces."""
+        p = self.solve_two(q, s0, 0.0, s1, 0.0, 12)
+        if math.dist(p, q) > SNAP_TOL:
+            a, b = self.foot(s0, q)[0], self.foot(s1, q)[0]
+            if math.dist(p, q) > TOUCHING * max(math.dist(a, q), math.dist(b, q)):
+                return mul(add(a, b), 0.5)
+        return p
+
+    def snap_to(self, n: Node, c, start, end):
+        """An edge fitted through an intersection's chart can stray from the surfaces between the
+        points. Sample it, move each sample onto the curve and fit again, with more samples each
+        round, until none moves more than FIT_TOL. A sample that would move further than a tenth
+        of the edge (onto another branch) stays where it is."""
+        def length(p):
+            return sum(math.dist(a, b) for a, b in zip(p, p[1:]))
+        k = 53      # (no divisor of a usual number of points: samples at the points alone show nothing)
+        for _ in range(4):
+            lo, hi = c.domain
+            pts = [c(lo + (hi - lo) * i / k) for i in range(k + 1)]
+            gap, moved, q = 0.1 * length(pts), 0.0, []
+            for i, p in enumerate(pts):
+                if i == 0 and start is not None:
+                    p2 = start
+                elif i == k and end is not None:
+                    p2 = end
+                else:
+                    try:
+                        p2 = self.on_intersection(n, p)
+                    except (GeomError, ValueError, ZeroDivisionError, AttributeError, TypeError, KeyError):
+                        p2 = p
+                    if not math.dist(p2, p) <= gap:
+                        p2 = p
+                moved = max(moved, math.dist(p2, p))
+                q.append(p2)
+            if moved <= FIT_TOL:
+                break
+            try:
+                c2 = _interp(q)
+            except (ValueError, ZeroDivisionError):
+                break
+            lo, hi = c2.domain
+            if length([c2(lo + (hi - lo) * i / (4 * k)) for i in range(4 * k + 1)]) > 1.05 * length(q) + SNAP_TOL:
+                break  # an interpolant that swings out between its points is not taken
+            c, k = c2, min(k * 2, 384)
+        return c
 
     def chart_points(self, n: Node) -> list[tuple]:
         ch = self.p.get(n.f["chart"])
@@ -401,25 +476,35 @@ class Converter:
                       key=lambda g: (g[2][0] - p[0]) ** 2 + (g[2][1] - p[1]) ** 2 + (g[2][2] - p[2]) ** 2)
         hu, hv = (u1 - u0) * 1e-6, (v1 - v0) * 1e-6
 
+        # a periodic surface has no border at its seam: it goes on round the period there
+        round_u, round_v = getattr(fn, "periodic", (False, False))
+
+        def within(u, v):
+            return (u if round_u else min(max(u, u0), u1)), (v if round_v else min(max(v, v0), v1))
+
+        slopes = getattr(fn, "slopes", None)
+
         def tangents(u, v):
-            ua, ub = max(u - hu, u0), min(u + hu, u1)
-            va, vb = max(v - hv, v0), min(v + hv, v1)
+            if slopes:
+                return slopes(u, v)[1:]
+            (ua, va), (ub, vb) = within(u - hu, v - hv), within(u + hu, v + hv)
             return (mul(sub(fn(ub, v), fn(ua, v)), 1.0 / (ub - ua)),
                     mul(sub(fn(u, vb), fn(u, va)), 1.0 / (vb - va)))
 
         def ext(u, v):
             """The surface, continued along its border tangents outside its patch (a fillet
             may run a little past the patch its support is stored on)."""
-            uc, vc = min(max(u, u0), u1), min(max(v, v0), v1)
-            q = fn(uc, vc)
+            uc, vc = within(u, v)
+            if slopes:
+                q, su, sv = slopes(uc, vc)
+            else:
+                q, (su, sv) = fn(uc, vc), tangents(uc, vc)
             if uc == u and vc == v:
-                return q, None
-            su, sv = tangents(uc, vc)
+                return q, (su, sv)
             return add(q, add(mul(su, u - uc), mul(sv, v - vc))), (su, sv)
         lim_u, lim_v = 0.5 * (u1 - u0), 0.5 * (v1 - v0)
         for _ in range(30):  # Gauss-Newton on the tangent plane
-            q, t = ext(u, v)
-            su, sv = t if t else tangents(u, v)
+            q, (su, sv) = ext(u, v)
             r = sub(p, q)
             a, b, c = dot(su, su), dot(su, sv), dot(sv, sv)
             det = a * c - b * b
@@ -431,8 +516,7 @@ class Converter:
             v = min(max(v + dv, v0 - lim_v), v1 + lim_v)
             if abs(du) < (u1 - u0) * 1e-13 and abs(dv) < (v1 - v0) * 1e-13:
                 break
-        q, t = ext(u, v)
-        su, sv = t if t else tangents(u, v)
+        q, (su, sv) = ext(u, v)
         return q, unit(cross(su, sv))
 
     def blend_radius(self, n: Node) -> float:
@@ -581,7 +665,10 @@ class Converter:
             pts = [fn(dom[0] + (dom[1] - dom[0]) * i / k) for i in range(k + 1)]
         if not sense:
             pts = pts[::-1]
-        return ("bspline", _fit_between(pts, start, end)), True, True
+        c = _fit_between(pts, start, end)
+        if t == "INTERSECTION":
+            c = self.snap_to(n, c, start, end)
+        return ("bspline", c), True, True
 
     # ---- surfaces for STEP ----
     def face_surface(self, idx: int, loops=None):
@@ -604,7 +691,8 @@ class Converter:
             return ("sphere", f["centre"], unit(f["axis"]), unit(f["x_axis"]), f["radius"]), False, False
         if t == "TORUS":
             if f["major_radius"] <= f["minor_radius"]:
-                return self._sampled(idx, loops), False, True
+                return ("bspline", torus_surface(f["centre"], f["axis"], f["x_axis"],
+                                                f["major_radius"], f["minor_radius"])), False, False
             return ("torus", f["centre"], unit(f["axis"]), unit(f["x_axis"]),
                     f["major_radius"], f["minor_radius"]), False, False
         if t == "B_SURFACE":
@@ -862,8 +950,8 @@ class Converter:
         params = [_project_param(spine, q)[0] for q in bpts]
         n_seg = len(spine) - 1
         closed = math.dist(spine[0], spine[-1]) < 1e-9
-        lo, hi = min(params), max(params)
-        if closed and hi - lo > 0.9 * n_seg:
+        lo, hi = face_lo, face_hi = min(params), max(params)
+        if closed and (hi - lo > 0.9 * n_seg or _runs_round(spine, loops)):
             lo, hi = 0.0, float(n_seg)
             whole = True
         else:
@@ -874,14 +962,20 @@ class Converter:
             raise GeomError("face covers no spine")
         s0, s1 = snode.f["surface"]
         d0, d1 = self.blend_targets(snode)
-        rows_n, cols_n = 49, 25
+        # a row per radius along the face (at least 49)
+        on = [_at(spine, lo + (hi - lo) * i / 64) for i in range(65)]
+        span = sum(math.dist(p, q) for p, q in zip(on, on[1:]))
+        rows_n, cols_n = min(max(math.ceil(span / r) + 1, 49), 601), 25
         rows = []
         for i in range(rows_n):
             c = _at(spine, lo + (hi - lo) * i / (rows_n - 1))
             c = self.solve_two(c, s0, d0, s1, d1, 12)
             f0, _ = self.foot(s0, c)
             f1, _ = self.foot(s1, c)
-            if abs(math.dist(f0, c) - r) > 1e-4 * r or abs(math.dist(f1, c) - r) > 1e-4 * r:
+            # (past the face's ends, where the surface is only extended, the supports may be
+            # extended too, and the blend there is only overlap)
+            on_face = face_lo <= lo + (hi - lo) * i / (rows_n - 1) <= face_hi
+            if on_face and (abs(math.dist(f0, c) - r) > 1e-3 * r or abs(math.dist(f1, c) - r) > 1e-3 * r):
                 raise GeomError("supports are not at the blend radius from the spine")
             a, b = unit(sub(f0, c)), unit(sub(f1, c))
             ang = math.acos(max(-1.0, min(1.0, dot(a, b))))
@@ -918,7 +1012,7 @@ class Converter:
                          for k in range(cols_n)])
         if not whole:
             rows = _extend_rows(rows, 0.02)
-        return nurbs.interpolate_grid(rows, 3)
+        return nurbs.interpolate_grid(rows, 3, ring=whole and _meets(rows))
 
     def _blend_surface_fit(self, snode: Node, loops: list) -> nurbs.Surface:
         f = snode.f
@@ -1235,10 +1329,53 @@ def _project_param(pts, q):
     return best
 
 
+def _runs_round(spine, loops) -> bool:
+    """Whether a loop of a face goes all the way round a closed spine. The samples alone cannot
+    tell: spread evenly over a ring, nine leave an eighth of it unseen beside the seam."""
+    n = len(spine) - 1
+    for lp in loops:
+        turned, last = 0.0, None
+        for e, fwd in lp.edges:
+            pts = _edge_samples(e, 9)
+            for q in pts if fwd else pts[::-1]:
+                s = _project_param(spine, q)[0]
+                if last is not None:
+                    step = (s - last) % n
+                    turned += step - n if step > n / 2 else step
+                last = s
+        if abs(turned) > 0.5 * n:
+            return True
+    return False
+
+
 def _at(pts, s):
     i = min(int(s), len(pts) - 2)
     t = s - i
     return add(pts[i], mul(sub(pts[i + 1], pts[i]), t))
+
+
+def _drop_near(q):
+    """The points without the second or the second to last where it lies within a thousandth of
+    the mean spacing of the end next to it. An end vertex can land all but on a sample, and the
+    interpolant swings out between two points that close."""
+    if len(q) < 4:
+        return q
+    eps = 1e-3 * sum(math.dist(a, b) for a, b in zip(q, q[1:])) / (len(q) - 1)
+    return [p for i, p in enumerate(q) if not (i == 1 and math.dist(p, q[0]) <= eps
+                                               or i == len(q) - 2 and math.dist(p, q[-1]) <= eps)]
+
+
+def _meets(rows) -> bool:
+    """Whether the last row of a ring is its first, point for point."""
+    return all(math.dist(a, b) < 1e-9 for a, b in zip(rows[0], rows[-1]))
+
+
+def _interp(q) -> nurbs.Curve:
+    """Cubic B-spline through points; round a smooth loop it has no ends (interpolate_ring)."""
+    r = [q[0]] + [b for a, b in zip(q, q[1:]) if math.dist(a, b) > 1e-12]
+    if len(r) > 8 and math.dist(r[0], r[-1]) < 1e-9 and dot(unit(sub(r[1], r[0])), unit(sub(r[-1], r[-2]))) > 0.9:
+        return nurbs.interpolate_ring(r[:-1] + [r[0]])
+    return nurbs.interpolate(q, 3)
 
 
 def _fit_between(pts, start, end) -> nurbs.Curve:
@@ -1264,8 +1401,9 @@ def _fit_between(pts, start, end) -> nurbs.Curve:
             n = len(pts) - 1
             r0, r1 = n - s0, n - s1
             q = [start] + rp[int(r0) + 1:int(math.ceil(r1))] + [end]
+    q = _drop_near(q)
     q = _resample(q, 240) if len(q) > 240 else q
     if len(q) == 2:
         mid = add(q[0], mul(sub(q[1], q[0]), 0.5))
         q = [q[0], mid, q[1]]
-    return nurbs.interpolate(q, 3)
+    return _interp(q)

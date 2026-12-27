@@ -1,4 +1,7 @@
-"""Compare the Rust port's default designs with the Python writer's on every fully decoded part."""
+"""Compare default writer output on fully decoded parts. Agreement does not verify geometry.
+
+Use compare_delivered.py to check the delivered feature tree and reference solid.
+"""
 import json
 import os
 import subprocess
@@ -64,7 +67,8 @@ def main():
                 if bad <= 12:
                     print("DIFF", os.path.basename(p), d[:500], flush=True)
         print("compared", min(i + 40, len(files)), "of", len(files), flush=True)
-    print("files", len(files), "designs", n, "differ", bad, "both unreadable", unreadable)
+    print("files", len(files), "designs compared", n, "differ", bad, "both unreadable", unreadable,
+          "(writer parity only, geometry unverified)")
     return 1 if bad else 0
 
 

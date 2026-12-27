@@ -54,7 +54,7 @@ fn main() {
             let (pats, pleft) = sw2sc_core::assembly::add_patterns(&sw, &mut d, &mut ev);
             eprintln!("patterns: {pats:?}, left {pleft:?}");
             eprintln!("time: patterns {:.0} s", t0.elapsed().as_secs_f64());
-            let (taken, skipped) = sw2sc_core::assembly::add_joints(&sw, &mut d, &mut ev);
+            let (taken, skipped) = sw2sc_core::assembly::add_joints(&sw, &mut d, &mut ev, &mut open);
             eprintln!("joints: {taken} taken");
             eprintln!("time: joints {:.0} s", t0.elapsed().as_secs_f64());
             for (m, why) in &skipped {

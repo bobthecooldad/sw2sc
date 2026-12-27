@@ -27,6 +27,7 @@ from dataclasses import dataclass, field
 
 from . import __version__, geometry, model
 from .swfile import SwFile
+from .visibility import hide_sketches
 
 FORMAT = "solidcraft/28"  # components with metadata/properties need format 28+
 METADATA_KEY = "io.sw2sc.solidworks"
@@ -402,7 +403,8 @@ def convert(path: str, search_dir: str | None = None, with_geometry: bool = True
         design["visibility"] = {"hidden_occurrences": hidden_paths}
     design["next_id"] = next_id
     if feature_tree and with_geometry and top.tree is None and part_files:
-        design = _feature_tree(design, top.path, top.name, rep)
+        partial = _sketches_without_solid(design, top.path, top.name, rep) if not design["features"] else None
+        design = partial if partial is not None else _feature_tree(design, top.path, top.name, rep)
     if top.tree is not None and with_geometry:
         from . import assembly_mates, assembly_patterns, mates, verify
         from .assembly_eval import Evaluator
@@ -421,7 +423,8 @@ def convert(path: str, search_dir: str | None = None, with_geometry: bool = True
                         rep.stats["component_patterns"] = len(patterns)
                         for name, why in left:
                             rep.warn(f"{name}: component pattern kept as placements ({why})")
-                        count, skipped = assembly_mates.add_joints(saved_mates, design, ev)
+                        model_paths = {cid: tree.models[mid].file_path for mid, cid in comp_of.items() if mid in tree.models}
+                        count, skipped = assembly_mates.add_joints(saved_mates, design, ev, part_files, model_paths)
                         rep.stats["assembly_joints"] = count
                         for name, why in skipped:
                             rep.warn(f"{name}: mate not converted ({why})")
@@ -442,8 +445,13 @@ def _renumbered_features(built: dict, base: int, cid) -> list:
         g = dict(f, id=remap[f["id"]])
         if "sketch" in g and isinstance(g["sketch"], int):
             g["sketch"] = remap[g["sketch"]]
+        if g.get("path_sketch") is not None:
+            g["path_sketch"] = remap[g["path_sketch"]]   # a sweep's path
         if isinstance(g.get("points"), dict) and isinstance(g["points"].get("sketch"), int):
             g["points"] = dict(g["points"], sketch=remap[g["points"]["sketch"]])   # a hole's sketch
+        end = (g.get("extent") or {}).get("to_ref") if isinstance(g.get("extent"), dict) else None
+        if end and isinstance(end.get("sketch"), int):      # the point an extrude ends at
+            g["extent"] = dict(g["extent"], to_ref=dict(end, sketch=remap[end["sketch"]]))
         if g.get("edge_names"):   # a fillet's edges are named after the features that made them
             import re as _re
             g["edge_names"] = [_re.sub(r"F(\d+):", lambda m: f"F{remap.get(int(m.group(1)), int(m.group(1)))}:", n)
@@ -456,13 +464,52 @@ def _renumbered_features(built: dict, base: int, cid) -> list:
     return feats_out
 
 
+def _sketches_without_solid(design: dict, path: str, name: str, rep: Report) -> dict | None:
+    """Preserve readable sketches when no saved solid could be decoded or checked."""
+    from . import design as writer, features as tree, verify
+    try:
+        feats = tree.read(SwFile(path))
+    except Exception:  # An unreadable tree cannot supply a partial design.
+        return None
+    if not feats or any(f.kind not in ("sketch", "absorbed") for f in feats):
+        return None
+    written = []
+    for f in feats:
+        sk = f.sketch if f.kind == "sketch" else None
+        if sk is None or sk.plane is None:
+            continue
+        if not any(getattr(sk, key, []) for key in
+                   ("lines", "arcs", "circles", "ellipses", "conics", "splines", "spatial_lines", "spatial_points")):
+            continue
+        written.append(writer.sketch_feature(sk, len(written) + 1, True))
+    if not written:
+        return None
+    built = writer.design_tail(name, feats, written, len(written) + 1)
+    summary = verify.tree_summary(feats)
+    names = {f["name"] for f in written}
+    for item in summary:
+        if item["kind"] == "sketch" and item["name"] not in names:
+            item.update(status="tbd", why="no readable sketch curves or plane")
+    cid = design["components"][0]["id"]
+    base = design["next_id"]
+    features = _renumbered_features(built, base, cid)
+    result = dict(design, format=built["format"], params=list(design.get("params", [])) + built["params"],
+                  features=features, next_id=base + len(features))
+    hide_sketches(result, feats)
+    result["metadata"][METADATA_KEY]["feature_tree"] = summary
+    rep.warn(f"{name}: only decoded sketches were delivered; no saved solid could be checked")
+    rep.stats["feature_tree"] = "read; sketches only (no saved solid checked)"
+    return result
+
+
 def _feature_tree(design: dict, path: str, name: str, rep: Report) -> dict:
     """A part's own feature tree (F-006): recorded in the metadata, and used in place of the
     imported solid when every feature is decoded and its rebuild in SolidCraft matches the solid
     SolidWorks saved. Otherwise the part keeps its imported solid."""
     from . import features as tree, verify
     try:
-        feats = tree.read(SwFile(path))
+        sw = SwFile(path)
+        feats = tree.read(sw)
     except Exception as e:  # noqa: BLE001 - an unreadable tree must not lose the part
         rep.warn(f"{name}: feature tree not read ({type(e).__name__}: {e})")
         return design
@@ -473,46 +520,106 @@ def _feature_tree(design: dict, path: str, name: str, rep: Report) -> dict:
     tbd = [f.name for f in feats if f.kind == "tbd"]
     if tbd:
         rep.stats["features_tbd"] = len(tbd)
+    from . import standalone
+    summary = design["metadata"][METADATA_KEY]["feature_tree"]
     cli = verify.find_cli()
     if not cli:
+        if standalone.applies(feats):
+            _candidate, _count = standalone.append(feats, design, summary)
+            standalone.reject(summary)
         rep.stats["feature_tree"] = "read; not rebuilt (solidcraft-cli not found to check it)"
         return design
     status = verify.kernel_status(cli)   # what checked the rebuild, and whether it is current
     design["metadata"][METADATA_KEY]["rebuild_check"] = verify.kernel_line(status)
     if status["stale"]:
         rep.warn(f"{name}: the rebuild was checked with a stale SolidCraft ({status['why']})")
-    built = verify.rebuild(feats, design, name, cli)
+    if standalone.applies(feats):
+        import json
+        import tempfile
+        candidate, count = standalone.append(feats, design, summary)
+        checked = count == 0
+        if count:
+            try:
+                with tempfile.TemporaryDirectory(prefix="sw2sc-sketches-") as tmp:
+                    a, b = os.path.join(tmp, "reference.solidcraft"), os.path.join(tmp, "candidate.solidcraft")
+                    with open(a, "w", encoding="utf-8") as f:
+                        json.dump(design, f, allow_nan=False)
+                    with open(b, "w", encoding="utf-8") as f:
+                        json.dump(candidate, f, allow_nan=False)
+                    checked = verify.same(verify.evaluate(cli, b), verify.evaluate(cli, a)) and verify.same_shape(cli, a, b)
+            except (OSError, ValueError, TypeError):
+                checked = False
+        if checked:
+            design = candidate
+            hide_sketches(design, feats)
+        else:
+            standalone.reject(summary)
+        design["metadata"][METADATA_KEY]["feature_tree"] = summary
+        for entry in summary:
+            if entry["status"] == "tbd":
+                rep.warn(f"{entry['name']}: {entry.get('why', 'unresolved')}")
+        rep.stats["sketch_dimensions"] = verify.sketch_dimension_coverage(feats, design)
+        rep.stats["feature_tree"] = f"imported solid with {count if checked else 0} independent sketches"
+        return design
+    cid = design["components"][0]["id"] if design.get("components") else None
+    base = design["next_id"]
+
+    def placed(built):
+        """The design that is delivered: the rebuilt features in place of the imported solid."""
+        out = _renumbered_features(built, base, cid)
+        final = dict(design, format=built["format"], features=out, next_id=base + len(out),
+                     params=list(design.get("params", [])) + list(built.get("params", [])))
+        hide_sketches(final, feats)
+        return final
+    built = verify.rebuild(feats, design, name, cli, placed)
+    suppressed = verify.left_out() if built else []   # (rounds SolidCraft can't build: `left_out`)
     if not built:
         rep.stats["feature_tree"] = "read; kept the imported solid (not every feature converts yet)" \
             if not verify.fully_decoded(feats) else "read; kept the imported solid (rebuild didn't match)"
         return design
     # SolidWorks offsets as SolidCraft's own offsets, where that rebuilds the same solid
     from . import native
-    nat = native.offsets(built, feats, cli)
+    nat = native.offsets(built, feats, cli) if not suppressed else None
     if nat:
         import json, tempfile
         with tempfile.TemporaryDirectory(prefix="sw2sc-offset-") as tmp:
             a, b_ = os.path.join(tmp, "a.solidcraft"), os.path.join(tmp, "b.solidcraft")
             json.dump(built, open(a, "w", encoding="utf-8"))
             json.dump(nat, open(b_, "w", encoding="utf-8"))
-            if verify.same(verify.evaluate(cli, b_), verify.evaluate(cli, a)):
+            if verify.same(verify.evaluate(cli, b_), verify.evaluate(cli, a)) and verify.same_shape(cli, a, b_):
                 built = nat
                 rep.stats["sketch_offsets"] = "native SolidCraft offsets"
-    cid = design["components"][0]["id"] if design.get("components") else None
-    base = design["next_id"]
-    feats_out = _renumbered_features(built, base, cid)
-    final = dict(design, format=built["format"], features=feats_out, next_id=base + len(feats_out),
-                 params=list(design.get("params", [])) + list(built.get("params", [])))
-    # the final design, components and all, must still match the imported solid
+    final = placed(built)
+    feats_out = final["features"]
+    # the final design, components and all, must still match the imported solid (the search has
+    # checked that, unless something was changed in it since)
     import json, tempfile
     with tempfile.TemporaryDirectory(prefix="sw2sc-tree-") as tmp:
         a, b_ = os.path.join(tmp, "a.solidcraft"), os.path.join(tmp, "b.solidcraft")
         json.dump(design, open(a, "w", encoding="utf-8"))
         json.dump(final, open(b_, "w", encoding="utf-8"))
-        if not verify.same(verify.evaluate(cli, b_), verify.evaluate(cli, a)):
+        if not verify.checked(final) and (
+                not verify.same(verify.evaluate(cli, b_), verify.evaluate(cli, a)) or not verify.same_shape(cli, a, b_)):
             rep.stats["feature_tree"] = "read; kept the imported solid (the rebuilt design didn't match)"
             return design
-    rep.stats["feature_tree"] = f"rebuilt from its {len(feats_out)} features (matches the solid)"
+    if not suppressed:
+        from . import on_face
+        final = on_face.attach(design, final, feats, cli) or final
+        feats_out = final["features"]
+    coverage = verify.sketch_dimension_coverage(feats, final)
+    rep.stats["sketch_dimensions"] = coverage
+    if coverage["missing"]:
+        rep.warn(f"{name}: {len(coverage['missing'])} decoded sketch dimensions do not drive constraints in the delivered tree")
+    rep.stats["feature_tree"] = f"rebuilt from its {len(feats_out)} features (shape checked)"
+    if suppressed:
+        names = ", ".join(n for n, _why in suppressed)
+        rep.stats["feature_tree"] = (f"rebuilt from its {len(feats_out)} features, but NOT the original shape: SolidCraft can't build "
+                                     f"{names}, left suppressed. The rest agrees")
+        for feature, why in suppressed:
+            rep.warn(f"{feature}: suppressed, so the shape differs from the original here. SolidCraft refuses it ({why})")
+            for s in final["metadata"][METADATA_KEY]["feature_tree"]:
+                if s["name"] == feature:
+                    s.update(status="suppressed", why=why)
     # the part's colours, which the imported solid carried in its STEP styles (F-014)
     from . import colours
     try:

@@ -14,6 +14,8 @@
       {
         "name": "open",
         "kind": "importer",
+        "label": "SolidWorks parts",
+        "file_first": true,
         "extensions": [
           "sldprt"
         ]
@@ -21,6 +23,8 @@
       {
         "name": "open-assembly",
         "kind": "importer",
+        "label": "SolidWorks assemblies",
+        "file_first": true,
         "extensions": [
           "sldasm"
         ]

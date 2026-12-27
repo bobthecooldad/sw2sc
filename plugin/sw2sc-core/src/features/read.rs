@@ -10,7 +10,7 @@ use regex::Regex;
 use serde_json::{json, Value};
 
 use super::planes::{self, data_start, plane_frames, plane_from_ref, plane_inside, plane_refs, sketch_plane, Got};
-use super::sketch::{class_tags, dimension_handles, param_value, parameter_records, read_sketch, Tags};
+use super::sketch::{class_tags, dimension_handles, param_value, parameter_records, read_sketch, shown_unit, Tags};
 use super::*;
 use crate::archive::{self, Record};
 use crate::swfile::SwFile;
@@ -204,6 +204,14 @@ fn kw_length(text: Option<&str>, b: &[u8], lo: usize, hi: usize, unit: &mut Opti
     Some(v * unit.unwrap_or(1.0))
 }
 
+/// Whether KeyWords shows this length, in some unit and rounded as it shows it (or shows none).
+fn shown_as(text: Option<&str>, mm: f64) -> bool {
+    text.and_then(shown_number).is_none_or(|(v, dec)| {
+        let half = 0.5 * 10f64.powi(-dec);
+        UNITS.iter().any(|u| (mm / u - v.abs()).abs() <= half + 1e-9)
+    })
+}
+
 /// The unit KeyWords shows lengths in (as mm), from a sketch's dimensions: KeyWords' value of
 /// a length dimension against the sketch's own (exact, in metres).
 fn sketch_unit(kw: &str, sk: &Sketch) -> Option<f64> {
@@ -277,7 +285,7 @@ fn recover_radius_dimensions(b: &[u8], tags: &Tags, sk: &mut Sketch, kw: &str, s
                 continue;
             }
             let mut seen = HashSet::new();
-            let handles: Vec<Handle> = dimension_handles(b, tags, *j, sk.end, &parameters).into_iter().filter(|h| seen.insert(h.clone())).collect();
+            let handles: Vec<Handle> = dimension_handles(b, tags, *j, sk.end, &parameters, sk.short_handles).into_iter().filter(|h| seen.insert(h.clone())).collect();
             let mut curve_seen = HashSet::new();
             let curves: Vec<(String, u16)> = handles.iter().filter(|h| h.cls == "sgArcHandle")
                 .filter_map(|h| u16::try_from(h.id).ok().map(|id| ("arc".to_string(), id)))
@@ -340,6 +348,20 @@ fn kw_features(kw: &str) -> Vec<(String, String, Option<String>)> {
     out
 }
 
+/// KeyWords' 2D sketches with no dimensions of their own (`Type="Sketch"`, not dissectable), which
+/// kw_features leaves out.
+fn kw_plain_sketches(kw: &str) -> Vec<String> {
+    static E: OnceLock<Regex> = OnceLock::new();
+    static N: OnceLock<Regex> = OnceLock::new();
+    let e_re = E.get_or_init(|| Regex::new(r"<Sketch ([^>]*)>").unwrap());
+    let n_re = N.get_or_init(|| Regex::new(r#"Name="([^"]+)""#).unwrap());
+    e_re.captures_iter(kw)
+        .filter(|c| c[1].contains(r#"Type="Sketch""#) && !c[1].contains(r#"Dissectable="true""#))
+        .filter_map(|c| n_re.captures(&c[1]).map(|n| unescape(&n[1])))
+        .filter(|n| !n.starts_with("3D") && !ORIGIN_NAMES.contains(&n.as_str()))
+        .collect()
+}
+
 fn ci(pattern: &str) -> Regex {
     Regex::new(&format!("(?i){pattern}")).unwrap()
 }
@@ -356,6 +378,40 @@ fn says_boss(nm: &str) -> bool {
 
 /// (record index or None, record, name)
 type Named = (Option<usize>, Record, String);
+
+/// Correct a drifted tag only when distinct class introductions establish ownership.
+/// A feature type may have multiple classes, so preserve ambiguous introductions.
+fn recover_class_owners(named: Vec<Named>, by_name: &HashMap<&str, (&str, Option<&str>)>) -> Vec<Named> {
+    let wants: Vec<Option<String>> = {
+        let mut by_type: HashMap<&str, HashSet<&str>> = HashMap::new();
+        let mut by_class: HashMap<&str, HashSet<&str>> = HashMap::new();
+        for (k, r, name) in &named {
+            if k.is_some() && r.new_class {
+                if let Some(&(element, Some(kind))) = by_name.get(name.as_str()) {
+                    if element == "Feature" {
+                        by_type.entry(kind).or_default().insert(r.cls.as_str());
+                        by_class.entry(r.cls.as_str()).or_default().insert(kind);
+                    }
+                }
+            }
+        }
+        named.iter().map(|(k, r, name)| {
+            let &(element, kind) = by_name.get(name.as_str())?;
+            let kind = kind?;
+            if k.is_none() || r.new_class || element != "Feature" { return None; }
+            let choices = by_type.get(kind)?;
+            if choices.len() != 1 { return None; }
+            let want = *choices.iter().next()?;
+            if by_class.get(want)?.len() == 1 && !by_class.get(r.cls.as_str())?.contains(kind) {
+                Some(want.to_string())
+            } else { None }
+        }).collect()
+    };
+    named.into_iter().zip(wants).map(|((k, mut r, name), want)| {
+        if let Some(cls) = want { r.cls = cls; }
+        (k, r, name)
+    }).collect()
+}
 
 /// Sketch name tails can resemble plane frames. A sketch id cannot name a reference plane.
 fn exclude_sketch_plane_ids(by_id: &mut planes::ById, b: &[u8], named: &[Named]) {
@@ -374,6 +430,7 @@ fn recover(b: &[u8], named: Vec<Named>, kw: &str) -> Vec<Named> {
     for (e, n, t) in &listed {
         by_name.insert(n.as_str(), (e.as_str(), t.as_deref())); // (later wins, as a dict)
     }
+    let named = recover_class_owners(named, &by_name);
     let mut fixed = Vec::new();
     for (k, mut r, nm) in named {
         if let Some((e, t)) = by_name.get(nm.as_str()) {
@@ -471,15 +528,12 @@ fn recover(b: &[u8], named: Vec<Named>, kw: &str) -> Vec<Named> {
             if b[at - 1] & 0x80 != 0 && b[at - 3] & 0x80 != 0 && !taken.contains(&(at - 4)) {
                 let mut c = cls.clone().or_else(|| tag_cls.get(&u16_at(b, at - 4)).map(|s| s.to_string()));
                 if (e == "Extrusion" || e == "Cut") && !matches!(c.as_deref(), Some(BOSS) | Some(CUT) | Some("moCut_c")) {
-                    // an extrude is a boss or a cut, whatever a drifted tag says
-                    // (a name of the user's own that says neither, `Bracket`: an extrude KeyWords
-                    // gives no type is nearly always a cut through the sheet; a boss is tried too)
+                    // An untyped extrusion can be a boss or a cut. A name or
+                    // an independently identified class must establish its kind.
                     c = if e == "Cut" || says_cut(nm) {
                         Some(CUT.into())
                     } else if says_boss(nm) {
                         Some(BOSS.into())
-                    } else if e == "Extrusion" && t.is_none() {
-                        Some(CUT.into())
                     } else {
                         None
                     };
@@ -488,6 +542,10 @@ fn recover(b: &[u8], named: Vec<Named>, kw: &str) -> Vec<Named> {
                     if is_feature_class(&c) {
                         extra.push((None, Record { offset: at - 4, number: -1, cls: c, new_class: false }, nm.clone()));
                     }
+                } else if e == "Extrusion" && t.is_none() && untyped_extrusion_id(b, at).is_some() {
+                    // The named record identifies an operation and can be referenced by later
+                    // features even when its direction is unknown. Retain its boundary and ID.
+                    extra.push((None, Record { offset: at - 4, number: -1, cls: String::new(), new_class: false }, nm.clone()));
                 }
                 break;
             }
@@ -496,7 +554,78 @@ fn recover(b: &[u8], named: Vec<Named>, kw: &str) -> Vec<Named> {
     }
     let mut all: Vec<Named> = named.into_iter().chain(extra).collect();
     all.sort_by_key(|x| x.1.offset); // stable
+    // A hole's placement sketch with no dimensions is listed as a plain sketch. Its name alone
+    // can be another record's, so it is taken only where it comes right after a hole.
+    for nm in kw_plain_sketches(kw) {
+        let n_chars = nm.chars().count();
+        if n_chars > 255 || all.iter().any(|x| x.2 == nm) {
+            continue;
+        }
+        let mut needle = vec![0xff, 0xfe, 0xff, n_chars as u8];
+        needle.extend(nm.encode_utf16().flat_map(|u| u.to_le_bytes()));
+        let mut i = crate::swfile::find(b, &needle, 0);
+        while let Some(at) = i {
+            if at >= 4 && b[at - 1] & 0x80 != 0 && b[at - 3] & 0x80 != 0 {
+                let place = all.partition_point(|x| x.1.offset < at - 4);
+                if place > 0 && all[place - 1].1.cls == HOLE && all.get(place).is_none_or(|x| x.1.offset != at - 4) {
+                    all.insert(place, (None, Record { offset: at - 4, number: -1, cls: SKETCH.into(), new_class: false }, nm.clone()));
+                    break;
+                }
+            }
+            i = crate::swfile::find(b, &needle, at + 1);
+        }
+    }
+    // what an extrude's own record says goes before its tag, its type and its name
+    let walled = walled_extrudes(kw);
+    for (_, r, nm) in &mut all {
+        if r.cls == BOSS || r.cls == CUT || r.cls.is_empty() {
+            match extrude_kind(b, r, walled.contains(nm.as_str())) {
+                Some("boss") => r.cls = BOSS.into(),
+                Some(_) => r.cls = CUT.into(),
+                None => {}
+            }
+        }
+    }
     all
+}
+
+/// The names of the thin extrudes in KeyWords: those with a D5, their wall's thickness.
+fn walled_extrudes(kw: &str) -> HashSet<String> {
+    let re = Regex::new(r#"(?s)<Extrusion [^>]*Name="([^"]*)"[^>/]*>(.*?)</Extrusion>"#).unwrap();
+    re.captures_iter(kw).filter(|c| c[2].contains(r#"<Dimension Name="D5">"#)).map(|c| unescape(&c[1])).collect()
+}
+
+/// Whether an extrude adds or removes material, from its record: 4 zero bytes after its name, a
+/// u16 is 0x0140 for a boss and 0x01CA or 0x02CA for a cut, whatever the language and the name.
+/// A thin extrude (`walled`) has 0x0140 for a cut as well, so that says nothing there.
+/// None where it is something else (a feature made another way).
+fn extrude_kind(b: &[u8], r: &Record, walled: bool) -> Option<&'static str> {
+    let s = planes::data_start(b, r);
+    if b.get(s + 2..s + 5)? != [0xff, 0xfe, 0xff] {
+        return None;
+    }
+    let i = s + 6 + 2 * *b.get(s + 5)? as usize;
+    if b.get(i..i + 4)? != [0; 4] {
+        return None;
+    }
+    match u16_at(b.get(i..i + 6)?, 4) {
+        0x0140 => (!walled).then_some("boss"),
+        0x01ca | 0x02ca => Some("cut"),
+        _ => None,
+    }
+}
+
+/// The ID after a named object's fixed prefix. An incomplete or malformed record cannot
+/// establish an untyped extrusion's identity.
+fn untyped_extrusion_id(b: &[u8], name_at: usize) -> Option<u32> {
+    let n = *b.get(name_at + 3)? as usize;
+    let tail = name_at + 4 + 2 * n;
+    let prefix = b.get(tail..tail + 12)?;
+    if prefix[..4] != [0; 4] {
+        return None;
+    }
+    let id = u32::from_le_bytes(prefix[8..12].try_into().ok()?);
+    (id > 0 && id <= u16::MAX as u32).then_some(id)
 }
 
 /// A feature's id: the u16 8 bytes after its name (7 zero bytes and a flag byte between).
@@ -530,6 +659,76 @@ fn end_face_tags(refs: &[RawRef], tags: &Tags) -> HashSet<u16> {
     named
 }
 
+/// The class tags whose references name the end of one region of an extrude: numbered 0 or 1, with
+/// the region's number, from 100000, after it. A side has no such number. Where the file names the
+/// class, an end face between three others is one too.
+fn region_end_tags<'a>(refs: impl Iterator<Item = &'a RawRef>, tags: Option<&Tags>) -> HashSet<u16> {
+    refs.filter(|r| r.2 <= 1 && ((100000..101000).contains(&r.3)
+        || tags.and_then(|t| t.get(&(r.0 as u32))).is_some_and(|c| c == "moEndFace3IntSurfIdRep_c"))).map(|r| r.0).collect()
+}
+
+/// The end-face class tags of each selection whose stream doesn't name the class, from every such
+/// selection of the file together.
+///
+/// A class tag stands for one kind of face throughout a file. An end face is numbered 0 or 1, so a
+/// tag with a higher number in any fillet or chamfer names sketch entities in all of them, and one
+/// that names a face of a fillet or chamfer (`blends`, their ids) is no extrude's end either.
+/// `extrudes`: the ids of the bosses and cuts; a tag that names face 0 of one names ends, whatever
+/// its trailing words. `unread`: ids of features that aren't read, which may number other faces of
+/// that class higher (see the Python).
+fn resolve_end_faces(selections: &[&[RawRef]], blends: &HashSet<u32>, extrudes: &HashSet<u32>, unread: &HashSet<u32>) -> Vec<HashSet<u16>> {
+    let every = || selections.iter().flat_map(|refs| refs.iter());
+    let known: HashSet<u16> = every().filter(|r| blends.contains(&r.1) || r.2 > 1 && !unread.contains(&r.1)).map(|r| r.0).collect();
+    let zero: HashSet<u16> = every().filter(|r| r.2 == 0 && extrudes.contains(&r.1)).map(|r| r.0).filter(|t| !known.contains(t)).collect();
+    let sides: HashSet<u16> = every().filter(|r| known.contains(&r.0) || r.2 > 1).map(|r| r.0).filter(|t| !zero.contains(t)).collect();
+    // (an entity's trailing word is a number of its own, an end face's next to nothing)
+    let wordy: HashSet<u16> = every().filter(|r| r.3 >= 16 && !zero.contains(&r.0)).map(|r| r.0).collect();
+    // two classes naming one face number of one extrude are different kinds of face
+    let numbered: HashSet<u16> = every().filter(|r| r.2 > 1 && extrudes.contains(&r.1)).map(|r| r.0).collect();
+    let shared: HashSet<u32> = every().filter(|r| r.2 == 1 && numbered.contains(&r.0) && extrudes.contains(&r.1)).map(|r| r.1).collect();
+    let twins: HashSet<u16> = every().filter(|r| r.2 == 1 && shared.contains(&r.1) && !numbered.contains(&r.0)).map(|r| r.0).collect();
+    selections
+        .iter()
+        .map(|refs| {
+            let small: HashSet<u16> = refs.iter().map(|r| r.0).filter(|t| !sides.contains(t)).collect();
+            let ends: HashSet<u16> = if small.len() == 1 { small } else { small.difference(&wordy).copied().collect() };
+            ends.union(&twins).copied().collect()
+        })
+        .collect()
+}
+
+/// A fillet or chamfer (by its record's offset) with its face references as read: its selection's
+/// and its grouped alternative's, each empty where the stream names the end-face class.
+type EdgeTags = (usize, Vec<RawRef>, Vec<RawRef>);
+
+/// Tell end faces from sides in every fillet and chamfer by the whole file's class tags.
+fn apply_end_faces(out: &mut [Feature], edge_tags: &[EdgeTags]) {
+    let blends: HashSet<u32> = out.iter().filter(|f| f.kind == "fillet" || f.kind == "chamfer" || f.cls == "VarFillet_c").map(|f| f.fid).collect();
+    let parts: Vec<&[RawRef]> = edge_tags.iter().flat_map(|(_, a, b)| [a.as_slice(), b.as_slice()]).collect();
+    let extrudes: HashSet<u32> = out.iter().filter(|f| f.kind == "boss" || f.kind == "cut").map(|f| f.fid).collect();
+    let read: HashSet<u32> = out.iter().filter(|f| f.kind != "tbd").map(|f| f.fid).collect();
+    let unread: HashSet<u32> = parts.iter().flat_map(|p| p.iter()).map(|r| r.1).filter(|fd| !read.contains(fd)).collect();
+    let regional = region_end_tags(parts.iter().flat_map(|p| p.iter()), None);
+    let named: Vec<HashSet<u16>> = resolve_end_faces(&parts, &blends, &extrudes, &unread).into_iter().map(|n| &n | &regional).collect();
+    let groups = |refs: &[RawRef], ends: &HashSet<u16>| -> (Vec<Edge>, Vec<Edge>) {
+        let face = |r: &RawRef| FaceRef { side: r.2 > 1 || blends.contains(&r.1) || !ends.contains(&r.0), fid: r.1, v: r.2 };
+        refs.chunks_exact(4).map(|c| ((face(&c[0]), face(&c[1])), (face(&c[2]), face(&c[3])))).unzip()
+    };
+    for (n, (offset, tagged, alt)) in edge_tags.iter().enumerate() {
+        let Some(f) = out.iter_mut().find(|f| f.offset == *offset) else { continue };
+        if !tagged.is_empty() {
+            (f.edges, f.edge_ends) = groups(tagged, &named[2 * n]);
+        }
+        if !alt.is_empty() && !f.edge_alternatives.is_empty() {
+            let (edges, ends) = groups(alt, &named[2 * n + 1]);
+            f.edge_alternatives.clear();
+            if edges != f.edges || ends != f.edge_ends {
+                f.edge_alternatives.push((edges, ends));
+            }
+        }
+    }
+}
+
 fn face_ref_at(b: &[u8], end: usize, from: usize) -> Option<RawRef> {
     let end = end.min(b.len());
     if from >= end {
@@ -539,6 +738,103 @@ fn face_ref_at(b: &[u8], end: usize, from: usize) -> Option<RawRef> {
     let at = c.get(0).unwrap().start();
     let g = |n: usize| c.get(n).unwrap().as_bytes();
     Some((u16_at(g(1), 0), u32_at(g(3), 0), u32_at(g(4), 0), u32_at(g(5), 0), at))
+}
+
+/// A feature's recorded bounding-box center, in model millimetres.
+/// Conflicting or incomplete records are left unresolved.
+fn bbox_center_mm(b: &[u8], records: &[Record], start: usize, end: usize) -> Option<V3> {
+    let mut result: Option<V3> = None;
+    let first = records.partition_point(|r| r.offset < start);
+    for r in records[first..].iter().take_while(|r| r.offset < end) {
+        if r.cls != "moBBoxCenterData_c" {
+            continue;
+        }
+        let p = data_start(b, r);
+        if p + 28 > end.min(b.len()) || u32_at(b, p) != 1 {
+            return None;
+        }
+        let center = std::array::from_fn(|i| f64_at(b, p + 4 + 8 * i) * 1000.0);
+        if !center.iter().all(|x| x.is_finite()) {
+            return None;
+        }
+        if result.is_some_and(|old| (0..3).any(|i| (old[i] - center[i]).abs() > 1e-6)) {
+            return None;
+        }
+        result = Some(center);
+    }
+    result
+}
+
+/// A neutral-plane draft whose record gives its whole geometry (see the Python
+/// `drafts.recorded_draft`): a plane block after the neutral face's wrapper, then one
+/// point per drafted face after the last wrapper, all in model space.
+fn recorded_draft(b: &[u8], start: usize, end: usize) -> Option<DraftRecord> {
+    static HEADER: OnceLock<BRegex> = OnceLock::new();
+    let header = HEADER.get_or_init(|| BRegex::new(
+        r"(?s-u)[\x00-\xff][\x80-\xff][\x00-\xff]{2}\x02\x00\x00\x00\x40\x00\x00([\x00-\xff]{4})[\x00-\xff]{4}"
+    ).unwrap());
+    let end = end.min(b.len());
+    let headers: Vec<(usize, usize)> = header.captures_iter(b.get(start..end)?).filter_map(|c| {
+        let m = c.get(0)?;
+        let after = start + m.end();
+        (c.get(1)?.as_bytes() == &b[after - 4..after]).then_some((start + m.start(), after))
+    }).collect();
+    if headers.len() < 2 || headers.iter().any(|h| b[h.1 - 4..h.1] != b[headers[0].1 - 4..headers[0].1]) {
+        return None;
+    }
+    let find = |mark: &[u8], from: usize, to: usize| b.get(from..to)?.windows(mark.len()).position(|w| w == mark).map(|i| from + i);
+    let block: Vec<u8> = [-1.0f64, 1.0, 1.0, -1.0].iter().flat_map(|v| v.to_le_bytes()).collect();
+    let q = find(&block, headers[0].1, headers[1].0)?;
+    if q + 155 > headers[1].0 {
+        return None;
+    }
+    let point = |at: usize| -> [f64; 3] { std::array::from_fn(|i| f64_at(b, at + 8 * i)) };
+    let sane = |p: &[f64; 3]| p.iter().all(|v| v.is_finite() && v.abs() < 1000.0);
+    let (origin, normal) = (point(q + 32), point(q + 56));
+    let (reverse, count) = (u32_at(b, q + 138), u16_at(b, q + 153) as usize);
+    // Only this form (3) has been seen; another kind of draft may use the block differently.
+    if reverse > 1 || u32_at(b, q + 143) != 3 || u32_at(b, q + 149) != 1 || !(1..=255).contains(&count)
+        || headers.len() != count + 1 || !sane(&origin) || !sane(&normal)
+        || (normal.iter().map(|v| v * v).sum::<f64>() - 1.0).abs() > 1e-6 {
+        return None;
+    }
+    let mut sources = Vec::new();
+    for (i, h) in headers.iter().enumerate().skip(1) {
+        let hi = headers.get(i + 1).map_or(end, |n| n.0).min(h.0 + 140);
+        sources.push(face_ref_at(b, hi, h.1)?.1);
+    }
+    let mut lists: Vec<Vec<[f64; 3]>> = Vec::new();
+    // the list's count follows 16 zero bytes, in some files 12 (all from SolidWorks 2012)
+    for zeros in [16, 12] {
+        let mut mark = vec![0u8; zeros];
+        mark.extend((count as u32).to_le_bytes());
+        let mut at = headers[headers.len() - 1].1;
+        while let Some(i) = find(&mark, at, end) {
+            at = i + 1;
+            let p = i + mark.len();
+            if p + 24 * count > end {
+                break;
+            }
+            let points: Vec<[f64; 3]> = (0..count).map(|k| point(p + 24 * k)).collect();
+            let distinct = points.iter().enumerate().all(|(k, a)| !points[..k].contains(a));
+            if distinct && points.iter().all(|a| sane(a) && a.iter().any(|v| v.abs() > 1e-7)) {
+                lists.push(points);
+            }
+        }
+        if !lists.is_empty() {
+            break;
+        }
+    }
+    if lists.len() != 1 {
+        return None;
+    }
+    let sign = if reverse == 1 { -1.0 } else { 1.0 };
+    Some(DraftRecord {
+        points: lists.remove(0).iter().map(|a| a.map(|v| v * 1000.0 + 0.0)).collect(),
+        origin: origin.map(|v| v * 1000.0 + 0.0),
+        pull: normal.map(|v| sign * v + 0.0),
+        sources,
+    })
 }
 
 /// A planar draft may name one neutral end and side faces of an earlier
@@ -687,12 +983,33 @@ fn variable_edge_refs(b: &[u8], recs: &[Record], start: usize, end: usize, own: 
             refs.iter().filter(|r| r.2 <= 1 && r.3 < 16).map(|r| r.0).collect()
         };
     }
-    let face = |r: RawRef| FaceRef { side: !named.contains(&r.0), fid: r.1, v: r.2 };
+    let regional = region_end_tags(refs.iter(), Some(&tags));
+    let face = |r: RawRef| FaceRef { side: !(named.contains(&r.0) || regional.contains(&r.0) && r.2 <= 1), fid: r.1, v: r.2 };
     groups.into_iter().map(|(id, refs)| (id, (face(refs[0]), face(refs[1])))).collect()
 }
 
-/// Retain the repeated model-space point beside each named radius. Its role
-/// as an edge endpoint still needs verification against a rebuilt prefix.
+/// Pair complete named controls with their selected face in record order.
+/// The stored centres require orientation against the rebuilt sharp edge.
+fn variable_edge_controls(ids: &[u32], radii: &[(String, f64)], points: &[(String, [f64; 3])])
+    -> Vec<(u32, Vec<(String, f64, [f64; 3])>)> {
+    if ids.is_empty() || ids.iter().collect::<HashSet<_>>().len() != ids.len()
+        || radii.len() != 2 * ids.len() || points.len() != radii.len() { return Vec::new(); }
+    for (i, ((name, radius), (point_name, point))) in radii.iter().zip(points).enumerate() {
+        let expected = if i == 0 { "D0".to_string() } else { format!("D0{i}") };
+        if *name != expected || point_name != name || !radius.is_finite() || *radius <= 0.0
+            || !point.iter().all(|v| v.is_finite()) { return Vec::new(); }
+    }
+    let mut out = Vec::new();
+    for (i, &id) in ids.iter().enumerate() {
+        let a = 2 * i;
+        if points[a].1 == points[a + 1].1 { return Vec::new(); }
+        let controls = (a..=a + 1).map(|j| (radii[j].0.clone(), radii[j].1, points[j].1)).collect();
+        out.push((id, controls));
+    }
+    out
+}
+
+/// Retain the repeated model-space centre beside each named radius.
 fn variable_radius_points(b: &[u8], start: usize, end: usize, radii: &[(String, f64)]) -> Vec<(String, [f64; 3])> {
     let end = end.min(b.len());
     let mut out = Vec::new();
@@ -726,9 +1043,17 @@ fn variable_radius_points(b: &[u8], start: usize, end: usize, radii: &[(String, 
 /// then the two at its ends). See the Python for how many and how they are told apart. With
 /// `grouped`, else from the groups each edge is written in (`edge_groups`).
 #[allow(clippy::too_many_arguments)]
-fn edge_refs(b: &[u8], recs: &[Record], k: Option<usize>, end: usize, fids: &HashSet<u32>, own: u32, s0: usize, grouped: bool) -> Vec<[FaceRef; 4]> {
+fn edge_refs(b: &[u8], recs: &[Record], k: Option<usize>, end: usize, fids: &HashSet<u32>, own: u32, s0: usize, grouped: bool, explicit: bool) -> Vec<[FaceRef; 4]> {
+    edge_refs_tagged(b, recs, k, end, fids, own, s0, grouped, explicit, true, false).0
+}
 
-    let mut raw: Vec<RawRef> = Vec::new();
+/// `edge_refs`, with the references as read where the stream doesn't name the end-face class, for
+/// `resolve_end_faces` to tell the end faces apart by what the whole file says of each class tag.
+/// `own_faces_first`: look past a list of the fillet's own faces (`selected_edges`); a chamfer has
+/// not been seen to list its faces that way.
+#[allow(clippy::too_many_arguments)]
+fn edge_refs_tagged(b: &[u8], recs: &[Record], k: Option<usize>, end: usize, fids: &HashSet<u32>, own: u32, s0: usize, grouped: bool, explicit: bool, own_faces_first: bool, full_round: bool) -> (Vec<[FaceRef; 4]>, Vec<RawRef>) {
+    let (mut raw, mut every): (Vec<RawRef>, Vec<RawRef>) = Default::default();
     let mut i = s0;
     while let Some(m) = face_ref_at(b, end, i) {
         let (tag, fd, v, nxt, at) = m;
@@ -736,6 +1061,7 @@ fn edge_refs(b: &[u8], recs: &[Record], k: Option<usize>, end: usize, fids: &Has
             i = at + 1;
             continue;
         }
+        every.push(m);
         if fd != own {
             raw.push((tag, fd, v, nxt, at));
         }
@@ -802,25 +1128,114 @@ fn edge_refs(b: &[u8], recs: &[Record], k: Option<usize>, end: usize, fids: &Has
         // else the groups each edge is written in
         refs = edge_groups(b, &raw, s0, end);
     }
+    let mut selected = if grouped && own_faces_first { selected_edges(b, &every, &refs) } else { vec![] };
+    if refs.len() % 4 == 0 && selected.len() < refs.len() {
+        // (never fewer edges than the reading it replaces: a list that breaks off early isn't the
+        // whole selection)
+        selected.clear();
+    }
+    if grouped && explicit {
+        let groups = edge_groups(b, &raw, s0, end);
+        if !groups.is_empty() { refs = groups; }
+    }
+    if !selected.is_empty() {
+        refs = selected;
+    }
+    if full_round {
+        refs = full_round_refs(b, &every);
+    }
     if refs.is_empty() || refs.len() % 4 != 0 {
-        return vec![];
+        return (vec![], vec![]);
     }
     // which class tag is the end face: by name where this stream defines the class, else the tag
     // whose references are all 0 or 1
     let tags = class_tags(recs);
     let mut named = end_face_tags(&refs, &tags);
-
-    if named.is_empty() {
+    let unnamed = named.is_empty();
+    if unnamed {
         let all: HashSet<u16> = refs.iter().map(|r| r.0).collect();
         let big: HashSet<u16> = refs.iter().filter(|r| r.2 > 1).map(|r| r.0).collect();
         let small: HashSet<u16> = all.difference(&big).copied().collect();
         named = if small.len() == 1 { small } else { refs.iter().filter(|r| r.2 <= 1 && r.3 < 16).map(|r| r.0).collect() };
     }
-    let faces: Vec<FaceRef> = refs.iter().map(|r| FaceRef { side: !named.contains(&r.0), fid: r.1, v: r.2 }).collect();
-    faces.chunks_exact(4).map(|c| [c[0], c[1], c[2], c[3]]).collect()
+    let regional = region_end_tags(refs.iter(), Some(&tags));
+    let faces: Vec<FaceRef> = refs.iter()
+        .map(|r| FaceRef { side: !(named.contains(&r.0) || regional.contains(&r.0) && r.2 <= 1), fid: r.1, v: r.2 }).collect();
+    let groups = faces.chunks_exact(4).map(|c| [c[0], c[1], c[2], c[3]]).collect();
+    (groups, if unnamed { refs } else { vec![] })
 }
 
 const GROUP_HEAD: [u8; 8] = [4, 0, 0, 0, 0, 2, 0, 0];
+
+/// How far before its first reference a list of faces starts: `<n> 00 00 00 00 <02 or 03> 00 00`,
+/// n 4 for an edge, more for a face with its borders.
+const LIST_HEAD_AT: usize = 30;
+
+/// The selected edges, where the references read as the selection (`refs`) are in truth the
+/// borders of the fillet's own faces, which it can list first; the edges follow, each a list of
+/// exactly four, up to the first one repeated or the next list of a face (see the Python).
+fn selected_edges(b: &[u8], every: &[RawRef], refs: &[RawRef]) -> Vec<RawRef> {
+    let mut lists: Vec<(Option<bool>, Vec<RawRef>)> = Vec::new(); // (is an edge, its references)
+    for r in every {
+        if lists.last().is_none_or(|(_, g)| r.4 - g[g.len() - 1].4 > 40) {
+            let head = r.4.checked_sub(LIST_HEAD_AT).map(|at| &b[at..at + 8]);
+            let edge = head.filter(|h| h[0] >= 4 && h[1..5] == [0; 4] && matches!(h[5], 2 | 3) && h[6..] == [0; 2]).map(|h| h[0] == 4);
+            lists.push((edge, vec![]));
+        }
+        if let Some((_, g)) = lists.last_mut() {
+            g.push(*r);
+        }
+    }
+    let around: HashSet<usize> = lists.iter().filter(|(edge, _)| *edge == Some(false)).flat_map(|(_, g)| g.iter().map(|r| r.4)).collect();
+    if !refs.iter().any(|r| around.contains(&r.4)) {
+        return vec![];
+    }
+    let (mut out, mut seen): (Vec<RawRef>, HashSet<Vec<(u16, u32, u32)>>) = Default::default();
+    for (edge, g) in &lists {
+        let Some(edge) = *edge else { continue };
+        if !edge && out.is_empty() {
+            continue;
+        }
+        let key: Vec<_> = g.iter().map(|r| (r.0, r.1, r.2)).collect();
+        if !edge || seen.contains(&key) {
+            break;
+        }
+        // (a number no sketch entity has: a face named another way, not read)
+        if g.len() != 4 || g.iter().any(|r| r.2 >= 0x8000) {
+            return vec![];
+        }
+        seen.insert(key);
+        out.extend(g.iter().copied());
+    }
+    out
+}
+
+/// The two edges a full round takes away, each as four references like any fillet's edge. Such a
+/// fillet has no size: it lists three faces, one side, the other side and the face between them
+/// that it replaces, each headed by how many words of it follow (`06 00 00 00 00 03 00 00`) and
+/// then the faces around it in order. Empty where there are not exactly three such lists, or the
+/// third does not border both others.
+fn full_round_refs(b: &[u8], every: &[RawRef]) -> Vec<RawRef> {
+    let mut lists: Vec<&[RawRef]> = Vec::new();
+    for (n, r) in every.iter().enumerate() {
+        let Some(h) = r.4.checked_sub(LIST_HEAD_AT).map(|at| &b[at..at + 8]) else { continue };
+        if h[0] < 4 || h[1..] != [0, 0, 0, 0, 3, 0, 0] {
+            continue;
+        }
+        let Some(g) = every.get(n..n + h[0] as usize - 1).filter(|g| g.len() >= 5 && g.windows(2).all(|w| w[1].4 - w[0].4 <= 72)) else { return vec![] };
+        lists.push(g);
+    }
+    let [one, two, last] = lists[..] else { return vec![] };
+    let face = |r: &RawRef| (r.0, r.1, r.2);
+    let (middle, around) = (last[0], &last[1..]);
+    let mut out = Vec::new();
+    for side in [one[0], two[0]] {
+        let at: Vec<usize> = (0..around.len()).filter(|&n| face(&around[n]) == face(&side)).collect();
+        let [at] = at[..] else { return vec![] };
+        out.extend([middle, side, around[(at + around.len() - 1) % around.len()], around[(at + 1) % around.len()]]);
+    }
+    if face(&one[0]) == face(&two[0]) { vec![] } else { out }
+}
 
 /// A fillet's or chamfer's edges where its own faces aren't numbered 1…N in order: each edge a
 /// group headed `04 00 00 00 00 02 00 00`, a u32 and 16 bytes, then its four face references.
@@ -1043,6 +1458,58 @@ fn depth_sides(b: &[u8], recs: &[Record], k: usize, end: usize) -> Vec<(String, 
 
 /// An extrude's `moEndSpec_c` type: the u32 sixteen bytes into the object. The fixed object
 /// prefix and small enum reject drifted records that only carry the estimated class tag.
+fn raw_end_specs(b: &[u8], start: usize, end: usize) -> Vec<(u16, u32)> {
+    let end = end.min(b.len());
+    let mut out = Vec::new();
+    if start >= end || end - start < 34 { return out }
+    for p in start + 2..=end - 32 {
+        if b[p..p+4] != [0, 0, 1, 0] || b[p+4..p+16] != [0; 12]
+            || b[p+24..p+28] != [0; 4] || b[p+28..p+32] != [1, 0, 0, 1] { continue }
+        let tag = u16_at(b, p-2);
+        let (value, previous) = (u32_at(b, p+16), u32_at(b, p+20));
+        if tag & 0x8000 != 0 && tag != 0xffff && matches!(value, 1 | 2) && previous == value - 1 {
+            out.push((tag, value));
+        }
+    }
+    out
+}
+
+/// A chamfer's size beside its distance D1: (its angle D2, None, "D3") or (None, its second
+/// distance, that one's dimension: D3, or D2). 45 degrees where it has neither.
+fn chamfer_second(b: &[u8], recs: &[Record], start: usize, end: usize) -> (Option<f64>, Option<f64>, &'static str) {
+    let find = |dim: u8| find_in(b, &[0xff, 0xfe, 0xff, 0x02, b'D', 0, dim, 0], start, end);
+    let at = find(b'2');
+    let second = at.and_then(|j| param_value(b, j));
+    let owner = at.and_then(|j| recs.iter().filter(|x| x.offset <= j).next_back());
+    if let Some(a) = second.filter(|a| owner.is_some_and(|o| o.cls == "moAngleParameter_c") || (0.1 < *a && *a < std::f64::consts::PI)) {
+        return (Some(py_round(a.to_degrees(), 6)), None, "D3");
+    }
+    for (distance, dim) in [(second, "D2"), (find(b'3').and_then(|j| param_value(b, j)), "D3")] {
+        if let Some(d) = distance.filter(|d| 1e-7 < *d && *d < 10.0) {
+            return (None, Some(d * 1000.0), dim);
+        }
+    }
+    (Some(45.0), None, "D3")
+}
+
+#[cfg(test)]
+mod raw_end_spec_tests {
+    use super::*;
+
+    #[test]
+    fn requires_complete_tagged_layout_and_matching_previous_value() {
+        let mut b = vec![0x12, 0x80, 0, 0, 1, 0];
+        b.extend([0; 12]);
+        b.extend(2u32.to_le_bytes());
+        b.extend(1u32.to_le_bytes());
+        b.extend([0, 0, 0, 0, 1, 0, 0, 1]);
+        assert_eq!(raw_end_specs(&b, 0, b.len()), vec![(0x8012, 2)]);
+        assert!(raw_end_specs(&b, 0, b.len()-1).is_empty());
+        b[22] = 0;
+        assert!(raw_end_specs(&b, 0, b.len()).is_empty());
+    }
+}
+
 fn end_type(b: &[u8], recs: &[Record], k: usize, end: usize) -> Option<u32> {
     for r in &recs[k + 1..] {
         if r.offset >= end {
@@ -1060,22 +1527,100 @@ fn end_type(b: &[u8], recs: &[Record], k: usize, end: usize) -> Option<u32> {
             return Some(value);
         }
     }
+    // A shifted class number can hide a reused end-spec object. Require the
+    // fixed layout and tag in a second, separately named extrusion as well.
+    let extrude = |c: &str| matches!(c, BOSS | CUT | "moCut_c" | "moBoss_c");
+    if !extrude(&recs[k].cls) { return None }
+    let mine = raw_end_specs(b, recs[k].offset, end);
+    if mine.len() != 1 { return None }
+    let (tag, value) = mine[0];
+    for (j, r) in recs.iter().enumerate() {
+        if j == k || !extrude(&r.cls) || planes::name(b, r).is_none() { continue }
+        let stop = recs[j+1..].iter().find(|q| is_feature_class(&q.cls) && planes::name(b, q).is_some())
+            .map_or(b.len(), |q| q.offset);
+        let other = raw_end_specs(b, r.offset, stop);
+        if other.len() == 1 && other[0].0 == tag { return Some(value) }
+    }
     None
+}
+
+/// Read the feature id in a split's profile wrapper, within its own record range.
+/// Other wrapper layouts remain unresolved until their references are confirmed.
+/// The first valid face in a split's face wrapper names the selected face.
+/// Further references in the wrapper describe adjacent faces.
+fn split_face_ref(b: &[u8], recs: &[Record], k: usize, end: usize, feats: &[Feature]) -> (bool, Option<FaceRef>) {
+    let mut present = false;
+    let mut refs: Vec<(bool, u32, u32)> = Vec::new();
+    for r in &recs[k + 1..] {
+        if r.offset >= end { break; }
+        if r.cls != "moSingleFaceRef_w" { continue; }
+        present = true;
+        let p = data_start(b, r);
+        let hi = end.min(p + 256);
+        let mut at = p;
+        let mut found = None;
+        while let Some((_tag, fid, v, nxt, pos)) = face_ref_at(b, hi, at) {
+            at = pos + 24;
+            if fid == 0 || v >= 65536 { continue; }
+            if feats.iter().filter(|f| f.fid == fid && !matches!(f.kind.as_str(), "sketch" | "tbd" | "absorbed")).count() != 1 {
+                return (true, None);
+            }
+            found = Some((!((v == 0 || v == 1) && (nxt < 16 || nxt == 100000)), fid, v));
+            break;
+        }
+        let Some(face) = found else { return (true, None) };
+        refs.push(face);
+    }
+    if !present || refs.iter().any(|f| *f != refs[0]) { return (present, None); }
+    let (side, fid, v) = refs[0];
+    (true, Some(FaceRef { side, fid, v }))
+}
+
+fn split_whole_profile(recs: &[Record], k: usize, end: usize) -> bool {
+    let records: Vec<_> = recs[k + 1..].iter().take_while(|r| r.offset < end)
+        .filter(|r| !r.cls.starts_with("pre")).collect();
+    let profiles: Vec<_> = records.iter().enumerate().filter_map(|(i, r)| (r.cls == "moCompProfile_c").then_some(i)).collect();
+    if profiles.len() != 1 || profiles[0] == 0 || records[profiles[0]-1].cls != "moGeneralCurveRef_w"
+        || records.iter().filter(|r| r.cls == "moGeneralCurveRef_w").count() != 1 { return false; }
+    !records.iter().any(|r| (r.cls.ends_with("Ref_w") || r.cls.ends_with("Ref_c")) && r.cls != "moGeneralCurveRef_w")
+}
+
+fn split_profile(b: &[u8], recs: &[Record], k: usize, end: usize, feats: &[Feature]) -> (bool, Option<String>) {
+    let mut present = false;
+    let mut refs = Vec::new();
+    for r in &recs[k + 1..] {
+        if r.offset >= end { break; }
+        if r.cls != "moCompProfile_c" { continue; }
+        present = true;
+        let p = data_start(b, r);
+        if p + 4 > end || end > b.len() { return (true, None); }
+        if b[p + 1] & 0x80 == 0 || b[p + 2..p + 4] != [2, 0] { return (true, None); }
+        if p + 89 > end { return (true, None); }
+        let (marker, fid) = (u32_at(b, p + 81), u32_at(b, p + 85));
+        if marker != 18000 || fid == 0 { return (true, None); }
+        refs.push(fid);
+    }
+    if !present { return (false, None); }
+    if refs.iter().any(|id| *id != refs[0]) { return (true, None); }
+    let matches: Vec<_> = feats.iter().filter(|f| f.kind == "sketch" && f.fid == refs[0]
+        && f.sketch.as_ref().is_some_and(|s| !split_curve_ids(s).is_empty())).collect();
+    (true, (matches.len() == 1).then(|| matches[0].name.clone()))
 }
 
 fn straight_pattern_path(b: &[u8], start: usize, end: usize, feats: &[Feature]) -> Option<String> {
     let mut found = Vec::new();
     for f in feats {
         let Some(sk) = &f.sketch else { continue };
-        if f.kind != "sketch" || sk.used || sk.lines.len() != 1 || !sk.arcs.is_empty() || !sk.circles.is_empty() || f.fid == 0 {
+        if f.kind != "sketch" || sk.used || f.fid == 0 || straight_pattern_line(sk).is_none() {
             continue;
         }
-        let (a, c) = sk.lines[0];
-        let (Some(&p), Some(&q)) = (sk.points.get(&a), sk.points.get(&c)) else { continue };
-        if (q.0 - p.0).hypot(q.1 - p.1) < 1e-12 {
-            continue;
-        }
-        if b[start..end].windows(4).any(|w| w == f.fid.to_le_bytes()) {
+        // The curve-profile reference has a class tag, version 2, 39 zero
+        // bytes and the sketch ID. An ID elsewhere need not be the path.
+        if b[start..end].windows(49).any(|w| {
+            let tag = u16::from_le_bytes([w[0], w[1]]);
+            tag & 0x8000 != 0 && tag != 0xffff && w[2..6] == [2, 0, 0, 0]
+                && w[6..45].iter().all(|&v| v == 0) && w[45..49] == f.fid.to_le_bytes()
+        }) {
             found.push(f.name.clone());
         }
     }
@@ -1126,7 +1671,7 @@ fn kw_feature_types(kw: &str) -> HashMap<String, String> {
 }
 
 fn no_curves(sk: &Sketch) -> bool {
-    sk.lines.is_empty() && sk.arcs.is_empty() && sk.circles.is_empty() && sk.ellipses.is_empty() && sk.conics.is_empty()
+    sk.lines.is_empty() && sk.arcs.is_empty() && sk.circles.is_empty() && sk.ellipses.is_empty() && sk.conics.is_empty() && sk.splines.is_empty()
 }
 
 /// A sketch whose curves the feature stream doesn't hold (its record has a chain of points at
@@ -1144,6 +1689,8 @@ fn config_sketch(c: &[u8], tags: &Tags, at: &[usize], sk: &Sketch, kw_dims: Opti
         let e = at.get(i + 1).copied().unwrap_or(c.len());
         let mut alt = Sketch::new(&sk.name, sk.offset);
         alt.diameter_names = sk.diameter_names.clone();
+        alt.shown = sk.shown.clone();
+        alt.shown_unit = sk.shown_unit;
         read_sketch(c, tags, &mut alt, s, e, None, old);
         if std::env::var("SW2SC_TRACE").is_ok() {
             let names = |x: &Sketch| x.dims.iter().map(|d| d.name.clone()).collect::<Vec<_>>();
@@ -1171,6 +1718,48 @@ fn standalone_import_index(feats: &[Feature]) -> Option<usize> {
 
 }
 
+/// The outer option distinguishes an absent helix from incomplete dimensions.
+fn helix_dimensions(b: &[u8], start: usize, end: usize, kw: &str) -> Option<Option<(f64, f64)>> {
+    if find_in(b, b"moHelix_c", 0, b.len()).is_none() { return None; }
+    let mut hits = Vec::new();
+    for (_, name, typ) in kw_features(kw) {
+        if typ.as_deref() != Some("Helix/Spiral") { continue; }
+        let encoded: Vec<u16> = name.encode_utf16().collect();
+        if encoded.is_empty() || encoded.len() > 255 { continue; }
+        let mut key = vec![0xff, 0xfe, 0xff, encoded.len() as u8];
+        for c in encoded { key.extend_from_slice(&c.to_le_bytes()); }
+        let mut from = start;
+        while let Some(p) = find_in(b, &key, from, end) {
+            if p >= start + 2 && b[p-1] & 0x80 != 0 { hits.push(p + key.len()); }
+            from = p + key.len();
+        }
+    }
+    if hits.is_empty() { return None; }
+    if hits.len() != 1 { return Some(None); }
+    let mut vals = Vec::new();
+    for digit in [b'3', b'4', b'5'] {
+        let key = [0xff, 0xfe, 0xff, 2, b'D', 0, digit, 0];
+        let Some(pos) = find_in(b, &key, hits[0], end) else { return Some(None); };
+        if find_in(b, &key, pos + key.len(), end).is_some() { return Some(None); }
+        let Some(v) = b.get(..end).and_then(|bounded| param_value(bounded, pos))
+            .filter(|v| v.is_finite() && *v > 0.0) else { return Some(None); };
+        vals.push(v);
+    }
+    let (height, pitch, turns) = (vals[0], vals[1], vals[2]);
+    if turns > 1000.0 || (height - pitch * turns).abs() > 1e-10_f64.max(height * 1e-8) {
+        return Some(None);
+    }
+    Some(Some((pitch * 1000.0, turns)))
+}
+
+fn helix_circle(sk: &Sketch) -> bool {
+    sk.circles.len() == 1 && !sk.construction_circles.contains(&0)
+        && sk.points.contains_key(&sk.circles[0].0) && sk.circles[0].1.is_finite() && sk.circles[0].1 > 0.0
+        && (0..sk.lines.len()).all(|i| sk.construction.contains(&i))
+        && sk.arcs.is_empty() && sk.splines.is_empty() && sk.ellipses.is_empty()
+        && sk.conics.is_empty() && sk.spatial_lines.is_empty()
+}
+
 /// The part's features in order, or None when the stream can't be numbered.
 pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
     let stream = feature_stream(sw)?;
@@ -1189,6 +1778,7 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
         start = Some(archive::old_start_number(b, outside.as_ref())?);
     }
     let kw = sw.xml("swXmlContents/KeyWords").unwrap_or_default();
+    let walled = walled_extrudes(&kw);
     let recs = archive::records_typed(b, start, outside.as_ref(), true, Some(&kw_feature_types(&kw)));
     let kw_saved_types: HashMap<String, String> = kw_features(&kw).into_iter().filter_map(|(_e, name, kind)| kind.map(|k| (name, k))).collect();
     // each sketch's current dimensions by name, from KeyWords (a stale record isn't listed)
@@ -1209,6 +1799,7 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
     let mut origin_seen = false;
     // a record named as a dimension (`D2`) that KeyWords doesn't list as a feature is a
     // dimension's object under a drifted tag, not a feature
+    let kw_listed: HashSet<String> = kw_features(&kw).into_iter().map(|x| x.1).collect(); // extrudes and holes too
     let kw_feature_names: HashSet<String> = Regex::new(r#"<Feature id="\d+" Name="([^"]*)""#).unwrap().captures_iter(&kw).map(|c| unescape(&c[1])).collect();
     let dim_name = Regex::new(r"^D\d+$").unwrap();
     for (k, r) in recs.iter().enumerate() {
@@ -1218,14 +1809,14 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
         if !is_feature_class(&r.cls) || (r.cls == "moRefPlane_c" && !origin_seen) {
             continue;
         }
-        if let Some(nm) = planes::name(b, r) {
+        if let Some(nm) = planes::listed_name(b, r, &kw_listed) {
             if dim_name.is_match(&nm) && !kw_feature_names.contains(&nm) && !kw.is_empty() {
                 continue;
             }
             named.push((Some(k), r.clone(), nm));
         }
     }
-    let named = recover(b, named, &kw);
+    let named = holes_numbered_as_threads(recover(b, named, &kw), &kw);
     // the sketches the configuration's own stream (Config-0) holds: SolidWorks keeps some
     // sketches' curves there and an empty sketch in the feature stream
     let c0 = sw.streams.get(&stream.replace("-ResolvedFeatures", "")).map(|c| {
@@ -1240,29 +1831,59 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
     let mut learned: Tags = super::sketch::handle_tags_file(b, &tags, &recs);
     // the unit KeyWords shows lengths in (as mm), once a value has shown it
     let mut unit: Option<f64> = None;
+    // what the 3D sketches' handle tags name, learned sketch by sketch
+    let mut roles_3d = super::spatial::Learned::default();
     let mut local: Option<std::collections::HashMap<String, Vec<u8>>> = None;
     let mut out: Vec<Feature> = Vec::new();
+    let mut edge_tags: Vec<EdgeTags> = Vec::new();
     let mut last_sketch: Option<usize> = None; // index into out
     let fids: HashSet<u32> = named.iter().map(|x| fid(b, &x.1)).collect();
     let rec_offsets: Vec<usize> = recs.iter().map(|x| x.offset).collect();
+    // the rounds of an old file, which names a face by number once it has been written
+    let spans: Vec<(usize, usize)> = named.iter().enumerate()
+        .filter(|(_, (_, r, nm))| r.cls == CHAMFER || r.cls != "VarFillet_c" && is_fillet_class(&r.cls, kw_saved_types.get(nm).map(String::as_str)))
+        .map(|(n, (_, r, _))| (r.offset, named.get(n + 1).map_or(b.len(), |x| x.1.offset)))
+        .collect();
+    let old_edges = super::written_faces::edges(b, &spans, &fids, &tags);
+    let shown: Vec<(usize, usize, &[(String, String)])> = named.iter().enumerate().filter(|(_, x)| x.1.cls == SKETCH)
+        .map(|(n, (_, r, nm))| (r.offset, named.get(n + 1).map_or(b.len(), |x| x.1.offset), kw_sk_shown.get(nm).map_or(&[][..], |v| v)))
+        .collect();
+    let shown_unit = shown_unit(b, &shown, &UNITS);
     for n in 0..named.len() {
         let (k0, ref r, ref nm) = named[n];
-        let end = if n + 1 < named.len() { named[n + 1].1.offset } else { b.len() };
+        // A bitmap is embedded in its sketch's records. It can precede the
+        // sketch's actual sgSketch and curve handles in the stream.
+        let end = if r.cls == SKETCH {
+            named.iter().skip(n + 1).find(|(_, x, _)| x.cls != "moSketchBitmap_c")
+                .map_or(b.len(), |(_, x, _)| x.offset)
+        } else if n + 1 < named.len() { named[n + 1].1.offset } else { b.len() };
         let mut k = k0;
         if k.is_none() && r.cls != FILLET && r.cls != CHAMFER {
             // found by name: the records nearby stand in for it
             k = Some(rec_offsets.partition_point(|&o| o <= r.offset).saturating_sub(1));
         }
         let cls = r.cls.as_str();
-        // a Hole Wizard's 3D placement sketch found by name (KeyWords lists it as a sketch)
-        let hole_3d = cls == SKETCH && k0.is_none() && nm.starts_with("3D") && out.last().is_some_and(|x| x.cls == HOLE);
+        // a 3D sketch whose class tag isn't recognised, found by name (KeyWords lists it as any
+        // other sketch): its own point records say which it is
+        let is_3d = cls == "mo3DProfileFeature_c" || (cls == SKETCH && k0.is_none() && super::spatial::is_spatial(b, r.offset, end));
+        let mut sk3 = if is_3d { super::spatial::read_spatial_sketch(b, r.offset, end, &tags, &mut roles_3d) } else { Default::default() };
+        if kw_sketches.contains(nm) {
+            let keep = kw_sk_dims.get(nm);
+            sk3.dims.retain(|d| keep.is_some_and(|k| k.contains(&d.0)));
+            sk3.unread.retain(|d| keep.is_some_and(|k| k.contains(d)));
+        }
         let last_name = last_sketch.map(|i| out[i].name.clone());
         let mut f: Feature;
-        if cls == SKETCH && !hole_3d {
+        if cls.is_empty() {
+            f = Feature::new("tbd", nm, r.offset, cls);
+            f.reason = "extrusion kind not read".into();
+        } else if cls == SKETCH && !is_3d {
             let k = k.unwrap();
             let mut sk = Sketch::new(nm, r.offset);
             sk.end = end;
             sk.diameter_names = kw_sk_shown.get(nm).cloned().unwrap_or_default().iter().filter(|(_, text)| text.to_uppercase().contains("MOD-DIAM")).map(|(name, _)| name.clone()).collect();
+            sk.shown = kw_sk_shown.get(nm).cloned().unwrap_or_default().into_iter().collect();
+            sk.shown_unit = shown_unit;
             read_sketch(b, &tags, &mut sk, r.offset, end, Some(&mut learned), old_file);
             if let Some((c, ctags, at)) = c0.as_ref().filter(|_| no_curves(&sk)) {
                 if let Some(alt) = config_sketch(c, ctags, at, &sk, kw_sk_dims.get(nm), &mut c0_used, old_file) {
@@ -1275,6 +1896,8 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
             }
             recover_radius_dimensions(b, &tags, &mut sk, &kw, &kw_sk_shown.get(nm).cloned().unwrap_or_default());
             let (pl, how) = sketch_plane(b, &recs, k, &by_id, &by_off);
+            // the sketch right after a Hole Wizard hole is its placement sketch
+            let placement = out.last().is_some_and(|x| x.cls == HOLE);
             if pl.is_some() {
                 add_got(&mut sk, pl, &how, false);
             } else {
@@ -1286,13 +1909,13 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
                         add_got(&mut sk, pl, &format!("plane reference before it: {how}"), false);
                         // some files write a sketch's plane reference after it, among its own
                         // records (the one before is then another's): tried too
-                        let (pl2, how2) = plane_inside(b, &recs, r.offset, end, &by_id, &by_off);
+                        let (pl2, how2) = plane_inside(b, &recs, r.offset, end, &by_id, &by_off, placement);
                         add_got(&mut sk, pl2, &format!("plane reference after it: {how2}"), false);
                     }
                 }
             }
             if sk.planes.is_empty() {
-                let (pl, how) = plane_inside(b, &recs, r.offset, end, &by_id, &by_off);
+                let (pl, how) = plane_inside(b, &recs, r.offset, end, &by_id, &by_off, placement);
                 add_got(&mut sk, pl, &how, false);
             }
             // a sketch with references outside the part (drawn in an assembly, in context):
@@ -1586,7 +2209,7 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
                 if let Some(c) = at.filter(|&a| out[a].kind == "sheetconvert" && !out[a].bends_unread) {
                     // (not from the groups a fillet's edges may be written in: one not read
                     // leaves the bends to be found from the faces)
-                    let groups = edge_refs(b, &recs, k, end, &fids, fid(b, r), r.offset, false);
+                    let groups = edge_refs(b, &recs, k, end, &fids, fid(b, r), r.offset, false, false);
                     if let [g] = groups[..] {
                         out[c].edges.push((g[0], g[1]));
                         out[c].edge_ends.push((g[2], g[3]));
@@ -1647,6 +2270,7 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
             if let Some(d2) = kw_length(dims.get("D2").map(|s| s.as_str()), b, r.offset, end, &mut unit).filter(|&x| x > 0.0) {
                 f.hole.insert("depth2_mm".into(), serde_json::json!(d2));
             }
+            f.draft_deg_sides = extrude_drafts(|k| dims.get(k).cloned(), b, r.offset, end);
             if f.depth_mm.is_none_or(|v| v == 0.0) || f.thin_mm.is_none_or(|v| v == 0.0) {
                 f.kind = "tbd".into();
                 f.reason = "thin extrude's depth or thickness not read".into();
@@ -1663,7 +2287,9 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
             // (or one in another language whose name says boss and not cut)
             // (and one found by its name alone that names neither: see `recover`)
             let found_by_name = r.number == -1 && !says_boss(nm) && !says_cut(nm);
-            if f.kind == "cut" && (nm.starts_with("Boss") || nm.starts_with("Бобышка") || (says_boss(nm) && !says_cut(nm)) || found_by_name) {
+            // unless its record says which it is
+            if extrude_kind(b, r, walled.contains(nm.as_str())).is_some() {
+            } else if f.kind == "cut" && (nm.starts_with("Boss") || nm.starts_with("Бобышка") || (says_boss(nm) && !says_cut(nm)) || found_by_name) {
                 f.alt_kind = Some("boss".into());
             } else if f.kind == "boss" && (nm.starts_with("Cut") || nm.starts_with("Вырез") || nm.starts_with("Enl")) {
                 f.alt_kind = Some("cut".into());
@@ -1714,7 +2340,9 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
             let thin_record = !sheet
                 && recs[k.unwrap() + 1..].iter().take_while(|x| x.offset < end).any(|x| x.cls == "moThinOffsetSurfIdRep_c");
             if let Some(c) = re.captures(&kw) {
-                if let Some(d5) = kw_dims(&c[2]).into_iter().find(|d| d.0 == "D5") {
+                let dims = kw_dims(&c[2]);
+                f.draft_deg_sides = extrude_drafts(|k| dims.iter().find(|d| d.0 == k).map(|d| d.1.clone()), b, r.offset, end);
+                if let Some(d5) = dims.into_iter().find(|d| d.0 == "D5") {
                     if nm.contains("Thin") || c[1].contains("Thin") || thin_record {
                         f.thin_mm = kw_length(Some(&d5.1), b, r.offset, end, &mut unit);
                     }
@@ -1745,7 +2373,8 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
             // Keep the named radii and selected faces until their endpoint associations are read.
             f = Feature::new("tbd", nm, r.offset, cls);
             f.reason = "variable fillet edge and radius associations unresolved".into();
-            let mut dims = kw_feature(&kw, nm).map(|v| kw_dims(&v)).unwrap_or_default();
+            // A self-closing feature must not borrow the following feature's dimensions.
+            let mut dims = kw_feature_own(&kw, nm).map(|v| kw_dims(&v)).unwrap_or_default();
             dims.sort_by_key(|(name, _)| name.strip_prefix('D').and_then(|n| n.parse::<u32>().ok()).unwrap_or(u32::MAX));
             let mut radius_unit = unit;
             for (name, value) in dims {
@@ -1768,6 +2397,8 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
                         f.variable_edge_ids.push(id);
                         f.edges.push(edge);
                     }
+                    f.variable_edge_controls = variable_edge_controls(
+                        &f.variable_edge_ids, &f.variable_radii_mm, &f.variable_radius_points);
                 }
             }
         } else if cls == CHAMFER || is_fillet_class(cls, kw_saved_types.get(nm).map(String::as_str)) {
@@ -1786,7 +2417,6 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
                 }
             }
             let d1 = [0xff, 0xfe, 0xff, 0x02, b'D', 0, b'1', 0];
-            let d2n = [0xff, 0xfe, 0xff, 0x02, b'D', 0, b'2', 0];
             if rad.is_none() {
                 rad = find_in(b, &d1, r.offset, end).and_then(|j| param_value(b, j));
             }
@@ -1796,21 +2426,49 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
                 let d = kw_feature_own(&kw, nm).and_then(|i| kw_dims(&i).into_iter().find(|d| d.0 == "D1")).map(|d| unescape(&d.1));
                 rad = d.and_then(|t| kw_length(Some(t.trim().trim_start_matches('R')), b, r.offset, end, &mut unit)).map(|mm| mm / 1000.0);
             }
-            let groups = edge_refs(b, &recs, k, end, &fids, fid(b, r), r.offset, true);
+            if rad.is_none() && cls != CHAMFER {
+                rad = super::written_faces::shown_radius(b, r.offset, end);
+            }
+            let (groups, mut tagged) = edge_refs_tagged(b, &recs, k, end, &fids, fid(b, r), r.offset, true, false, f.kind == "fillet", false);
             f.edges = groups.iter().map(|g| (g[0], g[1])).collect();
             f.edge_ends = groups.iter().map(|g| (g[2], g[3])).collect();
+            let (explicit, mut alt_tagged) = if find_in(b, &GROUP_HEAD, r.offset, end).is_some() {
+                edge_refs_tagged(b, &recs, k, end, &fids, fid(b, r), r.offset, true, true, f.kind == "fillet", false)
+            } else { Default::default() };
+            if !explicit.is_empty() && explicit != groups {
+                let edges = explicit.iter().map(|g| (g[0], g[1])).collect();
+                let ends = explicit.iter().map(|g| (g[2], g[3])).collect();
+                if groups.is_empty() { f.edges = edges; f.edge_ends = ends; tagged = alt_tagged.clone(); }
+                else { f.edge_alternatives.push((edges, ends)); }
+            }
+            let unsized_in_kw = || kw_saved_types.contains_key(nm) && kw_feature_own(&kw, nm).is_none_or(|i| kw_dims(&i).is_empty());
+            if rad.is_none() && cls == FILLET && unsized_in_kw() {
+                // KeyWords lists it without a size: a full round
+                let (groups, round_tagged) = edge_refs_tagged(b, &recs, k, end, &fids, fid(b, r), r.offset, true, false, true, true);
+                if !groups.is_empty() {
+                    f.full_round = true;
+                    f.edge_alternatives.clear();
+                    f.edges = groups.iter().map(|g| (g[0], g[1])).collect();
+                    f.edge_ends = groups.iter().map(|g| (g[2], g[3])).collect();
+                    (tagged, alt_tagged) = (round_tagged, vec![]);
+                }
+            }
+            if let Some(old) = old_edges.get(&r.offset).filter(|_| !f.full_round) {
+                f.edges = old.iter().map(|q| (q[0], q[1])).collect();
+                f.edge_ends = old.iter().map(|q| (q[2], q[3])).collect();
+                f.edge_alternatives.clear();
+                (tagged, alt_tagged) = (vec![], vec![]);
+            }
+            edge_tags.push((r.offset, tagged, alt_tagged));
             if f.kind == "chamfer" {
                 rad = find_in(b, &d1, r.offset, end).and_then(|j| param_value(b, j));
-                let j2 = find_in(b, &d2n, r.offset, end);
-                let d2 = j2.and_then(|j| param_value(b, j));
-                let owner = j2.and_then(|j| recs.iter().filter(|x| x.offset <= j).next_back());
-                match d2 {
-                    Some(d2) if owner.is_some_and(|o| o.cls == "moAngleParameter_c") || (0.1 < d2 && d2 < std::f64::consts::PI) => {
-                        f.chamfer_deg = Some(py_round(d2.to_degrees(), 6));
+                if rad.is_none() {
+                    let d = kw_feature_own(&kw, nm).and_then(|i| kw_dims(&i).into_iter().find(|d| d.0 == "D1")).map(|d| unescape(&d.1));
+                    if let Some(t) = d.filter(|t| shown_number(t).is_some() && !t.contains('/')) {
+                        rad = super::written_faces::shown_distance(b, r.offset, end, |mm| shown_as(Some(&t), mm));
                     }
-                    Some(d2) if 1e-7 < d2 && d2 < 10.0 => f.chamfer_mm2 = Some(d2 * 1000.0),
-                    _ => f.chamfer_deg = Some(45.0),
                 }
+                (f.chamfer_deg, f.chamfer_mm2, f.chamfer_dim2) = chamfer_second(b, &recs, r.offset, end);
             }
             let sheet = out.iter().any(|x| x.kind == "sheetbase");
             // a record named as a dimension is (`D2`) that KeyWords doesn't list as a feature: a
@@ -1825,6 +2483,7 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
                     f.kind = "absorbed".into();
                     f.reason = "a dimension's record, not a feature (KeyWords doesn't list it)".into();
                 }
+                _ if f.full_round => {}
                 Some(v) if v != 0.0 && 1e-7 < v && v < 10.0 && !f.edges.is_empty() => f.radius_mm = Some(v * 1000.0),
                 // in sheet metal, a fillet whose edges aren't read rounds corners through the
                 // sheet's thickness as a rule: tried as a break corner is
@@ -1862,14 +2521,11 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
                 f.kind = "tbd".into();
                 f.reason = "hole's size not read".into();
             }
-            // a slot's length: in the Hole Wizard's data after its size's text, in metres, end to
-            // end or from centre to centre; each slot as built after it says which
-            let lower = nm.to_lowercase();
-            if lower.contains("langloch") || lower.contains("slot") {
-                if let Some((l, after)) = slot_length(&b[r.offset.min(b.len())..stop.min(b.len())]) {
-                    f.hole.insert("slot_length".into(), json!(py_round(l * 1000.0, 9)));
-                    f.hole.insert("slot_after".into(), json!(after.iter().map(|v| py_round(v * 1000.0, 9)).collect::<Vec<_>>()));
-                }
+            // the hole's own data says whether it is a slot, whatever it is named: its length is
+            // in metres, end to end or from centre to centre; each slot as built after it says which
+            if let Some((l, after)) = slot_length(&b[r.offset.min(b.len())..stop.min(b.len())]) {
+                f.hole.insert("slot_length".into(), json!(py_round(l * 1000.0, 9)));
+                f.hole.insert("slot_after".into(), json!(after.iter().map(|v| py_round(v * 1000.0, 9)).collect::<Vec<_>>()));
             }
         } else if cls == "moDraft_c" {
             // a draft: its angle (its angle parameter, or KeyWords' D1), the neutral face (the
@@ -1902,7 +2558,10 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
             f.angle_deg = deg.map_or(0.0, |a| py_round(a, 9));
             f.draft_deg = deg.filter(|&a| a != 0.0);
             f.mirror_face = neutral;
-            if deg.is_none_or(|a| a == 0.0) || neutral.is_none() || faces.is_empty() {
+            f.draft_record = f.draft_deg.and_then(|_| recorded_draft(b, r.offset, end));
+            if f.draft_record.is_some() {
+                // the record gives the neutral plane, the pull and a point on each face
+            } else if deg.is_none_or(|a| a == 0.0) || neutral.is_none() || faces.is_empty() {
                 f.kind = "tbd".into();
                 f.reason = "draft's angle or faces not read".into();
             } else if faces.len() > 1 {
@@ -1969,8 +2628,11 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
                 f.reason = "solid made sheet metal with no sheet metal settings read".into();
             }
         } else if cls == "moCombineBodies_c" {
-            f = Feature::new("absorbed", nm, r.offset, cls);
-            f.reason = "combine of bodies: the converter joins bodies as it goes".into();
+            // Its operation and bodies are read (combines.rs), but not which body of the design
+            // each is, so it isn't written: joining every boss instead can give another solid.
+            f = Feature::new("tbd", nm, r.offset, cls);
+            (f.combine, f.combine_bodies) = super::combines::read_combine(b, r.offset, end);
+            f.reason = super::combines::reason(f.combine, &f.combine_bodies);
         } else if cls == "moSweep_c" || cls == "moSweepCut_c" {
             // a sweep: a profile and a path, the two sketches before it (the profile the one
             // with a closed loop; the search tries them the other way round too)
@@ -1982,6 +2644,16 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
                 let (prof, path) = if closed(a) && !closed(c) { (a, c) } else { (c, a) };
                 f.profile = Some(out[prof].name.clone());
                 f.path = Some(out[path].name.clone());
+                if out[path].offset < out[prof].offset {
+                    if let Some(helix) = helix_dimensions(b, out[path].offset, out[prof].offset, &kw) {
+                        if helix.is_some() && helix_circle(out[path].sketch.as_ref().unwrap()) {
+                            f.helix = helix;
+                        } else {
+                            f.kind = "tbd".into();
+                            f.reason = "helix dimensions or circular path not read".into();
+                        }
+                    }
+                }
                 out[prof].sketch.as_mut().unwrap().used = true;
                 out[path].sketch.as_mut().unwrap().used = true;
             } else {
@@ -2024,10 +2696,10 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
                 }
             }
         } else if cls == "moRib_c" {
-            // a rib's wall is only in the part's saved solid, not decoded from its record; copying
-            // it would be reconstructing the answer. Left TBD until genuinely decoded (see Python)
-            f = Feature::new("tbd", nm, r.offset, cls);
-            f.reason = "rib: its wall is only in the saved solid, not decoded from the record yet".into();
+            // its thickness, the side of its sketch the wall lies on and the sketch (ribs.rs)
+            f = Feature::new("rib", nm, r.offset, cls);
+            let dims: Vec<String> = kw_feature_own(&kw, nm).map(|i| kw_dims_any(&i)).unwrap_or_default().into_iter().map(|d| d.0).collect();
+            super::ribs::read_rib(&mut f, b, r.offset, end, &dims, &mut out, last_sketch);
         } else if cls == "moMoveFace_c" {
             // a move face (offset): KeyWords' D1 its distance. Which faces are found from the
             // part's own solid (search). (A draft is read above, from its records.)
@@ -2055,7 +2727,7 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
             // counts and spacings are KeyWords' dimensions: D1 count, D3 spacing / angle, D2 the
             // second count, D4 the second spacing
             f = Feature::new("pattern", nm, r.offset, cls);
-            let dims: Vec<(String, String)> = kw_feature(&kw, nm).map(|i| kw_pattern_dims(&i)).unwrap_or_default();
+            let dims: Vec<(String, String)> = kw_feature_own(&kw, nm).map(|i| kw_pattern_dims(&i)).unwrap_or_default();
             let mut dmap: HashMap<String, String> = dims.iter().cloned().collect();
             if kind == "linear" {
                 if let Some((count, spacing)) = fixed_pattern_dims(&dims) {
@@ -2065,16 +2737,35 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
             }
             let val = |k: &str| dmap.get(k).and_then(|v| first_number(&unescape(v), true));
             let angle = dims.iter().find(|(_, v)| unescape(v).contains('°')).and_then(|(k, _)| val(k));
+            let held = super::patterns::recorded_values(b, r.offset, end, kind);
+            let some = |x: Option<f64>| x.filter(|&v| v != 0.0);
+            let count1 = some(val("D1")).or(held.count1).or(val("D1"));
+            let angle = some(angle).or(held.angle).or(angle);
+            let mut spacing1 = None;
             f.pattern.insert("kind".into(), json!(kind));
-            f.pattern.insert("count1".into(), num_or_null(val("D1")));
+            f.pattern.insert("count1".into(), num_or_null(count1));
+            let mut second = false;
             if kind == "circular" {
                 f.pattern.insert("angle".into(), num_or_null(angle));
             } else {
-                let s1 = kw_length(dmap.get("D3").map(|s| s.as_str()), b, r.offset, end, &mut unit);
-                f.pattern.insert("spacing1".into(), num_or_null(s1));
-                f.pattern.insert("count2".into(), num_or_null(val("D2")));
-                let s2 = kw_length(dmap.get("D4").map(|s| s.as_str()), b, r.offset, end, &mut unit);
-                f.pattern.insert("spacing2".into(), num_or_null(s2));
+                // the record's own spacing where it rounds to the one shown: a shown `2` alone
+                // would also take another length near it
+                let mut length = |k: &str, v: Option<f64>| {
+                    let shown = dmap.get(k).map(|s| s.as_str());
+                    v.filter(|&v| shown_as(shown, v)).or_else(|| kw_length(shown, b, r.offset, end, &mut unit))
+                };
+                spacing1 = length("D3", held.spacing1);
+                let count2 = some(val("D2")).or(held.count2.filter(|&n| n > 1.0));
+                let spacing2 = count2.and_then(|_| length("D4", held.spacing2));
+                second = count2.is_some_and(|n| n > 1.0);
+                f.pattern.insert("spacing1".into(), num_or_null(spacing1));
+                f.pattern.insert("count2".into(), num_or_null(count2));
+                f.pattern.insert("spacing2".into(), num_or_null(spacing2));
+            }
+            if kind != "curve" {
+                for (k, v) in super::patterns::placement(b, r.offset, end, kind, second) {
+                    f.pattern.insert(k.into(), v);
+                }
             }
             if kind == "curve" {
                 f.path = straight_pattern_path(b, r.offset, end, &out);
@@ -2085,10 +2776,10 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
                 f.pattern.insert("skip".into(), json!(skip));
             }
             let zero = |x: Option<f64>| x.is_none_or(|v| v == 0.0);
-            if kind == "curve" && (zero(val("D1")) || zero(val("D3")) || f.path.is_none()) {
+            if kind == "curve" && (zero(count1) || zero(spacing1) || f.path.is_none()) {
                 f.kind = "tbd".into();
                 f.reason = "curve pattern's straight path, count or spacing not read".into();
-            } else if zero(val("D1")) || (kind == "circular" && zero(angle)) || (kind == "linear" && zero(val("D3"))) {
+            } else if zero(count1) || (kind == "circular" && zero(angle)) || (kind == "linear" && zero(spacing1)) {
                 f.kind = "tbd".into();
                 f.reason = "pattern's counts not read".into();
             }
@@ -2145,13 +2836,28 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
                     None => {}
                 }
             }
-            let sk_ok = last_sketch.and_then(|li| out[li].sketch.as_ref().map(|s| !s.used && !s.lines.is_empty()).filter(|x| *x).map(|_| li));
             if f.mirror_planes.is_empty() {
-                if let Some(li) = sk_ok {
-                    f.profile = Some(out[li].name.clone());
-                } else {
+                let (explicit, profile) = k.map_or((false, None), |k| split_profile(b, &recs, k, end, &out));
+                let (face_present, face) = k.map_or((false, None), |k| split_face_ref(b, &recs, k, end, &out));
+                if explicit {
+                    let same = last_sketch.is_some_and(|i| Some(&out[i].name) == profile.as_ref()
+                        && out[i].sketch.as_ref().is_some_and(|s| !s.used));
+                    let source = profile.as_ref().and_then(|p| out.iter().find(|x| &x.name == p))
+                        .and_then(|x| x.sketch.as_ref());
+                    let single = source.is_some_and(single_split_curve);
+                    let whole = k.is_some_and(|k| split_whole_profile(&recs, k, end));
+                    let chain = whole && source.is_some_and(|s| !split_curve_chain(s).is_empty());
+                    f.split_chain = chain;
+                    f.profile = if single || chain || (same && !whole) { profile } else { None };
+                }
+                else if face_present { f.mirror_face = face; }
+                else {
+                    f.profile = last_sketch.and_then(|li| out[li].sketch.as_ref()
+                        .filter(|s| !s.used && !split_curve_ids(s).is_empty()).map(|_| out[li].name.clone()));
+                }
+                if f.profile.is_none() && f.mirror_face.is_none() {
                     f.kind = "tbd".into();
-                    f.reason = "split's tool (plane or sketch) not read".into();
+                    f.reason = "split's tool (plane, sketch or face) not read".into();
                 }
             }
         } else if IMPORTED.contains(&cls) {
@@ -2175,7 +2881,7 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
             // reconstructing the answer. Left TBD until genuinely decoded (see Python)
             f = Feature::new("tbd", nm, r.offset, cls);
             f.reason = "surface cut: its surface is only in the saved solid, not decoded from the record yet".into();
-        } else if cls == "mo3DProfileFeature_c" && out.last().is_some_and(|x| x.cls == HOLE) {
+        } else if is_3d && out.last().is_some_and(|x| x.cls == HOLE) {
             // a Hole Wizard hole's 3D placement sketch: its points become a sketch of points on a
             // plane through them
             // the points its point records flag as the hole's (2) first, then those flagged 1 or
@@ -2193,14 +2899,23 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
                     }
                 }
             }
-            let placed = sets.iter().find_map(|s| {
+            let held = super::spatial::hole_placement(nm, r.offset, &sk3, None);
+            let own: Vec<[f64; 3]> = if held.is_none() {
+                sk3.points.iter().filter(|p| p.id != super::spatial::NO_ID && p.kind == 1).map(|p| p.xyz).collect()
+            } else {
+                vec![]
+            };
+            if !own.is_empty() {
+                sets.insert(0, own.iter().map(|p| (*p, 2)).collect());
+            }
+            let placed = held.or_else(|| sets.iter().find_map(|s| {
                 let pts: Vec<[f64; 3]> = s.iter().map(|x| x.0).collect();
                 let mut sk = placement_from_3d(nm, r.offset, &pts)?;
                 for (k, (_, fl)) in s.iter().enumerate() {
                     sk.point_flags.insert(k as u32 + 1, *fl);
                 }
                 Some(sk)
-            });
+            }));
             match placed {
                 None => {
                     f = Feature::new("tbd", nm, r.offset, cls);
@@ -2214,22 +2929,14 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
                     f.sketch = Some(sk);
                 }
             }
-        } else if cls == "mo3DProfileFeature_c" {
+            f.placed3d = Some(sk3.clone()).filter(|_| !own.is_empty());
+        } else if is_3d {
             // a 3D sketch: a profile on a 3D surface (not a plane), used for sweep paths,
             // 3D patterns, etc. Its points are read from the record; the sketch is written
             // as a regular sketch with points (the surface is chosen in the rebuild)
             let pts = points_3d_found(b, r.offset, end);
-            let mut spatial = None;
-            if !(out.last().is_some_and(|f| f.cls == HOLE)) {
-                let lines = super::spatial::read_spatial_lines(b, r.offset, end, &tags);
-                if !lines.is_empty() {
-                    let mut sk = Sketch::new(nm, r.offset);
-                    sk.spatial_lines = lines;
-                    sk.add_plane(&(STANDARD_PLANES[0], [0.0, 0.0, 0.0]), "3D sketch in model coordinates", false);
-                    sk.problems.push("3D sketch: straight handles read; remaining entities and path selection unresolved".into());
-                    spatial = Some(sk);
-                }
-            }
+            let lines = super::spatial::read_spatial_lines(b, r.offset, end, &tags);
+            let spatial = super::spatial::drawn_sketch(nm, r.offset, &sk3, lines);
             match spatial.or_else(|| if pts.is_empty() { None } else { placement_from_3d(nm, r.offset, &pts) }) {
 
                 None => {
@@ -2247,7 +2954,7 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
             f = Feature::new("tbd", nm, r.offset, cls);
             f.reason = format!("{cls} not converted yet");
         }
-        if cls != SKETCH {
+        if cls != SKETCH && cls != "moSketchBitmap_c" {
             if let Some(li) = last_sketch {
                 if !out[li].sketch.as_ref().unwrap().used {
                     // every feature is preceded by the plane of the sketch it uses
@@ -2266,12 +2973,14 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
         if (f.kind == "boss" || f.kind == "cut") && matches!(f.end_type, Some(3..=5)) {
             if let Some(k) = k {
                 (f.end_plane, f.end_point) = super::endrefs::read_end_reference(b, &recs, k, end, &by_id);
+                f.end_face = super::endrefs::read_end_face(b, &recs, k, end, &out);
             }
             if matches!(f.end_type, Some(3 | 4)) {
                 f.through_all = false;
                 f.depth_mm = None;
             }
         }
+        f.bbox_center_mm = bbox_center_mm(b, &recs, r.offset, end);
         f.fid = fid(b, r);
         // Spatial placement sketches do not replace the last planar profile.
         let is_sketch = cls == SKETCH && f.kind == "sketch";
@@ -2280,12 +2989,16 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
             last_sketch = Some(out.len() - 1);
         }
     }
+    let hidden = crate::visibility::hidden_features(sw.streams.get(crate::visibility::STREAM).map_or(&[][..], |b| b));
+    for f in &mut out {
+        f.hidden = hidden.contains(&f.fid);
+    }
     shared_sketches(&mut out);
     // the first sketch with no plane reference at all: the three standard planes, for the
     // rebuild check to choose between (see the Python)
     if let Some(first) = out.iter_mut().find(|f| f.kind == "sketch") {
         let sk = first.sketch.as_mut().unwrap();
-        if sk.planes.is_empty() && !(sk.lines.is_empty() && sk.arcs.is_empty() && sk.circles.is_empty()) {
+        if sk.planes.is_empty() && !(sk.lines.is_empty() && sk.arcs.is_empty() && sk.circles.is_empty() && sk.splines.is_empty()) {
             for fr in STANDARD_PLANES {
                 sk.add_plane(&(fr, [0.0, 0.0, 0.0]), "no plane reference: a standard plane tried", false);
             }
@@ -2420,9 +3133,12 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
         }
     }
     super::sources::read_sources(b, &recs, &mut out);
+    apply_end_faces(&mut out, &edge_tags);
     let mut out = place_holes(out);
+    super::ribs::finish(&mut out, b);
+    super::regions::read(b, &mut out);
     // NOTE: the saved solid is used ONLY by the rebuild check, never to source feature geometry
-    // here. The former solid-evidence passes reconstructed fillet/draft/hole/rib/surface geometry
+    // here. The former solid-evidence passes reconstructed fillet/draft/hole/surface geometry
     // from the answer; they are no longer called, and the features that needed them are TBD until
     // decoded from the records. The code is kept for that genuine decode. See the Python.
     // A standalone import can be stored in the unnamed partition. A modified
@@ -2454,7 +3170,7 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
     }
     for f in out.iter_mut() {
         if (f.kind == "moveface" && f.move_selection.is_empty())
-            || (f.kind == "draft" && f.draft_selection.is_none() && f.draft_faces.is_empty()) {
+            || (f.kind == "draft" && f.draft_record.is_none() && f.draft_selection.is_none() && f.draft_faces.is_empty()) {
             f.reason = format!("{}'s faces are only in the saved solid, not decoded from the record yet", f.kind);
 
             f.kind = "tbd".into();
@@ -2463,6 +3179,7 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
             f.kind = "tbd".into();
         }
     }
+    super::sketch::settle_axes(b, out.iter_mut().filter_map(|f| f.sketch.as_mut()).collect());
     Some(out)
 }
 
@@ -2474,10 +3191,11 @@ pub fn feature_refs(sw: &SwFile, name: &str) -> Vec<(String, u32, u32, usize)> {
     let Some(start) = archive::start_number(b) else { return vec![] };
     let kw = sw.xml("swXmlContents/KeyWords").unwrap_or_default();
     let recs = archive::records_typed(b, Some(start), None, true, Some(&kw_feature_types(&kw)));
+    let kw_listed: HashSet<String> = kw_features(&kw).into_iter().map(|x| x.1).collect();
     let mut named: Vec<Named> = Vec::new();
     for (k, r) in recs.iter().enumerate() {
         if is_feature_class(&r.cls) {
-            if let Some(nm) = planes::name(b, r) {
+            if let Some(nm) = planes::listed_name(b, r, &kw_listed) {
                 named.push((Some(k), r.clone(), nm));
             }
         }
@@ -2738,7 +3456,7 @@ fn placement_from_3d(name: &str, offset: usize, pts: &[[f64; 3]]) -> Option<Sket
         let l = dot(a, a).sqrt();
         [a[0] / l, a[1] / l, a[2] / l]
     };
-    let o = pts[0];
+    let o = *pts.first()?; // (no point read: nothing to place)
     // the first point farthest from o (as Python's max keeps the first of equals)
     let mut far = pts[0];
     for p in pts {
@@ -2836,7 +3554,7 @@ fn edge_extrudes_as_tabs(out: &mut Vec<Feature>) {
         }
         let sk = out[pi].sketch.as_ref().unwrap();
         let lines: Vec<(u32, u32)> = sk.lines.iter().enumerate().filter(|(n, _)| !sk.construction.contains(n)).map(|(_, l)| *l).collect();
-        if lines.len() != 4 || sk.arcs.len() > sk.arc_construction.len() || !sk.circles.is_empty() || !sk.ellipses.is_empty() {
+        if lines.len() != 4 || sk.arcs.len() > sk.arc_construction.len() || !sk.circles.is_empty() || !sk.ellipses.is_empty() || !sk.splines.is_empty() {
             continue;
         }
         let Some(pts) = lines.iter().flat_map(|(a, b)| [sk.points.get(a), sk.points.get(b)]).collect::<Option<Vec<_>>>() else { continue };
@@ -3011,6 +3729,43 @@ fn rotation_planes(sk: &mut Sketch) {
     }
 }
 
+/// Try first the plane a hole's placement sketch records as a transform into its own axes.
+///
+/// A plane reference can hold the plane as a rotation and a translation expressed in the plane's
+/// axes: the axes are then the rotation's columns, the origin the translation taken back through
+/// it. Without a translation, or where a named plane settled the frame, the order stays.
+fn placement_rotation_first(sk: &mut Sketch) {
+    let Some(((axes, t), how)) = sk.planes.first() else { return };
+    if !how.contains("rotation in") || !how.ends_with("plane reference") || !t.iter().any(|v| v.abs() > 1e-12) || sk.planes[1..].iter().any(|p| p.1 == *how) {
+        return;
+    }
+    let (cols, origin) = (transpose(axes), inverse_rotation_origin(axes, *t));
+    let close = |a: &V3, b: &V3| (0..3).map(|i| (a[i] - b[i]).powi(2)).sum::<f64>().sqrt() < 1e-9;
+    let same = |p: &Frame| p.0.iter().zip(&cols).all(|(a, b)| close(a, b)) && close(&p.1, &origin);
+    if let Some(i) = sk.planes.iter().position(|(p, _)| same(p)) {
+        let first = sk.planes.remove(i);
+        sk.planes.insert(0, first);
+    }
+}
+
+/// A record that is a cosmetic thread by its class number alone, corrected to a Hole Wizard hole
+/// where KeyWords lists that name as one and a sketch follows it. The numbering can drift. A
+/// hole's named sizes prove nothing here: the thread of a tapped hole carries them too.
+fn holes_numbered_as_threads(mut named: Vec<Named>, kw: &str) -> Vec<Named> {
+    let is_sketch = |x: &Named| x.1.cls == SKETCH || x.1.cls == "mo3DProfileFeature_c";
+    let listed: HashSet<String> = kw_features(kw).into_iter().filter(|x| x.0 == "HoleWizard").map(|x| x.1).collect();
+    let holes: Vec<usize> = (0..named.len())
+        .filter(|&n| {
+            let (_, r, nm) = &named[n];
+            r.cls == "moCosmeticThread_c" && !r.new_class && listed.contains(nm) && named.get(n + 1).is_some_and(is_sketch)
+        })
+        .collect();
+    for n in holes {
+        named[n].1.cls = HOLE.into();
+    }
+    named
+}
+
 /// A hole's placement sketch goes before it; transposed rotations as later candidates; unused
 /// plane-less sketches absorbed; profiles with no curves TBD; fillets after what they round.
 /// The faces of the part's own solid by the tag SolidWorks puts on each (with help from
@@ -3119,6 +3874,17 @@ fn absorb_surface_inputs(feats: &mut [Feature]) {
             }
         }
     }
+}
+
+/// The draft angles KeyWords lists for an extrude, in degrees: D3 its first direction's, D4 its
+/// second's (None for a straight side); None where it has none. Which way the walls lean is not
+/// read: the rebuild check tries both.
+fn extrude_drafts(dim: impl Fn(&str) -> Option<String>, b: &[u8], lo: usize, hi: usize) -> Option<[Option<f64>; 2]> {
+    let out = ["D3", "D4"].map(|k| {
+        let t = dim(k)?.replace("&#176;", "\u{b0}").replace("&deg;", "\u{b0}");
+        t.contains('\u{b0}').then(|| kw_angle(&t, b, lo, hi)).flatten().filter(|v| *v > 0.0 && *v < 89.0)
+    });
+    out.iter().any(Option::is_some).then_some(out)
 }
 
 /// A KeyWords angle in degrees ("12.5°"), exact where the record (`b[lo..hi]`) keeps a double
@@ -3663,11 +4429,31 @@ fn correct_repeated_sketches(sw: &SwFile, feats: &mut [Feature]) {
 fn shared_sketches(out: &mut Vec<Feature>) {
     static RE: OnceLock<Regex> = OnceLock::new();
     let re = RE.get_or_init(|| Regex::new(r"^(.*)<\d+>$").unwrap());
+    // SolidWorks makes the copy as the feature is made, so its id is the feature's and one, and its
+    // record comes after the feature's: the sketch before that one in the records is another feature's
+    let solid = |f: &Feature| ["boss", "cut", "revolve", "revcut"].contains(&f.kind.as_str());
+    let owner: HashMap<String, usize> = out.iter().filter(|f| f.kind == "sketch" && f.fid != 0 && re.is_match(&f.name))
+        .filter_map(|f| Some((f.name.clone(), out.iter().rposition(|g| g.fid != 0 && g.kind != "sketch" && g.fid == f.fid - 1)?))).collect();
+    let mut real: Option<String> = None;
+    for i in 0..out.len() {
+        if out[i].kind == "sketch" && !re.is_match(&out[i].name) {
+            real = Some(out[i].name.clone());
+        } else if real.is_some() && solid(&out[i]) && out[i].profile.as_ref().and_then(|p| owner.get(p)).is_some_and(|&o| o != i) {
+            out[i].profile = real.clone();
+        }
+    }
     let base: HashMap<String, Sketch> = out
         .iter()
         .filter_map(|f| f.sketch.as_ref().filter(|s| !s.points.is_empty()).map(|s| (f.name.clone(), s.clone())))
         .collect();
     let mut moves: Vec<(String, usize, String, usize)> = Vec::new();
+    for index in 0..out.len() {
+        let Some(&made) = owner.get(&out[index].name).filter(|_| out[index].kind == "sketch") else { continue };
+        if solid(&out[made]) && re.captures(&out[index].name).is_some_and(|m| base.contains_key(&m[1])) {
+            out[made].profile = Some(out[index].name.clone());
+            moves.push((out[index].name.clone(), out[index].offset, out[made].name.clone(), out[made].offset));
+        }
+    }
     for index in 0..out.len() {
         let Some(s) = out[index].sketch.as_ref() else { continue };
         if !s.points.is_empty() || !s.planes.is_empty() {
@@ -3683,6 +4469,9 @@ fn shared_sketches(out: &mut Vec<Feature>) {
         new.used = false;
         new.planes = src.planes.iter().map(|(fr, how)| (*fr, format!("shared sketch: {}'s {}", src.name, how))).collect();
         out[index].sketch = Some(new);
+        if owner.contains_key(&out[index].name) {
+            continue;
+        }
         let previous = (0..index).rev().find(|&i| {
             ["boss", "cut"].contains(&out[i].kind.as_str()) && out[i].profile.as_deref() == Some(base_name.as_str())
         });
@@ -3700,95 +4489,49 @@ fn shared_sketches(out: &mut Vec<Feature>) {
     }
 }
 
-/// Hole Wizard slots (`Ø8.5 (8.5) Diameter Slot1`, also in other languages): their placement
-/// sketch holds each slot's centre line (from one end's centre to the other's), the name its width.
-/// Each becomes a slot outline round its line (two lines and two half circles; the line itself
-/// construction), cut as deep as the hole is, or through.
+fn is_slot_name(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    lower.contains("langloch") || lower.contains("slot")
+}
+
+/// Hole Wizard slots become a cut of their outline: two lines and two half circles round each
+/// slot's centre line, which stays as construction. The width is the hole's diameter. Where the
+/// record gives the length, a slot is centred on each placement point, along the sketch entity
+/// centred there (the length as drawn), else along the sketch's x axis. Without a length, a hole
+/// named as a slot takes the lines standing alone in its sketch as centre lines.
 fn slot_holes(out: &mut [Feature]) {
-    static D: OnceLock<Regex> = OnceLock::new();
-    let width = D.get_or_init(|| Regex::new(r"^(?:Ø|&#216;)\s*(\d+(?:[.,]\d+)?)\s*(?:\(|mm|$)").unwrap());
     for i in 0..out.len() {
-        let lower = out[i].name.to_lowercase();
-        if out[i].kind != "hole" || !(lower.contains("langloch") || lower.contains("slot")) {
+        if out[i].kind != "hole" || !(out[i].hole.contains_key("slot_length") || is_slot_name(&out[i].name)) {
             continue;
         }
-        let Some(w) = width.captures(&out[i].name).and_then(|c| c[1].replace(',', ".").parse::<f64>().ok()) else { continue };
+        let Some(w) = out[i].hole.get("diameter").and_then(Value::as_f64).filter(|w| *w > 0.0) else { continue };
         let Some(prof) = out[i].profile.clone() else { continue };
         let Some(k) = out.iter().position(|x| x.kind == "sketch" && x.name == prof) else { continue };
-        // half the centre line: the length less the width where the slots as built say so, or
-        // say nothing; the length itself where they show it (a length from centre to centre)
+        let length = out[i].hole.get("slot_length").and_then(Value::as_f64);
+        // end to end, unless the slots as built (after it) show the length itself between centres
         let after: Vec<f64> = out[i].hole.get("slot_after").and_then(Value::as_array).map_or(vec![], |a| a.iter().filter_map(Value::as_f64).collect());
         let shows = |x: f64| after.iter().any(|v| (v - x).abs() < 1e-6);
-        let long = out[i]
-            .hole
-            .get("slot_length")
-            .and_then(Value::as_f64)
-            .map(|l| if !shows(l - w) && shows(l) { l / 2000.0 } else { (l - w) / 2000.0 })
-            .filter(|h| *h > 1e-9);
+        let half = length.map(|l| if !shows(l - w) && shows(l) { l / 2000.0 } else { (l - w) / 2000.0 });
         let sk = out[k].sketch.as_mut().unwrap();
-        let drawn: Vec<usize> = (0..sk.lines.len()).filter(|n| !sk.construction.contains(n)).collect();
-        // a slot's centre line stands alone; lines meeting others are helpers (a chain through
-        // the origin to place it), made construction
-        let mut meets: HashMap<u32, usize> = HashMap::new();
-        for &n in &drawn {
-            for p in [sk.lines[n].0, sk.lines[n].1] {
-                *meets.entry(p).or_default() += 1;
+        let made = if sk.circles.is_empty() && sk.ellipses.is_empty() && sk.conics.is_empty() && sk.splines.is_empty() {
+            slot_lines(sk, half.zip(length))
+        } else {
+            vec![]
+        };
+        if made.is_empty() {
+            if length.is_some() {
+                out[i].kind = "tbd".into();
+                out[i].reason = "slot's place or direction not read".into();
             }
-        }
-        let (mut lines, helpers): (Vec<usize>, Vec<usize>) = drawn.iter().partition(|&&n| meets[&sk.lines[n].0] == 1 && meets[&sk.lines[n].1] == 1);
-        if !sk.arcs.is_empty() || !sk.circles.is_empty() {
             continue;
         }
         let r = w / 2000.0;
         let mut next = sk.points.keys().copied().max().unwrap_or(0).max(31_000_000) + 1;
-        // where the Hole Wizard gives the slot's length (end to end), a slot centred on each of
-        // its placement points (the flagged points no line ends on), along a line centred there
-        // or else the sketch's x axis; every line drawn is then a helper
-        if let Some(half) = long {
-            let ends: HashSet<u32> = sk.lines.iter().flat_map(|l| [l.0, l.1]).collect();
-            let mut centres: Vec<(f64, f64)> = Vec::new();
-            for (id, q) in &sk.points {
-                if !ends.contains(id) && sk.point_flags.get(id).is_some_and(|f| *f != 0) && !centres.iter().any(|c| (c.0 - q.0).hypot(c.1 - q.1) < 1e-9) {
-                    centres.push(*q);
-                }
-            }
-            if !centres.is_empty() {
-                let mut made = Vec::new();
-                for c in centres {
-                    let along = sk
-                        .lines
-                        .iter()
-                        .map(|l| (sk.points[&l.0], sk.points[&l.1]))
-                        .find(|(a, b)| ((a.0 + b.0) / 2.0 - c.0).hypot((a.1 + b.1) / 2.0 - c.1) < 1e-9 && (b.0 - a.0).hypot(b.1 - a.1) > 1e-9)
-                        .map_or((1.0, 0.0), |(a, b)| {
-                            let l = (b.0 - a.0).hypot(b.1 - a.1);
-                            ((b.0 - a.0) / l, (b.1 - a.1) / l)
-                        });
-                    let (a, b) = (next, next + 1);
-                    next += 2;
-                    sk.points.insert(a, (c.0 - along.0 * half, c.1 - along.1 * half));
-                    sk.points.insert(b, (c.0 + along.0 * half, c.1 + along.1 * half));
-                    sk.lines.push((a, b));
-                    made.push(sk.lines.len() - 1);
-                }
-                sk.construction.extend(drawn.iter().copied());
-                lines = made;
-            }
-        }
-        if lines.is_empty() {
-            continue;
-        }
-        sk.construction.extend(helpers);
-        let mut ok = true;
-        for n in lines {
+        for n in made {
             let (a, b) = sk.lines[n];
             let (pa, pb) = (sk.points[&a], sk.points[&b]);
             let (dx, dy) = (pb.0 - pa.0, pb.1 - pa.1);
             let l = dx.hypot(dy);
-            if l < 1e-9 {
-                ok = false;
-                break;
-            }
             let (nx, ny) = (-dy / l * r, dx / l * r);
             let ids = [next, next + 1, next + 2, next + 3];
             next += 4;
@@ -3802,9 +4545,6 @@ fn slot_holes(out: &mut [Feature]) {
             sk.arcs.push((ids[1], ids[2], b));
             sk.arcs.push((ids[3], ids[0], a));
         }
-        if !ok {
-            continue;
-        }
         let f = &mut out[i];
         f.kind = "cut".into();
         f.depth_mm = f.hole.get("depth").and_then(Value::as_f64);
@@ -3813,11 +4553,156 @@ fn slot_holes(out: &mut [Feature]) {
     }
 }
 
+/// The indices of the slots' centre lines in the sketch, the rest of its curves made
+/// construction; empty (and the sketch unchanged) where they can't be told. `size`: half the
+/// length between the end centres (metres) and the recorded length (mm).
+fn slot_lines(sk: &mut Sketch, size: Option<(f64, f64)>) -> Vec<usize> {
+    let near = |p: (f64, f64), q: (f64, f64)| (p.0 - q.0).hypot(p.1 - q.1) < 1e-9;
+    let drawn: Vec<usize> = (0..sk.lines.len()).filter(|n| !sk.construction.contains(n)).collect();
+    let Some((half, length)) = size else {
+        if !sk.arcs.is_empty() {
+            return vec![];
+        }
+        let mut meets: HashMap<u32, usize> = HashMap::new();
+        for &n in &drawn {
+            for p in [sk.lines[n].0, sk.lines[n].1] {
+                *meets.entry(p).or_default() += 1;
+            }
+        }
+        let made: Vec<usize> = drawn
+            .iter()
+            .copied()
+            .filter(|&n| {
+                let (a, b) = sk.lines[n];
+                meets[&a] == 1 && meets[&b] == 1 && !near(sk.points[&a], sk.points[&b])
+            })
+            .collect();
+        if !made.is_empty() {
+            sk.construction.extend(drawn);
+        }
+        return made;
+    };
+    if half <= 1e-9 {
+        return vec![];
+    }
+    let spans: Vec<(u32, u32)> = sk
+        .lines
+        .iter()
+        .copied()
+        .chain(sk.arcs.iter().map(|a| (a.0, a.1)))
+        .filter(|(a, b)| matches!((sk.points.get(a), sk.points.get(b)), (Some(p), Some(q)) if !near(*p, *q)))
+        .collect();
+    let ends: HashSet<u32> = spans.iter().flat_map(|s| [s.0, s.1]).chain(sk.arcs.iter().map(|a| a.2)).collect();
+    // the points marked as placed by the user; without any, the flagged ones no curve uses
+    let mut placed: Vec<u32> = sk.placed_points.iter().copied().filter(|p| sk.points.contains_key(p)).collect();
+    if placed.is_empty() {
+        placed = sk.points.keys().copied().filter(|p| !ends.contains(p) && sk.point_flags.get(p).is_some_and(|f| *f != 0)).collect();
+    }
+    let mut centres: Vec<(f64, f64)> = Vec::new();
+    for p in placed {
+        let q = sk.points[&p];
+        if !centres.iter().any(|c| near(*c, q)) {
+            centres.push(q);
+        }
+    }
+    let mut next = sk.points.keys().copied().max().unwrap_or(0).max(31_000_000) + 1;
+    let mut made = Vec::new();
+    for c in centres {
+        let at = |s: &(u32, u32)| (sk.points[&s.0], sk.points[&s.1]);
+        let along: Vec<_> = spans.iter().map(at).filter(|(p, q)| near(c, ((p.0 + q.0) / 2.0, (p.1 + q.1) / 2.0))).collect();
+        // the length as drawn, before another curve that happens to be centred there
+        let d = along
+            .iter()
+            .find(|(p, q)| ((q.0 - p.0).hypot(q.1 - p.1) - length / 1000.0).abs() <= 1e-7)
+            .or(along.first())
+            .map_or((1.0, 0.0), |(p, q)| {
+                let l = (q.0 - p.0).hypot(q.1 - p.1);
+                ((q.0 - p.0) / l, (q.1 - p.1) / l)
+            });
+        sk.points.insert(next, (c.0 - d.0 * half, c.1 - d.1 * half));
+        sk.points.insert(next + 1, (c.0 + d.0 * half, c.1 + d.1 * half));
+        sk.lines.push((next, next + 1));
+        made.push(sk.lines.len() - 1);
+        next += 2;
+    }
+    if !made.is_empty() {
+        sk.construction.extend(drawn);
+        let arcs = sk.arcs.len();
+        sk.arc_construction.extend(0..arcs);
+    }
+    made
+}
+
+/// The x and y axes and origin of a hole's profile sketch: the plane read from the face after its
+/// records, else the one of the feature using it, else the face it is on. Its origin is where the
+/// first hole starts and its y axis runs along that hole, into the material.
+fn profile_frame(sk: &Sketch) -> Option<(V3, V3, V3)> {
+    ["plane reference after it: face", "plane of the feature using it: face", "face it is on"].iter().find_map(|start| {
+        sk.planes.iter().find(|(_, how)| how.starts_with(start) && !how.contains("its offset in")).map(|(p, _)| (p.0[0], p.0[1], p.1))
+    })
+}
+
+/// Places a hole by its profile sketch's frame where its own placement sketch gives no plane: a 3D
+/// sketch whose points aren't held on a recorded one, or no placement sketch at all (the one
+/// sketch after the hole is then its profile, which has no placed point).
+fn place_by_profile(after: &mut [Feature]) {
+    let count = after.iter().take_while(|g| g.cls == SKETCH || g.cls == "mo3DProfileFeature_c").count();
+    if count == 0 || after[count - 1].kind != "sketch" {
+        return;
+    }
+    let Some(prof) = after[count - 1].sketch.as_ref() else { return };
+    let host = &after[0];
+    if (count == 1 && (host.placed3d.is_some() || host.cls != SKETCH || !prof.placed_points.is_empty() || prof.lines.is_empty()))
+        || (count == 2 && host.placed3d.is_none())
+    {
+        return;
+    }
+    let Some((x, y, o)) = profile_frame(prof) else { return };
+    let n = [-y[0], -y[1], -y[2]];
+    let v = [n[1] * x[2] - n[2] * x[1], n[2] * x[0] - n[0] * x[2], n[0] * x[1] - n[1] * x[0]];
+    let (mut sk, plane, how) = if count == 2 {
+        // its points, with the lines and dimensions that place them, on that plane
+        let sk3 = host.placed3d.as_ref().unwrap();
+        let away = |p: &V3| ((p[0] - o[0]).powi(2) + (p[1] - o[1]).powi(2) + (p[2] - o[2]).powi(2)).sqrt() > 1e-7;
+        if sk3.points.iter().filter(|p| p.id != super::spatial::NO_ID && p.kind == 1).all(|p| away(&p.xyz)) {
+            return;
+        }
+        let Some(sk) = super::spatial::hole_placement(&host.name, host.offset, sk3, Some((x, v, o))) else { return };
+        let plane = sk.planes[0].0;
+        // its points are read, so a dimension that isn't doesn't stop the hole; it is named here
+        let mut sk = sk;
+        let lost: Vec<String> = sk.problems.iter().filter_map(|pr| pr.strip_prefix("3D sketch: dimension ")?.split(' ').next().map(String::from)).collect();
+        if lost.len() == sk.problems.len() {
+            sk.problems.clear();
+        }
+        let named = if lost.is_empty() { String::new() } else { format!(" (its dimension {} not read)", lost.join(", ")) };
+        (sk, plane, format!("square to the hole's profile sketch, at its start{named}"))
+    } else {
+        let mut sk = Sketch::new(&host.name, host.offset);
+        for (id, flag) in [(1, 0), (2, 2)] {
+            sk.points.insert(id, (0.0, 0.0));
+            sk.point_flags.insert(id, flag);
+        }
+        sk.placed_points.push(2);
+        (sk, ([x, v, n], o), "square to the hole's profile sketch, at its origin (its placement sketch isn't read)".to_string())
+    };
+    sk.planes.clear();
+    sk.add_plane(&plane, &how, false);
+    sk.end = host.sketch.as_ref().map_or(0, |s| s.end);
+    let host = &mut after[0];
+    host.kind = "sketch".into();
+    host.reason = String::new();
+    host.sketch = Some(sk);
+    host.points3d = vec![];
+}
+
 fn place_holes(mut out: Vec<Feature>) -> Vec<Feature> {
     let holes: Vec<(String, usize)> = out.iter().filter(|x| x.kind == "hole").map(|x| (x.name.clone(), x.offset)).collect();
     for (name, off) in holes {
         let i = out.iter().position(|x| x.name == name && x.offset == off).unwrap();
         let after: Vec<usize> = (i + 1..(i + 3).min(out.len())).collect();
+        let end = (i + 3).min(out.len());
+        place_by_profile(&mut out[i + 1..end]);
         let ok = after.first().is_some_and(|&a| out[a].kind == "sketch" && !out[a].sketch.as_ref().unwrap().points.is_empty());
         if !ok {
             // holes on a face that isn't a plane (a cylinder's side): the placement sketch's
@@ -3844,12 +4729,17 @@ fn place_holes(mut out: Vec<Feature>) -> Vec<Feature> {
             out[after[1]].reason = String::new();
         }
     }
+    let placements: HashSet<String> = out.iter().filter(|f| f.kind == "hole").filter_map(|f| f.profile.clone()).collect();
     slot_holes(&mut out);
     for f in out.iter_mut() {
         if f.kind != "sketch" {
             continue;
         }
-        rotation_planes(f.sketch.as_mut().unwrap());
+        let sk = f.sketch.as_mut().unwrap();
+        rotation_planes(sk);
+        if placements.contains(&f.name) {
+            placement_rotation_first(sk);
+        }
     }
     // in a part with sketched bends, its sketches' planes are also tried as far off along their
     // own normal as their origin is off the origin, either way (seen: the plate's plane 17 mm off
@@ -3922,8 +4812,7 @@ fn place_holes(mut out: Vec<Feature>) -> Vec<Feature> {
     // one whose sketch has no curves read (an older layout) has nothing to build from
     let empty: HashSet<String> = out
         .iter()
-        .filter(|f| f.kind == "sketch" && f.sketch.as_ref().is_some_and(|s| s.lines.is_empty() && s.arcs.is_empty() && s.circles.is_empty() && s.ellipses.is_empty() && s.conics.is_empty() && s.spatial_lines.is_empty()))
-
+        .filter(|f| f.kind == "sketch" && f.sketch.as_ref().is_some_and(|s| s.lines.is_empty() && s.arcs.is_empty() && s.circles.is_empty() && s.ellipses.is_empty() && s.conics.is_empty() && s.spatial_lines.is_empty() && s.spatial_points.is_empty()))
         .map(|f| f.name.clone())
         .collect();
     for k in 0..out.len() {
@@ -3965,7 +4854,7 @@ fn place_holes(mut out: Vec<Feature>) -> Vec<Feature> {
     for f in out.iter_mut() {
         if f.kind == "sketch" && shaped.contains(&f.name) {
             let sk = f.sketch.as_ref().unwrap();
-            if !sk.points.is_empty() && sk.lines.is_empty() && sk.arcs.is_empty() && sk.circles.is_empty() && sk.ellipses.is_empty() && sk.conics.is_empty() {
+            if !sk.points.is_empty() && sk.lines.is_empty() && sk.arcs.is_empty() && sk.circles.is_empty() && sk.ellipses.is_empty() && sk.conics.is_empty() && sk.splines.is_empty() {
                 f.kind = "tbd".into();
                 f.reason = "sketch curves not read".into();
             }
@@ -4064,141 +4953,6 @@ fn face_points(part: &crate::parasolid::Partition, face: i64) -> Vec<[f64; 3]> {
     out
 }
 
-/// Each rib's wall from its own faces in the part's solid (as `_ribs`). Ported from cadkit-kernel
-/// crates/ck-swedit/src/rib.rs (`rebuild`), MIT OR Apache-2.0.
-#[allow(dead_code)] // kept for the genuine record-based decode; unused while no solid-sourcing
-fn ribs(sw: &SwFile, feats: &mut [Feature]) {
-    if !feats.iter().any(|f| f.kind == "rib") {
-        return;
-    }
-    let part = crate::step::parasolid_sources(sw).first().and_then(|(_n, d)| crate::parasolid::read(d).ok());
-    let tagged = part.as_ref().map(tagged_faces).unwrap_or_default();
-    for f in feats.iter_mut().filter(|f| f.kind == "rib") {
-        let mut faces: Vec<(String, [f64; 3], [f64; 3], Vec<[f64; 3]>)> = Vec::new();
-        if let Some(part) = part.as_ref() {
-            for ((_k, fid, _l), v) in &tagged {
-                if *fid != f.fid as i64 {
-                    continue;
-                }
-                for (s, face) in v {
-                    if let Some(n) = part.get(*s) {
-                        let (p, nn) = if n.name == "PLANE" { (n.v("pvec"), n.v("normal")) } else { ([0.0; 3], [0.0; 3]) };
-                        faces.push((n.name.clone(), p, nn, face_points(part, *face)));
-                    }
-                }
-            }
-        }
-        if let Err(why) = rib_from_faces(f, &faces) {
-            f.kind = "tbd".into();
-            f.reason = format!("rib: {why}");
-        }
-    }
-}
-
-/// Fills `f.rib` and `f.thin_mm` from the rib's faces (surface type, point, normal, vertices; m),
-/// as `_rib_from_faces`. Ported from cadkit-kernel crates/ck-swedit/src/rib.rs, MIT OR Apache-2.0.
-#[allow(dead_code)] // kept for the genuine record-based decode; unused while no solid-sourcing
-fn rib_from_faces(f: &mut Feature, faces: &[(String, [f64; 3], [f64; 3], Vec<[f64; 3]>)]) -> Result<(), &'static str> {
-    type V = [f64; 3];
-    let dot = |a: V, c: V| a[0] * c[0] + a[1] * c[1] + a[2] * c[2];
-    let sub = |a: V, c: V| [a[0] - c[0], a[1] - c[1], a[2] - c[2]];
-    let mm = |a: V| [a[0] * 1000.0, a[1] * 1000.0, a[2] * 1000.0];
-    if faces.is_empty() {
-        return Err("its faces aren't in the part's solid");
-    }
-    if faces.iter().any(|x| x.0 != "PLANE") {
-        return Err("a curved face");
-    }
-    let planes: Vec<(V, V, Vec<V>)> = faces.iter().map(|(_n, p, n, q)| (mm(*p), *n, q.iter().map(|x| mm(*x)).collect())).collect();
-    let mut best: Option<(f64, usize, usize)> = None;
-    for i in 0..planes.len() {
-        for j in i + 1..planes.len() {
-            let ((pi, ni, qi), (pj, nj, qj)) = (&planes[i], &planes[j]);
-            if (dot(*ni, *nj).abs() - 1.0).abs() > 1e-7 || dot(*ni, sub(*pj, *pi)).abs() < 1e-3 {
-                continue;
-            }
-            let pts: Vec<V> = qi.iter().chain(qj.iter()).cloned().collect();
-            if pts.is_empty() {
-                continue;
-            }
-            let lo: V = [0, 1, 2].map(|k| pts.iter().map(|p| p[k]).fold(f64::INFINITY, f64::min));
-            let hi: V = [0, 1, 2].map(|k| pts.iter().map(|p| p[k]).fold(f64::NEG_INFINITY, f64::max));
-            let d = sub(hi, lo);
-            let ext = dot(d, d).sqrt();
-            if best.map_or(true, |b| ext > b.0) {
-                best = Some((ext, i, j));
-            }
-        }
-    }
-    let Some((_e, i, j)) = best else { return Err("no two parallel side faces") };
-    let (nc, pi, pj) = (planes[i].1, planes[i].0, planes[j].0);
-    let t = dot(nc, sub(pj, pi)).abs();
-    let o: V = [0, 1, 2].map(|k| (pi[k] + pj[k]) / 2.0);
-    let axes: [V; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
-    // the world axis least along the normal (the first of equals, as Python's min)
-    let mut ax = axes[0];
-    for a in &axes[1..] {
-        if dot(*a, nc).abs() < dot(ax, nc).abs() {
-            ax = *a;
-        }
-    }
-    let x0 = sub(ax, [dot(ax, nc) * nc[0], dot(ax, nc) * nc[1], dot(ax, nc) * nc[2]]);
-    let lx = dot(x0, x0).sqrt();
-    let x = [x0[0] / lx, x0[1] / lx, x0[2] / lx];
-    let y = [nc[1] * x[2] - nc[2] * x[1], nc[2] * x[0] - nc[0] * x[2], nc[0] * x[1] - nc[1] * x[0]];
-    let xy = |p: V| (dot(sub(p, o), x), dot(sub(p, o), y));
-    let mut segs: Vec<([f64; 2], [f64; 2])> = Vec::new();
-    for k in 0..planes.len() {
-        if k == i || k == j {
-            continue;
-        }
-        let (_p, nk, pts) = &planes[k];
-        if dot(*nk, nc).abs() > 1e-7 {
-            return Err("a face neither a side nor on the free edge");
-        }
-        if pts.is_empty() {
-            return Err("a free-edge face without vertices");
-        }
-        let n2 = (dot(*nk, x), dot(*nk, y));
-        let ln = n2.0.hypot(n2.1);
-        let d = (-n2.1 / ln, n2.0 / ln);
-        let q: Vec<(f64, f64)> = pts.iter().map(|p| xy(*p)).collect();
-        let q0 = q[0];
-        let tt: Vec<f64> = q.iter().map(|(a, c)| (a - q0.0) * d.0 + (c - q0.1) * d.1).collect();
-        let lo = tt.iter().cloned().fold(f64::INFINITY, f64::min);
-        let hi = tt.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-        segs.push(([q0.0 + lo * d.0, q0.1 + lo * d.1], [q0.0 + hi * d.0, q0.1 + hi * d.1]));
-    }
-    if segs.is_empty() {
-        return Err("no free-edge face");
-    }
-    let dist = |a: [f64; 2], c: [f64; 2]| (a[0] - c[0]).hypot(a[1] - c[1]);
-    let scale = segs.iter().map(|s| dist(s.0, s.1)).fold(0.0, f64::max);
-    let near = |a: [f64; 2], c: [f64; 2]| dist(a, c) < 1e-4 * (1.0 + scale);
-    let mut chain = vec![segs.remove(0)];
-    while !segs.is_empty() {
-        let (head, tail) = (chain[0].0, chain[chain.len() - 1].1);
-        let Some(k) = (0..segs.len()).find(|&k| near(segs[k].0, tail) || near(segs[k].1, tail) || near(segs[k].0, head) || near(segs[k].1, head)) else {
-            return Err("its free-edge faces don't form one chain");
-        };
-        let s = segs.remove(k);
-        if near(s.0, tail) {
-            chain.push(s);
-        } else if near(s.1, tail) {
-            chain.push((s.1, s.0));
-        } else if near(s.1, head) {
-            chain.insert(0, s);
-        } else {
-            chain.insert(0, (s.1, s.0));
-        }
-    }
-    f.thin_mm = Some(t);
-    let mut pts = vec![chain[0].0];
-    pts.extend(chain.iter().map(|s| s.1));
-    f.rib = Some((o, x, y, pts));
-    Ok(())
-}
-
 /// Read a body move's rotation and translation in metres. A frame can precede
 /// the transform with a final coordinate of 1.0. Preserve a sole such candidate
 /// because a one-metre translation has the same representation.
@@ -4220,6 +4974,370 @@ fn body_move(b: &[u8], s: usize, e: usize) -> Option<([f64; 9], [f64; 3])> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_chamfer_has_an_angle_or_a_second_distance() {
+        use super::*;
+        let record = |dim: u8, value: f64| -> Vec<u8> {
+            [&[0xff, 0xfe, 0xff, 2, b'D', 0, dim, 0][..], &[0; 8], &[0xff; 4], &[0; 2], &value.to_le_bytes(), &[0; 3], &47u32.to_le_bytes(), &[0; 14]].concat()
+        };
+        let second = |more: &[(u8, f64)], cls: &str| {
+            let mut b = record(b'1', 0.0006);
+            let offset = b.len();
+            more.iter().for_each(|(d, v)| b.extend(record(*d, *v)));
+            chamfer_second(&b, &[Record { offset, number: 9, cls: cls.into(), new_class: false }], 0, b.len())
+        };
+        let length = "moLengthParameter_c";
+        assert_eq!(second(&[], length), (Some(45.0), None, "D3"));
+        assert_eq!(second(&[(b'2', 0.5)], length), (Some(28.64789), None, "D3"));
+        assert_eq!(second(&[(b'2', 0.05)], "moAngleParameter_c"), (Some(2.864789), None, "D3"));
+        assert_eq!(second(&[(b'2', 0.01)], length), (None, Some(10.0), "D2"));
+        assert_eq!(second(&[(b'3', 0.01)], length), (None, Some(10.0), "D3"));
+    }
+
+    #[test]
+    fn helical_dimensions_require_named_consistent_parameters() {
+        fn text(s: &str) -> Vec<u8> {
+            let u: Vec<u16> = s.encode_utf16().collect();
+            let mut b = vec![0xff, 0xfe, 0xff, u.len() as u8];
+            for c in u { b.extend_from_slice(&c.to_le_bytes()); }
+            b
+        }
+        fn record(height: f64, pitch: f64, turns: f64) -> Vec<u8> {
+            let mut b = b"moHelix_c".to_vec();
+            b.extend_from_slice(&[1, 0x80]);
+            b.extend(text("Spiral"));
+            for (name, value) in [("D3", height), ("D4", pitch), ("D5", turns)] {
+                b.extend(text(name));
+                b.extend([0; 8]);
+                b.extend([0xff; 4]);
+                b.extend([0; 6]);
+                b.extend(value.to_le_bytes());
+            }
+            b
+        }
+        let kw = r#"<Feature id="1" Name="Spiral" Type="Helix/Spiral"></Feature>"#;
+        let b = record(0.0024, 0.0012, 2.0);
+        assert_eq!(helix_dimensions(&b, 0, b.len(), kw), Some(Some((1.2, 2.0))));
+        assert_eq!(helix_dimensions(&b, 0, b.len(), ""), None);
+        // Values outside the feature interval must not be read from the backing stream.
+        let d5 = [0xff, 0xfe, 0xff, 2, b'D', 0, b'5', 0];
+        let key_end = b.windows(d5.len()).position(|w| w == d5).unwrap() + d5.len();
+        for end in [b.len() - 1, key_end] {
+            assert_eq!(helix_dimensions(&b, 0, end, kw), Some(None));
+        }
+        for b in [record(0.003, 0.0012, 2.0), record(0.0024, 0.0, 2.0),
+                  record(0.0024, 0.0012, f64::NAN)] {
+            assert_eq!(helix_dimensions(&b, 0, b.len(), kw), Some(None));
+        }
+        let mut duplicate = b.clone();
+        duplicate.extend(text("D4"));
+        assert_eq!(helix_dimensions(&duplicate, 0, duplicate.len(), kw), Some(None));
+    }
+    #[test]
+    fn an_extrudes_record_says_whether_it_adds_or_removes() {
+        use super::*;
+        let read = |name: &str, mark: [u8; 2], cls: &str, kw: &str| {
+            let mut b = vec![5, 0x80, 7, 0x80, 0xff, 0xfe, 0xff, name.encode_utf16().count() as u8];
+            b.extend(name.encode_utf16().flat_map(|u| u.to_le_bytes()));
+            b.extend([0; 4]);
+            b.extend(mark);
+            b.extend([0, 0xc0]);
+            b.extend([0; 24]);
+            let r = Record { offset: 0, number: 1, cls: cls.into(), new_class: false };
+            let kind = extrude_kind(&b, &r, walled_extrudes(kw).contains(name));
+            (recover(&b, vec![(Some(0), r, name.into())], kw).remove(0).1.cls, kind)
+        };
+        for name in ["Rib plate", "Cut-Extrude1", "Yükseklik1"] {
+            assert_eq!(read(name, [0x40, 1], CUT, ""), (BOSS.to_string(), Some("boss")));
+            assert_eq!(read(name, [0xca, 1], BOSS, ""), (CUT.to_string(), Some("cut")));
+            assert_eq!(read(name, [0xca, 2], "", ""), (CUT.to_string(), Some("cut")));
+        }
+        let kw = r#"<Extrusion id="9" Name="A1" Type="Cut-Extrude">"#;
+        assert_eq!(read("A1", [0x40, 1], CUT, kw).0, BOSS);
+        // a thin cut has the mark of a boss
+        let kw = |dim: &str| format!(r#"<Extrusion id="9" Name="A1"><Dimension Name="D1">5</Dimension><Dimension Name="{dim}">2</Dimension></Extrusion>"#);
+        for cls in [CUT, BOSS] {
+            assert_eq!(read("A1", [0x40, 1], cls, &kw("D5")), (cls.to_string(), None));
+        }
+        assert_eq!(read("A1", [0x40, 1], CUT, &kw("D2")), (BOSS.to_string(), Some("boss")));
+        assert_eq!(read("A1", [0xca, 1], BOSS, &kw("D5")), (CUT.to_string(), Some("cut")));
+        for mark in [[0, 0], [4, 0], [0x40, 0]] {
+            assert_eq!(read("A1", mark, CUT, ""), (CUT.to_string(), None));
+            assert_eq!(read("A1", mark, BOSS, ""), (BOSS.to_string(), None));
+        }
+        assert_eq!(read("Fillet1", [0x40, 1], FILLET, "").0, FILLET);
+    }
+    #[test]
+    fn combine_with_unknown_operation_remains_tbd() {
+        use super::*;
+        let cls = b"moCombineBodies_c";
+        let name = "Combine";
+        let mut stream = 100u32.to_le_bytes().to_vec();
+        stream.extend([0, 0, 0xff, 0xff]);
+        stream.extend(1u16.to_le_bytes());
+        stream.extend((cls.len() as u16).to_le_bytes());
+        stream.extend(cls);
+        stream.extend([0, 0x81, 0xff, 0xfe, 0xff, name.len() as u8]);
+        for c in name.encode_utf16() { stream.extend(c.to_le_bytes()); }
+        stream.extend([0; 8]);
+        stream.extend(37u16.to_le_bytes());
+        let sw = SwFile {
+            name: "test".into(), container: "v2015", warnings: vec![],
+            streams: std::collections::BTreeMap::from([(STREAM.into(), stream)]),
+        };
+        let feats = read(&sw).expect("a feature");
+        assert_eq!(feats.len(), 1);
+        assert_eq!(feats[0].kind, "tbd");
+        assert_eq!(feats[0].reason, "combine: its operation isn't read");
+        assert!(!crate::verify::fully_decoded(&feats));
+    }
+
+    #[test]
+    fn recorded_bbox_center_is_bounded_and_unambiguous() {
+        use super::*;
+        let mut b = vec![0u8; 80];
+        for start in [2usize, 42] {
+            b[start..start + 4].copy_from_slice(&1u32.to_le_bytes());
+            for (i, v) in [0.01_f64, -0.02, 0.0].iter().enumerate() {
+                b[start + 4 + i * 8..start + 12 + i * 8].copy_from_slice(&v.to_le_bytes());
+            }
+        }
+        let rs: Vec<Record> = [0, 40].into_iter().map(|offset| Record {
+            offset, number: offset as i64, cls: "moBBoxCenterData_c".into(), new_class: false
+        }).collect();
+        assert_eq!(bbox_center_mm(&b, &rs, 0, 80), Some([10.0, -20.0, 0.0]));
+        assert!(bbox_center_mm(&b, &rs, 0, 20).is_none());
+        b[46..54].copy_from_slice(&0.04_f64.to_le_bytes());
+        assert!(bbox_center_mm(&b, &rs, 0, 80).is_none());
+        b[2..6].copy_from_slice(&0u32.to_le_bytes());
+        assert!(bbox_center_mm(&b, &rs, 0, 40).is_none());
+    }
+    #[test]
+    fn split_face_uses_the_first_named_face() {
+        use super::*;
+        fn face(fid: u32, v: u32, next: u32) -> Vec<u8> {
+            let mut out = vec![0x11, 0x80, 0, 0, 0x22, 0x80, 0, 0];
+            for x in [fid, 0, v, next] { out.extend(x.to_le_bytes()); }
+            out
+        }
+        let mut a = Feature::new("boss", "first", 0, "boss"); a.fid = 11;
+        let mut c = Feature::new("cut", "second", 0, "cut"); c.fid = 12;
+        let fs = vec![a, c];
+        let mut recs = vec![
+            Record { offset: 0, number: 0, cls: "moSplit_c".into(), new_class: false },
+            Record { offset: 4, number: 1, cls: "moSingleFaceRef_w".into(), new_class: false },
+        ];
+        let mut b = vec![0; 6]; b.extend(face(11, 0, 0)); b.extend(face(12, 4, 0));
+        let (present, found) = split_face_ref(&b, &recs, 0, b.len(), &fs);
+        let found = found.unwrap();
+        assert!(present && !found.side && found.fid == 11 && found.v == 0);
+        assert!(split_face_ref(&b, &recs, 0, 15, &fs).1.is_none());
+        assert!(split_face_ref(&b, &recs, 0, b.len(), &fs[1..]).1.is_none());
+        recs.push(Record { offset: b.len(), number: 2, cls: "moSingleFaceRef_w".into(), new_class: false });
+        b.extend([0; 2]); b.extend(face(12, 4, 0));
+        assert!(split_face_ref(&b, &recs, 0, b.len(), &fs).1.is_none());
+    }
+    #[test]
+    fn split_whole_profile_requires_one_direct_general_curve_reference() {
+        use super::*;
+        let record = |offset, cls: &str| Record { offset, number: offset as i64, cls: cls.into(), new_class: false };
+        let recs = vec![record(0, "moSplit_c"), record(10, "moGeneralCurveRef_w"),
+                        record(20, "moCompProfile_c"), record(30, "moFeatureDimHandle_c")];
+        assert!(split_whole_profile(&recs, 0, 40));
+        assert!(!split_whole_profile(&recs, 0, 20));
+        let mut conflict = recs.clone();
+        conflict.push(record(35, "moEdgeRef_c"));
+        assert!(!split_whole_profile(&conflict, 0, 40));
+        conflict[4] = record(35, "moGeneralCurveRef_w");
+        assert!(!split_whole_profile(&conflict, 0, 40));
+    }
+    #[test]
+    fn split_profile_uses_only_a_unique_recorded_sketch() {
+        use super::*;
+        fn wrapper(id: u32, nested: bool, marker: u32) -> Vec<u8> {
+            let mut v = vec![0; 89 + if nested { 2 } else { 0 }];
+            let p = if nested { v[..2].copy_from_slice(&[0x82, 0x82]); 2 } else { 0 };
+            v[p..p+4].copy_from_slice(&[0x2e, 0x80, 2, 0]);
+            v[p+81..p+85].copy_from_slice(&marker.to_le_bytes());
+            v[p+85..p+89].copy_from_slice(&id.to_le_bytes());
+            v
+        }
+        let feature = |name: &str, id| {
+            let mut f = Feature::new("sketch", name, 0, "sketch");
+            let mut sk = Sketch::new(name, 0);
+            sk.lines.push((1, 2));
+            f.sketch = Some(sk);
+            f.fid = id;
+            f
+        };
+        let fs = vec![feature("first", 11), feature("last", 12)];
+        let records = vec![
+            Record { offset: 0, number: 0, cls: "moSplit_c".into(), new_class: false },
+            Record { offset: 4, number: 1, cls: "moCompProfile_c".into(), new_class: false },
+        ];
+        for nested in [false, true] {
+            let mut b = vec![0; 6];
+            b.extend(wrapper(11, nested, 18000));
+            assert_eq!(split_profile(&b, &records, 0, b.len(), &fs),
+                       (true, if nested { None } else { Some("first".into()) }));
+            assert_eq!(split_profile(&b, &records, 0, 30, &fs), (true, None));
+        }
+        for (id, marker) in [(99, 18000), (11, 7)] {
+            let mut b = vec![0; 6];
+            b.extend(wrapper(id, false, marker));
+            assert_eq!(split_profile(&b, &records, 0, b.len(), &fs), (true, None));
+        }
+        let mut b = vec![0; 6];
+        b.extend(wrapper(11, false, 18000));
+        let mut conflicting = records.clone();
+        conflicting.push(Record { offset: b.len(), number: 2, cls: "moCompProfile_c".into(), new_class: false });
+        b.extend([0; 2]);
+        b.extend(wrapper(12, false, 18000));
+        assert_eq!(split_profile(&b, &conflicting, 0, b.len(), &fs), (true, None));
+    }
+    #[test]
+    fn a_plain_sketch_is_taken_by_name_only_right_after_a_hole() {
+        use super::*;
+
+        let record = |name: &str| {
+            let mut b = vec![0x20, 0x80, 0x01, 0x80, 0xff, 0xfe, 0xff, name.len() as u8];
+            for c in name.encode_utf16() { b.extend(c.to_le_bytes()); }
+            b.extend([0; 16]);
+            b
+        };
+        let parts = [record("Sketch8"), record("Hole1"), record("Sketch8"), record("Sketch9")];
+        let b = parts.concat();
+        let at: Vec<usize> = (0..4).map(|n| parts[..n].iter().map(Vec::len).sum()).collect();
+        let hole = r#"<HoleWizard id="3" Name="Hole1" DissectableChildren="2"/><Sketch id="2" Name="Sketch9" Dissectable="true"/>"#;
+        let names = |kw: &str| recover(&b, vec![], kw).into_iter().map(|(_, r, nm)| (r.offset, r.cls, nm)).collect::<Vec<_>>();
+        let plain = r#"<Sketch id="1" Name="Sketch8" Type="Sketch"/>"#;
+        assert_eq!(names(&format!("{hole}{plain}")), vec![
+            (at[1], HOLE.to_string(), "Hole1".to_string()),
+            (at[2], SKETCH.to_string(), "Sketch8".to_string()),
+            (at[3], SKETCH.to_string(), "Sketch9".to_string()),
+        ]);
+        assert!(names(plain).is_empty());
+    }
+
+    #[test]
+    fn untyped_extrusions_require_a_known_class_or_direction() {
+        use super::*;
+
+        let mut b = vec![0x20, 0x80, 0x01, 0x80, 0x20, 0x80, 0x02, 0x80, 0xff, 0xfe, 0xff, 5];
+        for c in "Plain".encode_utf16() { b.extend(c.to_le_bytes()); }
+        let unknown = r#"<Extrusion Name="Plain"/>"#;
+        assert!(recover(&b, vec![], unknown).is_empty());
+
+        for (kw, expected) in [
+            (r#"<Extrusion Name="Plain" Type="Boss-Extrude"/>"#, BOSS),
+            (r#"<Extrusion Name="Plain" Type="Cut-Extrude"/>"#, CUT),
+            (r#"<Cut Name="Plain"/>"#, CUT),
+        ] {
+            let records = recover(&b, vec![], kw);
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0].1.cls, expected);
+        }
+
+        let known = (Some(0), Record { offset: 0, number: 1, cls: CUT.into(), new_class: false }, "Known".into());
+        let records = recover(&b, vec![known], r#"<Feature id="1" Name="Known" Type="Control"/><Extrusion Name="Plain"/>"#);
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[1].1.cls, CUT);
+    }
+    #[test]
+    fn untyped_extrusion_identity_can_be_referenced_without_guessing_direction() {
+        use super::*;
+
+        let mut head = vec![0x20, 0x80, 0x01, 0x80, 0x20, 0x80, 0x02, 0x80, 0xff, 0xfe, 0xff, 5];
+        for c in "Plain".encode_utf16() { head.extend(c.to_le_bytes()); }
+        let mut data = head.clone();
+        data.extend([0; 4]);
+        data.extend([0; 4]);
+        data.extend(37u32.to_le_bytes());
+        let kw = r#"<Extrusion Name="Plain"/>"#;
+        let records = recover(&data, vec![], kw);
+        assert_eq!(records.len(), 1);
+        assert!(records[0].1.cls.is_empty());
+        let id = fid(&data, &records[0].1);
+        assert_eq!(id, 37);
+        let mut refs = vec![4, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0];
+        for v in [2u32, 3, 0, 1] {
+            for w in [0x8001u16, 0, 0x8002, 0] { refs.extend(w.to_le_bytes()); }
+            for w in [id, 0, v, 0] { refs.extend(w.to_le_bytes()); }
+        }
+        assert!(edge_refs(&refs, &[], None, refs.len(), &HashSet::new(), 999, 0, true, false).is_empty());
+        assert_eq!(edge_refs(&refs, &[], None, refs.len(), &HashSet::from([id]), 999, 0, true, false).len(), 1);
+
+        let mut bad_prefix = data.clone();
+        bad_prefix[head.len()] = 1;
+        let mut zero_id = data.clone();
+        zero_id[head.len() + 8..].copy_from_slice(&0u32.to_le_bytes());
+        let mut wide_id = data.clone();
+        wide_id[head.len() + 8..].copy_from_slice(&0x10000u32.to_le_bytes());
+        for bad in [&data[..head.len() + 8], &bad_prefix, &zero_id, &wide_id] {
+            assert!(recover(bad, vec![], kw).is_empty());
+        }
+        assert!(recover(&data, vec![], r#"<Feature id="1" Name="Plain" Type="Other"/>"#).is_empty());
+    }
+
+    #[test]
+    fn explicit_edge_groups_remain_an_alternative_to_an_ungrouped_run() {
+        use super::*;
+        let reference = |id: u32, v: u32| {
+            let mut b = Vec::new();
+            for w in [0x8001u16, 0, 0x8002, 0] { b.extend(w.to_le_bytes()); }
+            for w in [id, 0, v, 0] { b.extend(w.to_le_bytes()); }
+            b
+        };
+        let mut b = Vec::new();
+        for id in 1..=4 { b.extend(reference(id, id)); }
+        b.extend(GROUP_HEAD);
+        b.extend([0; 24]);
+        for id in 5..=8 { b.extend(reference(id, id)); }
+        let ids: HashSet<u32> = (1..=8).collect();
+        let recs = [Record { offset: 0, number: 1, cls: "Fillet_c".into(), new_class: false }];
+        let original = edge_refs(&b, &recs, Some(0), b.len(), &ids, 999, 0, true, false);
+        let grouped = edge_refs(&b, &recs, Some(0), b.len(), &ids, 999, 0, true, true);
+        assert_eq!(original.len(), 2);
+        assert_eq!(grouped.len(), 1);
+        assert_eq!(grouped[0].map(|r| r.fid), [5, 6, 7, 8]);
+        assert!(edge_refs(&b[..b.len()-24], &[], None, b.len()-24, &ids, 999, 0, true, true).iter().all(|g| g[0].fid != 5));
+    }
+
+    #[test]
+    fn class_ownership_requires_unique_independent_introductions() {
+        use super::*;
+        fn named(offset: usize, cls: &str, new_class: bool, name: &str) -> Named {
+            (Some(offset), Record { offset, number: offset as i64 + 1, cls: cls.into(), new_class }, name.into())
+        }
+        let records = vec![named(1, "AlphaClass", true, "First"), named(2, "BetaClass", true, "Second"),
+            named(3, "BetaClass", false, "Third"), named(4, "UnknownClass", false, "Fourth")];
+        let mut types = HashMap::from([("First", ("Feature", Some("Alpha"))), ("Second", ("Feature", Some("Beta"))),
+            ("Third", ("Feature", Some("Alpha"))), ("Fourth", ("Feature", Some("Alpha")))]);
+        let recovered = recover_class_owners(records.clone(), &types);
+        assert_eq!(recovered.iter().map(|x| x.1.cls.as_str()).collect::<Vec<_>>(),
+            ["AlphaClass", "BetaClass", "AlphaClass", "UnknownClass"]);
+        assert_eq!(recovered[2].1.offset, records[2].1.offset);
+        assert_eq!(recovered[2].1.number, records[2].1.number);
+        let kw = r#"<Feature id="1" Name="First" Type="Alpha"/><Feature id="2" Name="Second" Type="Beta"/>
+            <Feature id="3" Name="Third" Type="Alpha"/><Feature id="4" Name="Fourth" Type="Alpha"/>"#;
+        assert_eq!(recover(&[], records.clone(), kw), recovered);
+
+        let mut ambiguous = records.clone();
+        ambiguous[2].1.new_class = true;
+        ambiguous[2].1.cls = "OtherAlphaClass".into();
+        assert_eq!(recover_class_owners(ambiguous.clone(), &types), ambiguous);
+        types.insert("Third", ("Feature", Some("Gamma")));
+        types.insert("Fourth", ("Extrusion", Some("Alpha")));
+        assert_eq!(recover_class_owners(ambiguous.clone(), &types), ambiguous);
+        types.insert("Fourth", ("Feature", Some("Alpha")));
+        types.insert("Second", ("Feature", Some("Alpha")));
+        assert_eq!(recover_class_owners(ambiguous.clone(), &types), ambiguous);
+        types.insert("Second", ("Feature", Some("Beta")));
+        let mut synthetic = records;
+        synthetic[3].0 = None;
+        assert_eq!(recover_class_owners(synthetic.clone(), &types), synthetic);
+    }
+
     #[test]
     fn body_move_skips_frames_and_nonfinite_candidates() {
         use super::*;
@@ -4260,6 +5378,156 @@ mod tests {
         assert!(sk.planes.iter().any(|(p, _)| *p == (transpose(&frame), origin)));
     }
 
+    /// A fillet can list its own faces, each with the faces around it, before the selected edges.
+    #[test]
+    fn the_borders_of_a_fillets_faces_are_not_its_selected_edges() {
+        use super::*;
+        const FILLET: u32 = 90;
+        const POCKET: u32 = 20;
+        fn reference(tag: u16, fid: u32, v: u32, nxt: u32) -> Vec<u8> {
+            let mut b = Vec::new();
+            for x in [tag, 0, 0x8011, 1] { b.extend(x.to_le_bytes()); }
+            for x in [fid, 7, v, nxt, 0] { b.extend(x.to_le_bytes()); }
+            b
+        }
+        fn listed(refs: &[Vec<u8>], kind: u8, stamp: u32) -> Vec<u8> {
+            let mut b = vec![if refs.len() == 5 { 6 } else { 4 }, 0, 0, 0, 0, kind, 0, 0];
+            b.extend(stamp.to_le_bytes());
+            b.extend([0x7d; 16]);
+            b.extend([0; 2]);
+            b.extend(refs.concat());
+            b.extend([0; 24]); // (lists stand further apart than references in one)
+            b
+        }
+        let side = |v| reference(0x80af, POCKET, v, 99);
+        let end = |fid| reference(0x80d5, fid, 1, 0);
+        let face = |n, a, b, kind| listed(&[reference(0x8098, FILLET, n, 0), end(10), side(a), end(30), side(b)], kind, 0);
+        let edge = |a, b, stamp| listed(&[side(a), side(b), end(10), end(30)], 2, stamp);
+        let ids: HashSet<u32> = HashSet::from([10, POCKET, 30, FILLET]);
+        let read = |b: &[u8], explicit| edge_refs(b, &[], None, b.len(), &ids, FILLET, 0, true, explicit);
+        let corners = [(3u32, 4u32), (4, 5), (5, 3)];
+        let f = |side, fid, v| FaceRef { side, fid, v };
+        let want: Vec<[FaceRef; 4]> = corners.iter()
+            .map(|&(a, b)| [f(true, POCKET, a), f(true, POCKET, b), f(false, 10, 1), f(false, 30, 1)]).collect();
+        let faces: Vec<u8> = corners.iter().zip(1u32..).flat_map(|(&(a, b), n)| face(n, a, b, 2)).collect();
+        let edges: Vec<u8> = corners.iter().flat_map(|&(a, b)| edge(a, b, 100 + a)).collect();
+        let again: Vec<u8> = corners.iter().zip(1u32..).flat_map(|(&(a, b), n)| [face(n, a, b, 3), edge(a, b, 0)].concat()).collect();
+        let data = [&faces[..], &edges, &again, &edge(8, 9, 0)].concat();
+        assert_eq!(read(&data, false), want);
+        assert_eq!(read(&data, true), want); // so no other selection is offered
+        assert_eq!(read(&[&faces[..], &edges, &edge(3, 4, 7), &edge(8, 9, 8)].concat(), false), want);
+        assert_eq!(read(&edges, false), want); // listed without faces: as before
+        // fewer edges than faces: not the whole selection, so the reading before stays
+        let numbered: Vec<u8> = (1..4).flat_map(|n| reference(0x8098, FILLET, n, 0)).collect();
+        let short = [&numbered[..], &faces, &edge(3, 4, 7), &edge(3, 4, 7)].concat();
+        assert_eq!(read(&short, false).len(), 3);
+        let chamfer = |b: &[u8]| edge_refs_tagged(b, &[], None, b.len(), &ids, FILLET, 0, true, false, false, false).0;
+        assert_ne!(chamfer(&data), want); // a chamfer's references are read as before
+        assert_eq!(chamfer(&edges), want);
+        // a full round lists one side, the other and the face between, each with the faces around it
+        let faces = |refs: &[Vec<u8>]| {
+            let mut b = listed(refs, 3, 0);
+            b[0] = refs.len() as u8 + 1;
+            b
+        };
+        let round = |lists: &[Vec<u8>]| edge_refs_tagged(&lists.concat(), &[], None, lists.concat().len(), &ids, FILLET, 0, true, false, true, true).0;
+        let one = faces(&[side(3), side(4), end(10), side(6), side(5)]);
+        let other = faces(&[side(5), side(4), side(3), side(6), end(10)]);
+        let top = faces(&[end(10), side(3), side(4), side(5), side(6)]);
+        let (s, t) = (|v| f(true, POCKET, v), f(false, 10, 1));
+        assert_eq!(round(&[one.clone(), other.clone(), top.clone()]), vec![[t, s(3), s(6), s(4)], [t, s(5), s(4), s(6)]]);
+        let apart = faces(&[end(10), side(3), side(4), side(7), side(6)]);
+        for no in [vec![one.clone(), other.clone()], vec![one.clone(), other.clone(), apart], vec![one.clone(), one.clone(), top.clone()], vec![one, other.clone(), top, other]] {
+            assert!(round(&no).is_empty());
+        }
+    }
+
+    /// The end of one region of an extrude has the region's number after it; no side has.
+    #[test]
+    fn a_region_number_after_a_face_makes_it_an_end() {
+        use super::*;
+        let refs: Vec<RawRef> = [(10, 5, 1, 100000), (20, 5, 1, 77), (30, 5, 0, 100001), (40, 5, 2, 100000), (50, 5, 1, 0)]
+            .iter().map(|r: &(u16, u32, u32, u32)| (r.0, r.1, r.2, r.3, 0)).collect();
+        assert_eq!(region_end_tags(refs.iter(), None), HashSet::from([10, 30]));
+        let tags: Tags = [(50, "moEndFace3IntSurfIdRep_c".to_string()), (20, "moFromSktEnt3IntSurfIdRep_c".to_string())].into_iter().collect();
+        assert_eq!(region_end_tags(refs.iter(), Some(&tags)), HashSet::from([10, 30, 50]));
+    }
+
+    #[test]
+    fn a_class_tag_is_one_kind_of_face_throughout_the_file() {
+        use super::*;
+        let refs = |v: &[(u16, u32, u32, u32)]| -> Vec<RawRef> { v.iter().map(|r| (r.0, r.1, r.2, r.3, 0)).collect() };
+        // tag 10 an end face (0 or 1), tag 20 sketch entities, tag 30 the faces of fillet 7
+        let first = refs(&[(10, 1, 1, 0), (20, 1, 5, 40), (20, 1, 1, 0), (20, 1, 6, 40)]);
+        let second = refs(&[(10, 1, 0, 0), (30, 7, 1, 0), (20, 1, 1, 0), (20, 1, 1, 0)]);
+        let end: HashSet<u16> = [10].into_iter().collect();
+        assert_eq!(resolve_end_faces(&[&first, &second], &HashSet::from([7]), &HashSet::new(), &HashSet::new()), vec![end.clone(), end]);
+        // two end-face tags are both kept, an entity without a higher number is not
+        let two = refs(&[(10, 1, 0, 0), (11, 2, 1, 1), (20, 1, 1, 77), (20, 1, 1, 90)]);
+        assert_eq!(resolve_end_faces(&[&two], &HashSet::new(), &HashSet::new(), &HashSet::new()), vec![[10, 11].into_iter().collect()]);
+        let none = refs(&[(20, 1, 3, 77); 4]);
+        assert_eq!(resolve_end_faces(&[&none, &[]], &HashSet::new(), &HashSet::new(), &HashSet::new()), vec![HashSet::new(), HashSet::new()]);
+        // face 0 of extrude 3 makes tag 10 an end class, despite its trailing words and the higher
+        // number it has on feature 9, which isn't read; on a feature that is read it stays a side
+        let mixed = refs(&[(10, 3, 0, 500), (10, 3, 1, 600), (10, 9, 8, 0), (20, 3, 4, 700)]);
+        let (ex, none) = (HashSet::from([3]), HashSet::new());
+        assert_eq!(resolve_end_faces(&[&mixed], &none, &ex, &HashSet::from([9])), vec![HashSet::from([10])]);
+        assert_eq!(resolve_end_faces(&[&mixed], &none, &ex, &none), vec![HashSet::new()]);
+        assert_eq!(resolve_end_faces(&[&mixed], &HashSet::from([9]), &ex, &HashSet::from([9])), vec![HashSet::new()]);
+        // tag 10 also names a face of fillet 9, but face 1 of extrude 3 is already tag 20's side
+        let twin = refs(&[(10, 3, 1, 500), (20, 3, 1, 600), (20, 3, 4, 700), (10, 9, 5, 0)]);
+        assert_eq!(resolve_end_faces(&[&twin], &HashSet::from([9]), &ex, &none), vec![HashSet::from([10])]);
+        assert_eq!(resolve_end_faces(&[&[&twin[..1], &twin[2..]].concat()], &HashSet::from([9]), &ex, &none), vec![HashSet::new()]);
+    }
+
+    #[test]
+    fn a_placement_sketchs_recorded_transform_is_read_into_its_own_axes() {
+        use super::*;
+        // turned about two axes, so rows and columns differ in every reading
+        let (axes, t) = ([[0., 1., 0.], [0., 0., 1.], [1., 0., 0.]], [0.01, 0.02, 0.03]);
+        let mut sk = Sketch::new("placement", 0);
+        sk.add_plane(&(axes, t), "rotation in its plane reference", false);
+        rotation_planes(&mut sk);
+        let (n, mut confirmed) = (sk.planes.len(), sk.clone());
+        placement_rotation_first(&mut sk);
+        assert_eq!((sk.planes[0].0, sk.planes.len()), ((transpose(&axes), [-0.02, -0.03, -0.01]), n));
+        // each point's own coordinates come back through the recorded transform
+        let (([x, y, _], o), (u, v)) = (sk.planes[0].0, (0.004, 0.005));
+        let w: V3 = std::array::from_fn(|i| o[i] + u * x[i] + v * y[i]);
+        let back: V3 = std::array::from_fn(|i| (0..3).map(|j| w[j] * axes[j][i]).sum::<f64>() + t[i]);
+        assert!(back.iter().zip([u, v, 0.]).all(|(a, b)| (a - b).abs() < 1e-12));
+        // a frame a named plane settled, and one without a translation, stay first
+        confirmed.planes[1].1 = confirmed.planes[0].1.clone();
+        placement_rotation_first(&mut confirmed);
+        assert_eq!(confirmed.planes[0].0, (axes, t));
+        let mut plain = Sketch::new("placement", 0);
+        plain.add_plane(&(axes, [0.; 3]), "rotation in its plane reference", false);
+        rotation_planes(&mut plain);
+        placement_rotation_first(&mut plain);
+        assert_eq!(plain.planes[0].0, (axes, [0.; 3]));
+    }
+
+    #[test]
+    fn a_3d_placement_sketch_with_no_points_read_places_nothing() {
+        assert!(super::placement_from_3d("placement", 0, &[]).is_none());
+    }
+
+    #[test]
+    fn a_hole_numbered_as_a_cosmetic_thread_is_a_hole() {
+        use super::*;
+        let rec = |offset, cls: &str, new_class| Record { offset, number: 1, cls: cls.into(), new_class };
+        let named = |new_class, next: &str| {
+            vec![(Some(0), rec(0, "moCosmeticThread_c", new_class), "Drill".to_string()), (Some(1), rec(4, next, false), "Place".to_string())]
+        };
+        let kw = r#"<HoleWizard id="7" Name="Drill">"#;
+        let cls = |n, kw: &str| holes_numbered_as_threads(n, kw)[0].1.cls.clone();
+        assert_eq!(cls(named(false, SKETCH), kw), HOLE);
+        assert_eq!(cls(named(false, "mo3DProfileFeature_c"), kw), HOLE);
+        assert_eq!(cls(named(true, SKETCH), kw), "moCosmeticThread_c");
+        assert_eq!(cls(named(false, "Fillet_c"), kw), "moCosmeticThread_c");
+        assert_eq!(cls(named(false, SKETCH), ""), "moCosmeticThread_c");
+    }
+
     #[test]
     fn end_face_tags_require_consistent_unknown_records() {
         use super::*;
@@ -4298,6 +5566,45 @@ mod tests {
         assert_eq!(planar_draft_selection(&mixed, 1, mixed.len(), &[source.clone(), neutral]), Some((8, 1, 9)));
         b.extend(header()); b.extend(face(8, 4, u32::MAX));
         assert_eq!(planar_draft_selection(&b, 1, b.len(), &[source]), None);
+    }
+
+    #[test]
+    fn recorded_draft_reads_plane_direction_and_points() {
+        use super::*;
+        fn wrapper(fid: u32, value: u32, tail: u32) -> Vec<u8> {
+            let mut b = vec![1, 0x80, 0, 0, 2, 0, 0, 0, 0x40, 0, 0];
+            for x in [42u32, 42] { b.extend(x.to_le_bytes()); }
+            b.extend([1, 0x80, 0, 0, 2, 0x80, 0, 0]);
+            for x in [fid, 0, value, tail] { b.extend(x.to_le_bytes()); }
+            b
+        }
+        fn record(reverse: u8, form: u8, count: u8, points: &[[f64; 3]]) -> Vec<u8> {
+            spaced(reverse, form, count, points, 20)
+        }
+        fn spaced(reverse: u8, form: u8, count: u8, points: &[[f64; 3]], zeros: usize) -> Vec<u8> {
+            let mut b = vec![9];
+            b.extend(wrapper(8, 1, 0));
+            for v in [-1.0f64, 1.0, 1.0, -1.0, 0.0, 0.0, 0.002, 0.0, 0.0, 1.0] { b.extend(v.to_le_bytes()); }
+            b.extend([0u8; 58]);
+            b.extend([reverse, 0, 0, 0, 0, form, 0, 0, 0, 0, 0, 1, 0, 0, 0, count, 0]);
+            for v in [3, 4] { b.extend(wrapper(7, v, u32::MAX)); }
+            b.extend(vec![0u8; zeros]);
+            b.extend(2u32.to_le_bytes());
+            for v in points.iter().flatten() { b.extend(v.to_le_bytes()); }
+            b
+        }
+        let pts = [[0.01, 0.0, 0.005], [0.0, 0.01, 0.005]];
+        let read = |b: Vec<u8>| recorded_draft(&b, 1, b.len());
+        let d = read(record(0, 3, 2, &pts)).unwrap();
+        assert_eq!(read(spaced(0, 3, 2, &pts, 12)).as_ref(), Some(&d)); // the older form
+        assert_eq!((d.points, d.origin, d.pull, d.sources),
+                   (vec![[10.0, 0.0, 5.0], [0.0, 10.0, 5.0]], [0.0, 0.0, 2.0], [0.0, 0.0, 1.0], vec![7, 7]));
+        assert_eq!(read(record(1, 3, 2, &pts)).unwrap().pull, [0.0, 0.0, -1.0]);
+        assert_eq!(read(record(2, 3, 2, &pts)), None);              // unknown direction word
+        assert_eq!(read(record(0, 1, 2, &pts)), None);              // another form of draft
+        assert_eq!(read(record(0, 3, 3, &pts)), None);              // count disagrees with the wrappers
+        assert_eq!(read(record(0, 3, 2, &[pts[0], pts[0]])), None); // the same face twice
+        assert_eq!(read(record(0, 3, 2, &pts[..1])), None);         // a point missing
     }
 
     #[test]
@@ -4397,6 +5704,37 @@ mod tests {
         let mut local = imported;
         local.import_body = Some(vec![1]);
         assert_eq!(standalone_import_index(&[local]), None);
+    }
+
+    #[test]
+    fn variable_fillet_dimensions_stay_in_the_named_feature() {
+        let kw = r#"<Feature id="1" Name="Empty" Type="Fillet"/><Feature id="2" Name="Round &amp; Blend" Type="Fillet"><Dimension Name="D0">1.25</Dimension><Dimension Name="D01">2.5</Dimension></Feature>"#;
+        let dims = |name| kw_feature_own(kw, name).map(|v| kw_dims(&v)).unwrap_or_default();
+        assert!(dims("Empty").is_empty());
+        assert!(dims("Missing").is_empty());
+        assert_eq!(dims("Round & Blend"), vec![("D0".to_string(), "1.25".to_string()), ("D01".to_string(), "2.5".to_string())]);
+    }
+
+    #[test]
+    fn variable_controls_require_complete_ordered_distinct_records() {
+        let names = ["D0", "D01", "D02", "D03"];
+        let radii: Vec<_> = names.iter().enumerate().map(|(i, n)| (n.to_string(), (i + 2) as f64)).collect();
+        let points: Vec<_> = names.iter().enumerate().map(|(i, n)| (n.to_string(), [i as f64, 0., 0.])).collect();
+        let controls = variable_edge_controls(&[7, 3], &radii, &points);
+        assert_eq!(controls[0], (7, vec![("D0".into(), 2., [0., 0., 0.]), ("D01".into(), 3., [1., 0., 0.])]));
+        assert_eq!(controls[1].0, 3);
+        assert!(variable_edge_controls(&[7, 7], &radii, &points).is_empty());
+        assert!(variable_edge_controls(&[7], &radii, &points).is_empty());
+        assert!(variable_edge_controls(&[7, 3], &radii, &points[..3]).is_empty());
+        let mut reordered = points.clone();
+        reordered.reverse();
+        assert!(variable_edge_controls(&[7, 3], &radii, &reordered).is_empty());
+        let mut bad = radii.clone();
+        bad[0].1 = f64::NAN;
+        assert!(variable_edge_controls(&[7, 3], &bad, &points).is_empty());
+        let mut coincident = points.clone();
+        coincident[1].1 = coincident[0].1;
+        assert!(variable_edge_controls(&[7, 3], &radii, &coincident).is_empty());
     }
 
     #[test]
@@ -4647,6 +5985,33 @@ mod tests {
         assert_eq!(sk.circles, [(2, 0.002)]);
     }
 
+    /// The copy of a sketch used again belongs to the feature whose id is one less, whose record
+    /// comes before it, and to no feature after it.
+    #[test]
+    fn a_sketch_copy_belongs_to_the_feature_made_with_it() {
+        let made = |kind: &str, name: &str, fid: u32, offset: usize, profile: Option<&str>| {
+            let mut f = Feature::new(kind, name, offset, if kind == "sketch" { SKETCH } else { BOSS });
+            (f.fid, f.profile) = (fid, profile.map(String::from));
+            if kind == "sketch" {
+                let mut sk = if name.contains('<') { Sketch::new(name, offset) } else { test_sketch(&[(1, (0.0, 0.0)), (2, (0.01, 0.0))]) };
+                (sk.name, sk.offset) = (name.into(), offset);
+                f.sketch = Some(sk);
+            }
+            f
+        };
+        let mut feats = vec![
+            made("sketch", "Sketch1", 10, 0, None), made("boss", "Boss1", 20, 10, Some("Sketch1")),
+            made("sketch", "Sketch2", 30, 20, None), made("cut", "Cut1", 40, 30, Some("Sketch2")),
+            made("boss", "Boss2", 50, 40, Some("Sketch2")), made("sketch", "Sketch1<3>", 51, 50, None),
+            made("cut", "Cut2", 60, 60, Some("Sketch1<3>")),
+        ];
+        shared_sketches(&mut feats);
+        let got: Vec<(&str, Option<&str>)> = feats.iter().map(|f| (f.name.as_str(), f.profile.as_deref())).collect();
+        assert_eq!(got, [("Sketch1", None), ("Boss1", Some("Sketch1")), ("Sketch2", None), ("Cut1", Some("Sketch2")),
+                         ("Sketch1<3>", None), ("Boss2", Some("Sketch1<3>")), ("Cut2", Some("Sketch2"))]);
+        assert_eq!(feats[4].sketch.as_ref().unwrap().points.len(), 2);
+    }
+
     #[test]
     fn shared_sketch_moves_before_and_reassigns_the_previous_extrude() {
         let mut source = test_sketch(&[(1, (0.0, 0.0)), (2, (0.01, 0.0))]);
@@ -4722,8 +6087,42 @@ mod tests {
         let mut feature = Feature::new("sketch", "Path", 0, SKETCH);
         feature.fid = 42;
         feature.sketch = Some(sk);
-        let raw = 42u32.to_le_bytes();
-        assert_eq!(straight_pattern_path(&raw, 0, raw.len(), &[feature]), Some("Path".into()));
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&0x80cbu16.to_le_bytes());
+        raw.extend_from_slice(&2u32.to_le_bytes());
+        raw.extend_from_slice(&[0; 39]);
+        raw.extend_from_slice(&42u32.to_le_bytes());
+        assert_eq!(straight_pattern_path(&raw, 0, raw.len(), std::slice::from_ref(&feature)), Some("Path".into()));
+        assert_eq!(straight_pattern_path(&raw, 1, raw.len(), std::slice::from_ref(&feature)), None);
+        let decoy = 42u32.to_le_bytes();
+        assert_eq!(straight_pattern_path(&decoy, 0, decoy.len(), &[feature]), None);
+    }
+
+    #[test]
+    fn straight_pattern_uses_only_the_nonconstruction_line() {
+        let mut sk = Sketch::new("Path", 0);
+        sk.points.extend([(1, (0., 0.)), (2, (1., 0.)), (3, (0., 0.)), (4, (0., 1.)), (5, (1., 1.))]);
+        sk.lines = vec![(1, 2), (3, 4)];
+        sk.construction.insert(0);
+        sk.arcs = vec![(2, 4, 5)];
+        sk.construction_arcs.insert(0);
+        sk.planes.push(((FRONT, [0.0; 3]), "synthetic".into()));
+        let mut path = Feature::new("sketch", "Path", 0, SKETCH);
+        path.fid = 42;
+        path.sketch = Some(sk);
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&0x80cbu16.to_le_bytes());
+        raw.extend_from_slice(&2u32.to_le_bytes());
+        raw.extend_from_slice(&[0; 39]);
+        raw.extend_from_slice(&42u32.to_le_bytes());
+        assert_eq!(straight_pattern_path(&raw, 0, raw.len(), std::slice::from_ref(&path)), Some("Path".into()));
+        assert_eq!(straight_pattern_directions(path.sketch.as_ref().unwrap(), 0), [[0., 1., 0.], [0., -1., 0.]]);
+        path.sketch.as_mut().unwrap().construction.insert(1);
+        assert_eq!(straight_pattern_path(&raw, 0, raw.len(), std::slice::from_ref(&path)), None);
+        path.sketch.as_mut().unwrap().construction.remove(&1);
+        path.sketch.as_mut().unwrap().construction_arcs.clear();
+        assert!(straight_pattern_directions(path.sketch.as_ref().unwrap(), 0).is_empty());
+        assert_eq!(straight_pattern_path(&raw, 0, raw.len(), &[path]), None);
     }
 
     #[test]
@@ -4804,6 +6203,7 @@ mod tests {
         s.sketch = Some(sk);
         let mut h = Feature::new("hole", "Ø8.5 (8.5) Diameter Slot1", 1, "moHoleWzd_c");
         h.profile = Some("S6".into());
+        h.hole.insert("diameter".into(), serde_json::json!(8.5));
         h.hole.insert("depth".into(), serde_json::json!(4.0));
         let mut out = vec![s, h];
         slot_holes(&mut out);
@@ -4851,8 +6251,10 @@ mod tests {
             sk.lines.extend([(3, 4), (5, 6), (6, 10)]);
             let mut s = Feature::new("sketch", "S7", 0, "moProfileFeature_c");
             s.sketch = Some(sk);
-            let mut h = Feature::new("hole", "Ø13.0 (13) Diameter Slot1", 1, "moHoleWzd_c");
+            // (its record says it is a slot; the name need not)
+            let mut h = Feature::new("hole", "Hole1", 1, "moHoleWzd_c");
             h.profile = Some("S7".into());
+            h.hole.insert("diameter".into(), serde_json::json!(13.0));
             h.hole.insert("depth".into(), serde_json::json!(6.0));
             h.hole.insert("slot_length".into(), serde_json::json!(length));
             h.hole.insert("slot_after".into(), serde_json::json!(after));
@@ -4872,11 +6274,112 @@ mod tests {
     }
 
     #[test]
+    fn a_slot_drawn_along_an_arc_entry_or_not_placed() {
+        let slot = |sk: Sketch| {
+            let mut s = Feature::new("sketch", "S", 0, "moProfileFeature_c");
+            s.sketch = Some(sk);
+            let mut h = Feature::new("hole", "Hole1", 1, "moHoleWzd_c");
+            h.profile = Some("S".into());
+            for (k, v) in [("diameter", 13.0), ("depth", 6.0), ("slot_length", 20.0)] {
+                h.hole.insert(k.into(), serde_json::json!(v));
+            }
+            let mut out = vec![s, h];
+            slot_holes(&mut out);
+            out
+        };
+        // the length drawn (end to end) read as an arc about the placed point; the second along x
+        let mut sk = Sketch::new("S", 0);
+        for (k, q) in [(1, (0.0, 0.015)), (2, (0.0, 0.005)), (3, (0.0, 0.025)), (4, (0.04, 0.0))] {
+            sk.points.insert(k, q);
+        }
+        sk.placed_points = vec![1, 4];
+        sk.arcs.push((2, 3, 1));
+        let out = slot(sk);
+        assert_eq!((out[1].kind.as_str(), out[1].depth_mm, out[1].through_all), ("cut", Some(6.0), false));
+        let sk = out[0].sketch.as_ref().unwrap();
+        assert!(sk.arc_construction.contains(&0) && sk.arc_construction.len() == 1);
+        assert_eq!((sk.lines.len(), sk.arcs.len()), (6, 5));
+        for (arc, want) in sk.arcs[1..].iter().zip([(0.0, 0.0185), (0.0, 0.0115), (0.0435, 0.0), (0.0365, 0.0)]) {
+            let q = sk.points[&arc.2];
+            assert!((q.0 - want.0).hypot(q.1 - want.1) < 1e-12);
+        }
+        // no placed point: not written as a round hole
+        let mut sk = Sketch::new("S", 0);
+        sk.points.insert(1, (0.0, 0.0));
+        let out = slot(sk);
+        assert_eq!((out[1].kind.as_str(), out[1].reason.as_str()), ("tbd", "slot's place or direction not read"));
+        assert!(out[0].sketch.as_ref().unwrap().lines.is_empty());
+    }
+
+    #[test]
+    fn a_hole_is_placed_by_its_profile_sketch() {
+        // the profile's origin is where the first hole starts, its y axis along the hole
+        let start = [0.03, 0.04, 0.01];
+        let feats = |points: Option<Vec<[f64; 3]>>| {
+            let mut prof = Sketch::new("P", 20);
+            for (k, q) in [(1, (0.0, 0.0)), (2, (0.0, 0.012)), (3, (0.002, 0.01))] {
+                prof.points.insert(k, q);
+            }
+            prof.lines.extend([(1, 2), (2, 3)]);
+            prof.add_plane(&(FRONT, [1.0; 3]), "plane reference before it: face the sketch is on", false);
+            prof.add_plane(&([[0.0, 0.0, 1.0], [0.6, 0.8, 0.0], [-0.8, 0.6, 0.0]], start), "plane reference after it: face it is on (after its points)", false);
+            let mut out = vec![Feature::new("hole", "Hole1", 1, "moHoleWzd_c")];
+            out[0].hole.insert("diameter".into(), serde_json::json!(4.0));
+            if let Some(points) = points {
+                let mut place = Feature::new("tbd", "S", 10, "mo3DProfileFeature_c");
+                let mut sk3 = crate::features::spatial::SpatialSketch { unread: vec!["D2".into()], ..Default::default() };
+                for (id, xyz) in points.into_iter().enumerate() {
+                    sk3.points.push(crate::features::spatial::SpatialPoint { id: id as u32, kind: 1, shared: false, xyz, handles: vec![] });
+                }
+                place.placed3d = Some(sk3);
+                out.push(place);
+            }
+            let mut p = Feature::new("sketch", "P", 20, "moProfileFeature_c");
+            p.sketch = Some(prof);
+            out.push(p);
+            super::place_holes(out)
+        };
+        let second = [0.03 + 0.8 * 0.01, 0.04 - 0.6 * 0.01, 0.02];
+        for (points, want) in [(Some(vec![start]), vec![start]), (Some(vec![start, second]), vec![start, second]), (None, vec![start])] {
+            let out = feats(points);
+            let hole = out.iter().find(|f| f.cls == "moHoleWzd_c").unwrap();
+            let sk = out.iter().find(|f| Some(&f.name) == hole.profile.as_ref()).unwrap().sketch.as_ref().unwrap();
+            let ([x, y, n], o) = sk.planes[0].0;
+            assert!((n[0] + 0.6).abs() + (n[1] + 0.8).abs() + n[2].abs() < 1e-12);
+            assert_eq!(sk.placed_points.len(), want.len());
+            // a dimension it lost is named, and doesn't stop the part
+            assert!(sk.problems.is_empty());
+            assert_eq!(sk.planes[0].1.contains("D2 not read"), out.iter().any(|f| f.name == "S"));
+            for (p, w) in sk.placed_points.iter().zip(&want) {
+                let (u, v) = sk.points[p];
+                assert!((0..3).all(|k| (o[k] + u * x[k] + v * y[k] - w[k]).abs() < 1e-12));
+            }
+        }
+        // points with other directions, or that the profile doesn't start at, aren't placed
+        for points in [vec![start, [-0.03, 0.04, 0.01]], vec![[0.0; 3]]] {
+            assert_eq!(feats(Some(points))[0].kind, "tbd");
+        }
+    }
+
+    #[test]
     fn hole_wizard_names_give_the_diameter() {
         assert_eq!(hole_from_name("M6 Tapped Hole1"), Some(5.0));
         assert_eq!(hole_from_name("M10 Tapped Hole2"), Some(8.5));
         assert_eq!(hole_from_name("M6x0.75 Tapped Hole1"), Some(5.25));
         assert_eq!(hole_from_name("M8 Clearance Hole1"), Some(9.0));
         assert_eq!(hole_from_name("Hole1"), None);
+    }
+
+    /// An extrude's D3 and D4 are its drafts only where they are angles, exact from the record.
+    #[test]
+    fn draft_angles_are_read_exactly_and_lengths_are_not_angles() {
+        let mut b = vec![0u8; 16];
+        b.extend(12.25f64.to_radians().to_le_bytes());
+        b.extend([0u8; 16]);
+        let read = |dims: &[(&str, &str)]| extrude_drafts(|k| dims.iter().find(|d| d.0 == k).map(|d| d.1.to_string()), &b, 0, b.len());
+        assert_eq!(read(&[("D1", "8"), ("D3", "12.3&#176;")]), Some([Some(12.25f64.to_radians().to_degrees()), None]));
+        assert_eq!(read(&[("D3", "5\u{b0}"), ("D4", "7\u{b0}")]), Some([Some(5.0), Some(7.0)]));
+        assert_eq!(read(&[("D1", "8"), ("D3", "12")]), None);
+        assert_eq!(read(&[]), None);
     }
 }

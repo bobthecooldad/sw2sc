@@ -5,8 +5,8 @@
 //! used only when its volume, surface area and bounding box match the part's own solid within
 //! 0.1 %, followed by geometric evidence. Native checks use two-way boolean differences within
 //! the same relative volume tolerance; an unavailable boolean needs exact matching face geometry,
-//! which never overrides a measured mismatch. The read-only host always compares every face's
-//! exact surface, area and centre. What the file leaves open (an extrude's direction, which plane
+//! which never overrides a measured mismatch. The plugin host stages a temporary design for
+//! two-way solid differences. Open shells use inspected face measurements. What the file leaves open (an extrude's direction, which plane
 //! a sketch uses, a fillet's edges …) is settled by trying candidates and keeping one that matches.
 //! SolidCraft is reached through [`Evaluator`]: `solidcraft-cli` natively, or the plugin host's
 //! `evaluate` interface inside the importer.
@@ -52,19 +52,31 @@ pub struct Eval {
 pub trait Evaluator {
     /// The design's numbers, or None when it couldn't be evaluated at all.
     fn evaluate(&mut self, design: &Value) -> Option<Eval>;
+    /// Whether evaluating a design also solves its assembly joints and reports the resulting
+    /// placements. A host may stage the unsolved placements instead.
+    fn verifies_joint_motion(&self) -> bool { false }
+
     /// `model.edges` on the design: the edges with their names and mid points.
     fn edges(&mut self, design: &Value) -> Option<Value>;
     /// `model.faces` on the design.
     fn faces(&mut self, design: &Value) -> Option<Value>;
     /// Volume of target minus tool, or None when that difference cannot be checked.
     fn difference_volume(&mut self, target: &Value, tool: &Value) -> Option<f64>;
-    /// Final geometric acceptance. A read-only host can replace boolean differences with
-    /// position-sensitive face geometry; it must not fall back to volume and area alone.
+    /// Each piece target minus tool leaves, by volume and box, or None when that can't be told.
+    fn difference_pieces(&mut self, _target: &Value, _tool: &Value) -> Option<Vec<crate::left_out::Piece>> { None }
+    /// Final geometric acceptance. A host may implement its own staged boolean comparison;
+    /// it must not accept volume and area alone.
     fn shape_matches(&mut self, reference: &Value, candidate: &Value) -> bool {
         same_shape(self, reference, candidate)
     }
+    /// Whether `evaluate` has this design's numbers already and need not build it.
+    fn has_evaluated(&self, _design: &Value) -> bool { false }
+    /// Describes the geometric evidence used by the host, when available.
+    fn shape_check_note(&self) -> Option<&'static str> { None }
     /// Seconds since some fixed start (for the time budget).
     fn now(&self) -> f64;
+    /// Whether the search's time is up (`Timed` in search.rs), for work that asks SolidCraft nothing.
+    fn out_of_time(&self) -> bool { false }
 }
 
 /// The numbers of `solidcraft-cli eval`'s reply (or the same shape): `total.volume_mm3`,
@@ -92,6 +104,14 @@ pub fn eval_from(d: &Value) -> Eval {
         b.iter().filter(|x| x["name"].is_string()).map(|x| Some(v3_of(&x["bbox"]["min"])?).zip(v3_of(&x["bbox"]["max"])).map(|(l, h)| [l[0], l[1], l[2], h[0], h[1], h[2]])).collect()
     });
     Eval { volume: t["volume_mm3"].as_f64(), area: t["area_mm2"].as_f64(), lo: side("min", f64::min), hi: side("max", f64::max), errors, failed, com, bodies: names.clone(), names, coms, boxes }
+}
+
+/// Every body of an evaluation by volume and box; None where one lacks either.
+pub fn pieces_from(bodies: &Value) -> Option<Vec<crate::left_out::Piece>> {
+    bodies.as_array()?.iter().map(|b| {
+        let (lo, hi) = (v3_of(&b["bbox"]["min"])?, v3_of(&b["bbox"]["max"])?);
+        Some((b["volume_mm3"].as_f64().filter(|v| v.is_finite())?, [lo[0], lo[1], lo[2], hi[0], hi[1], hi[2]]))
+    }).collect()
 }
 
 fn v3_of(c: &Value) -> Option<[f64; 3]> {
@@ -160,7 +180,7 @@ pub fn same(a: Option<&Eval>, b: Option<&Eval>) -> bool {
 pub fn same_volume(a: Option<&Eval>, b: Option<&Eval>) -> bool {
     let (Some(a), Some(b)) = (a, b) else { return false };
     let (a, b) = (a.volume.unwrap_or(0.0), b.volume.unwrap_or(0.0));
-    (a - b).abs() <= SHAPE_REL * b.abs().max(1.0)
+    (a != 0.0) == (b != 0.0) && (a - b).abs() <= SHAPE_REL * b.abs().max(1.0)
 }
 
 /// Both directions must be checked and within the same relative volume tolerance.
@@ -170,15 +190,127 @@ pub fn shape_differences_within(extra: Option<f64>, missing: Option<f64>, refere
     extra.abs() <= tolerance && missing.abs() <= tolerance
 }
 
+/// How far apart two surfaces or edges of one solid may be told to lie (mm): what the shape check of
+/// a delivered part (`plugin/tools/check_shape.py`) allows, less on a small part.
+pub const BOUNDARY_MM: f64 = 0.01;
+
+/// Whether the two solids have the same boundary: every face of one is a face of the other, and so
+/// is every edge. Asks for no boolean: SolidCraft can take minutes to cut two solids from each other
+/// that lie within thousandths of a millimetre, as a round it computes and the one saved in the
+/// part do. A false answer says nothing (the same surface may be split into other faces); the
+/// boolean decides then.
+///
+/// A flat, cylindrical, conical, spherical or toroidal face must be on the same surface; one that
+/// is free-form in either solid is told by its area and its centre, its edges being compared too.
+///
+/// How many bodies hold those faces isn't asked: the part's own solid can come in as one body
+/// where the part has several, which no boolean here compares.
+pub fn same_boundary<E: Evaluator + ?Sized>(ev: &mut E, reference: &Value, candidate: &Value) -> bool {
+    let (Some(a), Some(b)) = (ev.evaluate(candidate), ev.evaluate(reference)) else { return false };
+    if !same(Some(&a), Some(&b)) || !same_volume(Some(&a), Some(&b)) || !b.volume.is_some_and(|v| v > 0.0) {
+        return false;
+    }
+    let (Some(lo), Some(hi)) = (b.lo, b.hi) else { return false };
+    let size = (0..3).map(|k| hi[k] - lo[k]).fold(f64::NEG_INFINITY, f64::max);
+    let tol = BOUNDARY_MM.min(5e-4 * size);
+    let (Some(rf), Some(cf)) = (ev.faces(reference), ev.faces(candidate)) else { return false };
+    if !faces_pair(&rf, &cf, tol) { return false; }
+    let (Some(re), Some(ce)) = (ev.edges(reference), ev.edges(candidate)) else { return false };
+    edges_pair(&re, &ce, tol)
+}
+
+/// Whether each face of one list is a different face of the other (`same_boundary`).
+pub fn faces_pair(reference: &Value, candidate: &Value, tol: f64) -> bool {
+    const PLAIN: [&str; 5] = ["plane", "cylinder", "cone", "sphere", "torus"];
+    let list = |v: &Value| -> Option<Vec<(Value, bool, f64, [f64; 3])>> {
+        v.as_array()?.iter().map(|f| {
+            let c = canonical_face(f)?;
+            let plain = PLAIN.contains(&c["surface_type"].as_str()?);
+            let (area, at) = (c["area"].as_f64().filter(|a| a.is_finite() && *a > 0.0)?, v3_of(&c["centroid"])?);
+            Some((c, plain, area, at))
+        }).collect()
+    };
+    let (Some(wanted), Some(mut left)) = (list(reference), list(candidate)) else { return false };
+    if wanted.is_empty() || wanted.len() != left.len() { return false; }
+    // (the surface's own numbers: everything but the area, the centre and how the face is named)
+    let surface = |f: &Value| {
+        let mut f = f.clone();
+        if let Some(o) = f.as_object_mut() { ["area", "centroid", "exact"].iter().for_each(|k| { o.remove(*k); }); }
+        f
+    };
+    wanted.iter().all(|(f, plain, area, at)| {
+        let found = left.iter().enumerate().filter(|(_, (g, p, b, c))| {
+            (area - b).abs() <= 1e-4 * area.max(*b) && dist3(at, c) <= tol
+                && if *plain && *p { geometry_close(&surface(f), &surface(g), "", tol / REL) }
+                   else { ![f, g].iter().any(|x| x["surface_type"] == "plane" || x["surface_type"] == "cylinder") }
+        }).min_by(|x, y| dist3(at, &x.1.3).total_cmp(&dist3(at, &y.1.3))).map(|(k, _)| k);
+        found.map(|k| left.swap_remove(k)).is_some()
+    })
+}
+
+/// Whether the edges of the two lists are the same lines: each has its like in the other, and those
+/// left over are as long together. Left over may be what no shape shows: where a closed edge begins,
+/// a vertex more on an edge. An edge one face alone has is left out: a round face is slit there.
+pub fn edges_pair(reference: &Value, candidate: &Value, tol: f64) -> bool {
+    // (a closed edge lies where its centre is: it may start anywhere)
+    let list = |v: &Value| -> Option<Vec<([[f64; 3]; 3], f64)>> {
+        v.as_array()?.iter().filter(|e| e["name"].as_str().is_none_or(|n| n.is_empty() || between_faces(n))).map(|e| {
+            let (s, m, t) = (v3_of(&e["start"])?, v3_of(&e["mid"])?, v3_of(&e["end"])?);
+            let length = e["length"].as_f64().filter(|l| l.is_finite())?;
+            let c = std::array::from_fn(|k| (s[k] + m[k]) / 2.0);
+            Some((if dist3(&s, &t) < 1e-6 { [c; 3] } else { [s, m, t] }, length))
+        }).collect()
+    };
+    let (Some(wanted), Some(mut left)) = (list(reference), list(candidate)) else { return false };
+    if wanted.is_empty() || left.is_empty() { return false; }
+    let near = |a: &[f64; 3], b: &[f64; 3]| dist3(a, b) <= tol;
+    let mut over = Vec::new();
+    for (w, l) in &wanted {
+        let like = left.iter().position(|(c, m)| {
+            (l - m).abs() <= 2.0 * tol && near(&w[1], &c[1])
+                && (near(&w[0], &c[0]) && near(&w[2], &c[2]) || near(&w[0], &c[2]) && near(&w[2], &c[0]))
+        });
+        match like {
+            Some(k) => { left.swap_remove(k); }
+            None => over.push(*l),
+        }
+    }
+    let n = over.len().max(left.len());
+    n * 2 <= wanted.len() && (over.iter().sum::<f64>() - left.iter().map(|x| x.1).sum::<f64>()).abs() <= 2.0 * tol * (n + 1) as f64
+}
+
+/// Whether an edge's name joins two faces. A blend's own name, `blend(a|b)`, is of one face.
+fn between_faces(name: &str) -> bool {
+    let mut depth = 0i32;
+    name.chars().any(|c| {
+        depth += i32::from(c == '(') - i32::from(c == ')');
+        c == '|' && depth == 0
+    })
+}
+
+fn dist3(a: &[f64; 3], b: &[f64; 3]) -> f64 {
+    (0..3).map(|k| (a[k] - b[k]).powi(2)).sum::<f64>().sqrt()
+}
+
 /// Metric agreement followed by actual geometric difference in both directions.
 pub fn same_shape<E: Evaluator + ?Sized>(ev: &mut E, reference: &Value, candidate: &Value) -> bool {
     let Some(reference_eval) = ev.evaluate(reference) else { return false };
+    let candidate_eval = ev.evaluate(candidate);
+    if !same_volume(candidate_eval.as_ref(), Some(&reference_eval)) {
+        return false;
+    }
     // An open shell has no volume to difference. Exact faces are still required.
     let Some(volume) = reference_eval.volume.filter(|v| *v != 0.0) else {
         return same_shape_by_faces(ev, reference, candidate);
     };
+    if same_boundary(ev, reference, candidate) {
+        return true;
+    }
     let extra = ev.difference_volume(candidate, reference);
     let missing = ev.difference_volume(reference, candidate);
+    if extra.is_some_and(|v| !v.is_finite()) || missing.is_some_and(|v| !v.is_finite()) {
+        return false;
+    }
     let tolerance = SHAPE_REL * volume.abs().max(1.0);
     if extra.is_some_and(|v| v.abs() > tolerance) || missing.is_some_and(|v| v.abs() > tolerance) {
         return false;   // a measured mismatch is never overridden by the inspection fallback
@@ -189,68 +321,67 @@ pub fn same_shape<E: Evaluator + ?Sized>(ev: &mut E, reference: &Value, candidat
     same_shape_by_faces(ev, reference, candidate)
 }
 
-fn axial_sign(value: &mut Value) {
-    let Some(values) = value.as_array_mut().filter(|a| a.len() == 3) else { return };
-    let negative = values.iter().filter_map(Value::as_f64).find(|v| v.abs() > 1e-12).is_some_and(|v| v < 0.0);
-    if negative {
-        for value in values {
-            if let Some(v) = value.as_f64() {
-                *value = json!(-v);
-            }
-        }
-    }
-}
-
 fn canonical_face(face: &Value) -> Option<Value> {
     let mut face = face.as_object()?.clone();
     face.remove("name");
     face.remove("index");
     // A point anywhere on a face's infinite surface is not a stable boundary measurement.
     face.remove("point");
-    if let Some(normal) = face.get_mut("plane_normal") {
-        axial_sign(normal);
-    }
     if let Some(cylinder) = face.get_mut("cylinder").and_then(Value::as_object_mut) {
-        if let Some(axis) = cylinder.get_mut("axis") {
-            axial_sign(axis);
-        }
         // Moving a cylinder's origin along its axis describes the same infinite surface.
         let axis = cylinder.get("axis")?.as_array()?.iter().map(Value::as_f64).collect::<Option<Vec<_>>>()?;
         let origin = cylinder.get("origin")?.as_array()?.iter().map(Value::as_f64).collect::<Option<Vec<_>>>()?;
         if axis.len() != 3 || origin.len() != 3 {
             return None;
         }
-        let along = axis.iter().zip(&origin).map(|(a, p)| a * p).sum::<f64>();
+        let norm2 = axis.iter().map(|a| a * a).sum::<f64>();
+        if !norm2.is_finite() || norm2 <= 1e-24 || origin.iter().any(|p| !p.is_finite()) {
+            return None;
+        }
+        let along = axis.iter().zip(&origin).map(|(a, p)| a * p).sum::<f64>() / norm2;
         cylinder["origin"] = json!(origin.iter().zip(&axis).map(|(p, a)| p - along * a).collect::<Vec<_>>());
     }
     Some(Value::Object(face))
 }
 
 fn geometry_close(a: &Value, b: &Value, key: &str, scale: f64) -> bool {
+    if matches!(key, "plane_normal" | "direction" | "undirected_direction") {
+        if key == "plane_normal" && a.is_null() && b.is_null() { return true; }
+        let (Some(a), Some(b)) = (v3_of(a), v3_of(b)) else { return false };
+        let unit = |v: &[f64; 3]| (v.iter().map(|x| x * x).sum::<f64>() - 1.0).abs() <= 1e-4;
+        if !unit(&a) || !unit(&b) { return false; }
+        let close = |sign: f64| (0..3).all(|i| (a[i] - sign * b[i]).abs() <= 1e-6);
+        // Compare both orientations directly so tiny components cannot choose the sign.
+        return close(1.0) || (key != "direction" && close(-1.0));
+    }
     match (a, b) {
         (Value::Number(a), Value::Number(b)) => {
             let (Some(a), Some(b)) = (a.as_f64(), b.as_f64()) else { return false };
+            // Face inspection is approximate and uses the metric tolerance.
+            // It cannot establish the Boolean volume-difference bound.
             let tolerance = REL * if key == "area" { a.abs().max(b.abs()).max(1.0) } else { scale };
             (a - b).abs() <= tolerance
         }
-        (Value::Array(a), Value::Array(b)) => {
-            a.len() == b.len() && a.iter().zip(b).all(|(x, y)| geometry_close(x, y, key, scale))
-        }
+        (Value::Array(a), Value::Array(b)) => a.len() == b.len() && a.iter().zip(b).all(|(x, y)| geometry_close(x, y, key, scale)),
         (Value::Object(a), Value::Object(b)) => {
-            a.len() == b.len() && a.iter().all(|(k, x)| b.get(k).is_some_and(|y| geometry_close(x, y, k, scale)))
+            a.len() == b.len() && a.iter().all(|(k, x)| b.get(k).is_some_and(|y| {
+                let child = if k == "axis" { if matches!(key, "cylinder" | "torus") { "undirected_direction" } else { "direction" } } else { k };
+                geometry_close(x, y, child, scale)
+            }))
         }
         _ => a == b,
     }
 }
 
 /// Position-sensitive face geometry for hosts whose private evaluation permits only inspection.
-/// Every saved face must match a distinct rebuilt face's surface, area and centre. Missing or
-/// unsupported face information rejects the rebuild; this never falls back to totals alone.
+/// Every saved face must match a distinct rebuilt face's inspected surface information, area and
+/// centre. The host's `exact` flag describes its persistent face name. Missing face information
+/// rejects the rebuild and this never falls back to totals alone.
 pub fn check_shape_by_faces<E: Evaluator + ?Sized>(ev: &mut E, reference: &Value, candidate: &Value) -> Result<(), &'static str> {
     let (Some(a), Some(b)) = (ev.evaluate(candidate), ev.evaluate(reference)) else {
         return Err("face check: evaluation failed");
     };
-    if !same(Some(&a), Some(&b)) {
+    if !same(Some(&a), Some(&b)) || !same_volume(Some(&a), Some(&b)) {
         return Err("face check: measurements differ");
     }
     let scale = match (b.lo, b.hi) {
@@ -267,7 +398,7 @@ pub fn check_shape_by_faces<E: Evaluator + ?Sized>(ev: &mut E, reference: &Value
         return Err("face check: no faces or different face counts");
     }
     if reference_faces.iter().chain(candidate_faces).any(|f| !f["exact"].as_bool().unwrap_or(false)) {
-        return Err("face check: a face has no exact geometry");
+        return Err("face check: a face has no exact name");
     }
     let Some(wanted) = reference_faces.iter().map(canonical_face).collect::<Option<Vec<_>>>() else {
         return Err("face check: invalid reference face");
@@ -449,6 +580,45 @@ mod tests {
     }
 
     #[test]
+    fn torus_axis_is_undirected_but_cone_axis_and_surface_position_are_directed() {
+        let torus = json!({"surface_type": "torus", "area": 20.0, "centroid": [2.0, 3.0, 4.0], "exact": true,
+                           "torus": {"axis": [0.0, 1.0, 0.0], "center": [2.0, 3.0, 4.0], "major": 5.0, "minor": 1.0}});
+        let mut reversed = torus.clone();
+        reversed["torus"]["axis"] = json!([0.0, -1.0, 0.0]);
+        let mut displaced = reversed.clone();
+        displaced["torus"]["center"] = json!([2.0, 3.5, 4.0]);
+        let canonical = |face: &Value| canonical_face(face).unwrap();
+        assert!(geometry_close(&canonical(&torus), &canonical(&reversed), "", 10.0));
+        assert!(!geometry_close(&canonical(&torus), &canonical(&displaced), "", 10.0));
+        let cone = json!({"surface_type": "cone", "cone": {"axis": [0.0, 1.0, 0.0], "apex": [0.0, 0.0, 0.0], "half_angle_deg": 30.0}});
+        let mut other_nappe = cone.clone();
+        other_nappe["cone"]["axis"] = json!([0.0, -1.0, 0.0]);
+        assert!(!geometry_close(&canonical(&cone), &canonical(&other_nappe), "", 10.0));
+    }
+
+    #[test]
+    fn face_normals_ignore_orientation_without_using_coordinate_signs() {
+        let a = json!({"surface_type": "plane", "plane_normal": [-1.54e-11, 0.952424147199, -0.304775727104]});
+        let b = json!({"surface_type": "plane", "plane_normal": [0.0, 0.952424147199, -0.304775727104]});
+        let reversed = json!({"surface_type": "plane", "plane_normal": [0.0, -0.952424147199, 0.304775727104]});
+        assert!(geometry_close(&a, &b, "", 1000.0));
+        assert!(geometry_close(&a, &reversed, "", 1000.0));
+        let tilted = json!({"surface_type": "plane", "plane_normal": [0.0, 0.952120, -0.305724]});
+        assert!(!geometry_close(&a, &tilted, "", 1000.0));
+        assert!(!geometry_close(&json!([0.0, 0.0, 0.0]), &json!([0.0, 0.0, 0.0]), "plane_normal", 1000.0));
+        assert!(!geometry_close(&json!([0.0, 0.0]), &json!([0.0, 0.0]), "plane_normal", 1000.0));
+    }
+
+    #[test]
+    fn cylinder_axis_projection_is_independent_of_direction_and_origin() {
+        let a = json!({"surface_type": "cylinder", "cylinder": {"axis": [0.0, 1.0, 0.0], "origin": [3.0, 4.0, 5.0], "radius": 2.0}});
+        let b = json!({"surface_type": "cylinder", "cylinder": {"axis": [0.0, -1.0, 0.0], "origin": [3.0, -9.0, 5.0], "radius": 2.0}});
+        assert!(geometry_close(&canonical_face(&a).unwrap(), &canonical_face(&b).unwrap(), "", 100.0));
+        let mut invalid = a.clone(); invalid["cylinder"]["axis"] = json!([0.0, 0.0, 0.0]);
+        assert!(canonical_face(&invalid).is_none());
+    }
+
+    #[test]
     fn same_shape_rejects_a_small_feature_the_differences_leave() {
         // (a slot missing from a large part: equal totals within 0.1 %, but the slot is left over)
         let mut ev = DifferenceEval { differences: VecDeque::from([Some(0.0), Some(0.5)]), ..Default::default() };
@@ -466,6 +636,7 @@ mod tests {
         let shell = Eval { volume: None, ..Default::default() };
         assert!(same_volume(Some(&shell), Some(&shell)));
         assert!(same_volume(Some(&v(0.0)), Some(&shell)));
+        assert!(!same_volume(Some(&v(0.000001)), Some(&shell)));
     }
 
     /// A rebuild 2e-5 short whose totals, box and centre agree failed on its shape: the note says
@@ -483,6 +654,30 @@ mod tests {
         let note = mismatch_signature(Some(&e(99_998.0)), Some(&e(100_000.0)));
         assert!(note.starts_with("totals, box and centre of mass agree, the shape doesn't"), "{note}");
         assert!(note.contains("volume -0.0020%, area +0.0000%"), "{note}");
+    }
+
+    #[test]
+    fn shape_rejects_inconsistent_volumes_even_when_booleans_report_zero() {
+        struct Inconsistent;
+        impl Evaluator for Inconsistent {
+            fn evaluate(&mut self, d: &Value) -> Option<Eval> {
+                Some(Eval { volume: Some(if d["id"] == "reference" { 1000.0 } else { 999.0 }), ..Default::default() })
+            }
+            fn edges(&mut self, _: &Value) -> Option<Value> { None }
+            fn faces(&mut self, _: &Value) -> Option<Value> { None }
+            fn difference_volume(&mut self, _: &Value, _: &Value) -> Option<f64> { Some(0.0) }
+            fn now(&self) -> f64 { 0.0 }
+        }
+        assert!(!same_shape(&mut Inconsistent, &json!({"id": "reference"}), &json!({"id": "candidate"})));
+    }
+
+    #[test]
+    fn face_comparison_rejects_displaced_faces() {
+        let face = json!({"area": 100.0, "centroid": [5.0, 5.0, 0.0], "plane_normal": [0.0, 0.0, 1.0]});
+        let mut shifted = face.clone();
+        shifted["centroid"] = json!([5.1, 5.0, 0.0]);
+        assert!(geometry_close(&face, &face, "", 10.0));
+        assert!(!geometry_close(&face, &shifted, "", 10.0));
     }
 
     #[test]
