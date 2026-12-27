@@ -74,7 +74,8 @@ fn end_specs(b: &[u8], start: usize, end: usize) -> Vec<EndSpec> {
     let end = end.min(b.len());
     let mut out = Vec::new();
     for at in start + 2..end.saturating_sub(50) {
-        if b[at..at + 10] != HEAD {
+        // (not the one a "From: Offset" object holds, after its tag and setting)
+        if b[at..at + 10] != HEAD || from_offset_at(b, at - 2) {
             continue;
         }
         let (flag, kind) = (u32_at(b, at + 10), u32_at(b, at + 16));
@@ -184,6 +185,18 @@ fn from_ends(b: &[u8], start: usize, end: usize) -> Vec<(Option<u16>, bool, bool
     out
 }
 
+/// Whether the end spec whose tag is at `at` is the one inside a `moFromEndSpec_c` object set to
+/// "Offset": the object's tag, 5, then the spec's.
+fn from_offset_at(b: &[u8], at: usize) -> bool {
+    at >= 6 && b.get(at - 4..at) == Some(&[5, 0, 0, 0]) && b[at - 5] & 0x80 != 0 && b.get(at + 1).is_some_and(|x| x & 0x80 != 0)
+}
+
+/// Whether an object with the `usual` From tag in the range is set to "Offset".
+fn offset_start(b: &[u8], start: usize, end: usize, usual: u16) -> bool {
+    let x = usual.to_le_bytes();
+    (start..end.min(b.len()).saturating_sub(8)).any(|p| b[p..p + 2] == x && from_offset_at(b, p + 6))
+}
+
 /// The "From" settings other than the sketch plane in the range: each `moFromEndSpec_c` object
 /// with `usual` tag or declared there, after the merge setting's layout, whose u32 is 1 or 2 and is
 /// followed by a class (the reference it names).
@@ -225,6 +238,13 @@ fn annotate_merges(b: &[u8], feats: &mut [Feature], offsets: &BTreeSet<usize>) {
         if let Some(&(kind, merged)) = starts(b, feats[i].offset, end, usual).last() {
             feats[i].start_from = Some(kind);
             said = Some(merged);
+        }
+        if feats[i].start_offset_mm.is_some() {
+            if usual.is_some_and(|t| offset_start(b, feats[i].offset, end, t)) {
+                feats[i].start_from = Some(3);
+            } else {
+                feats[i].start_offset_mm = None;
+            }
         }
         feats[i].own_body = feats[i].kind == "boss" && (said == Some(false) || feats[i].cls == GUSSET);
     }

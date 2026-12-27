@@ -4,6 +4,8 @@ Versions follow [semantic versioning](https://semver.org). The version is in `VE
 Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
+- Plugin: an extrude's "From: Offset" is read and starts it that far from its sketch's plane.
+- Plugin: a cut that KeyWords lists as `Cut` takes its blind depth from there, not through all.
 - Plugin: a construction rectangle holding the points a distance is measured between is drawn, so
   those dimensions move the profile.
 - Plugin: a linear pattern whose renamed count and spacing the records don't hold takes the whole
