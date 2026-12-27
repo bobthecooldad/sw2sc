@@ -2696,6 +2696,25 @@ fn recovered_line(sk: &mut Sketch, curves: &mut Vec<Value>, line: (u32, u32), (a
     cid
 }
 
+/// A rectangle drawn in construction lines carries the profile's dimensions: where a distance
+/// between points names one on no drawn curve, those lines are drawn too, under their record
+/// numbers, so their relations hold the profile to the points measured.
+fn tie_measured_points(sk: &mut Sketch, index: &IndexMap<u32, usize>, curves: &mut Vec<Value>) {
+    let drawn = drawn_points(sk);
+    let loose = sk.dims.iter().filter(|d| d.cls.starts_with("sgPntPnt"))
+        .flat_map(|d| &d.handles).filter(|h| h.cls == "sgPointHandle")
+        .filter_map(|h| sk.raw_point_ids.get(h.id as usize).copied().flatten())
+        .any(|id| index.contains_key(&id) && !drawn.contains(&id) && Some(id) != sk.origin_point());
+    if !loose { return; }
+    for (h, line) in sk.record_lines.clone().into_iter().enumerate() {
+        let key = curve_key("line", h as u32);
+        let Some((a, b, false, true)) = line else { continue };
+        if sk.curve_of.contains_key(&key) || !index.contains_key(&a) || !index.contains_key(&b) { continue; }
+        let cid = recovered_line(sk, curves, (a, b), (index[&a], index[&b]));
+        sk.curve_of.insert(key, cid);
+    }
+}
+
 fn sketch_constraints(sk: &mut Sketch, index: &IndexMap<u32, usize>, curves: &mut Vec<Value>, pts: &mut Vec<Value>) -> (Vec<Value>, Vec<Value>) {
     let mut p = sk.points.clone();
     p.entry(0).or_insert((0.0, 0.0));
@@ -2713,6 +2732,7 @@ fn sketch_constraints(sk: &mut Sketch, index: &IndexMap<u32, usize>, curves: &mu
     let pidx = |pid: u32| -> Option<usize> { if origin.contains(&pid) { Some(0) } else { index.get(&pid).copied() } };
     let mut p = sk.points.clone();
     p.entry(0).or_insert((0.0, 0.0));
+    tie_measured_points(sk, index, curves);
     let raw_preferred = prefer_raw_dimension_points(sk, &p, &origin);
     let mut remaining = Vec::new();
     let mut unwritten = run_dims(sk, &sk.dims.clone(), index, curves, &mut cons, &mut params, &mut offset_done, origin_horizontal, false);
