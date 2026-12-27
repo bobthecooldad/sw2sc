@@ -5,11 +5,17 @@ Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
 - Plugin: a reused sketch closes its region with the model edge it took the first time.
-- Plugin: a reused sketch's dimensions follow the first copy's even where the copies mark different
-  curves as construction, and a zero offset of an edge arc is kept as a reference dimension.
+- Plugin: a zero offset of an edge arc is kept as a reference dimension.
 - Plugin: an extrusion's "From" condition (a face, plane or vertex instead of the sketch's plane) is
   read from the file, and the extrusion is tried from the body's faces parallel to its sketch,
   including spans from one face to another where it has no depth of its own.
+- Plugin: a 3D sketch that is not read whole no longer stops the feature tree being rebuilt; the
+  shape check still refuses a build where a feature needed it.
+- A sketch used by two features keeps its dimensions shared when the copy leaves out a line.
+- A sketch pattern running two ways keeps both counts and spacings.
+- The dimension check tries larger changes before calling a dimension without effect, for values that already reach past the material.
+- An offset outline with mitred corners keeps its offset dimension when one side of it is construction.
+- Plugin: a sketch is placed by the transform it keeps, so one turned in its plane, or whose origin is off the model's on its face, lands where it was drawn.
 - Sketch relations naming lines past a hidden line are no longer dropped or put on the wrong line.
 - Plugin: a line along an ellipse's axis that closes half an ellipse stays part of the profile.
 - Plugin: an extrusion that reuses an earlier sketch reads its exact depth, not the rounded one shown.

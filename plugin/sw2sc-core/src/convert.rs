@@ -362,6 +362,13 @@ fn convert_shape(sw: &SwFile, name: &str, file_name: &str, ev: &mut dyn Evaluato
         }
     }
     let mut feats = feats;
+    // a 3D sketch that isn't read whole doesn't stop the tree being tried: where no feature needs
+    // it the rebuild matches the part without it, and where one does the check refuses the build
+    for f in feats.iter_mut() {
+        if f.cls == "mo3DProfileFeature_c" && (f.kind == "tbd" || f.sketch.as_ref().is_some_and(|s| !s.problems.is_empty())) {
+            f.kind = "absorbed".into();
+        }
+    }
     let decoded = fully_decoded(&feats);
     let (built, outcome): (Option<Value>, Outcome) = if decoded {
         rebuild_placed(&mut feats, &design, name, ev, Some(&|built, feats| placed(&design, built, feats)))

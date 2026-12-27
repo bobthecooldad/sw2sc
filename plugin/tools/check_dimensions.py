@@ -323,12 +323,14 @@ def look_closer(cli, folder, path, design, name, value, unit):
 
 
 def try_change(cli, path, name, value, unit, before, depth=False):
-    """(outcome, note) of moving one parameter a little up, then down. A depth may run past the
+    """(outcome, note) of moving one parameter a little up, then down. A value may reach past the
     material without showing, so it is also tried much smaller before it counts as no effect."""
     step = 1 if unit == "count" else 1.0 if unit == "deg" else max(abs(value) * 0.01, 0.05)
     suffix = " deg" if unit == "deg" else ""
     errors, still = [], False
-    for new in [value + step, value - step] + ([value * 0.5, value * 0.1] if depth else []):
+    # past a little: what already reaches beyond the material shows only once it is well inside it
+    further = [value * 0.8, value * 0.65, value * 0.5] if unit != "count" else []
+    for new in [value + step, value - step] + further + ([value * 0.1] if depth else []):
         if value and new * value <= 0:
             continue
         try:

@@ -360,6 +360,9 @@ pub struct Relation {
     pub groups: Vec<Vec<Handle>>,
 }
 
+/// How a plane taken from the sketch's own transform is marked.
+pub(crate) const SKETCH_TRANSFORM: &str = "the sketch's transform";
+
 fn same_frame(a: &Frame, b: &Frame) -> bool {
     a.0.iter().zip(b.0.iter()).all(|(u, v)| u.iter().zip(v).all(|(p, q)| (p - q).abs() < 1e-9))
         && a.1.iter().zip(b.1.iter()).all(|(p, q)| (p - q).abs() < 1e-9)

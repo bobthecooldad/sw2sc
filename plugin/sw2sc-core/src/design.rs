@@ -1622,6 +1622,7 @@ fn write_patterns(sk: &mut Sketch, p: &IndexMap<u32, (f64, f64)>, index: &IndexM
         if !copies.contains_key(a) && copies.values().all(|v| !v.contains(a)) { copies.insert(a.clone(), Vec::new()); }
         if let Some(v) = copies.get_mut(a).filter(|v| !v.contains(b)) { v.push(b.clone()); }
     }
+    if write_grid(sk, p, index, curves, &copies, cons, params) { return; }
     let mut counts: IndexMap<u32, Vec<(u32, String)>> = IndexMap::new();
     for (name, &count) in &sk.counts {
         if sk.dims.iter().all(|d| d.name != *name) {
@@ -1710,6 +1711,89 @@ fn write_patterns(sk: &mut Sketch, p: &IndexMap<u32, (f64, f64)>, index: &IndexM
         sk.patterns.push(out);
         params.push(json!({"name": pname, "expr": n.to_string(), "model": true, "unit": ""}));
     }
+}
+
+/// A pattern two ways: two counts whose product is a circle and its copies, standing in a grid
+/// from it. Each way's spacing is the dimension from the circle to its neighbour that way.
+#[allow(clippy::too_many_arguments)]
+fn write_grid(sk: &mut Sketch, p: &IndexMap<u32, (f64, f64)>, index: &IndexMap<u32, usize>, curves: &[Value],
+              copies: &IndexMap<Handle, Vec<Handle>>, cons: &mut Vec<Value>, params: &mut Vec<Value>) -> bool {
+    let mut names: Vec<(u32, String, usize)> = sk.counts.iter().filter(|(name, _)| sk.dims.iter().all(|d| d.name != **name))
+        .map(|(name, &n)| (number(name), name.clone(), n as usize)).collect();
+    names.sort();
+    let [first, second] = &names[..] else { return false };
+    if first.2 < 2 || second.2 < 2 { return false; }
+    let Some((seed, others)) = copies.iter().find(|(_, v)| v.len() + 1 == first.2 * second.2) else { return false };
+    let circle = |h: &Handle| {
+        let cid = sk.curve_of.get(&curve_key(&h.cls, h.id))?;
+        let &(centre, r) = sk.circles.get(cid.strip_prefix('c')?.parse::<usize>().ok()?.checked_sub(1)?)?;
+        Some((cid.clone(), centre, r))
+    };
+    let Some(all) = std::iter::once(seed).chain(others).map(circle).collect::<Option<Vec<_>>>() else { return false };
+    let (from, radius) = (p[&all[0].1], all[0].2);
+    if all.iter().any(|c| (c.2 - radius).abs() > 1e-9 || !index.contains_key(&c.1)) { return false; }
+    let mut ways: Vec<(f64, f64)> = all[1..].iter().map(|c| (p[&c.1].0 - from.0, p[&c.1].1 - from.1)).collect();
+    ways.sort_by(|a, b| a.0.hypot(a.1).total_cmp(&b.0.hypot(b.1)));
+    let Some(&s) = ways.first() else { return false };
+    let Some(&t) = ways.iter().find(|t| (t.0 * s.1 - t.1 * s.0).abs() > 1e-9) else { return false };
+    let place = |i: usize, j: usize, a: (f64, f64), b: (f64, f64)| {
+        let at = (from.0 + i as f64 * a.0 + j as f64 * b.0, from.1 + i as f64 * a.1 + j as f64 * b.1);
+        all.iter().position(|c| (p[&c.1].0 - at.0).hypot(p[&c.1].1 - at.1) < 1e-8)
+    };
+    // the way the first count runs, and the second's
+    let Some((u, v, grid)) = [(s, t), (t, s)].into_iter().find_map(|(u, v)| {
+        let grid: Vec<([usize; 2], usize)> = (0..first.2).flat_map(|i| (0..second.2).map(move |j| (i, j)))
+            .map(|(i, j)| place(i, j, u, v).map(|c| ([i, j], c))).collect::<Option<_>>()?;
+        Some((u, v, grid))
+    }) else { return false };
+    let at = |cid: &str| curves.iter().position(|c| c["id"] == cid).map(|i| i as u64);
+    let Some(drawn) = all.iter().map(|c| at(&c.0)).collect::<Option<Vec<_>>>() else { return false };
+    let id = format!("pat{}", sk.patterns.len() + 1);
+    let length = |w: (f64, f64)| w.0.hypot(w.1);
+    for (way, step, is_second) in [(u, grid.iter().find(|g| g.0 == [1, 0]), false), (v, grid.iter().find(|g| g.0 == [0, 1]), true)] {
+        let Some(&(_, next)) = step else { return false };
+        let ends = [from, p[&all[next].1]];
+        let spot = |c: &Value, k: &str| c[k].as_u64().and_then(|i| index.iter().find(|x| *x.1 as u64 == i)).map(|x| p[x.0]);
+        let near = |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).hypot(a.1 - b.1) < 1e-8;
+        if let Some(c) = cons.iter_mut().find(|c| {
+            let (Some(a), Some(b)) = (spot(c, "p"), spot(c, "q")) else { return false };
+            c["type"].as_str().is_some_and(|t| t.starts_with("distance")) && c["param"].is_string()
+                && (near(a, ends[0]) && near(b, ends[1]) || near(a, ends[1]) && near(b, ends[0]))
+        }) {
+            let mut spacing = json!({"type": "pattern_spacing", "pattern": id, "param": c["param"],
+                                     "value": round(length(way) * 1000.0, 9), "id": c["id"]});
+            if is_second { spacing["second"] = json!(true); }
+            *c = spacing;
+        }
+    }
+    cons.retain(|c| !(c["type"] == "equal" && c["a"].as_u64().is_some_and(|a| drawn.contains(&a))
+        && c["b"].as_u64().is_some_and(|b| drawn.contains(&b))));
+    for (k, c) in cons.iter_mut().enumerate() { c["id"] = json!(format!("k{}", k + 1)); }
+    let own = |pid: u32| if index[&pid] == 0 { "origin".to_string() } else { format!("p{pid}") };
+    let mut instances = Vec::new();
+    for &([i, j], c) in grid.iter().filter(|g| g.0 != [0, 0]) {
+        let start = cons.len();
+        let offset = [i as f64 * u.0 + j as f64 * v.0, i as f64 * u.1 + j as f64 * v.1].map(|w| round(w * 1000.0, 9));
+        cons.push(json!({"type": "pattern_point", "p": index[&all[0].1], "q": index[&all[c].1], "center": null,
+                         "angle": 0.0, "offset": offset, "directions": [null, null]}));
+        cons.push(json!({"type": "pattern_radius", "a": drawn[0], "b": drawn[c]}));
+        let ids: Vec<String> = (start + 1..=cons.len()).map(|k| format!("k{k}")).collect();
+        for (c, id) in cons[start..].iter_mut().zip(&ids) { c["id"] = json!(id); }
+        instances.push(json!({"constraints": ids, "curves": [all[c].0], "index": [i, j],
+                              "points": [[own(all[0].1), own(all[c].1)]]}));
+    }
+    let dir = |w: (f64, f64)| [round(w.0 / length(w), 12) + 0.0, round(w.1 / length(w), 12) + 0.0];
+    let names = [param_name(&sk.name, &first.1), param_name(&sk.name, &second.1)];
+    sk.patterns.push(json!({"id": id, "entities": [all[0].0], "instances": instances,
+        "expressions": {"count": names[0], "count2": names[1]},
+        "kind": {"type": "rectangular", "dir": dir(u), "dir2": dir(v), "direction": null, "direction2": null,
+                 "count": first.2, "spacing": round(length(u) * 1000.0, 9), "count2": second.2,
+                 "spacing2": round(length(v) * 1000.0, 9), "alignment": "right", "alignment2": "right",
+                 "reversed": false, "reversed2": false}}));
+    for (name, way) in names.into_iter().zip([first, second]) {
+        params.push(json!({"name": name, "expr": way.2.to_string(), "model": true, "unit": ""}));
+    }
+    true
 }
 
 /// The number in a dimension's name ("D12").
@@ -2859,11 +2943,18 @@ fn unnamed_offset(sk: &Sketch, index: &IndexMap<u32, usize>, curves: &mut Vec<Va
             .collect()
     };
     let cornered = pairs.iter().all(|&(.., i, j)| radii(i).iter().any(|r| radii(j).iter().any(|s| ((r - s).abs() - val).abs() < T)));
-    if !pairs.is_empty() {
-        if !cornered { return vec![]; }
+    if !pairs.is_empty() && cornered {
         return pairs.into_iter().flat_map(|(a, b, q, ..)| {
             [obj(json!({"type": "point_line_distance", "p": q, "l": b})), obj(json!({"type": "parallel", "a": a, "b": b}))]
         }).collect();
+    }
+    let mitred: Vec<Map<String, Value>> = mitred_pairs(sk, val).into_iter().filter_map(|(i, j)| {
+        let (a, b) = (cid(&format!("l{}", i + 1))?, cid(&format!("l{}", j + 1))?);
+        let &q = index.get(&sk.lines[i].0)?;
+        Some([obj(json!({"type": "point_line_distance", "p": q, "l": b})), obj(json!({"type": "parallel", "a": a, "b": b}))])
+    }).flatten().collect();
+    if !mitred.is_empty() || !pairs.is_empty() {
+        return mitred;
     }
     let arcs: Vec<(usize, (f64, f64), f64)> = (0..sk.arcs.len()).filter(|i| !sk.construction_arcs.contains(i))
         .filter_map(|i| Some((cid(&format!("a{}", i + 1))?, p[&sk.arcs[i].2], dist(p[&sk.arcs[i].0], p[&sk.arcs[i].2])))).collect();
@@ -2960,6 +3051,34 @@ fn number_lines_by_record(sk: &mut Sketch) {
     for (h, n) in named {
         sk.curve_of.insert(("line".into(), h), format!("l{}", n + 1));
     }
+}
+
+/// Lines facing each other at the offset's distance whose ends step in or out by it too: an
+/// outline offset with mitred corners, one side of which may be construction. At least three such
+/// sides, no line in two of them; otherwise nothing.
+fn mitred_pairs(sk: &Sketch, val: f64) -> Vec<(usize, usize)> {
+    const T: f64 = 1e-7;
+    let p = &sk.points;
+    let mut pairs = Vec::new();
+    let mut used = HashSet::new();
+    for i in 0..sk.lines.len() {
+        let (a, b) = (p[&sk.lines[i].0], p[&sk.lines[i].1]);
+        let l = (b.0 - a.0).hypot(b.1 - a.1);
+        if l <= T { continue; }
+        let u = ((b.0 - a.0) / l, (b.1 - a.1) / l);
+        let along = |z: (f64, f64)| (z.0 - a.0) * u.0 + (z.1 - a.1) * u.1;
+        let across = |z: (f64, f64)| (z.1 - a.1) * u.0 - (z.0 - a.0) * u.1;
+        for j in i + 1..sk.lines.len() {
+            let (c, d) = (p[&sk.lines[j].0], p[&sk.lines[j].1]);
+            if (across(c).abs() - val).abs() > T || (across(d) - across(c)).abs() > T { continue; }
+            let (s, e) = (along(c).min(along(d)), along(c).max(along(d)));
+            if (s.abs() - val).abs() > T || ((e - l).abs() - val).abs() > T || (s > 0.0) == (e > l) { continue; }
+            if !used.insert(i) || !used.insert(j) { return vec![]; }
+            pairs.push((i, j));
+        }
+    }
+    if pairs.len() < 3 { return vec![]; }
+    pairs
 }
 
 /// An offset of nothing: lines lying on what they were taken from. Each line the offset relations
@@ -7065,6 +7184,17 @@ fn link_hole_points(features: &mut [Value]) {
     }
 }
 
+/// Where the points and curves a sketch constraint names stand.
+fn placed_on(sketch: &Value, constraint: &Value) -> Vec<Value> {
+    let point = |i: &Value| i.as_u64().map(|i| sketch["points"][i as usize]["pos"].clone());
+    let curve = |i: &Value| i.as_u64().map(|i| {
+        let c = &sketch["curves"][i as usize];
+        json!([c["type"], point(&c["a"]), point(&c["b"]), point(&c["c"]), c["r"]])
+    });
+    ["p", "q", "center"].iter().map(|k| json!(point(&constraint[*k])))
+        .chain(["a", "b", "c", "l"].iter().map(|k| json!(curve(&constraint[*k])))).collect()
+}
+
 /// A sketch used by two features is read once for each, the later ones as `name<n>`. Their dimensions
 /// are one dimension in SolidWorks, so each copy's parameter follows the first's.
 fn share_sketch_params(features: &[Value], params: &mut [Value]) {
@@ -7074,13 +7204,16 @@ fn share_sketch_params(features: &[Value], params: &mut [Value]) {
         let Some(name) = f["name"].as_str() else { continue };
         let Some((base, n)) = name.strip_suffix('>').and_then(|s| s.rsplit_once('<')) else { continue };
         let Some(first) = sketch(base) else { continue };
-        if n.parse::<u32>().is_err() || first["points"] != f["sketch"]["points"] {
+        if n.parse::<u32>().is_err() {
             continue;
         }
         for c in f["sketch"]["constraints"].as_array().into_iter().flatten() {
             let Some(own) = c["param"].as_str() else { continue };
+            // the same dimension on the same geometry (a copy can leave out a curve, which
+            // numbers its curves differently)
+            let there = placed_on(&f["sketch"], c);
             let same = first["constraints"].as_array().into_iter().flatten()
-                .find(|x| x["id"] == c["id"] && x["type"] == c["type"] && x["value"] == c["value"]);
+                .find(|x| x["type"] == c["type"] && x["value"] == c["value"] && placed_on(first, x) == there);
             if let Some(theirs) = same.and_then(|x| x["param"].as_str()) {
                 shared.push((own.to_string(), theirs.to_string()));
             }
