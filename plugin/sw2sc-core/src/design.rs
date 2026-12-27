@@ -2305,6 +2305,10 @@ fn run_dims(sk: &mut Sketch, dims: &[crate::features::Dim], index: &IndexMap<u32
             if centres.len() == 2 && centres[0] != centres[1] {
                 con = point_distance(cls, val, centres[0], centres[1], &p, pidx);
             }
+            // one centre, or two held on one spot: the distance is the gap between the rims
+            if con.is_none() && centres.len() == 2 {
+                con = concentric_gap(sk, &crv, &cindex, val);
+            }
         } else if ["sgPntPntDist", "sgPntLineDist"].contains(&cls) && crv.len() == 2 && crv.iter().all(|(kind, _)| kind == "line") {
             let mut matches = Vec::new();
             for curve in crv.iter().filter(|_| cls == "sgPntPntDist") {
@@ -3025,6 +3029,27 @@ fn circle_edge_distance(
     Some(obj(json!({"type": if up { "distance_y" } else { "distance_x" }, "p": from, "q": to})))
 }
 
+/// A distance naming two arcs or circles about one spot, whose radii differ by it: the gap
+/// between their rims.
+fn concentric_gap(sk: &Sketch, crv: &[(String, u16)], cindex: &HashMap<String, usize>, val: f64) -> Option<Map<String, Value>> {
+    let mut rims = Vec::new();
+    for curve in crv {
+        let cid = sk.curve_of.get(curve)?;
+        let n = cid.get(1..)?.parse::<usize>().ok()?.checked_sub(1)?;
+        let (centre, radius) = if cid.starts_with('c') {
+            *sk.circles.get(n)?
+        } else {
+            let &(s, _, c) = sk.arcs.get(n)?;
+            (c, dist(*sk.points.get(&s)?, *sk.points.get(&c)?))
+        };
+        rims.push((*sk.points.get(&centre)?, radius, *cindex.get(cid)?));
+    }
+    let [(a, ra, i), (b, rb, j)] = rims[..] else { return None };
+    if dist(a, b) > 1e-9 || val <= 1e-7 || ((ra - rb).abs() - val).abs() > 1e-8 { return None; }
+    let (inner, outer) = if ra < rb { (i, j) } else { (j, i) };
+    Some(obj(json!({"type": "circle_circle_distance", "a": inner, "b": outer, "circles": "nested"})))
+}
+
 /// An offset naming no curves, between two circles: the gap between the only two concentric
 /// circles whose radii differ by it, where no more than one of them has a size of its own.
 fn ring_offset(sk: &Sketch, cindex: &HashMap<String, usize>, val: f64, cons: &[Value]) -> Option<Map<String, Value>> {
@@ -3700,7 +3725,10 @@ fn relation_constraints_mode(sk: &mut Sketch, index: &IndexMap<u32, usize>, curv
                     con = Some(vec![json!({"type": "equal", "a": as_[0].0, "b": as_[1].0})]);
                 }
             } else if t == 28 && as_.len() == 2 && es.len() == 2 && dist(as_[0].1 .0, as_[1].1 .0) < T {
-                con = Some(vec![json!({"type": "concentric", "a": as_[0].0, "b": as_[1].0})]);
+                let mut held = vec![json!({"type": "concentric", "a": as_[0].0, "b": as_[1].0})];
+                // coradial: the radius is shared too
+                if (as_[0].1 .1 - as_[1].1 .1).abs() < T { held.push(json!({"type": "equal", "a": as_[0].0, "b": as_[1].0})); }
+                con = Some(held);
             } else if (t == 9 || t == 12) && es.len() == 2 {
                 if ps.len() == 2 && dist(ps[0].1, ps[1].1) < T && ps[0].0 != ps[1].0 {
                     con = Some(vec![json!({"type": "coincident", "p": ps[0].0, "q": ps[1].0})]);
