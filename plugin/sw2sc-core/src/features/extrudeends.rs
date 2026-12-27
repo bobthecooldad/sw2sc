@@ -394,7 +394,7 @@ fn annotate_depths(b: &[u8], feats: &mut [Feature], offsets: &std::collections::
             base = std::array::from_fn(|k| base[k] + v[k] / 2.0);
         }
         f.depth_end = Some((base, v));
-        if f.kind == "boss" && !f.mid_plane && !f.both_ways {
+        if !f.mid_plane && !f.both_ways {
             if let Some(second) = second_side(b, f, end) {
                 f.both_ways = true;
                 f.depth_sides_mm = vec![("D1".into(), 1, depth), ("D2".into(), -1, second)];

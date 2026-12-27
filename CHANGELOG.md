@@ -4,6 +4,7 @@ Versions follow [semantic versioning](https://semver.org). The version is in `VE
 Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
+- Plugin: a cut's second direction is read from its depth points, as a boss's is.
 - Plugin: an arc with no line along it at either end is first tried the way round its own record
   draws it, so a boss round a shaft reaches it and the rib and rounds after it build.
 - Plugin: a sketch whose plane reference could be the last sketch's also tries the one written after
