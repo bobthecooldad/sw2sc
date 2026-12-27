@@ -7275,6 +7275,12 @@ fn link_hole_points(features: &mut [Value]) {
         let (u, v) = (p["pos"][0].as_f64()?, p["pos"][1].as_f64()?);
         Some(std::array::from_fn(|k| o[k] + u * x[k] + v * y[k]))
     }
+    // a projected point falls onto the sketch's plane, so a layout on a parallel plane serves
+    fn projects_to(sketch: &Value, from: [f64; 3], to: [f64; 3]) -> bool {
+        let axis = |key: &str| -> [f64; 3] { std::array::from_fn(|k| sketch["plane"]["plane"][key][k].as_f64().unwrap_or(0.0)) };
+        let d: [f64; 3] = std::array::from_fn(|k| from[k] - to[k]);
+        [axis("x_dir"), axis("y_dir")].iter().all(|a| (0..3).map(|k| a[k] * d[k]).sum::<f64>().abs() < 1e-6)
+    }
     let used: Vec<Value> = features.iter()
         .flat_map(|f| [f["sketch"].clone(), f["points"]["sketch"].clone()])
         .filter(Value::is_number).collect();
@@ -7282,27 +7288,39 @@ fn link_hole_points(features: &mut [Value]) {
     for hole in features.iter().filter(|f| f["type"] == "hole") {
         let Some(at) = features.iter().position(|f| f["type"] == "sketch" && f["id"] == hole["points"]["sketch"]) else { continue };
         let own = &features[at];
-        if own["sketch"]["constraints"].as_array().is_some_and(|c| !c.is_empty()) || own["sketch"].get("links").is_some() {
+        let constraints = own["sketch"]["constraints"].as_array();
+        // nothing but points held onto copies of the places the holes come from
+        if constraints.is_some_and(|c| c.iter().any(|c| c["type"] != "coincident")) || own["sketch"].get("links").is_some() {
             continue;
         }
+        let points: &[Value] = own["sketch"]["points"].as_array().map_or(&[], Vec::as_slice);
         let mut here = Vec::new();
         for id in hole["points"]["ids"].as_array().into_iter().flatten() {
-            let Some(point) = own["sketch"]["points"].as_array().into_iter().flatten()
-                .find(|p| p["id"] == *id && p["fixed"] != true) else { continue };
+            let Some(k) = points.iter().position(|p| p["id"] == *id && p["fixed"] != true) else { continue };
+            // the hole's own point, or the fixed one it is coincident with
+            let held = constraints.into_iter().flatten().find_map(|c| {
+                let (p, q) = (c["p"].as_u64()? as usize, c["q"].as_u64()? as usize);
+                (p == k).then_some(q).or((q == k).then_some(p))
+            });
+            let point = match held {
+                Some(other) if points.get(other).is_some_and(|p| p["fixed"] == true) => &points[other],
+                Some(_) => continue,
+                None => &points[k],
+            };
             let Some(here_at) = world(own, point) else { continue };
             let mut found = Vec::new();
             for source in features[..at].iter().filter(|f| f["type"] == "sketch" && !used.contains(&f["id"])) {
-                let cons = source["sketch"]["constraints"].as_array();
-                for (k, p) in source["sketch"]["points"].as_array().into_iter().flatten().enumerate().skip(1) {
-                    let dimensioned = cons.into_iter().flatten()
-                        .any(|c| c.get("param").is_some() && (c["p"] == k || c["q"] == k));
-                    if dimensioned && world(source, p).is_some_and(|w| (0..3).all(|i| (w[i] - here_at[i]).abs() < 1e-6)) {
-                        found.push((source["id"].clone(), p["id"].clone()));
-                    }
+                if !source["sketch"]["constraints"].as_array().is_some_and(|c| c.iter().any(|c| c.get("param").is_some())) {
+                    continue;
+                }
+                // the first of a sketch's points at the place: any others there are coincident with it
+                if let Some(p) = source["sketch"]["points"].as_array().into_iter().flatten().skip(1)
+                    .find(|p| world(source, p).is_some_and(|w| projects_to(own, w, here_at))) {
+                    found.push((source["id"].clone(), p["id"].clone()));
                 }
             }
             if let [one] = found.as_slice() {
-                here.push((id.clone(), one.clone()));
+                here.push((point["id"].clone(), one.clone()));
             }
         }
         if !here.is_empty() {
@@ -7609,6 +7627,21 @@ mod tests {
         link_hole_points(&mut fs);
         assert_eq!(fs[1]["sketch"]["points"][1]["link"], "j1");
         assert_eq!(fs[1]["sketch"]["links"][0]["source"], json!({"type": "sketch_point", "sketch": 1, "point": "p2"}));
+    }
+
+    #[test]
+    fn a_hole_held_to_a_fixed_copy_follows_a_layout_on_a_parallel_face() {
+        let plane = |y: f64| json!({"type": "face", "plane": {"origin": [0.0, y, 0.0], "x_dir": [1.0, 0.0, 0.0], "y_dir": [0.0, 0.0, -1.0]}});
+        let mut fs = vec![
+            json!({"id": 1, "type": "sketch", "plane": plane(2.0), "sketch": {"constraints": [{"type": "diameter", "c": 0, "param": "L_D1"}],
+                   "points": [{"id": "origin", "pos": [0.0, 0.0]}, {"id": "p2", "pos": [15.0, 0.0]}]}}),
+            json!({"id": 2, "type": "sketch", "plane": plane(0.0), "sketch": {"constraints": [{"type": "coincident", "p": 2, "q": 1}], "counters": {},
+                   "points": [{"id": "origin", "pos": [0.0, 0.0]}, {"id": "p1", "pos": [15.0, 0.0], "fixed": false},
+                              {"id": "p2", "pos": [15.0, 0.0], "fixed": true}]}}),
+            json!({"id": 3, "type": "hole", "points": {"sketch": 2, "ids": ["p1"]}}),
+        ];
+        link_hole_points(&mut fs);
+        assert_eq!(fs[1]["sketch"]["points"][2]["link"], "j1");
     }
 
     #[test]
