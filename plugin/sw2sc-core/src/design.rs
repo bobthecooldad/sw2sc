@@ -2974,6 +2974,20 @@ fn zero_offset(
         Some((n, *cindex.get(cid)?))
     }).collect();
     let mut any = false;
+    // an arc taken from the body's edge, with no line: nothing can be moved by it, so it is a
+    // reference dimension from the arc's ends
+    if lines.is_empty() {
+        if let [(a, b, _)] = sk.arcs[..] {
+            for (end, pid) in [a, b].into_iter().enumerate() {
+                let Some(&i) = index.get(&pid) else { continue };
+                let at = pts[i]["pos"].clone();
+                pts.push(json!({"fixed": true, "id": format!("{pname}_arc_{end}"), "pos": at}));
+                cons.push(json!({"type": "distance", "p": i, "q": pts.len() - 1, "param": pname, "value": 0.0, "driven": true,
+                                 "id": format!("k{}", cons.len() + 1)}));
+                any = true;
+            }
+        }
+    }
     for (n, line) in lines {
         let (a, b) = sk.lines[n];
         for (end, pid) in [a, b].into_iter().enumerate() {
@@ -7060,7 +7074,7 @@ fn share_sketch_params(features: &[Value], params: &mut [Value]) {
         let Some(name) = f["name"].as_str() else { continue };
         let Some((base, n)) = name.strip_suffix('>').and_then(|s| s.rsplit_once('<')) else { continue };
         let Some(first) = sketch(base) else { continue };
-        if n.parse::<u32>().is_err() || first["curves"] != f["sketch"]["curves"] {
+        if n.parse::<u32>().is_err() || first["points"] != f["sketch"]["points"] {
             continue;
         }
         for c in f["sketch"]["constraints"].as_array().into_iter().flatten() {

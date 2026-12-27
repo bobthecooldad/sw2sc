@@ -521,6 +521,8 @@ pub struct Feature {
     pub alt_kind: Option<String>,
     /// A boss that doesn't join the bodies it touches.
     pub own_body: bool,
+    /// An extrude whose "From" is not its sketch's plane: 1 a surface, face or plane, 2 a vertex.
+    pub start_from: Option<u8>,
     /// A cut limited to some of the part's bodies: per body it names, the feature whose face
     /// names it. Empty: every body the cut reaches.
     pub scope: Vec<u32>,

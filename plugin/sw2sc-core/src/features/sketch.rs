@@ -3696,6 +3696,15 @@ fn read_dimensions(b: &[u8], raw_tags: &Tags, declared: &Tags, sk: &mut Sketch, 
         if j < s + 10 || b[j - 8..j - 4] != [0; 4] || u16_at(b, j - 10) & 0x8000 == 0 {
             continue;
         }
+        // a later use of the offset class, where its tag isn't known: a zero offset naming nothing,
+        // in a file that declares the class
+        let zero = b[j - 12..j - 10] == [1, 0] && param_value(b, j - 2) == Some(0.0)
+            && [&b"\x0b\x00sgOffsetDim"[..], b"\x0d\x00sgSkOffsetDim"].iter().any(|name| find_in(b, name, 0, s).is_some());
+        let known = boundaries.iter().any(|(at, cls)| *at == j - 10 && cls.is_some());
+        if zero && !known && dimension_handles(b, tags, j, e, &parameters, sk.short_handles).is_empty() {
+            starts.push((j - 10, "sgSkOffsetDim".into(), j - 2));
+            continue;
+        }
         if let Some(Some(cls)) = boundaries.iter().filter(|(at, _)| *at <= j - 10).map(|(_, cls)| cls).last() {
             let handles = dimension_handles(b, tags, j, e, &parameters, sk.short_handles);
             let count = |kind: &str| handles.iter().filter(|h| h.cls == kind).count();
