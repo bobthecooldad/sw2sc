@@ -4,6 +4,8 @@ Versions follow [semantic versioning](https://semver.org). The version is in `VE
 Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
+- Plugin: a circle no whole-circle record draws takes the centre and radius of the one record that
+  starts at its point, and a sketch on a plane offset along itself is put on the offset plane first.
 - Plugin: a cut's second direction is read from its depth points, as a boss's is.
 - Plugin: an arc with no line along it at either end is first tried the way round its own record
   draws it, so a boss round a shaft reaches it and the rib and rounds after it build.

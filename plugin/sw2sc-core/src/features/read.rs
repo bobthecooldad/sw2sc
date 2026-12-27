@@ -4263,10 +4263,13 @@ fn planes_offset_along_themselves(features: &mut [Feature]) {
     let along = |(r, t): &Frame| t.iter().any(|v| v.abs() > 1e-12) && (0..3).map(|k| r[2][k] * t[k]).sum::<f64>().abs() < 1e-12;
     let wrong: Vec<Frame> = features.iter().filter(|f| f.kind == "plane").filter_map(|f| f.frame).filter(along).collect();
     for sk in features.iter_mut().filter_map(|f| f.sketch.as_mut()) {
-        let Some(&((r, t), ref how)) = sk.planes.first() else { continue };
-        if !wrong.iter().any(|w| w.0 == r && w.1 == t) {
-            continue;
-        }
+        let Some((first, _)) = sk.planes.first() else { continue };
+        // (also one behind a transform that moves nothing: the reference's offset is the only one)
+        let unmoved = |f: &Frame| f.1.iter().all(|v| v.abs() < 1e-12);
+        let found = sk.planes.iter().take(if unmoved(first) { 2 } else { 1 })
+            .find(|p| wrong.iter().any(|w| w.0 == p.0 .0 && w.1 == p.0 .1) && (unmoved(first) == (p.0 != *first)) && p.0 .0 == first.0);
+        let Some(&((r, _), ref how)) = found else { continue };
+        let t = found.unwrap().0 .1;
         let how = format!("{how} (on the offset plane)");
         let origin = inverse_rotation_origin(&r, t);
         if let Some(at) = sk.planes.iter().position(|p| p.0 .0 == r && (0..3).all(|k| (p.0 .1[k] - origin[k]).abs() < 1e-9)) {

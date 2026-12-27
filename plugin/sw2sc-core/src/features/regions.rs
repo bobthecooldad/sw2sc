@@ -847,6 +847,41 @@ fn twice_circles(b: &[u8], sk: &Sketch, start: usize) -> BTreeSet<usize> {
     }).map(|(n, _)| n).collect()
 }
 
+/// A circle no record draws, though its point is the one a single whole circle's record starts at:
+/// its centre was guessed wrong, so it takes the record's.
+fn recentre_circles(b: &[u8], sk: &mut Sketch, start: usize) {
+    if sk.circles.is_empty() {
+        return;
+    }
+    let (records, numbers) = entities_numbered(b, start, sk.end);
+    let points: Vec<Point> = records.iter().filter_map(|x| if let Ent::P(id, x, y, located) = x { Some((*id, *x, *y, *located)) } else { None }).collect();
+    let at = |n: u16| points.get(n as usize).filter(|x| x.3).map(|x| (x.0, (x.1, x.2)));
+    let same = |p, q| dist(p, q) < 1e-7;
+    // (centre's id, centre, the point the record starts at) of each whole circle that made a face
+    let whole: Vec<(u32, (f64, f64), (f64, f64))> = records.iter().filter(|x| !matches!(x, Ent::P(..))).zip(numbers).filter_map(|(x, (number, _))| {
+        let Ent::S(_, a, c, flag, tail) = x else { return None };
+        (tail[1] == 0xFFFE && *flag != 0 && number != 0).then_some(())?;
+        let (a, c, m) = (at(*a)?, at(*c)?, at(tail[0])?);
+        same(a.1, c.1).then_some((m.0, m.1, a.1))
+    }).collect();
+    let drawn = |sk: &Sketch, x: &(u32, (f64, f64), (f64, f64))| sk.circles.iter().any(|&(pid, radius)| {
+        sk.points.get(&pid).is_some_and(|m| same(*m, x.1) && (dist(x.1, x.2) - radius).abs() < 1e-7)
+    });
+    for n in 0..sk.circles.len() {
+        let (pid, radius) = sk.circles[n];
+        let Some(&middle) = sk.points.get(&pid).filter(|_| !sk.construction_circles.contains(&n)) else { continue };
+        if whole.iter().any(|x| same(x.1, middle) && (dist(x.1, x.2) - radius).abs() < 1e-7) {
+            continue;
+        }
+        let left: Vec<_> = whole.iter().filter(|x| (dist(x.2, middle) - radius).abs() < 1e-7 && !drawn(sk, x)).collect();
+        let [one] = left[..] else { continue };
+        if !sk.points.get(&one.0).is_some_and(|q| same(*q, one.1)) {
+            continue;
+        }
+        sk.circles[n] = (one.0, dist(one.1, one.2));
+    }
+}
+
 /// Give each extrude the regions its record picks (`Feature::regions`), the sketches of each sweep
 /// the curves of their chain, and each profile its curves by number (`Sketch::numbered`).
 pub(super) fn read(b: &[u8], feats: &mut [Feature]) {
@@ -856,6 +891,7 @@ pub(super) fn read(b: &[u8], feats: &mut [Feature]) {
             mark_construction(b, sk, start);
             settle_centres(b, sk, start);
             circles_to_arcs(b, sk, start);
+            recentre_circles(b, sk, start);
             sk.twice_circles = twice_circles(b, sk, start);
         }
     }
