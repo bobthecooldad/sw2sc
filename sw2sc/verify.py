@@ -1435,6 +1435,13 @@ def _search(name, feats, extr, revs, sk_list, options, rev_opts, path, cli, ref,
     edges = _reference_edges(cli, ref_path) if needs_edges else []
     needs_planes = any(f.name in next_sketches and len(f.sketch.planes) > 1 for f in sk_list)
     reference_planes = _reference_planes(cli, ref_path) if needs_planes else []
+    # the part's own round faces, where a sketch with circles or arcs has more than one plane
+    from . import fillets
+    faces = []
+    if ref_path and os.path.isfile(ref_path) and any(len(f.sketch.planes) > 1 and (f.sketch.circles or f.sketch.arcs) for f in sk_list):
+        with open(ref_path, encoding="utf-8") as fh, tempfile.TemporaryDirectory(prefix="sw2sc-faces-") as work:
+            faces = fillets.body_faces(json.load(fh), cli, work) or []
+
     def frame_rank(f, k):
         hole = any(g.kind == "hole" and g.profile == f.name for g in feats)
         tab = any(g.kind == "sheettab" and g.profile == f.name for g in feats)
@@ -1450,7 +1457,10 @@ def _search(name, feats, extr, revs, sk_list, options, rev_opts, path, cli, ref,
                        if f.name in next_sketches and reference_planes else False)
         # the ends of an extrusion's own depth say which plane it starts from
         unrecorded = depth_misfit(feats, f.name, frame)
-        return (unrecorded, unsupported, center_rank, _end_face_plane_rank(feats, f.name, f.sketch.planes[k][2]), on_edges, outside(f, k), aligned,
+        # circles and arcs drawn where the part has a round face of that size about their axis
+        extruded = any(g.kind in ("boss", "cut") for g in users)
+        off_rounds = -_on_rounds(f.sketch, frame, faces) if extruded and faces else 0
+        return (unrecorded, unsupported, center_rank, _end_face_plane_rank(feats, f.name, f.sketch.planes[k][2]), off_rounds, on_edges, outside(f, k), aligned,
                 _plane_source_rank(f.sketch.planes[k][2]) if guided else 0)
     plane_orders = [sorted(range(len(f.sketch.planes)), key=lambda k, f=f: frame_rank(f, k)) for f in sk_list]
     shown = {"sweeps:" + f.name: frozenset(turned) for f, order in zip(sk_list, plane_orders) if order and edges
@@ -1534,6 +1544,27 @@ def _first_extrude_directions(feats, sketch, frame):
     (_x, _y, normal), origin = frame
     offset = sum((c - o*1000) * n for c, o, n in zip(f.bbox_center_mm, origin, normal))
     return ("negative", "positive", "symmetric") if not f.mid_plane and offset < -0.05 else normal_order
+
+
+def _on_rounds(sk, frame, faces) -> int:
+    """How many of a sketch's circles and arcs, on `frame`, lie about the axis of a cylinder of the
+    same radius among `faces`."""
+    (x, y, n), t = frame
+    rounds = [(sk.points[c], r) for i, (c, r) in enumerate(sk.circles)
+              if i not in sk.construction_circles and c in sk.points]
+    rounds += [(sk.points[c], math.hypot(sk.points[a][0] - sk.points[c][0], sk.points[a][1] - sk.points[c][1]))
+               for i, (a, _b, c) in enumerate(sk.arcs)
+               if i not in sk.construction_arcs and i not in sk.arc_construction and a in sk.points and c in sk.points]
+
+    def about(c, r, cyl):
+        if abs(cyl["radius"] - r * 1000) > 0.01:
+            return False
+        d = [(t[i] + c[0] * x[i] + c[1] * y[i]) * 1000 - cyl["origin"][i] for i in range(3)]
+        along = sum(a * b for a, b in zip(d, cyl["axis"]))
+        off = math.sqrt(max(sum(v * v for v in d) - along * along, 0.0))
+        return abs(sum(a * b for a, b in zip(cyl["axis"], n))) > 1 - 1e-6 and off < 0.01
+
+    return sum(any(f.get("cylinder") and about(c, r, f["cylinder"]) for f in faces) for c, r in rounds)
 
 
 def _end_face_plane_rank(feats, sketch, source):

@@ -4,6 +4,8 @@ Versions follow [semantic versioning](https://semver.org). The version is in `VE
 Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
+- Plugin: a sketch with circles or arcs tries first the plane that puts them about round faces of
+  the part's own solid.
 - Fixed: an extrusion ending a distance off a face keeps that distance as its dimension where loops
   of its sketch are left out, instead of a plain depth.
 - Plugin: a point at the intersection of two lines (a virtual sharp) is tied to both.

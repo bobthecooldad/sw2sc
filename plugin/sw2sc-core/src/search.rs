@@ -1968,6 +1968,11 @@ fn search(ctx: &mut Ctx, guided: bool) -> Option<Value> {
         let reference = ctx.reference.clone();
         ctx.ref_planes = Some(flat_planes(ctx.ev, &reference));
     }
+    // the part's own round faces, where an extruded sketch has circles or arcs on more than one plane
+    if ctx.ref_faces.is_none() && ctx.feats.iter().any(|f| f.sketch.as_ref().is_some_and(|s| s.planes.len() > 1 && !(s.circles.is_empty() && s.arcs.is_empty()))) {
+        let reference = ctx.reference.clone();
+        ctx.ref_faces = Some(fillets::body_faces(&reference, ctx.ev));
+    }
     let plane_orders: Vec<Vec<usize>> = sk_list
         .iter()
         .map(|(name, n, _)| {
@@ -2113,11 +2118,19 @@ fn search(ctx: &mut Ctx, guided: bool) -> Option<Value> {
             // (a sketch on an offset plane lies where no face need be)
             let unsupported = |k: usize| next_sketches.contains(name) && !sk.planes[k].1.ends_with("(on the offset plane)") && ctx.ref_planes.as_ref().is_some_and(|planes|
                 !planes.is_empty() && !plane_has_reference_support(&sk.planes[k].0, planes));
+            // circles and arcs drawn where the part has a round face of that size about their axis
+            let extruded = users.iter().any(|f| matches!(f.kind.as_str(), "boss" | "cut"));
+            let off_rounds = |k: usize| -> i64 {
+                match (sk.planes.get(k), &ctx.ref_faces) {
+                    (Some((p, _)), Some(faces)) if extruded => -(on_rounds(sk, p, faces) as i64),
+                    _ => 0,
+                }
+            };
             // the ends of an extrusion's own depth say which plane it starts from
             let unrecorded = |k: usize| extrudeends::depth_misfit(ctx.feats, name, &sk.planes[k].0);
             // (the sketch's own transform before what was worked out from its plane)
             let worked_out = |k: usize| sk.planes.get(k).is_none_or(|(_, how)| how != SKETCH_TRANSFORM);
-            ks.sort_by_cached_key(|k| ((unrecorded(*k), unsupported(*k)), worked_out(*k), turned(*k), on_fold(*k), center_rank(*k), end_face_plane_rank(ctx.feats, name, &sk.planes[*k].1), (on_corners(*k), on_edges(*k)), outside(*k), off_edges(*k), off_face(*k), aligned(*k),
+            ks.sort_by_cached_key(|k| ((unrecorded(*k), unsupported(*k)), worked_out(*k), turned(*k), on_fold(*k), center_rank(*k), end_face_plane_rank(ctx.feats, name, &sk.planes[*k].1), (off_rounds(*k), on_corners(*k), on_edges(*k)), outside(*k), off_edges(*k), off_face(*k), aligned(*k),
                 if guided { plane_source_rank(&sk.planes[*k].1) } else { 0 })); // stable
             ks
         })
@@ -4361,6 +4374,32 @@ fn mixed_flips(ctx: &mut Ctx, choices: &Choices, picks: &Picks, f: &Feature, edg
         eprintln!("trace: {}: {} of {} edges the other way round", f.name, other.len(), seen.len());
     }
     (!other.is_empty() && other.len() < seen.len()).then(|| json!(other))
+}
+
+/// How many of a sketch's circles and arcs, on `plane`, lie about the axis of a cylinder of the same
+/// radius among `faces`.
+fn on_rounds(sk: &Sketch, plane: &crate::features::Frame, faces: &[Value]) -> usize {
+    let ([x, y, n], t) = *plane;
+    let circles = sk.circles.iter().enumerate().filter(|(i, _)| !sk.construction_circles.contains(i))
+        .filter_map(|(_, &(c, r))| Some((*sk.points.get(&c)?, r)));
+    let arcs = sk.arcs.iter().enumerate().filter(|(i, _)| !sk.construction_arcs.contains(i) && !sk.arc_construction.contains(i))
+        .filter_map(|(_, &(a, _, c))| {
+            let (p, q) = (sk.points.get(&a)?, *sk.points.get(&c)?);
+            Some((q, (p.0 - q.0).hypot(p.1 - q.1)))
+        });
+    circles.chain(arcs).filter(|&(c, r)| {
+        let centre = [0, 1, 2].map(|i| (t[i] + c.0 * x[i] + c.1 * y[i]) * 1000.0);
+        faces.iter().any(|f| {
+            let cyl = &f["cylinder"];
+            if !cyl.is_object() || (cyl["radius"].as_f64().unwrap_or(0.0) - r * 1000.0).abs() > 0.01 {
+                return false;
+            }
+            let (axis, o) = (v3(&cyl["axis"]), v3(&cyl["origin"]));
+            let d = [0, 1, 2].map(|i| centre[i] - o[i]);
+            let along = dot(&d, &axis);
+            dot(&axis, &n).abs() > 1.0 - 1e-6 && (dot(&d, &d) - along * along).max(0.0).sqrt() < 0.01
+        })
+    }).count()
 }
 
 /// How many of the ways of a step are gone on from when they are ranked by the part's surfaces.
