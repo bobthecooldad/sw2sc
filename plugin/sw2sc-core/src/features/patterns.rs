@@ -24,6 +24,19 @@ fn dimension(b: &[u8], digit: u8, start: usize, end: usize) -> Option<(usize, us
     None
 }
 
+/// Renamed dimensions the part's records don't hold either (a Toolbox thread's `Advance` and
+/// `Num_threads`): the count is the whole number where the other is shown with decimals.
+pub(super) fn renamed_as_shown(shown: &[(String, String)]) -> Option<(u32, String)> {
+    let [a, b] = shown else { return None };
+    let count = |v: &str| v.parse::<u32>().ok().filter(|n| (2..10000).contains(n));
+    let length = |v: &str| v.contains('.') && v.parse::<f64>().is_ok_and(|x| x > 0.0);
+    match (count(&a.1), count(&b.1)) {
+        (Some(n), None) if length(&b.1) => Some((n, b.1.clone())),
+        (None, Some(n)) if length(&a.1) => Some((n, a.1.clone())),
+        _ => None,
+    }
+}
+
 /// The count and spacing (mm) of a linear pattern whose two dimensions were renamed in SolidWorks
 /// (`Count`, `Pitch`): a file saved before 2015 keeps their records under those names in the
 /// configuration's stream `c`, not as D1 and D3 in the pattern's record. `shown` is KeyWords'
@@ -161,6 +174,13 @@ pub(super) fn placement(b: &[u8], start: usize, end: usize, kind: &str, second: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn renamed_dimensions_without_records_read_the_whole_number_as_the_count() {
+        let dims = |a: &str, b: &str| vec![("Advance".to_string(), a.to_string()), ("Num_threads".to_string(), b.to_string())];
+        assert_eq!(renamed_as_shown(&dims("0.4", "19")), Some((19, "0.4".into())));
+        assert_eq!(renamed_as_shown(&dims("4", "19")), None);
+    }
 
     fn parameter(digit: u8, value: [u8; 8]) -> Vec<u8> {
         let mut b = vec![4, 0x80, 0xff, 0xfe, 0xff, 2, b'D', 0, digit, 0];

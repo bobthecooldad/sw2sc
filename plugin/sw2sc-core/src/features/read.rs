@@ -3116,6 +3116,10 @@ fn read_stream(sw: &SwFile, stream: &str) -> Option<Vec<Feature>> {
                     dmap.insert("D1".into(), count.to_string());
                     dmap.insert("D3".into(), text.map_or_else(|| count.to_string(), |x| x.1.clone()));
                     (held.count1, held.spacing1) = (Some(f64::from(count)), Some(spacing));
+                } else if let Some((count, spacing)) = super::patterns::renamed_as_shown(&shown) {
+                    dmap.insert("D1".into(), count.to_string());
+                    dmap.insert("D3".into(), spacing);
+                    held.count1 = Some(f64::from(count));
                 }
             }
             let val = |k: &str| dmap.get(k).and_then(|v| first_number(&unescape(v), true));
