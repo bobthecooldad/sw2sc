@@ -6284,11 +6284,34 @@ fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Pick
         "loft" | "loftcut" => {
             // (ruled from section to section where the guides run so, following the guides as
             // rails, then without them)
+            let mut built = false;
             for way in ["ruled", "rails", "plain"] {
                 if way != "plain" && f.guides.is_empty() { continue; }
                 if way == "ruled" && f.sections.len() < 3 { continue; }
                 let p2 = picks.with(&format!("loft:{}", f.name), json!(way));
-                if try_pick(ctx, sh, i, choices, p2, &mut Vec::new(), true, sink) { return true; }
+                let mut seen = Vec::new();
+                if try_pick(ctx, sh, i, choices, p2, &mut seen, true, sink) { return true; }
+                built |= !seen.is_empty();
+            }
+            // it never built: its sections may be on other frames the file gives their
+            // sketches, tried together here before the outer search gets to them
+            let retry = format!("plane_retry:{}", f.name);
+            if built || picks.get(&retry).is_some() { return false; }
+            let own: Vec<(String, usize)> = f.sections.iter()
+                .filter(|s| !sh.order[..i].iter().any(|x| x.profile.as_ref() == Some(*s)))
+                .filter_map(|s| ctx.by_fname(s).and_then(|x| x.sketch.as_ref()).map(|sk| (s.clone(), sk.planes.len().max(1))))
+                .collect();
+            let before: Vec<Option<usize>> = own.iter().map(|(s, _)| ctx.planes.get(s).copied()).collect();
+            for set in Product::new(own.iter().map(|x| x.1).collect()).take(64) {
+                if ctx.late() { break; }
+                for ((s, _), &k) in own.iter().zip(&set) { ctx.planes.insert(s.clone(), k); }
+                let way = if f.guides.is_empty() { "plain" } else { "rails" };
+                let p2 = picks.with(&retry, json!(set.clone())).with(&format!("loft:{}", f.name), json!(way));
+                let found = try_pick(ctx, sh, i, choices, p2, &mut Vec::new(), true, sink);
+                for ((s, _), old) in own.iter().zip(&before) {
+                    if let Some(old) = old { ctx.planes.insert(s.clone(), *old); } else { ctx.planes.remove(s); }
+                }
+                if found { return true; }
             }
             false
         }

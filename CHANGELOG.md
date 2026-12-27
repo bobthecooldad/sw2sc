@@ -6,6 +6,8 @@ Each release has a survey log in `logs/survey-<version>.md`.
 ## [Unreleased]
 - Plugin: an arc with no line along it at either end is first tried the way round its own record
   draws it, so a boss round a shaft reaches it and the rib and rounds after it build.
+- Plugin: a sketch whose plane reference could be the last sketch's also tries the one written after
+  it, and a loft that never builds tries the other planes its sections could be on.
 - Plugin: a reused sketch closes its region with the model edge it took the first time.
 - Plugin: a zero offset of an edge arc is kept as a reference dimension.
 - Plugin: an extrusion's "From" condition (a face, plane or vertex instead of the sketch's plane) is
