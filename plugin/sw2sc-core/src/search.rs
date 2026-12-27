@@ -4777,6 +4777,24 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
     found
 }
 
+/// Step `i` again with its profile on each of the other frames the file records for it, none of
+/// them used by the features before it. `mark` goes in the picks as `plane_retry:`.
+#[allow(clippy::too_many_arguments)]
+fn retry_planes(ctx: &mut Ctx, sh: &Shared, i: usize, f: &Feature, choices: &Choices, picks: &Picks, vol: Option<f64>, mark: Value, sink: &mut Sink) -> bool {
+    let Some(profile) = f.profile.as_ref() else { return false };
+    let previous = ctx.planes.get(profile).copied();
+    for k in profile_plane_alternatives(ctx.feats, f, &ctx.planes) {
+        if ctx.late() { break; }
+        ctx.planes.insert(profile.clone(), k);
+        let p2 = picks.with(&format!("plane_retry:{}", f.name), mark.clone());
+        let found = step(ctx, sh, i, choices, &p2, vol, sink);
+        if let Some(old) = previous { ctx.planes.insert(profile.clone(), old); }
+        else { ctx.planes.remove(profile); }
+        if found { return true; }
+    }
+    false
+}
+
 /// The design up to the feature before step `i`'s: the body its end is looked for on. (With no last
 /// feature given, a design has the features still to come in it too, made in a default way: faces
 /// that aren't there yet, and a large part built once more for them.)
@@ -5454,7 +5472,18 @@ fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Pick
                 if let Some(l) = &long {
                     p_to = p_to.with(&format!("long:{open_sk}"), json!(l));
                 }
+                // (no way of it as drawn changes the solid: its profile's other frames as drawn,
+                // before any with the other side kept, which takes nearly the whole part on a
+                // wrong frame)
+                if nth == unflipped && f.kind == "cut" && !open_chain && seen.is_empty() && solid_later.is_empty()
+                    && picks.get(&format!("plane_retry:{}", f.name)).is_none()
+                    && retry_planes(ctx, sh, i, &f, choices, picks, vol, json!("unflipped"), sink) {
+                    return true;
+                }
                 if nth >= unflipped {
+                    if picks.get(&format!("plane_retry:{}", f.name)).and_then(Value::as_str) == Some("unflipped") {
+                        break;
+                    }
                     p_to = p_to.with(&format!("flipside:{}", f.name), json!(true));
                 }
                 if lean {
@@ -5524,7 +5553,9 @@ fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Pick
                     continue;
                 }
                 seen.push(key);
-                if defer_by_center && prefix_center_matches(&f, &r) == Some(false) {
+                // (a both-ways extrude of two depths keeps the recorded way round first: its
+                // recorded centre chose the sides swapped)
+                if defer_by_center && !f.both_ways && prefix_center_matches(&f, &r) == Some(false) {
                     if center_later.len() < 8 {
                         center_later.push((c2, p_to, r.volume));
                         continue;
@@ -5614,20 +5645,9 @@ fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Pick
             // A failed cut can be on another recorded parallel frame. Retry
             // that profile locally before the outer Cartesian plane search.
             // Never change a profile already used by the prefix.
-            let retry = format!("plane_retry:{}", f.name);
-            if seen.is_empty() && picks.get(&retry).is_none() {
-                if let Some(profile) = f.profile.as_ref() {
-                    let previous = ctx.planes.get(profile).copied();
-                    for k in profile_plane_alternatives(ctx.feats, &f, &ctx.planes) {
-                        if ctx.late() { break; }
-                        ctx.planes.insert(profile.clone(), k);
-                        let p2 = picks.with(&retry, json!(true));
-                        let found = step(ctx, sh, i, choices, &p2, vol, sink);
-                        if let Some(old) = previous { ctx.planes.insert(profile.clone(), old); }
-                        else { ctx.planes.remove(profile); }
-                        if found { return true; }
-                    }
-                }
+            if seen.is_empty() && picks.get(&format!("plane_retry:{}", f.name)).is_none()
+                && retry_planes(ctx, sh, i, &f, choices, picks, vol, json!(true), sink) {
+                return true;
             }
             if let Some((c2, p_to, v)) = cuts_nothing.filter(|_| !ctx.late()) {
                 return step(ctx, sh, i + 1, &c2, &p_to, v, sink);

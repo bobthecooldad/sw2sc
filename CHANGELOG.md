@@ -4,6 +4,9 @@ Versions follow [semantic versioning](https://semver.org). The version is in `VE
 Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
+- Plugin: a cut that removes nothing as drawn tries its sketch's other planes before keeping the other side.
+- Plugin: a round on the mouth of a through cut, named by the cut's end, is found.
+- Plugin: a two-direction extrusion with unequal depths tries the recorded way round first.
 - A sketch pattern running two ways keeps both counts and spacings.
 - The dimension check tries larger changes before calling a dimension without effect, for values that already reach past the material.
 - An offset outline with mitred corners keeps its offset dimension when one side of it is construction.
