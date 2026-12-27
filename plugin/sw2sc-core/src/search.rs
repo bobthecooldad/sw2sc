@@ -4317,6 +4317,47 @@ fn surfaces_off(ctx: &mut Ctx, d: &Value) -> (i64, i64) {
     (off.round() as i64, -(on.round() as i64))
 }
 
+/// The names of the edges whose chamfer lies on the part's surfaces only the other way round
+/// (SolidCraft takes one direction for a whole feature, SolidWorks' goes with each edge's own
+/// faces): each edge chamfered alone both ways. None where one way does for all of them.
+fn mixed_flips(ctx: &mut Ctx, choices: &Choices, picks: &Picks, f: &Feature, edges: &[(Value, String)], amaps: &Rc<Vec<Amap>>) -> Option<Value> {
+    let ways = ways_for(f, 1e-6);
+    if f.kind != "chamfer" || !ways.iter().any(|w| w.0) {
+        return None;
+    }
+    let angled = ways[0].1;
+    let mut seen: Vec<&str> = Vec::new();
+    let mut other: Vec<&str> = Vec::new();
+    for e in edges {
+        if seen.contains(&e.1.as_str()) {
+            continue;
+        }
+        seen.push(&e.1);
+        if seen.len() > 24 || ctx.late() {
+            return None;
+        }
+        let [kept, turned] = [false, true].map(|flip| {
+            let mut p = picks
+                .with(&f.name, edges_value(std::slice::from_ref(e)))
+                .with(&format!("flip:{}", f.name), json!(flip))
+                .with(&format!("nochain:{}", f.name), json!(true));
+            if angled {
+                p = p.with(&format!("angled:{}", f.name), json!(true));
+            }
+            p.known = Some(amaps.clone());
+            let (d, r) = ctx.prefix(choices, &p, &f.name);
+            r.filter(|r| r.errors.is_empty()).map(|_| surfaces_off(ctx, &d))
+        });
+        if turned.is_some_and(|t| kept.is_none_or(|k| t < k)) {
+            other.push(&e.1);
+        }
+    }
+    if std::env::var_os("SW2SC_TRACE").is_some() {
+        eprintln!("trace: {}: {} of {} edges the other way round", f.name, other.len(), seen.len());
+    }
+    (!other.is_empty() && other.len() < seen.len()).then(|| json!(other))
+}
+
 /// How many of the ways of a step are gone on from when they are ranked by the part's surfaces.
 const BY_SURFACES_WAYS: usize = 3;
 
@@ -7446,6 +7487,11 @@ fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Pick
                         p2
                     })
                     .collect();
+                // a chamfer of two unlike sides whose edges need them the other way round from one
+                // another: that first, where the part's surfaces show it
+                if let Some((first, mixed)) = tries.first().cloned().zip(mixed_flips(ctx, choices, picks, &f, &edges, &amaps)) {
+                    tries.insert(0, first.with(&format!("flip:{}", f.name), mixed));
+                }
                 if f.kind == "sheetedge" && f.hole.contains_key("offset_mm") {
                     // an offset KeyWords shows (D6): each choice with it first, then without (the
                     // dimension may stay listed with the option off)

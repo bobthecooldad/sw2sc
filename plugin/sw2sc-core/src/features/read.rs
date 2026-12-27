@@ -2513,7 +2513,15 @@ fn read_stream(sw: &SwFile, stream: &str) -> Option<Vec<Feature>> {
                 f.hole.insert("depth2_mm".into(), serde_json::json!(d2));
             }
             f.draft_deg_sides = extrude_drafts(|k| dims.get(k).cloned(), b, r.offset, end);
-            if f.depth_mm.is_none_or(|v| v == 0.0) || f.thin_mm.is_none_or(|v| v == 0.0) {
+            // no depth listed at all: it ends at a face of the body (the rebuild finds which)
+            if f.depth_mm.is_none() && !dims.is_empty() && !dims.contains_key("D1") {
+                f.end_type = Some(end_type(b, &recs, k.unwrap(), end).map_or(4, |t| t as i32));
+                if f.kind == "cut" && f.end_type == Some(1) {
+                    f.through_all = true;
+                }
+            }
+            let ends_elsewhere = f.through_all || matches!(f.end_type, Some(2..=5));
+            if f.depth_mm.is_none_or(|v| v == 0.0) && !ends_elsewhere || f.thin_mm.is_none_or(|v| v == 0.0) {
                 f.kind = "tbd".into();
                 f.reason = "thin extrude's depth or thickness not read".into();
             }

@@ -14,6 +14,9 @@ Each release has a survey log in `logs/survey-<version>.md`.
   cutting the two from each other, which SolidCraft could take many minutes over.
 - Fixed: a dimension of no length, written as several constraints, no longer makes its parameter
   follow itself, which lost every sketch dimension of the part.
+- Plugin: a chamfer whose edges need its two sides the other way round from one another is written as
+  two chamfer features (SolidCraft has one direction for a feature).
+- Plugin: a thin extrude listing no depth is read as ending at a face of the body, not left unread.
 - Plugin: the radial offset between concentric rims is written, and coradial arcs are held equal.
 - Plugin: a point-to-line distance is measured from the origin where the point read would shape nothing.
 - Plugin: curves that a sketch's relations number by place have their points numbered by place too.

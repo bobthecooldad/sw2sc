@@ -1113,7 +1113,13 @@ def read(sw) -> list[Feature] | None:
             f.depth_mm = _kw_length(dims.get("D1"), b, r.offset, end, unit)
             f.thin_mm = _kw_length(dims.get("D5"), b, r.offset, end, unit)
             f.draft_deg_sides = _extrude_drafts(dims, b, r.offset, end)
-            if not f.depth_mm or not f.thin_mm:
+            # no depth listed at all: it ends at a face of the body (the rebuild finds which)
+            if f.depth_mm is None and dims and "D1" not in dims:
+                t = _end_type(b, recs, k, end)
+                f.end_type = 4 if t is None else t
+                if f.kind == "cut" and f.end_type == 1:
+                    f.through_all = True
+            if not f.depth_mm and not (f.through_all or f.end_type in (2, 3, 4, 5)) or not f.thin_mm:
                 f.kind, f.reason = "tbd", "thin extrude's depth or thickness not read"
         elif r.cls in (BOSS, CUT, "moCut_c", "moBoss_c"):   # moCut_c: KeyWords lists it as <Cut>
             # moBoss_c and moExtrusion_c both encode boss extrusions. KeyWords can

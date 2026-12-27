@@ -2678,6 +2678,21 @@ def skip(name: str, why: str) -> None:
     SKIPS.setdefault(name, why)
 
 
+def turned_chamfer(g, turned):
+    """A chamfer `g` with the edges named in `turned` taken into one of their own, its sides the
+    other way round: (what is left of it, if anything; that chamfer, or None if it has none)."""
+    def part(theirs):
+        at = [(e, n) for e, n in zip(g["edges"], g["edge_names"]) if (n in turned) == theirs]
+        return dict(g, edges=[e for e, _ in at], edge_names=[n for _, n in at]) if at else None
+
+    rest, other = part(False), part(True)
+    if other is not None:
+        other["flip"] = True
+        if rest is not None:
+            other["name"] = g["name"] + " turned"
+    return rest, other
+
+
 def design(name: str, feats: list[Feature], choices: dict, planes: dict | None = None,
            constraints: bool | str = True, fillets: dict | None = None, upto: str | None = None) -> dict:
     """A single-body SolidCraft design from fully decoded features. `choices` gives each extrude's
@@ -2884,10 +2899,21 @@ def design(name: str, feats: list[Feature], choices: dict, planes: dict | None =
                     g["distance2"] = param_name(f.name, f.chamfer_dim2)
                 elif abs(f.chamfer_deg - 45) > 1e-9:
                     g["angle"] = f"{round(f.chamfer_deg, 9)} deg"
-                if (fillets or {}).get("flip:" + f.name):
+                flip = (fillets or {}).get("flip:" + f.name)
+                if flip and not isinstance(flip, list):
                     g["flip"] = True
                 if (fillets or {}).get("nochain:" + f.name):
                     g["tangent_chain"] = False
+                if isinstance(flip, list):
+                    # a chamfer some of whose edges take its two sides the other way round: theirs
+                    # is a chamfer of its own (SolidCraft has one direction for a feature)
+                    rest, turned = turned_chamfer(g, flip)
+                    if turned is not None:
+                        if rest is not None:
+                            out.append(rest)
+                            nid += 1
+                        turned["id"] = nid
+                        g = turned
             out.append(g)
         elif f.kind == "shell":
             got = (fillets or {}).get("shell:" + f.name)
