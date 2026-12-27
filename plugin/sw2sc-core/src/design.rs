@@ -862,6 +862,15 @@ pub fn sketch_feature(sk: &mut Sketch, fid: i64, constraints: bool) -> Value {
     let mut spline_samples = Vec::new();
     for (n, fit) in sk.splines.iter().enumerate() {
         let Some((degree, knots, controls)) = crate::features::splines::curve(sk, n) else { continue };
+        if crate::features::splines::closed_fit(sk, n) {
+            let ids: Vec<usize> = fit.iter().map(|&p| pt(p, &mut pts, &mut index)).collect();
+            let mut curve = json!({"id": format!("s{}", n+1), "type": "spline", "pts": ids, "degree": 3, "periodic": true});
+            if sk.construction_splines.contains(&n) {
+                curve["construction"] = json!(true);
+            }
+            curves.push(curve);
+            continue;
+        }
         spline_samples.extend(fit.iter().skip(1).take(fit.len()-2).copied());
         let mut ids = vec![pt(fit[0], &mut pts, &mut index)];
         for (k, &(x, y)) in controls.iter().enumerate().skip(1).take(controls.len()-2) {
