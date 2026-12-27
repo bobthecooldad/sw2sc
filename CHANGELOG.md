@@ -7,6 +7,9 @@ Each release has a survey log in `logs/survey-<version>.md`.
 - Plugin: a cut that removes nothing as drawn tries its sketch's other planes before keeping the other side.
 - Plugin: a round on the mouth of a through cut, named by the cut's end, is found.
 - Plugin: a two-direction extrusion with unequal depths tries the recorded way round first.
+- Plugin: a 3D sketch that is not read whole no longer stops the feature tree being rebuilt; the
+  shape check still refuses a build where a feature needed it.
+- A sketch used by two features keeps its dimensions shared when the copy leaves out a line.
 - A sketch pattern running two ways keeps both counts and spacings.
 - The dimension check tries larger changes before calling a dimension without effect, for values that already reach past the material.
 - An offset outline with mitred corners keeps its offset dimension when one side of it is construction.

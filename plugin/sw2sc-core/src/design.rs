@@ -7170,6 +7170,17 @@ fn link_hole_points(features: &mut [Value]) {
     }
 }
 
+/// Where the points and curves a sketch constraint names stand.
+fn placed_on(sketch: &Value, constraint: &Value) -> Vec<Value> {
+    let point = |i: &Value| i.as_u64().map(|i| sketch["points"][i as usize]["pos"].clone());
+    let curve = |i: &Value| i.as_u64().map(|i| {
+        let c = &sketch["curves"][i as usize];
+        json!([c["type"], point(&c["a"]), point(&c["b"]), point(&c["c"]), c["r"]])
+    });
+    ["p", "q", "center"].iter().map(|k| json!(point(&constraint[*k])))
+        .chain(["a", "b", "c", "l"].iter().map(|k| json!(curve(&constraint[*k])))).collect()
+}
+
 /// A sketch used by two features is read once for each, the later ones as `name<n>`. Their dimensions
 /// are one dimension in SolidWorks, so each copy's parameter follows the first's.
 fn share_sketch_params(features: &[Value], params: &mut [Value]) {
@@ -7179,13 +7190,16 @@ fn share_sketch_params(features: &[Value], params: &mut [Value]) {
         let Some(name) = f["name"].as_str() else { continue };
         let Some((base, n)) = name.strip_suffix('>').and_then(|s| s.rsplit_once('<')) else { continue };
         let Some(first) = sketch(base) else { continue };
-        if n.parse::<u32>().is_err() || first["curves"] != f["sketch"]["curves"] {
+        if n.parse::<u32>().is_err() {
             continue;
         }
         for c in f["sketch"]["constraints"].as_array().into_iter().flatten() {
             let Some(own) = c["param"].as_str() else { continue };
+            // the same dimension on the same geometry (a copy can leave out a curve, which
+            // numbers its curves differently)
+            let there = placed_on(&f["sketch"], c);
             let same = first["constraints"].as_array().into_iter().flatten()
-                .find(|x| x["id"] == c["id"] && x["type"] == c["type"] && x["value"] == c["value"]);
+                .find(|x| x["type"] == c["type"] && x["value"] == c["value"] && placed_on(first, x) == there);
             if let Some(theirs) = same.and_then(|x| x["param"].as_str()) {
                 shared.push((own.to_string(), theirs.to_string()));
             }
