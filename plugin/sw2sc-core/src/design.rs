@@ -3034,6 +3034,15 @@ fn unnamed_offset(sk: &Sketch, index: &IndexMap<u32, usize>, curves: &mut Vec<Va
             [obj(json!({"type": "point_line_distance", "p": q, "l": b})), obj(json!({"type": "parallel", "a": a, "b": b}))]
         }).collect();
     }
+    // or where the outline has been edited since: a half round of half the distance closes one
+    // pair's ends (an offset path's end cap), and that pair and those running into arcs about
+    // one centre that far apart in radius are the offset's
+    let capped = |i: usize, j: usize| capped_round(sk, i, j, val);
+    if pairs.iter().any(|&(.., i, j)| capped(i, j)) {
+        return pairs.into_iter().filter(|&(.., i, j)| capped(i, j) || rounded_corner(sk, i, j, val)).flat_map(|(a, b, q, ..)| {
+            [obj(json!({"type": "point_line_distance", "p": q, "l": b})), obj(json!({"type": "parallel", "a": a, "b": b}))]
+        }).collect();
+    }
     let mitred: Vec<Map<String, Value>> = mitred_pairs(sk, val).into_iter().filter_map(|(i, j)| {
         let (a, b) = (cid(&format!("l{}", i + 1))?, cid(&format!("l{}", j + 1))?);
         let &q = index.get(&sk.lines[i].0)?;
@@ -3054,6 +3063,27 @@ fn unnamed_offset(sk: &Sketch, index: &IndexMap<u32, usize>, curves: &mut Vec<Va
     let Some(&(_, _, radius)) = rings.first() else { return vec![] };
     if rings.iter().any(|&(a, b, r)| (r - radius).abs() > T || (sized(a) && sized(b))) { return vec![]; }
     rings.into_iter().map(|(a, b, _)| obj(json!({"type": "circle_circle_distance", "a": a, "b": b, "circles": "nested"}))).collect()
+}
+
+/// A drawn arc of half `val`'s radius from an end of one line to an end of the other.
+fn capped_round(sk: &Sketch, i: usize, j: usize, val: f64) -> bool {
+    let ((a, b), (c, d)) = (sk.lines[i], sk.lines[j]);
+    sk.arcs.iter().enumerate().any(|(n, &(s, e, m))| {
+        !sk.construction_arcs.contains(&n)
+            && (([a, b].contains(&s) && [c, d].contains(&e)) || ([c, d].contains(&s) && [a, b].contains(&e)))
+            && (dist(sk.points[&s], sk.points[&m]) - val / 2.0).abs() < 1e-7
+    })
+}
+
+/// Arcs at an end of each line, about one centre and `val` apart in radius.
+fn rounded_corner(sk: &Sketch, i: usize, j: usize, val: f64) -> bool {
+    let at = |l: usize| {
+        let (a, b) = sk.lines[l];
+        sk.arcs.iter().enumerate()
+            .filter(move |(n, arc)| !sk.construction_arcs.contains(n) && [arc.0, arc.1].iter().any(|e| *e == a || *e == b))
+            .map(|(_, arc)| (sk.points[&arc.2], dist(sk.points[&arc.0], sk.points[&arc.2])))
+    };
+    at(i).any(|(c, r)| at(j).any(|(d, s)| dist(c, d) < 1e-7 && ((r - s).abs() - val).abs() < 1e-7))
 }
 
 /// A horizontal or vertical distance from a point to the far or near side of a circle: a
@@ -8774,6 +8804,24 @@ mod tests {
         sk.relations.push(crate::features::Relation { kind: 4, groups: vec![vec![Handle { cls: "line".into(), id: 3 }]] });
         sketch_feature(&mut sk, 1, true);
         assert_eq!(sk.dims_skipped, ["D1 (sgSkOffsetDim)"]);
+    }
+
+    #[test]
+    fn unnamed_offset_of_several_pairs_is_told_by_a_half_round_end() {
+        let mut sk = Sketch::new("S", 0);
+        // two pairs 1 apart; only the first is closed by a half round of radius 0.5
+        sk.points.extend([(1, (0.0, 0.0)), (2, (0.010, 0.0)), (3, (0.0, 0.001)), (4, (0.010, 0.001)), (5, (0.0, 0.0005)),
+                          (6, (0.0, 0.005)), (7, (0.010, 0.005)), (8, (0.0, 0.006)), (9, (0.010, 0.006))]);
+        sk.lines = vec![(1, 2), (3, 4), (6, 7), (8, 9)];
+        sk.arcs = vec![(3, 1, 5)];
+        sk.curve_of.extend((1..=4).map(|n| (("line".into(), n), format!("l{n}"))));
+        sk.relations = (1..=4).map(|id| crate::features::Relation { kind: 4, groups: vec![vec![Handle { cls: "line".into(), id }]] }).collect();
+        sk.dims = vec![crate::features::Dim { name: "D1".into(), cls: "sgSkOffsetDim".into(), value: 0.001, handles: vec![] }];
+        sk.add_plane(&(crate::features::FRONT, [0.0; 3]), "test", false);
+        let d = sketch_feature(&mut sk, 1, true);
+        assert!(sk.dims_skipped.is_empty());
+        let held = d["sketch"]["constraints"].as_array().unwrap().iter().filter(|c| c["type"] == "point_line_distance").count();
+        assert_eq!(held, 1);
     }
 
     #[test]

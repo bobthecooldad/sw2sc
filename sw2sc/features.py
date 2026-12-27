@@ -551,6 +551,7 @@ class Feature:
     edge_alternatives: list = field(default_factory=list)  # other explicitly grouped selections
     edge_lines: list = field(default_factory=list)  # for each edge, the line its two flat faces meet on (mm), from the face tags
     round_axes: list = field(default_factory=list)  # a fillet's (chamfer's) own faces in the part's solid, where all are cylinders (cones): [point, axis, radius], mm
+    own_faces: list = field(default_factory=list)  # a chamfer's own flat faces in the part's solid: (point, normal, vertices), mm
     draft_deg: float | None = None   # a draft's angle
     draft_faces: list = field(default_factory=list)  # faces after the neutral face in the record
     draft_selection: tuple | None = None  # side source id, side count, neutral source id
@@ -1675,6 +1676,7 @@ def read(sw) -> list[Feature] | None:
     ribs.finish(out, b)
     from . import regions
     regions.read(b, out)
+    _chamfer_faces(sw, out)
     # NOTE: the saved solid is used ONLY by the rebuild check (verify), never to source feature
     # geometry here. The former solid-evidence passes (_correct_repeated_sketches, _edge_lines,
     # _hole_planes, _hole_point_axes, _final_planes, _absorb_surface_inputs) reconstructed
@@ -1760,6 +1762,20 @@ def _plane_line(p1, n1, p2, n2):
     pt = [(h1 * a[k] + h2 * b[k]) / dd for k in range(3)]
     ln = math.sqrt(dd)
     return [pt, [d[k] / ln for k in range(3)]]
+
+
+def _chamfer_faces(sw, feats) -> None:
+    """Each chamfer's own flat faces in the part's solid (kind 72 of `_tagged_faces`), for the
+    rebuild search to check its edge choices against, never a source of the edges."""
+    chamfers = [f for f in feats if f.kind == "chamfer"]
+    if not chamfers:
+        return
+    tagged = _tagged_faces(sw)
+    mm = lambda p: [c * 1000 for c in p]
+    for f in chamfers:
+        f.own_faces = [(mm(fl["pvec"]), list(fl["normal"]), [mm(p) for p in fl["face_points"]])
+                       for k, v in sorted(tagged.items()) if k[0] == 72 and k[1] == f.fid
+                       for nm, fl in v if nm == "PLANE"]
 
 
 def _edge_lines(sw, feats) -> None:

@@ -3605,6 +3605,7 @@ fn read_stream(sw: &SwFile, stream: &str) -> Option<Vec<Feature>> {
     planes_offset_along_themselves(&mut out);
     super::regions::read(b, &mut out);
     turn_loose_polygons(&mut out);
+    chamfer_faces(sw, &mut out);
     // NOTE: the saved solid is used ONLY by the rebuild check, never to source feature geometry
     // here. The former solid-evidence passes reconstructed fillet/draft/hole/surface geometry
     // from the answer; they are no longer called, and the features that needed them are TBD until
@@ -4343,7 +4344,6 @@ fn holes_numbered_as_threads(mut named: Vec<Named>, kw: &str) -> Vec<Named> {
 /// The faces of the part's own solid by the tag SolidWorks puts on each (with help from
 /// cadkit-kernel: the Parasolid attribute `FACE_ID_2001`; see the Python `_tagged_faces`):
 /// (kind, feature id, local) -> the faces' surface node indices.
-#[allow(dead_code)] // kept for the genuine record-based decode; unused while no solid-sourcing
 fn tagged_faces(part: &crate::parasolid::Partition) -> std::collections::BTreeMap<(i64, i64, i64), Vec<(i64, i64)>> {
     use crate::parasolid::F;
     let chars = |f: Option<&F>| -> String {
@@ -4393,6 +4393,26 @@ fn tagged_faces(part: &crate::parasolid::Partition) -> std::collections::BTreeMa
         }
     }
     out
+}
+
+/// Each chamfer's own flat faces in the part's solid (see `tagged_faces`; kind 72), for the
+/// rebuild search to check its edge choices against (see the Python `_chamfer_faces`).
+fn chamfer_faces(sw: &SwFile, feats: &mut [Feature]) {
+    if !feats.iter().any(|f| f.kind == "chamfer") {
+        return;
+    }
+    let srcs = crate::step::parasolid_sources(sw);
+    let Some((_n, data)) = srcs.first() else { return };
+    let Ok(part) = crate::parasolid::read(data) else { return };
+    let tagged = tagged_faces(&part);
+    let mm = |p: [f64; 3]| p.map(|x| x * 1000.0);
+    for f in feats.iter_mut().filter(|f| f.kind == "chamfer") {
+        for (surf, face) in tagged.iter().filter(|(k, _)| k.0 == 72 && k.1 == f.fid as i64).flat_map(|(_, v)| v) {
+            if let Some(n) = part.get(*surf).filter(|n| n.name == "PLANE") {
+                f.own_faces.push((mm(n.v("pvec")), n.v("normal"), face_points(&part, *face).into_iter().map(mm).collect()));
+            }
+        }
+    }
 }
 
 /// A surface cut's cutting sheets [(STEP text, a point on it in mm)]: the saved solid's faces
@@ -5515,7 +5535,6 @@ fn face_edge_points(part: &crate::parasolid::Partition, face: i64) -> Vec<[f64; 
 }
 
 /// The points of a face's vertices (metres), loop by loop, fin by fin (as `_face_points`).
-#[allow(dead_code)] // kept for the genuine record-based decode; unused while no solid-sourcing
 fn face_points(part: &crate::parasolid::Partition, face: i64) -> Vec<[f64; 3]> {
     let mut out = Vec::new();
     let Some(fc) = part.get(face) else { return out };

@@ -1165,6 +1165,116 @@ def _line_length(sk):
                if n not in sk.construction and p in sk.points and q in sk.points)
 
 
+def _near_edge(face, ends, reach):
+    """How far the furthest corner of a face is from the line of a straight edge, where the edge
+    runs along the face's plane, just off it, with all the face's corners within `reach` of it and
+    some of the face beside it; None elsewhere."""
+    tol = 0.01
+    p, n, corners = face
+    a, b = ends
+    along = [b[i] - a[i] for i in range(3)]
+    length = math.sqrt(sum(x * x for x in along))
+    if length < 1e-6 or not corners:
+        return None
+    u = [x / length for x in along]
+    off = abs(sum((a[i] - p[i]) * n[i] for i in range(3)))
+    if abs(sum(u[i] * n[i] for i in range(3))) > 1e-5 or off < tol or off > reach - tol:
+        return None
+    far, ts = 0.0, []
+    for c in corners:
+        r = [c[i] - a[i] for i in range(3)]
+        t = sum(r[i] * u[i] for i in range(3))
+        far = max(far, math.sqrt(max(sum(x * x for x in r) - t * t, 0.0)))
+        ts.append(t)
+    return far if far < reach + tol and max(ts) > tol and min(ts) < length - tol else None
+
+
+def _made_by(face, ends, back):
+    """Whether chamfering the straight edge between `ends`, set back by `back`, could have left
+    this flat face: near it, with a corner one setback from it and none further."""
+    far = _near_edge(face, ends, max(back))
+    return far is not None and any(abs(far - d) < 0.01 for d in back)
+
+
+def _on_plane(built, face):
+    """Whether a built face lies in the plane of one of the part's faces."""
+    p, n, _corners = face
+    m, q = built.get("plane_normal"), built.get("point")
+    return (bool(m) and bool(q) and abs(sum(m[i] * n[i] for i in range(3))) > 1 - 1e-6
+            and abs(sum((q[i] - p[i]) * n[i] for i in range(3))) < 1e-2)
+
+
+def _ways_on_own_faces(cli, tmp, f, flips, build):
+    """Only the ways that leave the most of a chamfer's own faces where the part has them: two ways
+    can share their volume and area (a corner's two setbacks swapped)."""
+    from . import fillets
+    missed = []
+    for flip in flips:
+        d, r = build(flip)
+        if not r or r["errors"]:
+            missed.append(None)   # (it may still build without the tangent chain)
+            continue
+        built = fillets.body_faces(d, cli, tmp) or []
+        missed.append(sum(not any(_on_plane(b, face) for b in built) for face in f.own_faces))
+    least = min((m for m in missed if m is not None), default=None)
+    return [w for w, m in zip(flips, missed) if m is None or m == least]
+
+
+def _by_own_faces(cli, design, tmp, f, feats, found):
+    """A chamfer's edge sets, checked against the chamfers' own faces in the part's solid. Edges
+    that fit this chamfer's faces are added to each set that has room, and an edge that fits a later
+    chamfer's faces (and none of this one's) may be taken out: SolidWorks can keep naming an edge
+    that was since given to another chamfer. Those that could have made more of this one's faces go
+    first, then those with fewer of a later one's edges, then those with more edges, then those with
+    fewer edges that made no face (a face may be gone since)."""
+    from . import fillets
+    at = next((i for i, g in enumerate(feats) if g.name == f.name), 0)
+    later = [g for g in feats[at + 1:] if g.kind == "chamfer" and g.own_faces]
+    if not f.own_faces and not later:
+        return found
+
+    def backs(g):
+        first = g.radius_mm or 0.0
+        second = g.chamfer_mm2
+        if second is None:
+            second = first if g.chamfer_deg is None else first * math.tan(math.radians(g.chamfer_deg))
+        return first, second
+    records = []
+    fillets.body_edges(design, cli, tmp, records=records)
+    edges = {r["name"]: (r["mid"], r["start"], r["end"]) for r in records
+             if r.get("name") and r.get("mid") and r.get("start") and r.get("end")}
+
+    def fits(g, name):
+        e = edges.get(name)
+        return e is not None and any(_made_by(face, e[1:], backs(g)) for face in g.own_faces)
+    own = [n for n in edges if fits(f, n)]
+    # a chamfer with faces of its own that no edge here could have made: an earlier step left its
+    # edges gone
+    # (a face a later step trimmed may reach no setback from its edge: looked for loosely here)
+    reach = 3 * max(backs(f))
+    if f.own_faces and not any(_near_edge(face, e[1:], reach) is not None for face in f.own_faces for e in edges.values()):
+        return []
+    claimed = {n for n in edges if n not in own and any(fits(g, n) for g in later)}
+
+    def names(s):
+        return frozenset(n for _mid, n in s[0])
+    count = len(f.edges)
+    more = []
+    for chosen, amaps in list(found) + [([], [])]:
+        kept = [(m, n) for m, n in chosen if n not in claimed]
+        kept += [(edges[n][0], n) for n in own if all(n != k for _m, k in kept)]
+        s = (kept, amaps)
+        if 0 < len(names(s)) <= count and all(names(o) != names(s) for o in list(found) + more):
+            more.append(s)
+
+    def key(solution):
+        chosen = names(solution)
+        lines = [edges[n][1:] for n in chosen if n in edges]
+        lost = sum(not any(_made_by(face, e, backs(f)) for e in lines) for face in f.own_faces)
+        return lost, len(chosen & claimed), -min(len(chosen), count), len(chosen - set(own))
+    return sorted(list(found) + more, key=key)
+
+
 def _design_edges(cli, design, tmp, seams=True):
     """Every edge of the design's bodies as (start, end, mid, length), mm. Without `seams`, not
     those one face alone has: a round face is slit there, a place no shape shows."""
@@ -3547,6 +3657,8 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
             return
         flips = [False, True] if f.kind == "chamfer" and (f.chamfer_mm2 is not None or abs(f.chamfer_deg - 45) > 1e-6) else [False]
         found = fillets.rounded_first(fillets.candidates(d, f, feats, cli, tmp, picked.get(""), ref_edges), ref_edges)
+        if f.kind == "chamfer" and any(g.kind == "chamfer" and g.own_faces for g in feats):
+            found = _by_own_faces(cli, d, tmp, f, feats, found)
         if f.name in rounds_gone:
             # SolidCraft can't build it: kept suppressed, on the edges that fit best
             found = [x for x in found if x[0]]
@@ -3559,7 +3671,12 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
             half = fillets.full_round_radius(d, edges, cli, tmp) if f.full_round else None
             if f.full_round and half is None:
                 continue
-            for flip in flips:
+            ways = flips
+            if f.kind == "chamfer" and f.own_faces and len(flips) > 1:
+                ways = _ways_on_own_faces(cli, tmp, f, flips, lambda flip: _prefix(
+                    name, feats, choices, planes, constraints, dict(picked, **{f.name: edges, "": amaps, "flip:" + f.name: flip}),
+                    f.name, cli, tmp))
+            for flip in ways:
                 p2 = dict(picked, **{f.name: edges, "": amaps, "flip:" + f.name: flip})
                 if f.full_round:
                     p2["round:" + f.name] = half

@@ -4402,6 +4402,121 @@ fn surfaces_off(ctx: &mut Ctx, d: &Value) -> (i64, i64) {
     (off.round() as i64, -(on.round() as i64))
 }
 
+/// A chamfer's edge sets, checked against the chamfers' own faces in the part's solid. Edges that
+/// fit this chamfer's faces are added to each set that has room, and an edge that fits a later
+/// chamfer's faces (and none of this one's) may be taken out: SolidWorks can keep naming an edge
+/// that was since given to another chamfer. Those that could have made more of this one's faces go
+/// first, then those with fewer of a later one's edges, then those with more edges, then those
+/// with fewer edges that made no face (a face may be gone since).
+fn by_own_faces(ctx: &mut Ctx, d: &Value, f: &Feature, cands: &mut Vec<fillets::Solution>) {
+    let at = ctx.feats.iter().position(|x| x.name == f.name).unwrap_or(0);
+    let later: Vec<Feature> = ctx.feats[at + 1..].iter().filter(|x| x.kind == "chamfer" && !x.own_faces.is_empty()).cloned().collect();
+    if f.own_faces.is_empty() && later.is_empty() {
+        return;
+    }
+    let backs = |f: &Feature| {
+        let d1 = f.radius_mm.unwrap_or(0.0);
+        [d1, f.chamfer_mm2.unwrap_or_else(|| f.chamfer_deg.map_or(d1, |a| d1 * a.to_radians().tan()))]
+    };
+    let listed = ctx.ev.edges(d).and_then(|a| a.as_array().cloned()).unwrap_or_default();
+    let edges: IndexMap<String, (Value, [f64; 3], [f64; 3])> = listed.iter()
+        .filter_map(|e| Some((e["name"].as_str()?.to_string(), (e["mid"].clone(), v3(&e["start"]), v3(&e["end"])))))
+        .collect();
+    let fits = |g: &Feature, name: &str| edges.get(name).is_some_and(|e| g.own_faces.iter().any(|face| made_by(face, &(e.1, e.2), backs(g))));
+    let own: Vec<&String> = edges.keys().filter(|n| fits(f, n)).collect();
+    let claimed: HashSet<&String> = edges.keys().filter(|n| !own.contains(n) && later.iter().any(|g| fits(g, n))).collect();
+    let names = |s: &fillets::Solution| s.0.iter().map(|e| e.1.clone()).collect::<std::collections::BTreeSet<String>>();
+    let count = f.edges.len();
+    let mut more: Vec<fillets::Solution> = Vec::new();
+    let alone: (Vec<(Value, String)>, Vec<Amap>) = (vec![], vec![]);
+    for c in cands.iter().chain(std::iter::once(&alone)) {
+        let mut set: Vec<(Value, String)> = c.0.iter().filter(|e| !claimed.contains(&e.1)).cloned().collect();
+        for n in &own {
+            if !set.iter().any(|e| &e.1 == *n) {
+                set.push((edges[*n].0.clone(), (*n).clone()));
+            }
+        }
+        let s = (set, c.1.clone());
+        let n = names(&s).len();
+        if n > 0 && n <= count && !cands.iter().chain(&more).any(|o| names(o) == names(&s)) {
+            more.push(s);
+        }
+    }
+    // a face of this chamfer that no edge here could have made it on: none at all means an earlier
+    // step left the edges gone (not held to in the last pass, which ranks steps by surfaces)
+    // (a face a later step trimmed may reach no setback from its edge: looked for loosely here)
+    let near = |e: &(Value, [f64; 3], [f64; 3])| f.own_faces.iter().any(|face| near_edge(face, &(e.1, e.2), 3.0 * backs(f)[0].max(backs(f)[1])));
+    if !f.own_faces.is_empty() && !edges.values().any(near) && !ctx.by_surfaces {
+        cands.clear();
+        return;
+    }
+    cands.extend(more);
+    cands.sort_by_cached_key(|s| {
+        let set = names(s);
+        let lines: Vec<_> = set.iter().filter_map(|n| edges.get(n)).map(|e| (e.1, e.2)).collect();
+        let back = backs(f);
+        let lost = f.own_faces.iter().filter(|face| !lines.iter().any(|l| made_by(face, l, back))).count();
+        let taken = set.iter().filter(|n| claimed.contains(n)).count();
+        let idle = set.iter().filter(|n| !own.contains(n)).count();
+        (lost, taken, std::cmp::Reverse(set.len().min(count)), idle)
+    }); // stable
+    if std::env::var_os("SW2SC_TRACE").is_some() {
+        eprintln!("trace: {}: {} own faces, edges that fit them {own:?}, later chamfers' {claimed:?}; first sets {:?}", f.name, f.own_faces.len(),
+            cands.iter().take(3).map(|c| c.0.iter().map(|e| &e.1).collect::<Vec<_>>()).collect::<Vec<_>>());
+    }
+}
+
+/// Whether a built face lies in the plane of one of the part's faces.
+fn on_plane(built: &Value, face: &crate::features::OwnFace) -> bool {
+    built["plane_normal"].is_array() && {
+        let n = v3(&built["plane_normal"]);
+        dot(&n, &face.1).abs() > 1.0 - 1e-6 && dot(&[0, 1, 2].map(|i| v3(&built["point"])[i] - face.0[i]), &face.1).abs() < 1e-2
+    }
+}
+
+/// Whether chamfering the straight edge from `ends.0` to `ends.1`, set back by `back`, could have
+/// left this flat face: the edge runs along the face's plane, just off it, and no corner of the
+/// face is further from the edge than the setback, with one that far.
+fn made_by(face: &crate::features::OwnFace, ends: &([f64; 3], [f64; 3]), back: [f64; 2]) -> bool {
+    near_edge(face, ends, back[0].max(back[1])) && back.iter().any(|d| (furthest(face, ends) - d).abs() < 0.01)
+}
+
+/// How far the furthest corner of a face is from the line of an edge.
+fn furthest(face: &crate::features::OwnFace, ends: &([f64; 3], [f64; 3])) -> f64 {
+    let sub = |a: &[f64; 3], b: &[f64; 3]| [0, 1, 2].map(|i| a[i] - b[i]);
+    let along = sub(&ends.1, &ends.0);
+    let u = along.map(|x| x / dot(&along, &along).sqrt());
+    face.2.iter().map(|c| {
+        let r = sub(c, &ends.0);
+        (dot(&r, &r) - dot(&r, &u).powi(2)).max(0.0).sqrt()
+    }).fold(0.0, f64::max)
+}
+
+/// Whether a straight edge runs along a face's plane, just off it, with all the face's corners
+/// within `reach` of it and some of the face beside it.
+fn near_edge(face: &crate::features::OwnFace, ends: &([f64; 3], [f64; 3]), reach: f64) -> bool {
+    const TOL: f64 = 0.01;
+    let (p, n, corners) = face;
+    let sub = |a: &[f64; 3], b: &[f64; 3]| [0, 1, 2].map(|i| a[i] - b[i]);
+    let (a, b) = ends;
+    let along = sub(b, a);
+    let len = dot(&along, &along).sqrt();
+    if len < 1e-6 || corners.is_empty() {
+        return false;
+    }
+    let u = along.map(|x| x / len);
+    let off = dot(&sub(a, p), n).abs();
+    if dot(&u, n).abs() > 1e-5 || off < TOL || off > reach - TOL {
+        return false;
+    }
+    let (mut lo, mut hi) = (f64::MAX, f64::MIN);
+    for c in corners {
+        let t = dot(&sub(c, a), &u);
+        (lo, hi) = (lo.min(t), hi.max(t));
+    }
+    furthest(face, ends) < reach + TOL && hi > TOL && lo < len - TOL
+}
+
 /// The names of the edges whose chamfer lies on the part's surfaces only the other way round
 /// (SolidCraft takes one direction for a whole feature, SolidWorks' goes with each edge's own
 /// faces): each edge chamfered alone both ways. None where one way does for all of them.
@@ -7484,6 +7599,9 @@ fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Pick
                 load_ref_edges(ctx);
                 fillets::rounded_first(&mut cands, ctx.ref_edges.as_deref().unwrap_or(&[]));
             }
+            if f.kind == "chamfer" && ctx.feats.iter().any(|x| x.kind == "chamfer" && !x.own_faces.is_empty()) {
+                by_own_faces(ctx, &d, &f, &mut cands);
+            }
             // an edge flange: where its bend starts on the edge, and which way it bends
             let mut opts: Vec<Option<Value>> = vec![None];
             if f.kind == "sheetedge" {
@@ -7687,6 +7805,22 @@ fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Pick
                         let meet = meeting_pairs(ctx, choices, &p, &f, &edges).map(|pairs| p.with(&format!("meet:{}", f.name), json!(pairs)));
                         std::iter::once(p).chain(meet)
                     }).collect();
+                }
+                // only the ways that leave the most of a chamfer's own faces where the part has
+                // them: two ways can share their volume and area (a corner's two setbacks
+                // swapped), and the search seldom comes back this far for the shape check
+                if f.kind == "chamfer" && !f.own_faces.is_empty() && tries.len() > 1 && !ctx.by_surfaces {
+                    let missed: Vec<Option<usize>> = tries.iter().map(|p| {
+                        let (d, r) = ctx.prefix(choices, p, &f.name);
+                        r.filter(|r| r.errors.is_empty()).map(|_| {
+                            let built = fillets::body_faces(&d, ctx.ev);
+                            f.own_faces.iter().filter(|face| !built.iter().any(|b| on_plane(b, face))).count()
+                        })
+                    }).collect();
+                    if let Some(least) = missed.iter().flatten().min().copied() {
+                        // (one that doesn't build as it is may still, without the tangent chain)
+                        tries = tries.into_iter().zip(missed).filter(|(_, m)| m.is_none_or(|m| m == least)).map(|(p, _)| p).collect();
+                    }
                 }
                 for p2 in tries {
                     if ctx.late() {

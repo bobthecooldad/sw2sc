@@ -1263,3 +1263,14 @@ record structure and behavior. Avoid file-specific tests, identifiers and expect
 - Still not rebuilt: two rounds of the same radius share a face narrower than twice the radius, and
   SolidCraft refuses the second ("larger than the faces beside its edges allow"). One fillet of
   both edges builds but removes far too much. Not worked around.
+
+## Chamfer edges from the chamfer's own faces
+
+- Problem: a part with several chamfers on sides named by number built with some on the wrong
+  edges; later cuts then failed and the search ran out of time.
+- Found: each chamfer's faces in the stored solid carry its feature id, so the edge each was made
+  on follows from the face (it runs along the face's plane, with the face's corners one setback
+  away). The record can also keep naming an edge that a later chamfer took.
+- Changed: edge sets and chamfer directions are ranked and filtered by those faces, in both
+  readers' searches. Ranking the recorded candidates alone did not help: the true edge was not
+  among them.

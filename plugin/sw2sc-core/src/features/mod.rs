@@ -440,6 +440,9 @@ impl Sketch {
     }
 }
 
+/// A flat face of the part's solid: (a point on it, its normal, its vertices), mm.
+pub type OwnFace = ([f64; 3], [f64; 3], Vec<[f64; 3]>);
+
 #[derive(Clone, Debug, Default)]
 pub struct Feature {
     /// sketch / boss / cut / revolve / revcut / fillet / chamfer / hole / mirror / pattern /
@@ -597,6 +600,9 @@ pub struct Feature {
     pub edge_lines: Vec<Option<[[f64; 3]; 2]>>,
     /// A fillet's own faces in the part's solid, where all are cylinders: (point, axis, radius), mm.
     pub round_axes: Vec<([f64; 3], [f64; 3], f64)>,
+    /// A chamfer's own flat faces in the part's solid, where any survive: what the search's edge
+    /// choices are checked against (never a source of the edges).
+    pub own_faces: Vec<OwnFace>,
     /// A draft's angle (degrees).
     pub draft_deg: Option<f64>,
     /// Earlier side source id, side count, and neutral-end source id.
