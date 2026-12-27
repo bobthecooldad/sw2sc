@@ -7,6 +7,8 @@ Each release has a survey log in `logs/survey-<version>.md`.
 - Rebuild: a chamfer's edges and directions are checked against the chamfer's own faces in the
   part's solid. Edges that fit them are offered, an edge a later chamfer's face shows was given to
   that one is dropped, and a branch where none of a chamfer's edges are left is given up.
+- Fixed: an offset dimension that names no curve, on an offset path edited since it was made, is
+  now kept: a half round of half its distance at one end tells which lines it holds.
 - A closed spline that is smooth where it closes is written as SolidCraft's periodic spline through its
   points, so dimensions on those points drive it.
 - Fixed: a sketch with a picture in it takes its dimensions' listed values too, so an older record
