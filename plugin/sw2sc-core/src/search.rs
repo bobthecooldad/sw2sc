@@ -4777,6 +4777,24 @@ fn step(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, 
     found
 }
 
+/// Step `i` again with its profile on each of the other frames the file records for it, none of
+/// them used by the features before it. `mark` goes in the picks as `plane_retry:`.
+#[allow(clippy::too_many_arguments)]
+fn retry_planes(ctx: &mut Ctx, sh: &Shared, i: usize, f: &Feature, choices: &Choices, picks: &Picks, vol: Option<f64>, mark: Value, sink: &mut Sink) -> bool {
+    let Some(profile) = f.profile.as_ref() else { return false };
+    let previous = ctx.planes.get(profile).copied();
+    for k in profile_plane_alternatives(ctx.feats, f, &ctx.planes) {
+        if ctx.late() { break; }
+        ctx.planes.insert(profile.clone(), k);
+        let p2 = picks.with(&format!("plane_retry:{}", f.name), mark.clone());
+        let found = step(ctx, sh, i, choices, &p2, vol, sink);
+        if let Some(old) = previous { ctx.planes.insert(profile.clone(), old); }
+        else { ctx.planes.remove(profile); }
+        if found { return true; }
+    }
+    false
+}
+
 /// The design up to the feature before step `i`'s: the body its end is looked for on. (With no last
 /// feature given, a design has the features still to come in it too, made in a default way: faces
 /// that aren't there yet, and a large part built once more for them.)
@@ -4841,7 +4859,14 @@ fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Pick
                 ctx.ev.edges(&d).unwrap_or_default()
             } else { Value::Null };
             let on = ctx.planes.get(profile).copied().unwrap_or(0);
-            let ways = e.0.planes.get(on.min(e.0.planes.len().saturating_sub(1))).map_or(vec![], |p| crate::edge_regions::ways(&e.0, &e.1, &edges, &p.0));
+            let mut ways = e.0.planes.get(on.min(e.0.planes.len().saturating_sub(1))).map_or(vec![], |p| crate::edge_regions::ways(&e.0, &e.1, &edges, &p.0));
+            // a sketch used again takes the edges it took the first time, which the body may no
+            // longer have
+            let first = profile.rsplit_once('<').filter(|(_, n)| n.ends_with('>')).and_then(|(base, _)| picks.get(&format!("edges:{base}")));
+            if let Some(first) = first.cloned() {
+                ways.retain(|w| *w != first);
+                ways.insert(0, first);
+            }
             if std::env::var_os("SW2SC_TRACE").is_some() {
                 eprintln!("trace: {}: {} edges, ways to close its regions: {}", f.name, edges.as_array().map_or(0, Vec::len), json!(ways));
             }
@@ -5139,6 +5164,42 @@ fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Pick
                     }
                 }
             }
+            // the file says it starts elsewhere than its sketch's plane (a face, plane or vertex):
+            // the heights of the body's flat faces over that plane, and where the extrude has no
+            // depth of its own, a span from each to each other one
+            let mut from_pairs: Vec<(&'static str, Option<f64>, f64)> = Vec::new();
+            if f.start_from.is_some() && !first && i > 0 {
+                let frame = f.profile.as_deref().and_then(|name| {
+                    let sk = ctx.by_fname(name)?.sketch.as_ref()?;
+                    sk.planes.get(ctx.planes.get(name).copied().unwrap_or(0).min(sk.planes.len().checked_sub(1)?)).map(|p| p.0)
+                });
+                if let Some(([_, _, n], o)) = frame {
+                    let prev = sh.order[i - 1].name.clone();
+                    let d_pre = ctx.prefix(choices, picks, &prev).0;
+                    let faces = if d_pre.is_null() { vec![] } else { ctx.body_faces(&d_pre) };
+                    let mut levels: Vec<f64> = vec![0.0];
+                    for x in &faces {
+                        if let Some(v) = face_axis_offset(x, n, o.map(|c| c * 1000.0)) {
+                            if levels.iter().all(|w| (v - w).abs() > 1e-6) { levels.push(v); }
+                        }
+                    }
+                    levels.sort_by(|a, b| a.abs().total_cmp(&b.abs()));
+                    levels.truncate(12);
+                    let depth = f.depth_mm.filter(|d| *d != 0.0);
+                    for &start in levels.iter().filter(|v| v.abs() > 1e-6) {
+                        if depth.is_some() {
+                            from_pairs.extend([("positive", None, start), ("negative", None, start)]);
+                            continue;
+                        }
+                        for &end in &levels {
+                            let span = end - start;
+                            if span.abs() > 1e-6 {
+                                from_pairs.push((if span > 0.0 { "positive" } else { "negative" }, Some(span.abs()), start));
+                            }
+                        }
+                    }
+                }
+            }
             // a boss can't reach past the part: loops of its sketch that do (a stray circle read
             // with the outline) are also tried left out, all together
             let mut drops: Vec<Option<Vec<String>>> = vec![None];
@@ -5370,6 +5431,39 @@ fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Pick
                 else if plain { (4, 0) }
                 else { (5, 0) }
             });
+            if !from_pairs.is_empty() {
+                // tried before the sketch's plane: those leaving more of the part's edges first
+                let mut ranked: Vec<(i64, Attempt, GeoKey)> = Vec::new();
+                for (side, open, long) in &ways {
+                    for op in &ops {
+                        for &(direction, span, start) in &from_pairs {
+                            if ctx.late() { return false; }
+                            let a: Attempt = (*side, *open, long.clone(), None, *op, direction, span, Some(start), None);
+                            let mut c2 = choices.clone();
+                            c2.insert(f.name.clone(), json!([direction, op]));
+                            let mut p = picks.with(&format!("start:{}", f.name), json!(start));
+                            if let Some(sp) = span { p = p.with(&format!("span:{}", f.name), json!(sp)); }
+                            let (d, r) = ctx.prefix(&c2, &p, &f.name);
+                            if !ok_at(ctx, sh, &r, i) { continue; }
+                            let key = geometry_key(r.as_ref().unwrap());
+                            ranked.push((edges_off(ctx, &d), a, key));
+                        }
+                    }
+                }
+                ranked.sort_by_key(|x| x.0);
+                // the same solid from either end is one way; the best few are enough
+                let mut seen: Vec<GeoKey> = Vec::new();
+                ranked.retain(|x| { let new = !seen.contains(&x.2); seen.push(x.2.clone()); new });
+                ranked.truncate(8);
+                if std::env::var_os("SW2SC_TRACE").is_some() {
+                    for (off, a, _) in ranked.iter().take(6) {
+                        eprintln!("trace: {}: from {:?}, {:?} {} deep: {off} mm of edges off the part", f.name, a.7, a.6, a.5);
+                    }
+                }
+                let mut first: Vec<Attempt> = ranked.into_iter().map(|x| x.1).collect();
+                first.append(&mut attempts);
+                attempts = first;
+            }
             // in a sheet metal part, the ways and starts first whose build leaves most of the part's
             // edges (a cut up from the sheet's plane takes the sheet there, but not the wall bent
             // down from it; one drawn on the sheet's other face ends its thickness higher), unless the
@@ -5454,7 +5548,18 @@ fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Pick
                 if let Some(l) = &long {
                     p_to = p_to.with(&format!("long:{open_sk}"), json!(l));
                 }
+                // (no way of it as drawn changes the solid: its profile's other frames as drawn,
+                // before any with the other side kept, which takes nearly the whole part on a
+                // wrong frame)
+                if nth == unflipped && f.kind == "cut" && !open_chain && seen.is_empty() && solid_later.is_empty()
+                    && picks.get(&format!("plane_retry:{}", f.name)).is_none()
+                    && retry_planes(ctx, sh, i, &f, choices, picks, vol, json!("unflipped"), sink) {
+                    return true;
+                }
                 if nth >= unflipped {
+                    if picks.get(&format!("plane_retry:{}", f.name)).and_then(Value::as_str) == Some("unflipped") {
+                        break;
+                    }
                     p_to = p_to.with(&format!("flipside:{}", f.name), json!(true));
                 }
                 if lean {
@@ -5524,7 +5629,9 @@ fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Pick
                     continue;
                 }
                 seen.push(key);
-                if defer_by_center && prefix_center_matches(&f, &r) == Some(false) {
+                // (a both-ways extrude of two depths keeps the recorded way round first: its
+                // recorded centre chose the sides swapped)
+                if defer_by_center && !f.both_ways && prefix_center_matches(&f, &r) == Some(false) {
                     if center_later.len() < 8 {
                         center_later.push((c2, p_to, r.volume));
                         continue;
@@ -5614,20 +5721,9 @@ fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Pick
             // A failed cut can be on another recorded parallel frame. Retry
             // that profile locally before the outer Cartesian plane search.
             // Never change a profile already used by the prefix.
-            let retry = format!("plane_retry:{}", f.name);
-            if seen.is_empty() && picks.get(&retry).is_none() {
-                if let Some(profile) = f.profile.as_ref() {
-                    let previous = ctx.planes.get(profile).copied();
-                    for k in profile_plane_alternatives(ctx.feats, &f, &ctx.planes) {
-                        if ctx.late() { break; }
-                        ctx.planes.insert(profile.clone(), k);
-                        let p2 = picks.with(&retry, json!(true));
-                        let found = step(ctx, sh, i, choices, &p2, vol, sink);
-                        if let Some(old) = previous { ctx.planes.insert(profile.clone(), old); }
-                        else { ctx.planes.remove(profile); }
-                        if found { return true; }
-                    }
-                }
+            if seen.is_empty() && picks.get(&format!("plane_retry:{}", f.name)).is_none()
+                && retry_planes(ctx, sh, i, &f, choices, picks, vol, json!(true), sink) {
+                return true;
             }
             if let Some((c2, p_to, v)) = cuts_nothing.filter(|_| !ctx.late()) {
                 return step(ctx, sh, i + 1, &c2, &p_to, v, sink);

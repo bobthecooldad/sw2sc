@@ -3093,6 +3093,20 @@ fn zero_offset(
         Some((n, *cindex.get(cid)?))
     }).collect();
     let mut any = false;
+    // an arc taken from the body's edge, with no line: nothing can be moved by it, so it is a
+    // reference dimension from the arc's ends
+    if lines.is_empty() {
+        if let [(a, b, _)] = sk.arcs[..] {
+            for (end, pid) in [a, b].into_iter().enumerate() {
+                let Some(&i) = index.get(&pid) else { continue };
+                let at = pts[i]["pos"].clone();
+                pts.push(json!({"fixed": true, "id": format!("{pname}_arc_{end}"), "pos": at}));
+                cons.push(json!({"type": "distance", "p": i, "q": pts.len() - 1, "param": pname, "value": 0.0, "driven": true,
+                                 "id": format!("k{}", cons.len() + 1)}));
+                any = true;
+            }
+        }
+    }
     for (n, line) in lines {
         let (a, b) = sk.lines[n];
         for (end, pid) in [a, b].into_iter().enumerate() {
