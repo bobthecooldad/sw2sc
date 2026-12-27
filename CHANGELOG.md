@@ -4,6 +4,10 @@ Versions follow [semantic versioning](https://semver.org). The version is in `VE
 Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
+- Plugin: a round between a mirror's face and a side is tried on the seams where that feature's faces
+  meet their mirror images.
+- Plugin: a 3D sketch whose lines close into loops on a plane across a model axis is read as a
+  sketch on that plane, and the feature after it can take it as its profile.
 - Plugin: a sketch whose plane reference could be the last sketch's also tries the one written after
   it, and a loft that never builds tries the other planes its sections could be on.
 - Plugin: a reused sketch closes its region with the model edge it took the first time.

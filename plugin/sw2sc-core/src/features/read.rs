@@ -3370,8 +3370,10 @@ fn read_stream(sw: &SwFile, stream: &str) -> Option<Vec<Feature>> {
         }
         f.bbox_center_mm = bbox_center_mm(b, &recs, r.offset, end);
         f.fid = fid(b, r);
-        // Spatial placement sketches do not replace the last planar profile.
-        let is_sketch = cls == SKETCH && f.kind == "sketch";
+        // Spatial placement sketches do not replace the last planar profile; a 3D sketch read as
+        // loops on a plane is one.
+        let flat = cls == "mo3DProfileFeature_c" && f.sketch.as_ref().is_some_and(|s| !s.lines.is_empty() && s.spatial_lines.is_empty());
+        let is_sketch = (cls == SKETCH || flat) && f.kind == "sketch";
         out.push(f);
         if is_sketch {
             last_sketch = Some(out.len() - 1);

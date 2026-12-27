@@ -732,6 +732,48 @@ pub enum Hold {
 
 pub type SpatialDim = (String, f64, [(Hold, usize); 2]);
 
+/// A 3D sketch whose lines close into loops on one plane across a model axis, as an ordinary
+/// sketch on that plane, which a feature can take as its profile.
+fn flat_loops(name: &str, offset: usize, lines: &BTreeMap<usize, (P3, P3)>) -> Option<Sketch> {
+    const NEAR: f64 = 1e-7; // metres
+    if lines.len() < 3 {
+        return None;
+    }
+    let first = lines.values().next()?.0;
+    let axis = (0..3).find(|&i| lines.values().all(|(a, c)| (a[i] - first[i]).abs() < NEAR && (c[i] - first[i]).abs() < NEAR))?;
+    let frame = *super::STANDARD_PLANES.iter().find(|f| f[2][axis].abs() > 0.5)?;
+    let mut origin = [0.0; 3];
+    origin[axis] = first[axis];
+    let mut pts: Vec<P3> = Vec::new();
+    let mut uses: Vec<usize> = Vec::new();
+    let mut sk = Sketch::new(name, offset);
+    for (&k, ends) in lines {
+        let ids = [ends.0, ends.1].map(|p| {
+            let n = pts.iter().position(|q| (0..3).all(|i| (p[i] - q[i]).abs() < NEAR)).unwrap_or_else(|| {
+                pts.push(p);
+                uses.push(0);
+                pts.len() - 1
+            });
+            uses[n] += 1;
+            n as u32 + 1
+        });
+        if ids[0] == ids[1] {
+            return None;
+        }
+        sk.lines.push((ids[0], ids[1]));
+        sk.curve_of.insert(("line".into(), k as u16), format!("l{}", sk.lines.len()));
+    }
+    if uses.iter().any(|&n| n != 2) {
+        return None;
+    }
+    for (n, p) in pts.iter().enumerate() {
+        let at = |axis: [f64; 3]| (0..3).map(|i| (p[i] - origin[i]) * axis[i]).sum::<f64>();
+        sk.points.insert(n as u32 + 1, (at(frame[0]), at(frame[1])));
+    }
+    sk.add_plane(&(frame, origin), "a 3D sketch's loops, on the plane they lie on", false);
+    Some(sk)
+}
+
 /// A 3D sketch that isn't a hole's placement, in model space: its lines and its own points.
 /// `lines`: those read from the declared line handles alone. None where it has neither.
 pub fn drawn_sketch(name: &str, offset: usize, sk3: &SpatialSketch, lines: Vec<SpatialLine>) -> Option<Sketch> {
@@ -753,6 +795,12 @@ pub fn drawn_sketch(name: &str, offset: usize, sk3: &SpatialSketch, lines: Vec<S
     let mut sk = Sketch::new(name, offset);
     if sk3.lines.iter().enumerate().any(|(k, c)| drawn(c) && !found.contains_key(&k)) || sk3.arcs.iter().any(drawn) {
         sk.problems.push("3D sketch: straight handles read; remaining entities and path selection unresolved".into());
+    }
+    // (arcs aren't read here, so loops of the lines alone are the whole profile)
+    if !sk3.arcs.iter().any(drawn) {
+        if let Some(flat) = flat_loops(name, offset, &found) {
+            return Some(flat);
+        }
     }
     let mut at: HashMap<usize, (Hold, usize)> = points.iter().map(|&(i, _)| (i, (Hold::Point, i))).collect();
     for (&k, ends) in &found {
