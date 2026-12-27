@@ -246,6 +246,9 @@ impl Evaluator for Timed<'_> {
     fn has_evaluated(&self, design: &Value) -> bool {
         self.evals.contains_key(&key_of(design))
     }
+    fn may_overrun(&self) -> bool {
+        self.inner.may_overrun()
+    }
     fn now(&self) -> f64 {
         self.inner.now()
     }
@@ -1370,7 +1373,7 @@ pub fn rebuild_placed(feats: &mut Vec<Feature>, reference: &Value, name: &str, e
     if let Some(d) = by_kept_planes(&mut ctx, relax_first) {
         return (Some(sheet_again(&mut ctx, d)), ctx.out);
     }
-    if let Some(d) = by_surfaces(&mut ctx, relax_first, deadline) {
+    if let Some(d) = by_surfaces(&mut ctx, relax_first, deadline, budget) {
         return (Some(sheet_again(&mut ctx, d)), ctx.out);
     }
     ctx.out.gave_up = gave_up;
@@ -1380,10 +1383,12 @@ pub fn rebuild_placed(feats: &mut Vec<Feature>, reference: &Value, name: &str, e
 
 /// The rebuild where nothing else matched, each step going on only from the few ways whose faces
 /// lie most on the part's own surfaces: a wrong early step the box and volume let through is
-/// otherwise never come back to. It runs in what is left of the search's time (`until`), never
-/// past it: in the plugin, where an evaluation takes much longer, time of its own ran parts past
-/// the host's limit, and they came in as nothing rather than as their solid.
-fn by_surfaces(ctx: &mut Ctx, relax_first: bool, until: f64) -> Option<Value> {
+/// otherwise never come back to. It has time of its own past the search's (`deadline`), except
+/// where the host can't overrun (`Evaluator::may_overrun`): in the plugin, where an evaluation
+/// takes much longer, that ran parts past the host's limit, and they came in as nothing rather
+/// than as their solid.
+fn by_surfaces(ctx: &mut Ctx, relax_first: bool, deadline: f64, budget: f64) -> Option<Value> {
+    let until = if ctx.ev.may_overrun() { ctx.ev.now() + 0.5 * budget } else { deadline };
     if ctx.ev.now() > until {
         return None;
     }

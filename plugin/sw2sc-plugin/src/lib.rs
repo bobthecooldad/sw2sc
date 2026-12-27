@@ -542,6 +542,10 @@ impl Evaluator for HostEvaluator {
         self.shape_note
     }
 
+    fn may_overrun(&self) -> bool {
+        false
+    }
+
     fn now(&self) -> f64 {
         if control::cancelled() {
             return f64::INFINITY; // the user cancelled: the search's time is up
