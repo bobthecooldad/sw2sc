@@ -3422,7 +3422,7 @@ fn read_stream(sw: &SwFile, stream: &str) -> Option<Vec<Feature>> {
     }
     // a sketch keeps its transform too, which says how it is turned in its plane and where its
     // origin is on it: the last one facing as the first plane does, at that plane's height, is
-    // tried first
+    // kept for a part nothing else rebuilds
     for f in out.iter_mut().filter(|f| f.kind == "sketch") {
         let sk = f.sketch.as_mut().unwrap();
         let Some(&((r, t), _)) = sk.planes.first() else { continue };
@@ -3431,9 +3431,7 @@ fn read_stream(sw: &SwFile, stream: &str) -> Option<Vec<Feature>> {
         let found = super::planes::sketch_transforms(b, sk.offset, sk.end).into_iter().rev().find(|(x, _)| along(x[2], n).abs() > 1.0 - 1e-9);
         let Some((axes, o)) = found else { continue };
         let shift = along(t, n) - along(o, n);
-        let frame = (axes, [0, 1, 2].map(|k| o[k] + shift * n[k]));
-        sk.planes.retain(|(p, _)| !same_frame(p, &frame));
-        sk.planes.insert(0, (frame, SKETCH_TRANSFORM.to_string()));
+        sk.kept_plane = Some((axes, [0, 1, 2].map(|k| o[k] + shift * n[k])));
     }
     // a sketch whose own origin is not where the model's falls on its plane keeps the model's as a
     // point of outside geometry: geometry drawn on that point also has its plane tried shifted so

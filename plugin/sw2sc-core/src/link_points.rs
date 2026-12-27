@@ -117,18 +117,18 @@ pub fn link(design: &Value, ev: &mut dyn Evaluator) -> Option<Value> {
 }
 
 /// How far a dimension is changed to see whether the projections hold.
-const NUDGE: f64 = 1.01;
+const NUDGES: [f64; 2] = [1.01, 0.99];
 
-/// `design` with the dimension at `n` changed a little, where it is a plain number.
-fn nudged(design: &Value, n: usize) -> Option<Value> {
+/// `design` with the dimension at `n` times `by`, where it is a plain number.
+fn nudged(design: &Value, n: usize, by: f64) -> Option<Value> {
     let value: f64 = design["params"][n]["expr"].as_str()?.parse().ok()?;
     let mut out = design.clone();
-    out["params"][n]["expr"] = json!(format!("{}", value * NUDGE));
+    out["params"][n]["expr"] = json!(format!("{}", value * by));
     Some(out)
 }
 
-/// `linked` without the projections of each sketch that fails when a dimension is edited, where
-/// `design`, without any, takes the edit: a corner can be named by faces that meet elsewhere,
+/// `linked` without the projections of each sketch that fails when a dimension is edited either
+/// way, where `design`, without any, takes an edit: a corner can be named by faces that meet elsewhere,
 /// or not at all, at other sizes. None where no projection is left.
 fn hold_under_edits(design: &Value, mut linked: Value, ev: &mut dyn Evaluator) -> Option<Value> {
     let params = design["params"].as_array().map_or(0, |p| p.len());
@@ -139,11 +139,20 @@ fn hold_under_edits(design: &Value, mut linked: Value, ev: &mut dyn Evaluator) -
         if tied(&linked).is_empty() {
             break;
         }
-        let (Some(bare), Some(with)) = (nudged(design, n), nudged(&linked, n)) else { continue };
-        let Some(with) = ev.evaluate(&with) else { continue };
-        if with.errors.is_empty() || ev.evaluate(&bare).is_none_or(|r| !r.errors.is_empty()) {
-            continue;
+        // (an edit one way can lose a corner that the other keeps: what takes either is kept)
+        let mut lost = None;
+        let mut taken = false;
+        for by in NUDGES {
+            let Some(with) = nudged(&linked, n, by).and_then(|d| ev.evaluate(&d)) else { continue };
+            if with.errors.is_empty() {
+                taken = true;
+                break;
+            }
+            if nudged(design, n, by).and_then(|d| ev.evaluate(&d)).is_some_and(|r| r.errors.is_empty()) {
+                lost.get_or_insert(with);
+            }
         }
+        let Some(with) = lost.filter(|_| !taken) else { continue };
         let all = tied(&linked);
         let named: Vec<usize> = all.iter().copied().filter(|&i| {
             let name = format!("{}:", linked["features"][i]["name"].as_str().unwrap_or(""));
