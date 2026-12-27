@@ -4,6 +4,8 @@ Versions follow [semantic versioning](https://semver.org). The version is in `VE
 Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
+- Plugin: a sketch with circles or arcs tries first the plane that puts them about round faces of
+  the part's own solid.
 - Plugin: a chamfer whose edges need its two sides the other way round from one another is written as
   two chamfer features (SolidCraft has one direction for a feature).
 - Plugin: a thin extrude listing no depth is read as ending at a face of the body, not left unread.
