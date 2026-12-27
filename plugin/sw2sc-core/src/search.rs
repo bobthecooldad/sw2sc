@@ -340,6 +340,10 @@ struct Ctx<'a> {
     instead: Option<Value>,
     /// How many designs may still be tried with a sketch turned (`turned_back`), and whether one is.
     turns: u8,
+    /// Cuts and bosses that may still be turned round for where the mass sits (`mass_placed`).
+    flips: u8,
+    /// Designs the shape check has turned down, not to be compared a second time.
+    refused: HashSet<String>,
     turning: bool,
     /// When the search stops at a round or chamfer SolidCraft refuses every time, to leave the
     /// search without it its time.
@@ -373,6 +377,34 @@ fn sides_unknown(f: &Feature, r: &Eval) -> bool {
 fn elsewhere(a: &Eval, b: &Eval) -> bool {
     let moved = Eval { com: b.com, ..a.clone() };
     a.com.is_some() && b.com.is_some() && !same(Some(a), Some(b)) && same(Some(&moved), Some(b))
+}
+
+/// `mass_placed` is tried this often in one search.
+const MASS_FLIPS: u8 = 3;
+
+/// How far apart two centres of mass lie (mm).
+fn com_apart(a: &Eval, b: &Eval) -> Option<f64> {
+    let (a, b) = (a.com?, b.com?);
+    Some((0..3).map(|k| (a[k] - b[k]).powi(2)).sum::<f64>().sqrt())
+}
+
+/// The design with the direction of one blind extrusion reversed, for each such extrusion.
+fn one_way_reversed(d: &Value) -> Vec<Value> {
+    let Some(features) = d["features"].as_array() else { return vec![] };
+    features.iter().enumerate().filter_map(|(i, f)| {
+        let extent = &f["extent"];
+        if f["type"] != "extrude" || extent["through_all"] == true || !extent["to"].is_null() || !extent["distance2"].is_null() {
+            return None;
+        }
+        let other = match extent["direction"].as_str()? {
+            "positive" => "negative",
+            "negative" => "positive",
+            _ => return None,
+        };
+        let mut t = d.clone();
+        t["features"][i]["extent"]["direction"] = json!(other);
+        Some(t)
+    }).collect()
 }
 
 /// The design with one sketch on a plane turned half round its normal, and the same with one of
@@ -795,6 +827,18 @@ impl Ctx<'_> {
         if !same(r.as_ref(), self.rf.as_ref()) || !same_volume_within(r.as_ref(), self.rf.as_ref(), rel(&self.reference, d)) {
             return self.turned_back(d, r.as_ref());
         }
+        // A short cut or boss buried in the part takes the same volume either way from its sketch
+        // and moves the mass by less than `same` tells apart. Where the mass is not quite the
+        // part's, turning one round may put it there: far cheaper than comparing the two solids.
+        if let Some(better) = self.mass_placed(d, r.as_ref()) {
+            if self.judge(&better) {
+                self.instead.get_or_insert(better);
+                return true;
+            }
+        }
+        if self.refused.contains(&d.to_string()) {
+            return false;
+        }
         // Totals and centres can agree for different solids. Require a geometric check after
         // the metric filter, including for multiple bodies and when booleans are unavailable.
         // The host can provide an inspection-only check through shape_matches.
@@ -806,6 +850,9 @@ impl Ctx<'_> {
                 return true;
             }
             self.out.close_round = crate::verify::close_round(&mut *self.ev, &reference, d);
+            if self.out.close_round.is_none() {
+                self.refused.insert(d.to_string());
+            }
             return self.out.close_round.is_some();
         };
         let r = self.ev.evaluate(&placed);
@@ -815,11 +862,31 @@ impl Ctx<'_> {
         if !self.ev.shape_matches(&reference, &placed) && self.only_rounds_differ(d, &placed).is_none() {
             self.out.close_round = crate::verify::close_round(&mut *self.ev, &reference, &placed);
             if self.out.close_round.is_none() {
+                self.refused.insert(d.to_string());
                 return false;
             }
         }
         self.out.checked = Some(placed);
         true
+    }
+
+    /// `d` (measured as `r`) with one blind extrusion reversed, where that puts its centre of
+    /// mass far nearer the part's with volume, area and box still the part's.
+    fn mass_placed(&mut self, d: &Value, r: Option<&Eval>) -> Option<Value> {
+        let (r, rf) = (r?, self.rf.clone()?);
+        // (measured alike, two equal solids have centres within millionths of a millimetre)
+        let off = com_apart(r, &rf).filter(|off| *off > 2e-5 && self.flips > 0)?;
+        self.flips -= 1;
+        for t in one_way_reversed(d) {
+            if self.late() {
+                return None;
+            }
+            let Some(e) = self.ev.evaluate(&t) else { continue };
+            if same(Some(&e), Some(&rf)) && com_apart(&e, &rf).is_some_and(|near| near < 0.1 * off) {
+                return Some(t);
+            }
+        }
+        None
     }
 
     /// A design with the part's volume, area and box whose mass sits elsewhere has a feature at
@@ -1306,7 +1373,7 @@ pub fn rebuild_placed(feats: &mut Vec<Feature>, reference: &Value, name: &str, e
         ref_planes: None, dead_ends: HashMap::new(), missed: HashMap::new(), ref_edges: None, ref_edge_lengths: Vec::new(),
         solid: false, solid_wanted: false, first_until: deadline - 0.6 * budget, deep_at: deadline - budget, patience: 0.1 * budget,
         unclosed: HashSet::new(), by_curves: HashSet::new(), closed: HashSet::new(), hopeless: None,
-        left_out: vec![], left_out_sets: HashMap::new(), instead: None, turns: 2, turning: false, refused_until: deadline - 0.5 * budget,
+        left_out: vec![], left_out_sets: HashMap::new(), instead: None, turns: 2, turning: false, flips: MASS_FLIPS, refused: HashSet::new(), refused_until: deadline - 0.5 * budget,
     };
     // a part with a surface cut discards pieces the box check can't foresee: the relaxed pass
     // (which admits them) goes first (a body delete alone keeps the usual order: `deletebody`)
@@ -7688,7 +7755,7 @@ mod rebuild_tests {
                 reference: json!({}), ref_faces: None, by_surfaces: false, ref_planes: None, dead_ends: HashMap::new(), missed: HashMap::new(), ref_edges: None, ref_edge_lengths: Vec::new(),
                 solid: false, solid_wanted: false, first_until: 0.0, deep_at: 0.0, patience: 0.0,
                 unclosed: HashSet::new(), by_curves: HashSet::new(), closed: HashSet::new(), hopeless: None,
-                left_out: vec![], left_out_sets: HashMap::new(), instead: None, turns: 2, turning: false, refused_until: 0.0,
+                left_out: vec![], left_out_sets: HashMap::new(), instead: None, turns: 2, turning: false, flips: MASS_FLIPS, refused: HashSet::new(), refused_until: 0.0,
             };
             ctx.planes = [("Sketch2".to_string(), 0), ("Sketch3".to_string(), 0)].into();
             ctx.planes.insert(plane.0.into(), plane.1);
@@ -8195,7 +8262,7 @@ mod rebuild_tests {
             unsupported: HashMap::new(), reach: None, deepest: 0, fails: HashMap::new(),
             reference: json!({}), ref_faces: None, by_surfaces: false, ref_planes: None, dead_ends: HashMap::new(), missed: HashMap::new(), ref_edges: None, ref_edge_lengths: Vec::new(),
             solid: false, solid_wanted: false, first_until: 0.0, deep_at: 0.0, patience: 0.0,
-            unclosed: HashSet::new(), by_curves: HashSet::new(), closed: HashSet::new(), hopeless: None, left_out: vec![], left_out_sets: HashMap::new(), instead: None, turns: 2, turning: false, refused_until: 0.0,
+            unclosed: HashSet::new(), by_curves: HashSet::new(), closed: HashSet::new(), hopeless: None, left_out: vec![], left_out_sets: HashMap::new(), instead: None, turns: 2, turning: false, flips: MASS_FLIPS, refused: HashSet::new(), refused_until: 0.0,
         };
         split_face_tools(&mut ctx, &split, &Choices::new(), &Picks::new())
     }
@@ -8358,7 +8425,7 @@ mod rebuild_tests {
             unsupported: HashMap::new(), reach: None, deepest: 0, fails: HashMap::new(),
             reference, ref_faces: None, by_surfaces: false, ref_planes: None, dead_ends: HashMap::new(), missed: HashMap::new(), ref_edges: None, ref_edge_lengths: Vec::new(),
             solid: false, solid_wanted: false, first_until: 0.0, deep_at: 0.0, patience: 0.0,
-            unclosed: HashSet::new(), by_curves: HashSet::new(), closed: HashSet::new(), hopeless: None, left_out: vec![], left_out_sets: HashMap::new(), instead: None, turns: 2, turning: false, refused_until: 0.0,
+            unclosed: HashSet::new(), by_curves: HashSet::new(), closed: HashSet::new(), hopeless: None, left_out: vec![], left_out_sets: HashMap::new(), instead: None, turns: 2, turning: false, flips: MASS_FLIPS, refused: HashSet::new(), refused_until: 0.0,
         };
         let as_found = ctx.judge(&json!({"id": "candidate"}));
         // the same evidence decides where the design is placed for delivery first, and the placed

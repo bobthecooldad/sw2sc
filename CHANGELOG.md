@@ -4,6 +4,9 @@ Versions follow [semantic versioning](https://semver.org). The version is in `VE
 Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
+- Faster rebuild of parts with a shallow cut or boss buried inside them: where only the centre of mass
+  shows its direction is reversed, it is turned round before the two solids are compared, and a design
+  once turned down is not compared again.
 - A closed spline that is smooth where it closes is written as SolidCraft's periodic spline through its
   points, so dimensions on those points drive it.
 - Fixed: a sketch with a picture in it takes its dimensions' listed values too, so an older record
