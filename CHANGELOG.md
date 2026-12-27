@@ -4,6 +4,7 @@ Versions follow [semantic versioning](https://semver.org). The version is in `VE
 Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
+- Sketch relations naming lines past a hidden line are no longer dropped or put on the wrong line.
 - A zero offset dimension (stored when edges are taken onto a sketch) is now kept as a driving dimension.
 - Plugin: a chamfer given as a distance and 45 degrees is also tried that way, which differs from two
   equal distances on a curved face.

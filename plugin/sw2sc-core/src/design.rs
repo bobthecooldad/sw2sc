@@ -2932,6 +2932,36 @@ fn ring_offset(sk: &Sketch, cindex: &HashMap<String, usize>, val: f64, cons: &[V
         .then(|| obj(json!({"type": "circle_circle_distance", "a": a, "b": b, "circles": "nested"})))
 }
 
+/// Relations number a sketch's lines as its line records do. Where most numbered lines agree with
+/// their records, and every level and upright relation holds by the records, the records say
+/// which line the other numbers mean.
+fn number_lines_by_record(sk: &mut Sketch) {
+    let same = |a: (u32, u32), b: (u32, u32)| a == b || a == (b.1, b.0);
+    let line_of = |h: u32| {
+        let &(a, b, ..) = sk.record_lines.get(h as usize)?.as_ref()?;
+        sk.lines.iter().position(|&l| same(l, (a, b)))
+    };
+    let (mut agree, mut differ) = (0, 0);
+    for ((kind, h), token) in &sk.curve_of {
+        if kind != "line" || !token.starts_with('l') { continue; }
+        if let Some(n) = line_of(*h as u32) {
+            if *token == format!("l{}", n + 1) { agree += 1 } else { differ += 1 }
+        }
+    }
+    if agree < 3 || differ == 0 || agree < 3 * differ { return; }
+    let holds = sk.relations.iter().filter(|r| matches!(r.kind, 4 | 5)).flat_map(|r| r.groups.iter().map(move |g| (r.kind, g)))
+        .all(|(kind, g)| g.iter().filter(|h| h.cls == "line").all(|h| line_of(h.id).is_none_or(|n| {
+            let (a, b) = (sk.points[&sk.lines[n].0], sk.points[&sk.lines[n].1]);
+            if kind == 4 { (a.1 - b.1).abs() < 1e-8 } else { (a.0 - b.0).abs() < 1e-8 }
+        })));
+    if !holds { return; }
+    let named: Vec<(u16, usize)> = sk.relations.iter().flat_map(|r| r.groups.iter().flatten())
+        .filter(|h| h.cls == "line").filter_map(|h| Some((h.id as u16, line_of(h.id)?))).collect();
+    for (h, n) in named {
+        sk.curve_of.insert(("line".into(), h), format!("l{}", n + 1));
+    }
+}
+
 /// An offset of nothing: lines lying on what they were taken from. Each line the offset relations
 /// name keeps both ends at the dimension's distance from where they are.
 fn zero_offset(
@@ -3794,6 +3824,9 @@ fn relation_constraints(sk: &mut Sketch, index: &IndexMap<u32, usize>, curves: &
     sk.relations_written = 0;
     let modes = relation_point_modes(sk, index, curves);
     let placed = if points_by_place(sk, modes[0]) { placed_curves(sk, index, curves, modes[0]) } else { None };
+    if placed.is_none() {
+        number_lines_by_record(sk);
+    }
     // curve records a relation references, materialized as construction lines from the file's
     // own endpoints (after the dimensions are written, so they cannot disturb them); the
     // relation's own geometry check then decides whether its handle means such a record
