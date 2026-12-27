@@ -212,6 +212,8 @@ pub fn straight_pattern_directions(sk: &Sketch, choice: usize) -> Vec<V3> {
 
 #[derive(Clone, Debug, Default)]
 pub struct Sketch {
+    /// The plane its own transform puts it on, tried only where no other way matches.
+    pub kept_plane: Option<Frame>,
     pub name: String,
     pub offset: usize,
     /// One past the sketch's records (its feature boundary).
@@ -363,7 +365,7 @@ pub struct Relation {
 /// How a plane taken from the sketch's own transform is marked.
 pub(crate) const SKETCH_TRANSFORM: &str = "the sketch's transform";
 
-fn same_frame(a: &Frame, b: &Frame) -> bool {
+pub(crate) fn same_frame(a: &Frame, b: &Frame) -> bool {
     a.0.iter().zip(b.0.iter()).all(|(u, v)| u.iter().zip(v).all(|(p, q)| (p - q).abs() < 1e-9))
         && a.1.iter().zip(b.1.iter()).all(|(p, q)| (p - q).abs() < 1e-9)
 }

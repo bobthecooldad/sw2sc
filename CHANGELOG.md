@@ -18,7 +18,8 @@ Each release has a survey log in `logs/survey-<version>.md`.
 - A sketch pattern running two ways keeps both counts and spacings.
 - The dimension check tries larger changes before calling a dimension without effect, for values that already reach past the material.
 - An offset outline with mitred corners keeps its offset dimension when one side of it is construction.
-- Plugin: a sketch is placed by the transform it keeps, so one turned in its plane, or whose origin is off the model's on its face, lands where it was drawn.
+- Plugin: where no other placing rebuilds a part, its sketches are placed by the transforms they keep, so one turned in its plane, or whose origin is off the model's on its face, lands where it was drawn.
+- Plugin: a sketch keeps its projections where editing a dimension loses them one way only.
 - Sketch relations naming lines past a hidden line are no longer dropped or put on the wrong line.
 - Plugin: a line along an ellipse's axis that closes half an ellipse stays part of the profile.
 - Plugin: an extrusion that reuses an earlier sketch reads its exact depth, not the rounded one shown.
