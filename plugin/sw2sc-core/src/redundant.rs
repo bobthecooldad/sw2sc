@@ -18,7 +18,9 @@ pub fn mark(features: &mut [Value], params: &mut [Value]) {
             let c = &mut f["sketch"]["constraints"][dim];
             c["driven"] = json!(true);
             let Some(name) = c["param"].as_str().map(String::from) else { continue };
-            if let (Some(driver), Some(p)) = (driver, params.iter_mut().find(|p| p["name"] == name.as_str())) {
+            // (one dimension can write several constraints: a driven one of them shares its
+            // driver's parameter, which must not be made to follow itself)
+            if let (Some(driver), Some(p)) = (driver.filter(|d| *d != name), params.iter_mut().find(|p| p["name"] == name.as_str())) {
                 p["expr"] = json!(driver);
             }
         }

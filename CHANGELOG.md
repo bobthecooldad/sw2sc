@@ -6,6 +6,16 @@ Each release has a survey log in `logs/survey-<version>.md`.
 ## [Unreleased]
 - Plugin: a sketch with circles or arcs tries first the plane that puts them about round faces of
   the part's own solid.
+- Fixed: an extrusion ending a distance off a face keeps that distance as its dimension where loops
+  of its sketch are left out, instead of a plain depth.
+- Plugin: a point at the intersection of two lines (a virtual sharp) is tied to both.
+- Fixed: the pass that ranks ways by the part's surfaces runs only in what is left of the search's time.
+  In time of its own it ran some parts past the plugin's limit, and they came in as nothing rather
+  than as their solid.
+- Fixed: a rebuild with a flat face on a plane the part's solid has no face on is rejected without
+  cutting the two from each other, which SolidCraft could take many minutes over.
+- Fixed: a dimension of no length, written as several constraints, no longer makes its parameter
+  follow itself, which lost every sketch dimension of the part.
 - Plugin: a chamfer whose edges need its two sides the other way round from one another is written as
   two chamfer features (SolidCraft has one direction for a feature).
 - Plugin: a thin extrude listing no depth is read as ending at a face of the body, not left unread.
