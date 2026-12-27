@@ -5,6 +5,19 @@ lists open work and [clean-room notes](clean-room.md) describe the format eviden
 Keep detailed local diagnostics in the ignored working log. Describe inputs by their
 record structure and behavior. Avoid file-specific tests, identifiers and expectations.
 
+## 2026-12-27: an assembly as linked files
+
+- An importer plugin hands SolidCraft one design, so a large assembly became one file with every part's geometry:
+  slow to open, and too large for the memory of an ordinary computer. `sw2sc-linked` writes one file per part and one
+  per assembly instead, linked as SolidWorks has them.
+- A part placed in several configurations gets a file for each. The number in a solid's stream name is the id the
+  assembly's tree gives the configuration placed, so each file gets its own solid where the part file holds one.
+- Mates become joints on the placements only, as the parts' faces are in files of their own. An assembly whose joints
+  would move a part is written without them.
+- One machine of about 6,000 placed parts was imported: 6,002 of 6,003 are where SolidWorks has them. The converter
+  itself gave the same result as before on all 424 local parts tried (340 rebuilt, none lost).
+- Not done: the Python converter has no counterpart, and patterns come as single placements.
+
 ## 2026-12-24: a circle stored twice
 
 - A cut over a whole sketch made one hole more than its solid has. That circle alone had two whole-circle
