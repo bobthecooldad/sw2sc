@@ -284,6 +284,46 @@ pub fn same_boundary<E: Evaluator + ?Sized>(ev: &mut E, reference: &Value, candi
     edges_pair(&re, &ce, tol) || edges_total_alike(&rf, &cf, &re, &ce, tol)
 }
 
+/// How far a flat face must lie from every parallel plane of the other solid to show the two
+/// differ (`a_plane_apart`), well past anything `BOUNDARY_MM` or a share of the volume allows.
+const PLANE_APART_MM: f64 = 0.05;
+
+/// Whether one solid has a flat face on a plane the other has no face on, large enough that the
+/// two can't be one solid within the share of the volume allowed. Such a pair need not be cut from
+/// each other to be told apart, which SolidCraft can take many minutes over when all their other
+/// faces coincide (a stepped hole with its depths in the wrong order, which leaves volume, area
+/// and box as they were). False says nothing: the boolean decides then.
+pub fn a_plane_apart<E: Evaluator + ?Sized>(ev: &mut E, reference: &Value, candidate: &Value) -> bool {
+    let Some(volume) = ev.evaluate(reference).and_then(|e| e.volume).filter(|v| *v > 0.0) else { return false };
+    let allowed = shape_rel(reference, candidate) * volume.max(1.0);
+    let (Some(rf), Some(cf)) = (ev.faces(reference), ev.faces(candidate)) else { return false };
+    planes_apart(&rf, &cf, allowed)
+}
+
+/// `a_plane_apart` on the two lists of faces; `allowed` is the volume the two may differ by.
+pub fn planes_apart(reference: &Value, candidate: &Value, allowed: f64) -> bool {
+    let (Some(a), Some(b)) = (reference.as_array(), candidate.as_array()) else { return false };
+    let area = |f: &Value| f["area"].as_f64().unwrap_or(0.0);
+    let plane = |f: &Value| (f["surface_type"] == "plane").then(|| v3_of(&f["plane_normal"]).zip(v3_of(&f["point"]))).flatten();
+    let free = |f: &Value| !matches!(f["surface_type"].as_str(), Some("plane" | "cylinder" | "cone" | "sphere" | "torus"));
+    let one_way = |from: &[Value], to: &[Value]| {
+        // (a free-form face the first solid has no like of may lie flat along the plane)
+        let unlike = to.iter().filter(|g| free(g) && !from.iter().any(|f| free(f)
+            && (area(f) - area(g)).abs() <= 1e-3 * area(g)
+            && v3_of(&f["centroid"]).zip(v3_of(&g["centroid"])).is_some_and(|(x, y)| dist3(&x, &y) <= PLANE_APART_MM)));
+        let hidden: f64 = unlike.map(area).sum();
+        from.iter().any(|f| {
+            let Some((n, p)) = plane(f) else { return false };
+            let gap = to.iter().filter_map(plane)
+                .filter(|(m, _)| (0..3).map(|k| n[k] * m[k]).sum::<f64>().abs() >= 1.0 - 1e-8)
+                .map(|(_, q)| (0..3).map(|k| n[k] * (q[k] - p[k])).sum::<f64>().abs())
+                .fold(f64::INFINITY, f64::min);
+            gap > PLANE_APART_MM && area(f) > 2.0 * hidden && area(f) * gap.min(1.0) > 4.0 * allowed
+        })
+    };
+    one_way(a, b) || one_way(b, a)
+}
+
 /// Whether each face of one list is a different face of the other (`same_boundary`).
 pub fn faces_pair(reference: &Value, candidate: &Value, tol: f64) -> bool {
     face_pairing(reference, candidate, tol, 0.0).is_some()
@@ -459,6 +499,9 @@ pub fn same_shape<E: Evaluator + ?Sized>(ev: &mut E, reference: &Value, candidat
     };
     if same_boundary(ev, reference, candidate) {
         return true;
+    }
+    if a_plane_apart(ev, reference, candidate) {
+        return false;
     }
     let extra = ev.difference_volume(candidate, reference);
     let missing = ev.difference_volume(reference, candidate);
@@ -728,6 +771,18 @@ mod tests {
             self.differences.pop_front().unwrap_or(None)
         }
         fn now(&self) -> f64 { 0.0 }
+    }
+
+    #[test]
+    fn a_plane_on_no_face_of_the_other_tells_two_solids_apart() {
+        let face = |z: f64| json!({"surface_type": "plane", "plane_normal": [0.0, 0.0, 1.0], "point": [0.0, 0.0, z], "area": 3.0, "centroid": [0.0, 0.0, z]});
+        let (a, b) = (json!([face(0.0), face(9.5)]), json!([face(0.0), face(11.5)]));
+        assert!(planes_apart(&a, &b, 0.25));
+        assert!(!planes_apart(&a, &a, 0.25));
+        // (within the allowed volume, or a free-form face that could be the plane: no answer)
+        assert!(!planes_apart(&a, &b, 10.0));
+        let flat = json!([face(0.0), {"surface_type": "spline", "area": 3.0, "centroid": [0.0, 0.0, 9.5]}]);
+        assert!(!planes_apart(&a, &flat, 0.25));
     }
 
     #[test]

@@ -1370,7 +1370,7 @@ pub fn rebuild_placed(feats: &mut Vec<Feature>, reference: &Value, name: &str, e
     if let Some(d) = by_kept_planes(&mut ctx, relax_first) {
         return (Some(sheet_again(&mut ctx, d)), ctx.out);
     }
-    if let Some(d) = by_surfaces(&mut ctx, relax_first, budget) {
+    if let Some(d) = by_surfaces(&mut ctx, relax_first, deadline) {
         return (Some(sheet_again(&mut ctx, d)), ctx.out);
     }
     ctx.out.gave_up = gave_up;
@@ -1379,10 +1379,14 @@ pub fn rebuild_placed(feats: &mut Vec<Feature>, reference: &Value, name: &str, e
 }
 
 /// The rebuild where nothing else matched, each step going on only from the few ways whose faces
-/// lie most on the part's own surfaces, in time of its own: a wrong early step the box and volume
-/// let through is otherwise never come back to.
-fn by_surfaces(ctx: &mut Ctx, relax_first: bool, budget: f64) -> Option<Value> {
-    let until = ctx.ev.now() + 0.5 * budget;
+/// lie most on the part's own surfaces: a wrong early step the box and volume let through is
+/// otherwise never come back to. It runs in what is left of the search's time (`until`), never
+/// past it: in the plugin, where an evaluation takes much longer, time of its own ran parts past
+/// the host's limit, and they came in as nothing rather than as their solid.
+fn by_surfaces(ctx: &mut Ctx, relax_first: bool, until: f64) -> Option<Value> {
+    if ctx.ev.now() > until {
+        return None;
+    }
     ctx.deadline.set(until);
     ctx.last_deadline = until;
     ctx.first_until = until;
@@ -5531,8 +5535,10 @@ fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Pick
                         }
                         extrudeends::order_ways(&f, *op, &mut turns, normal, own_start);
                         for (opt, sp, st) in turns {
+                            // (an end a distance off a face takes the loops left out as a depth
+                            // does: else a plain depth, not the file's dimension, is what matches)
                             for dr in &drops {
-                                if to.is_some() && (dr.is_some() || sp.is_some() || opt == "symmetric") || st.is_some() && (to.is_some() || sp.is_some_and(|sp| sp != 0.0 || !f.hole.contains_key("from_mm"))) {
+                                if to.as_ref().is_some_and(|t| dr.is_some() && t.get("off").is_none()) || to.is_some() && (sp.is_some() || opt == "symmetric") || st.is_some() && (to.is_some() || sp.is_some_and(|sp| sp != 0.0 || !f.hole.contains_key("from_mm"))) {
                                     continue;
                                 }
                                 attempts.push((*side, *open, long.clone(), to.clone(), *op, opt, sp, st, dr.clone()));

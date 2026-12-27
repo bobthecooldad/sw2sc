@@ -4038,6 +4038,8 @@ fn name_point_handles(relations: &mut [Relation]) {
             if (matches!(r.kind, 25 | 26) && g.len() == 2 && other.len() == 2)
                 || (r.kind == 12 && g.len() == 2 && matches!(rest[..], ["line"] | ["arc"]))
                 || (r.kind == 11 && g.len() == 3 && other.len() == 2 && matches!(rest[..], ["line"]))
+                // (a point at the intersection of two lines or arcs: a virtual sharp)
+                || (r.kind == 13 && g.len() == 3 && other.len() == 1 && rest.len() == 2)
             {
                 as_point.extend(other.into_iter().cloned());
             } else if matches!(r.kind, 4 | 5 | 7 | 8 | 27) || (r.kind == 6 && g.len() == 2 && other.len() == 2) {
