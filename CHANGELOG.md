@@ -4,6 +4,23 @@ Versions follow [semantic versioning](https://semver.org). The version is in `VE
 Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
+- A zero offset dimension (stored when edges are taken onto a sketch) is now kept as a driving dimension.
+- Plugin: a chamfer given as a distance and 45 degrees is also tried that way, which differs from two
+  equal distances on a curved face.
+- Plugin: the shape check allows a face thousandths of a millimetre wide that the part's own solid
+  leaves out.
+- Plugin: a sketch with several offsets to both sides of a line writes each one's dimensions.
+- Tools: the dimension check no longer stops on a relation it cannot solve.
+- Plugin: a rebuild near the part in volume and area has its sketches turned or mirrored one at a
+  time, keeping what puts the most of the part's surfaces where the part has them, so holes read
+  mirrored or half turned no longer lose the tree. A cut to the next face that the part shows running
+  through a later boss is made after that boss.
+- Plugin: a sketch point is no longer projected from a corner where a dimension edit would then fail
+  the sketch.
+- Plugin: a curve pattern whose path is a chain of sketch lines and arcs is rebuilt as a pattern along that path.
+- Plugin: a boundary boss or cut is read as a loft between its profiles, and a loft whose second profile is
+  stored as a back reference keeps both profiles.
+- Plugin: a fillet whose record is stored under another class name, but which the part lists as a fillet, is read.
 - Plugin: a fillet or chamfer can find an edge on a rib's flat face, which SolidWorks numbers as a side and SolidCraft names the rib's start or end.
 - Plugin: an offset dimension with no named edges now drives both sides of an offset outline, told by the corner arcs that differ in radius by its value.
 - Plugin: the search gets further with cuts whose flip side to cut is taken: that way is tried early

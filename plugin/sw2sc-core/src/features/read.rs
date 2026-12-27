@@ -1491,13 +1491,16 @@ fn raw_end_specs(b: &[u8], start: usize, end: usize) -> Vec<(u16, u32)> {
 
 /// A chamfer's size beside its distance D1: (its angle D2, None, "D3") or (None, its second
 /// distance, that one's dimension: D3, or D2). 45 degrees where it has neither.
+/// What [`Feature::chamfer_dim2`] says of a chamfer given as a distance and a recorded angle.
+pub(crate) const ANGLE_RECORDED: &str = "angle";
+
 fn chamfer_second(b: &[u8], recs: &[Record], start: usize, end: usize) -> (Option<f64>, Option<f64>, &'static str) {
     let find = |dim: u8| find_in(b, &[0xff, 0xfe, 0xff, 0x02, b'D', 0, dim, 0], start, end);
     let at = find(b'2');
     let second = at.and_then(|j| param_value(b, j));
     let owner = at.and_then(|j| recs.iter().filter(|x| x.offset <= j).next_back());
     if let Some(a) = second.filter(|a| owner.is_some_and(|o| o.cls == "moAngleParameter_c") || (0.1 < *a && *a < std::f64::consts::PI)) {
-        return (Some(py_round(a.to_degrees(), 6)), None, "D3");
+        return (Some(py_round(a.to_degrees(), 6)), None, ANGLE_RECORDED);
     }
     for (distance, dim) in [(second, "D2"), (find(b'3').and_then(|j| param_value(b, j)), "D3")] {
         if let Some(d) = distance.filter(|d| 1e-7 < *d && *d < 10.0) {
@@ -1629,10 +1632,21 @@ fn split_profile(b: &[u8], recs: &[Record], k: usize, end: usize, feats: &[Featu
 }
 
 fn straight_pattern_path(b: &[u8], start: usize, end: usize, feats: &[Feature]) -> Option<String> {
+    referenced_sketch(b, start, end, feats, |sk| !sk.used && straight_pattern_line(sk).is_some())
+}
+
+/// The sketch of lines and arcs a curve pattern's record refers to, where its path isn't one
+/// straight line.
+fn curved_pattern_path(b: &[u8], start: usize, end: usize, feats: &[Feature]) -> Option<String> {
+    referenced_sketch(b, start, end, feats, |sk| !sk.arcs.is_empty() && sk.circles.is_empty())
+}
+
+/// The one sketch among those `fits` that the record refers to as a curve.
+fn referenced_sketch(b: &[u8], start: usize, end: usize, feats: &[Feature], fits: impl Fn(&Sketch) -> bool) -> Option<String> {
     let mut found = Vec::new();
     for f in feats {
         let Some(sk) = &f.sketch else { continue };
-        if f.kind != "sketch" || sk.used || f.fid == 0 || straight_pattern_line(sk).is_none() {
+        if f.kind != "sketch" || f.fid == 0 || !fits(sk) {
             continue;
         }
         // The curve-profile reference has a class tag, version 2, 39 zero
@@ -1683,7 +1697,7 @@ fn num_or_null(x: Option<f64>) -> Value {
 }
 
 fn is_fillet_class(cls: &str, saved_type: Option<&str>) -> bool {
-    cls == FILLET || (cls == "edgeRadiusObject_c" && saved_type == Some("Fillet"))
+    cls == FILLET || (matches!(cls, "edgeRadiusObject_c" | "suObArray") && saved_type == Some("Fillet"))
 }
 
 /// Each feature name KeyWords lists, with its type as the document names it (`Fillet1` -> `Fillet`).
@@ -2972,11 +2986,11 @@ fn read_stream(sw: &SwFile, stream: &str) -> Option<Vec<Feature>> {
                 f.kind = "tbd".into();
                 f.reason = "sweep's profile and path not found".into();
             }
-        } else if cls == "moBlend_c" || cls == "moBlendCut_c" {
+        } else if matches!(cls, "moBlend_c" | "moBlendCut_c" | "moNetBlend_c" | "moNetBlendCut_c") {
             // a loft: its profile sketches in order, and the sketches of its guide curves
-            f = Feature::new(if cls == "moBlend_c" { "loft" } else { "loftcut" }, nm, r.offset, cls);
+            f = Feature::new(if cls.ends_with("Cut_c") { "loftcut" } else { "loft" }, nm, r.offset, cls);
             let ids: Vec<u32> = out.iter().filter(|x| x.kind == "sketch").map(|x| x.fid).collect();
-            let (sections, guides) = super::lofts::read_loft(b, &recs, r.offset, end, &ids);
+            let (sections, guides) = super::lofts::read_loft(b, &recs, r.offset, end, &ids, cls.starts_with("moNet"));
             let mut names = |ids: &[u32]| -> Vec<String> {
                 ids.iter().filter_map(|&id| {
                     let x = out.iter_mut().find(|x| x.kind == "sketch" && x.fid == id)?;
@@ -3132,6 +3146,12 @@ fn read_stream(sw: &SwFile, stream: &str) -> Option<Vec<Feature>> {
             if kind == "curve" {
                 f.path = straight_pattern_path(b, r.offset, end, &out);
                 f.pattern.insert("kind".into(), json!("linear"));
+                if f.path.is_none() {
+                    f.path = curved_pattern_path(b, r.offset, end, &out);
+                    if f.path.is_some() {
+                        f.pattern.insert("kind".into(), json!("path"));
+                    }
+                }
             }
             let skip = skipped_copies(b, &recs, r.offset, end);
             if !skip.is_empty() {
@@ -3140,7 +3160,7 @@ fn read_stream(sw: &SwFile, stream: &str) -> Option<Vec<Feature>> {
             let zero = |x: Option<f64>| x.is_none_or(|v| v == 0.0);
             if kind == "curve" && (zero(count1) || zero(spacing1) || f.path.is_none()) {
                 f.kind = "tbd".into();
-                f.reason = "curve pattern's straight path, count or spacing not read".into();
+                f.reason = "curve pattern's path, count or spacing not read".into();
             } else if zero(count1) || (kind == "circular" && zero(angle)) || (kind == "linear" && zero(spacing1)) {
                 f.kind = "tbd".into();
                 f.reason = "pattern's counts not read".into();
@@ -5512,8 +5532,8 @@ mod tests {
         };
         let length = "moLengthParameter_c";
         assert_eq!(second(&[], length), (Some(45.0), None, "D3"));
-        assert_eq!(second(&[(b'2', 0.5)], length), (Some(28.64789), None, "D3"));
-        assert_eq!(second(&[(b'2', 0.05)], "moAngleParameter_c"), (Some(2.864789), None, "D3"));
+        assert_eq!(second(&[(b'2', 0.5)], length), (Some(28.64789), None, ANGLE_RECORDED));
+        assert_eq!(second(&[(b'2', 0.05)], "moAngleParameter_c"), (Some(2.864789), None, ANGLE_RECORDED));
         assert_eq!(second(&[(b'2', 0.01)], length), (None, Some(10.0), "D2"));
         assert_eq!(second(&[(b'3', 0.01)], length), (None, Some(10.0), "D3"));
     }

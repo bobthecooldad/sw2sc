@@ -2725,6 +2725,15 @@ fn sketch_constraints(sk: &mut Sketch, index: &IndexMap<u32, usize>, curves: &mu
                 if write_turn(sk, &d.name, d.value, &[a, b], &p, index, curves, &mut cons, &mut params) { continue; }
             }
         }
+        if con.is_none() && d.cls == "sgSkOffsetDim" && d.value.abs() <= 1e-10 {
+            let pname = param_name(&sk.name, &d.name);
+            let cindex: HashMap<String, usize> = curves.iter().enumerate()
+                .filter_map(|(i, c)| Some((c["id"].as_str()?.to_string(), i))).collect();
+            if zero_offset(sk, index, &cindex, &pname, pts, &mut cons) {
+                params.push(json!({"name": pname, "expr": repr(0.0), "model": true, "unit": "mm"}));
+                continue;
+            }
+        }
         let mut many = Vec::new();
         if con.is_none() && d.cls == "sgSkOffsetDim" && d.handles.is_empty() {
             many = unnamed_offset(sk, index, curves, &cons, d.value);
@@ -2921,6 +2930,31 @@ fn ring_offset(sk: &Sketch, cindex: &HashMap<String, usize>, val: f64, cons: &[V
     let sized = |c: usize| cons.iter().any(|k| ["diameter", "radius"].contains(&k["type"].as_str().unwrap_or("")) && k["c"] == json!(c));
     (pairs.next().is_none() && !(sized(a) && sized(b)))
         .then(|| obj(json!({"type": "circle_circle_distance", "a": a, "b": b, "circles": "nested"})))
+}
+
+/// An offset of nothing: lines lying on what they were taken from. Each line the offset relations
+/// name keeps both ends at the dimension's distance from where they are.
+fn zero_offset(
+    sk: &Sketch, index: &IndexMap<u32, usize>, cindex: &HashMap<String, usize>, pname: &str, pts: &mut Vec<Value>, cons: &mut Vec<Value>,
+) -> bool {
+    let lines: Vec<(usize, usize)> = sk.relations.iter().filter(|r| r.kind == 16).flat_map(|r| &r.groups).filter_map(|g| {
+        let [_, to] = &g[..] else { return None };
+        let cid = sk.curve_of.get(&curve_key("line", to.id))?;
+        let n = cid.strip_prefix('l')?.parse::<usize>().ok()?.checked_sub(1)?;
+        Some((n, *cindex.get(cid)?))
+    }).collect();
+    let mut any = false;
+    for (n, line) in lines {
+        let (a, b) = sk.lines[n];
+        for (end, pid) in [a, b].into_iter().enumerate() {
+            let Some(at) = index.get(&pid).map(|&i| pts[i]["pos"].clone()) else { continue };
+            pts.push(json!({"fixed": true, "id": format!("{pname}_{n}_{end}"), "pos": at}));
+            cons.push(json!({"type": "point_line_distance", "p": pts.len() - 1, "l": line, "param": pname, "value": 0.0,
+                             "id": format!("k{}", cons.len() + 1)}));
+            any = true;
+        }
+    }
+    any
 }
 
 /// An offset (`sgSkOffsetDim`) as SolidCraft constraints: parallel + point-line distance for
@@ -3129,9 +3163,11 @@ fn two_sided_offset(
 ) -> (Vec<Map<String, Value>>, Vec<String>, Vec<String>) {
     const T: f64 = 1e-7;
     let empty = || (vec![], vec![], vec![]);
-    let offsets: Vec<&crate::features::Dim> = sk.dims.iter().filter(|x| x.cls == "sgSkOffsetDim").collect();
+    // (a sketch may hold several such offsets, told apart by their distance)
+    let offsets: Vec<&crate::features::Dim> = sk.dims.iter()
+        .filter(|x| x.cls == "sgSkOffsetDim" && (x.value - d.value).abs() <= T).collect();
     let [first, second] = offsets[..] else { return empty() };
-    if !first.handles.is_empty() || !second.handles.is_empty() || (first.value - second.value).abs() > T || first.value <= T {
+    if !first.handles.is_empty() || !second.handles.is_empty() || first.value <= T {
         return empty();
     }
     let p = &sk.points;
@@ -3170,7 +3206,8 @@ fn two_sided_offset(
             triples.push((base, plus, minus));
         }
     }
-    if triples.len() < 2 {
+    // (one line with a side on each hand is an offset only where it is a centre line)
+    if triples.is_empty() || (triples.len() < 2 && !sk.construction.contains(&triples[0].0)) {
         return empty();
     }
     let (mut out, mut lp, mut sources) = empty();
@@ -5429,7 +5466,7 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                     g["distance"] = json!(param_name(&f.name, "D1"));
                     if f.chamfer_mm2.is_some() {
                         g["distance2"] = json!(param_name(&f.name, f.chamfer_dim2));
-                    } else if let Some(a) = f.chamfer_deg.filter(|a| (a - 45.0).abs() > 1e-9) {
+                    } else if let Some(a) = f.chamfer_deg.filter(|a| (a - 45.0).abs() > 1e-9 || pick(&format!("angled:{}", f.name)).and_then(Value::as_bool).unwrap_or(false)) {
                         g["angle"] = json!(format!("{} deg", repr(round(a, 9))));
                     }
                     if pick(&format!("flip:{}", f.name)).and_then(Value::as_bool).unwrap_or(false) {
@@ -5994,6 +6031,13 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                 };
                 let moves = row_moves(&got[0]);
                 let mut g = json!({"id": nid, "name": f.name, "type": "pattern", "suppressed": false, "features": [], "pattern": got[0]});
+                if got[0]["type"] == "path" {
+                    // (the sketch its record names, and that sketch's chain)
+                    if let Some(path) = f.path.as_ref().filter(|p| ids.contains_key(*p)) {
+                        g["pattern"]["path_sketch"] = json!(ids[path]);
+                        g["pattern"]["path"] = json!(sweep_path_curves(&sk_of[path]));
+                    }
+                }
                 let put = repeat_sheet(&mut out, &mut ids, &mut sk_of, &mut copies, &mut repeats, &mut nid, &g, &got[1], &moves, &idle(&f.name));
                 let mut feats_ids = repeated_by_solidcraft(&out, &got[1], put.as_deref());
                 // (the rounds among them on their own, after the pattern: one for each copy, as
