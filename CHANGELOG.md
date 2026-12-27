@@ -5,6 +5,7 @@ Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
 - An offset outline with mitred corners keeps its offset dimension when one side of it is construction.
+- Plugin: a sketch is placed by the transform it keeps, so one turned in its plane, or whose origin is off the model's on its face, lands where it was drawn.
 - Sketch relations naming lines past a hidden line are no longer dropped or put on the wrong line.
 - Plugin: a line along an ellipse's axis that closes half an ellipse stays part of the profile.
 - Plugin: an extrusion that reuses an earlier sketch reads its exact depth, not the rounded one shown.
