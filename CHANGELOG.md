@@ -4,6 +4,7 @@ Versions follow [semantic versioning](https://semver.org). The version is in `VE
 Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
+- An offset outline with mitred corners keeps its offset dimension when one side of it is construction.
 - Sketch relations naming lines past a hidden line are no longer dropped or put on the wrong line.
 - Plugin: a line along an ellipse's axis that closes half an ellipse stays part of the profile.
 - Plugin: an extrusion that reuses an earlier sketch reads its exact depth, not the rounded one shown.

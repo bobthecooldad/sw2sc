@@ -2859,11 +2859,18 @@ fn unnamed_offset(sk: &Sketch, index: &IndexMap<u32, usize>, curves: &mut Vec<Va
             .collect()
     };
     let cornered = pairs.iter().all(|&(.., i, j)| radii(i).iter().any(|r| radii(j).iter().any(|s| ((r - s).abs() - val).abs() < T)));
-    if !pairs.is_empty() {
-        if !cornered { return vec![]; }
+    if !pairs.is_empty() && cornered {
         return pairs.into_iter().flat_map(|(a, b, q, ..)| {
             [obj(json!({"type": "point_line_distance", "p": q, "l": b})), obj(json!({"type": "parallel", "a": a, "b": b}))]
         }).collect();
+    }
+    let mitred: Vec<Map<String, Value>> = mitred_pairs(sk, val).into_iter().filter_map(|(i, j)| {
+        let (a, b) = (cid(&format!("l{}", i + 1))?, cid(&format!("l{}", j + 1))?);
+        let &q = index.get(&sk.lines[i].0)?;
+        Some([obj(json!({"type": "point_line_distance", "p": q, "l": b})), obj(json!({"type": "parallel", "a": a, "b": b}))])
+    }).flatten().collect();
+    if !mitred.is_empty() || !pairs.is_empty() {
+        return mitred;
     }
     let arcs: Vec<(usize, (f64, f64), f64)> = (0..sk.arcs.len()).filter(|i| !sk.construction_arcs.contains(i))
         .filter_map(|i| Some((cid(&format!("a{}", i + 1))?, p[&sk.arcs[i].2], dist(p[&sk.arcs[i].0], p[&sk.arcs[i].2])))).collect();
@@ -2960,6 +2967,34 @@ fn number_lines_by_record(sk: &mut Sketch) {
     for (h, n) in named {
         sk.curve_of.insert(("line".into(), h), format!("l{}", n + 1));
     }
+}
+
+/// Lines facing each other at the offset's distance whose ends step in or out by it too: an
+/// outline offset with mitred corners, one side of which may be construction. At least three such
+/// sides, no line in two of them; otherwise nothing.
+fn mitred_pairs(sk: &Sketch, val: f64) -> Vec<(usize, usize)> {
+    const T: f64 = 1e-7;
+    let p = &sk.points;
+    let mut pairs = Vec::new();
+    let mut used = HashSet::new();
+    for i in 0..sk.lines.len() {
+        let (a, b) = (p[&sk.lines[i].0], p[&sk.lines[i].1]);
+        let l = (b.0 - a.0).hypot(b.1 - a.1);
+        if l <= T { continue; }
+        let u = ((b.0 - a.0) / l, (b.1 - a.1) / l);
+        let along = |z: (f64, f64)| (z.0 - a.0) * u.0 + (z.1 - a.1) * u.1;
+        let across = |z: (f64, f64)| (z.1 - a.1) * u.0 - (z.0 - a.0) * u.1;
+        for j in i + 1..sk.lines.len() {
+            let (c, d) = (p[&sk.lines[j].0], p[&sk.lines[j].1]);
+            if (across(c).abs() - val).abs() > T || (across(d) - across(c)).abs() > T { continue; }
+            let (s, e) = (along(c).min(along(d)), along(c).max(along(d)));
+            if (s.abs() - val).abs() > T || ((e - l).abs() - val).abs() > T || (s > 0.0) == (e > l) { continue; }
+            if !used.insert(i) || !used.insert(j) { return vec![]; }
+            pairs.push((i, j));
+        }
+    }
+    if pairs.len() < 3 { return vec![]; }
+    pairs
 }
 
 /// An offset of nothing: lines lying on what they were taken from. Each line the offset relations
