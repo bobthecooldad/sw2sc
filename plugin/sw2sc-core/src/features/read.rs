@@ -1486,13 +1486,16 @@ fn raw_end_specs(b: &[u8], start: usize, end: usize) -> Vec<(u16, u32)> {
 
 /// A chamfer's size beside its distance D1: (its angle D2, None, "D3") or (None, its second
 /// distance, that one's dimension: D3, or D2). 45 degrees where it has neither.
+/// What [`Feature::chamfer_dim2`] says of a chamfer given as a distance and a recorded angle.
+pub(crate) const ANGLE_RECORDED: &str = "angle";
+
 fn chamfer_second(b: &[u8], recs: &[Record], start: usize, end: usize) -> (Option<f64>, Option<f64>, &'static str) {
     let find = |dim: u8| find_in(b, &[0xff, 0xfe, 0xff, 0x02, b'D', 0, dim, 0], start, end);
     let at = find(b'2');
     let second = at.and_then(|j| param_value(b, j));
     let owner = at.and_then(|j| recs.iter().filter(|x| x.offset <= j).next_back());
     if let Some(a) = second.filter(|a| owner.is_some_and(|o| o.cls == "moAngleParameter_c") || (0.1 < *a && *a < std::f64::consts::PI)) {
-        return (Some(py_round(a.to_degrees(), 6)), None, "D3");
+        return (Some(py_round(a.to_degrees(), 6)), None, ANGLE_RECORDED);
     }
     for (distance, dim) in [(second, "D2"), (find(b'3').and_then(|j| param_value(b, j)), "D3")] {
         if let Some(d) = distance.filter(|d| 1e-7 < *d && *d < 10.0) {
@@ -5499,8 +5502,8 @@ mod tests {
         };
         let length = "moLengthParameter_c";
         assert_eq!(second(&[], length), (Some(45.0), None, "D3"));
-        assert_eq!(second(&[(b'2', 0.5)], length), (Some(28.64789), None, "D3"));
-        assert_eq!(second(&[(b'2', 0.05)], "moAngleParameter_c"), (Some(2.864789), None, "D3"));
+        assert_eq!(second(&[(b'2', 0.5)], length), (Some(28.64789), None, ANGLE_RECORDED));
+        assert_eq!(second(&[(b'2', 0.05)], "moAngleParameter_c"), (Some(2.864789), None, ANGLE_RECORDED));
         assert_eq!(second(&[(b'2', 0.01)], length), (None, Some(10.0), "D2"));
         assert_eq!(second(&[(b'3', 0.01)], length), (None, Some(10.0), "D3"));
     }

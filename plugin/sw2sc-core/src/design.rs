@@ -3129,9 +3129,11 @@ fn two_sided_offset(
 ) -> (Vec<Map<String, Value>>, Vec<String>, Vec<String>) {
     const T: f64 = 1e-7;
     let empty = || (vec![], vec![], vec![]);
-    let offsets: Vec<&crate::features::Dim> = sk.dims.iter().filter(|x| x.cls == "sgSkOffsetDim").collect();
+    // (a sketch may hold several such offsets, told apart by their distance)
+    let offsets: Vec<&crate::features::Dim> = sk.dims.iter()
+        .filter(|x| x.cls == "sgSkOffsetDim" && (x.value - d.value).abs() <= T).collect();
     let [first, second] = offsets[..] else { return empty() };
-    if !first.handles.is_empty() || !second.handles.is_empty() || (first.value - second.value).abs() > T || first.value <= T {
+    if !first.handles.is_empty() || !second.handles.is_empty() || first.value <= T {
         return empty();
     }
     let p = &sk.points;
@@ -3170,7 +3172,8 @@ fn two_sided_offset(
             triples.push((base, plus, minus));
         }
     }
-    if triples.len() < 2 {
+    // (one line with a side on each hand is an offset only where it is a centre line)
+    if triples.is_empty() || (triples.len() < 2 && !sk.construction.contains(&triples[0].0)) {
         return empty();
     }
     let (mut out, mut lp, mut sources) = empty();
@@ -5429,7 +5432,7 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                     g["distance"] = json!(param_name(&f.name, "D1"));
                     if f.chamfer_mm2.is_some() {
                         g["distance2"] = json!(param_name(&f.name, f.chamfer_dim2));
-                    } else if let Some(a) = f.chamfer_deg.filter(|a| (a - 45.0).abs() > 1e-9) {
+                    } else if let Some(a) = f.chamfer_deg.filter(|a| (a - 45.0).abs() > 1e-9 || pick(&format!("angled:{}", f.name)).and_then(Value::as_bool).unwrap_or(false)) {
                         g["angle"] = json!(format!("{} deg", repr(round(a, 9))));
                     }
                     if pick(&format!("flip:{}", f.name)).and_then(Value::as_bool).unwrap_or(false) {

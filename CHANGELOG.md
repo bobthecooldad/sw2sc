@@ -4,6 +4,12 @@ Versions follow [semantic versioning](https://semver.org). The version is in `VE
 Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
+- Plugin: a chamfer given as a distance and 45 degrees is also tried that way, which differs from two
+  equal distances on a curved face.
+- Plugin: the shape check allows a face thousandths of a millimetre wide that the part's own solid
+  leaves out.
+- Plugin: a sketch with several offsets to both sides of a line writes each one's dimensions.
+- Tools: the dimension check no longer stops on a relation it cannot solve.
 - Plugin: a fillet or chamfer can find an edge on a rib's flat face, which SolidWorks numbers as a side and SolidCraft names the rib's start or end.
 - Plugin: an offset dimension with no named edges now drives both sides of an offset outline, told by the corner arcs that differ in radius by its value.
 - Plugin: the search gets further with cuts whose flip side to cut is taken: that way is tried early
