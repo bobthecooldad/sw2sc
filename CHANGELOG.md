@@ -4,6 +4,8 @@ Versions follow [semantic versioning](https://semver.org). The version is in `VE
 Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
+- Fixed: an offset dimension that names no curve, on an offset path edited since it was made, is
+  now kept: a half round of half its distance at one end tells which lines it holds.
 - Fixed: a sketch with a picture in it takes its dimensions' listed values too, so an older record
   under the same name no longer wins.
 - Fixed: a sketch pattern of spokes meeting at its centre, or one whose curves the file numbers from
