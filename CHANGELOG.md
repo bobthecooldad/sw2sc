@@ -4,6 +4,8 @@ Versions follow [semantic versioning](https://semver.org). The version is in `VE
 Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
+- A closed spline that is smooth where it closes is written as SolidCraft's periodic spline through its
+  points, so dimensions on those points drive it.
 - Fixed: a sketch with a picture in it takes its dimensions' listed values too, so an older record
   under the same name no longer wins.
 - Fixed: a sketch pattern of spokes meeting at its centre, or one whose curves the file numbers from
