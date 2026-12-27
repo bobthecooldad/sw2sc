@@ -7,6 +7,11 @@ Each release has a survey log in `logs/survey-<version>.md`.
 - Plugin: the radial offset between concentric rims is written, and coradial arcs are held equal.
 - Plugin: a point-to-line distance is measured from the origin where the point read would shape nothing.
 - Plugin: curves that a sketch's relations number by place have their points numbered by place too.
+- Plugin: where nothing else rebuilds a part, each step goes on from the few ways whose faces lie
+  most on the surfaces of the part's own solid, so a wrong early direction, arc or pattern way the
+  volume and box let through no longer ends the rebuild.
+- Plugin: a linear pattern also tries the way along its seed sketch's normal, after the others.
+- Plugin: a flat 3D sketch read as a profile keeps its dimensions, measured from a held centre line.
 - Plugin: an extrude's "From: Offset" is read and starts it that far from its sketch's plane.
 - Plugin: a cut that KeyWords lists as `Cut` takes its blind depth from there, not through all.
 - Plugin: a construction rectangle holding the points a distance is measured between is drawn, so
