@@ -1627,10 +1627,21 @@ fn split_profile(b: &[u8], recs: &[Record], k: usize, end: usize, feats: &[Featu
 }
 
 fn straight_pattern_path(b: &[u8], start: usize, end: usize, feats: &[Feature]) -> Option<String> {
+    referenced_sketch(b, start, end, feats, |sk| !sk.used && straight_pattern_line(sk).is_some())
+}
+
+/// The sketch of lines and arcs a curve pattern's record refers to, where its path isn't one
+/// straight line.
+fn curved_pattern_path(b: &[u8], start: usize, end: usize, feats: &[Feature]) -> Option<String> {
+    referenced_sketch(b, start, end, feats, |sk| !sk.arcs.is_empty() && sk.circles.is_empty())
+}
+
+/// The one sketch among those `fits` that the record refers to as a curve.
+fn referenced_sketch(b: &[u8], start: usize, end: usize, feats: &[Feature], fits: impl Fn(&Sketch) -> bool) -> Option<String> {
     let mut found = Vec::new();
     for f in feats {
         let Some(sk) = &f.sketch else { continue };
-        if f.kind != "sketch" || sk.used || f.fid == 0 || straight_pattern_line(sk).is_none() {
+        if f.kind != "sketch" || f.fid == 0 || !fits(sk) {
             continue;
         }
         // The curve-profile reference has a class tag, version 2, 39 zero
@@ -1681,7 +1692,7 @@ fn num_or_null(x: Option<f64>) -> Value {
 }
 
 fn is_fillet_class(cls: &str, saved_type: Option<&str>) -> bool {
-    cls == FILLET || (cls == "edgeRadiusObject_c" && saved_type == Some("Fillet"))
+    cls == FILLET || (matches!(cls, "edgeRadiusObject_c" | "suObArray") && saved_type == Some("Fillet"))
 }
 
 /// Each feature name KeyWords lists, with its type as the document names it (`Fillet1` -> `Fillet`).
@@ -2962,11 +2973,11 @@ fn read_stream(sw: &SwFile, stream: &str) -> Option<Vec<Feature>> {
                 f.kind = "tbd".into();
                 f.reason = "sweep's profile and path not found".into();
             }
-        } else if cls == "moBlend_c" || cls == "moBlendCut_c" {
+        } else if matches!(cls, "moBlend_c" | "moBlendCut_c" | "moNetBlend_c" | "moNetBlendCut_c") {
             // a loft: its profile sketches in order, and the sketches of its guide curves
-            f = Feature::new(if cls == "moBlend_c" { "loft" } else { "loftcut" }, nm, r.offset, cls);
+            f = Feature::new(if cls.ends_with("Cut_c") { "loftcut" } else { "loft" }, nm, r.offset, cls);
             let ids: Vec<u32> = out.iter().filter(|x| x.kind == "sketch").map(|x| x.fid).collect();
-            let (sections, guides) = super::lofts::read_loft(b, &recs, r.offset, end, &ids);
+            let (sections, guides) = super::lofts::read_loft(b, &recs, r.offset, end, &ids, cls.starts_with("moNet"));
             let mut names = |ids: &[u32]| -> Vec<String> {
                 ids.iter().filter_map(|&id| {
                     let x = out.iter_mut().find(|x| x.kind == "sketch" && x.fid == id)?;
@@ -3122,6 +3133,12 @@ fn read_stream(sw: &SwFile, stream: &str) -> Option<Vec<Feature>> {
             if kind == "curve" {
                 f.path = straight_pattern_path(b, r.offset, end, &out);
                 f.pattern.insert("kind".into(), json!("linear"));
+                if f.path.is_none() {
+                    f.path = curved_pattern_path(b, r.offset, end, &out);
+                    if f.path.is_some() {
+                        f.pattern.insert("kind".into(), json!("path"));
+                    }
+                }
             }
             let skip = skipped_copies(b, &recs, r.offset, end);
             if !skip.is_empty() {
@@ -3130,7 +3147,7 @@ fn read_stream(sw: &SwFile, stream: &str) -> Option<Vec<Feature>> {
             let zero = |x: Option<f64>| x.is_none_or(|v| v == 0.0);
             if kind == "curve" && (zero(count1) || zero(spacing1) || f.path.is_none()) {
                 f.kind = "tbd".into();
-                f.reason = "curve pattern's straight path, count or spacing not read".into();
+                f.reason = "curve pattern's path, count or spacing not read".into();
             } else if zero(count1) || (kind == "circular" && zero(angle)) || (kind == "linear" && zero(spacing1)) {
                 f.kind = "tbd".into();
                 f.reason = "pattern's counts not read".into();

@@ -5997,6 +5997,13 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                 };
                 let moves = row_moves(&got[0]);
                 let mut g = json!({"id": nid, "name": f.name, "type": "pattern", "suppressed": false, "features": [], "pattern": got[0]});
+                if got[0]["type"] == "path" {
+                    // (the sketch its record names, and that sketch's chain)
+                    if let Some(path) = f.path.as_ref().filter(|p| ids.contains_key(*p)) {
+                        g["pattern"]["path_sketch"] = json!(ids[path]);
+                        g["pattern"]["path"] = json!(sweep_path_curves(&sk_of[path]));
+                    }
+                }
                 let put = repeat_sheet(&mut out, &mut ids, &mut sk_of, &mut copies, &mut repeats, &mut nid, &g, &got[1], &moves, &idle(&f.name));
                 let mut feats_ids = repeated_by_solidcraft(&out, &got[1], put.as_deref());
                 // (the rounds among them on their own, after the pattern: one for each copy, as
