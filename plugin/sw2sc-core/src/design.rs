@@ -504,6 +504,24 @@ mod record_position_tests {
         }
     }
 
+    /// Spokes about one point, with the file numbering its lines from 0 and the sketch from 1.
+    #[test]
+    fn a_sketch_pattern_of_spokes_keeps_its_number_of_copies() {
+        let turn = std::f64::consts::PI / 3.0;
+        let mut points = vec![(1, (0.0, 0.0))];
+        points.extend((0..6).map(|i| (i + 2, (0.02 * (i as f64 * turn).cos(), 0.02 * (i as f64 * turn).sin()))));
+        let mut sk = sketch(&points, &[], &points.iter().map(|p| p.0).collect::<Vec<_>>());
+        sk.lines = (0..6).map(|i| (1, i + 2)).collect();
+        sk.construction = (0..6).collect();
+        for n in 1..=6u16 { sk.curve_of.insert(("line".into(), n), format!("l{n}")); }
+        for i in 1..6 { sk.relations.push(relation(57, &[("line", 0), ("line", i)])); }
+        sk.counts.insert("D2".into(), 6);
+        let doc = written(&mut sk).0;
+        assert_eq!(doc["patterns"][0]["kind"]["count"], 6);
+        assert_eq!(doc["patterns"][0]["instances"].as_array().unwrap().len(), 5);
+        assert_eq!(types(&doc).iter().filter(|t| **t == "pattern_point").count(), 5);
+    }
+
     /// Two curves that share no point, each with a number of its own, make two patterns.
     #[test]
     fn patterns_with_the_same_number_are_told_apart_by_their_curves() {
@@ -1633,6 +1651,7 @@ fn write_patterns(sk: &mut Sketch, p: &IndexMap<u32, (f64, f64)>, index: &IndexM
     for (count, mut names) in counts {
         names.sort();
         let mine = patterns_of(sk, p, index, curves, &copies, count as usize, names.len(), cons, &found);
+        eprintln!("DBG {} count {} names {:?} mine {} copies {:?} curveof {:?}", sk.name, count, names, mine.len(), copies, sk.curve_of);
         if mine.len() != names.len() { continue; }
         let mut mine = mine;
         // a spacing's dimension is numbered right after its count
@@ -1801,12 +1820,23 @@ fn number(name: &str) -> u32 {
     name.trim_start_matches(|c: char| !c.is_ascii_digit()).parse().unwrap_or(0)
 }
 
-/// The patterns made by the rows of `count` curves; empty where any row is neither turned nor
-/// shifted by equal steps, or shares curves or corners.
+/// `patterns_at` with the curve handles as the file numbers them, then shifted to where the
+/// sketch's curve ids start: the rows must still turn or shift onto each other.
 #[allow(clippy::too_many_arguments)]
 fn patterns_of(sk: &Sketch, p: &IndexMap<u32, (f64, f64)>, index: &IndexMap<u32, usize>, curves: &[Value],
                copies: &IndexMap<Handle, Vec<Handle>>, count: usize, names: usize, cons: &[Value], others: &[Copies]) -> Vec<Copies> {
-    let id = |h: &Handle| sk.curve_of.get(&curve_key(&h.cls, h.id)).cloned();
+    std::iter::once(0).chain(curve_shifts(sk))
+        .map(|shift| patterns_at(sk, p, index, curves, copies, shift, count, names, cons, others))
+        .find(|found| !found.is_empty()).unwrap_or_default()
+}
+
+/// The patterns made by the rows of `count` curves; empty where any row is neither turned nor
+/// shifted by equal steps, or shares curves or corners.
+#[allow(clippy::too_many_arguments)]
+fn patterns_at(sk: &Sketch, p: &IndexMap<u32, (f64, f64)>, index: &IndexMap<u32, usize>, curves: &[Value],
+               copies: &IndexMap<Handle, Vec<Handle>>, shift: i64, count: usize, names: usize, cons: &[Value],
+               others: &[Copies]) -> Vec<Copies> {
+    let id = |h: &Handle| sk.curve_of.get(&curve_key(&h.cls, u32::try_from(h.id as i64 + shift).ok()?)).cloned();
     let Some(mut rows) = copies.iter().filter(|(_, v)| v.len() == count - 1)
         .map(|(a, v)| std::iter::once(a).chain(v).map(id).collect::<Option<Vec<String>>>())
         .collect::<Option<Vec<_>>>() else { return Vec::new() };
@@ -1884,8 +1914,10 @@ fn patterns_of(sk: &Sketch, p: &IndexMap<u32, (f64, f64)>, index: &IndexMap<u32,
         let own: Vec<Vec<String>> = set.iter().map(|&r| rows[r].clone()).collect();
         let all: Vec<_> = own.iter().map(drawn).collect();
         let (turn, shift, pairs) = if turned {
-            let Some((step, centre, pairs)) = full_turn(p, &all, count) else { return Vec::new() };
+            let Some((step, centre, mut pairs)) = full_turn(p, &all, count) else { return Vec::new() };
             let Some(middle) = middle(centre) else { return Vec::new() };
+            // spokes meet at the centre: it stays where it is in every copy
+            pairs.retain(|x| x.1 != x.2 || (p[&x.1].0 - centre.0).hypot(p[&x.1].1 - centre.1) > 1e-8);
             (Some((step, middle)), (0.0, 0.0), pairs)
         } else {
             let Some((shift, pairs)) = straight(p, &all) else { return Vec::new() };
