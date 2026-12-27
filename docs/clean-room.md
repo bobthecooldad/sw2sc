@@ -21,6 +21,10 @@ Another converter's code, whatever its licence, is read only once its authors sa
 ### Findings from cadkit-kernel (credited)
 
 - *With help from cadkit-kernel* (`ck-sldprt/src/ir.rs`): each face of the part's Parasolid body carries the attribute `FACE_ID_2001`, integers `[kind, feature id, stamp, 0, local index, ...]`. The feature id is the feature's id in `swXmlContents/KeyWords`; a face two features share carries one tag per feature. Their reading of `kind` from sample files: 40 an end cap, 74 a side, 72 a fillet face. The body's `LAST_BODY_MODIFYING_FEATURE_ID` names the last feature that changed it. Not yet used here; to be checked on our own samples before it is.
+  Checked on our own samples: kind 72 faces carry the id of the fillet or chamfer that made them.
+  The rebuild search uses a chamfer's flat ones to check which edges it was made on (the record
+  names the edges; the faces only choose between readings of those names, and add an edge the
+  numbering missed). An edge the record still lists can belong to a later chamfer's face instead.
 
 ## How the formats were learned
 Record each new finding here.

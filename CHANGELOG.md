@@ -4,6 +4,9 @@ Versions follow [semantic versioning](https://semver.org). The version is in `VE
 Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
+- Rebuild: a chamfer's edges and directions are checked against the chamfer's own faces in the
+  part's solid. Edges that fit them are offered, an edge a later chamfer's face shows was given to
+  that one is dropped, and a branch where none of a chamfer's edges are left is given up.
 - Plugin: a sketch with circles or arcs tries first the plane that puts them about round faces of
   the part's own solid.
 - Fixed: an extrusion ending a distance off a face keeps that distance as its dimension where loops

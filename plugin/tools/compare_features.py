@@ -73,7 +73,7 @@ def py_feature(f):
         "end_type": f.end_type, "end_plane": frame(f.end_plane) if f.end_plane else None, "end_point": f.end_point,
         "through_all": f.through_all, "mid_plane": f.mid_plane, "both_ways": f.both_ways, "depth_sides_mm": f.depth_sides_mm, "draft_deg_sides": f.draft_deg_sides or None, "angle_deg": f.angle_deg, "fid": f.fid, "radius_mm": f.radius_mm, "full_round": f.full_round,
         "chamfer_deg": f.chamfer_deg, "chamfer_mm2": f.chamfer_mm2, "chamfer_dim2": f.chamfer_dim2, "hole": dict(f.hole), "alt_kind": f.alt_kind, "own_body": f.own_body, "from_face": f.from_face,
-        "edge_lines": f.edge_lines, "round_axes": f.round_axes,
+        "edge_lines": f.edge_lines, "round_axes": f.round_axes, "own_faces": f.own_faces,
         "mirror_face": face(f.mirror_face), "mirror_planes": [frame(p) for p in f.mirror_planes],
         "thread": dict(f.thread), "pattern": dict(f.pattern), "thin_mm": f.thin_mm, "alt_thin_mm": f.alt_thin_mm, "dome_mm": f.dome_mm, "path": f.path, "translate": f.translate, "rib": f.rib["sides"] if f.rib else None,
         "scale": list(f.scale) if f.scale else None,
