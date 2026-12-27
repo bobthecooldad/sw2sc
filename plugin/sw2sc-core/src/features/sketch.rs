@@ -1201,11 +1201,23 @@ fn read_ellipses(sk: &mut Sketch, on: &IndexMap<u16, Vec<u32>>) {
             let d = (p[&lb].0 - p[&la].0, p[&lb].1 - p[&la].1);
             let l = d.0.hypot(d.1);
             let cos = if l > TOL { (d.0 * dir.0 + d.1 * dir.1).abs() / l } else { 0.5 };
-            if near(mid, cp) && (cos > 1.0 - 1e-9 || cos < 1e-9) {
+            if near(mid, cp) && (cos > 1.0 - 1e-9 || cos < 1e-9) && !(ps.len() == 2 && closes_part(sk, (la, lb), (ps[0], ps[1]))) {
                 sk.construction.insert(n);
             }
         }
     }
+}
+
+/// Whether a line across a part of an ellipse is what closes it, though it lies on an axis: the
+/// file's curve records give it as drawn, it joins the part's two ends, and nothing else does.
+fn closes_part(sk: &Sketch, line: (u32, u32), ends: (u32, u32)) -> bool {
+    let same = |a: u32, b: u32| (a, b) == ends || (b, a) == ends;
+    let drawn = sk.record_lines.iter().flatten().any(|&(a, c, edge, axis)| !edge && !axis && same(a, c));
+    let elsewhere = |p: u32| {
+        sk.lines.iter().enumerate().any(|(i, &(a, c))| !sk.construction.contains(&i) && !same(a, c) && (a == p || c == p))
+            || sk.arcs.iter().any(|a| a.0 == p || a.1 == p)
+    };
+    same(line.0, line.1) && drawn && !elsewhere(ends.0) && !elsewhere(ends.1)
 }
 
 /// A line read with one end only gets as its other end a point on no curve, where just one fits:

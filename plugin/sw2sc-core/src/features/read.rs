@@ -172,6 +172,11 @@ fn kw_length(text: Option<&str>, b: &[u8], lo: usize, hi: usize, unit: &mut Opti
         // nothing to look for: any tiny number in the record would do (a denormal read as one)
         return Some(0.0);
     }
+    kw_found(v, dec, b, lo, hi, unit).or_else(|| Some(v * unit.unwrap_or(1.0)))
+}
+
+/// The record's own double that rounds to a shown length, where one does (see `kw_length`).
+fn kw_found(v: f64, dec: i32, b: &[u8], lo: usize, hi: usize, unit: &mut Option<f64>) -> Option<f64> {
     let order: Vec<f64> = match *unit {
         Some(u) => vec![u],
         None => UNITS[..2].to_vec(),
@@ -201,7 +206,7 @@ fn kw_length(text: Option<&str>, b: &[u8], lo: usize, hi: usize, unit: &mut Opti
             return Some(d);
         }
     }
-    Some(v * unit.unwrap_or(1.0))
+    None
 }
 
 /// Whether KeyWords shows this length, in some unit and rounded as it shows it (or shows none).
@@ -2516,7 +2521,15 @@ fn read_stream(sw: &SwFile, stream: &str) -> Option<Vec<Feature>> {
                 // no distance in its records: KeyWords' D1 for it (a blind depth; through all has none)
                 let re = Regex::new(&format!(r#"(?s)<Extrusion [^>]*Name="{}"[^>/]*>(.*?)</Extrusion>"#, regex::escape(&escape(nm)))).unwrap();
                 let d1 = re.captures(&kw).and_then(|c| kw_dims(&c[1]).into_iter().find(|d| d.0 == "D1")).map(|d| d.1);
-                dep = d1.and_then(|t| kw_length(Some(&t), b, r.offset, end, &mut unit)).filter(|&mm| mm != 0.0).map(|mm| mm / 1000.0);
+                // (a feature using a sketch drawn before has its values past the next sketch: where
+                // the record holds none that rounds to the one shown, look up to the next feature)
+                let own = d1.as_deref().and_then(shown_number).filter(|&(v, _)| v != 0.0);
+                let stop = match own {
+                    Some((v, dec)) if kw_found(v, dec, b, r.offset, end, &mut unit.clone()).is_none() =>
+                        named[n + 1..].iter().find(|x| x.1.cls != SKETCH).map_or(b.len(), |x| x.1.offset),
+                    _ => end,
+                };
+                dep = d1.and_then(|t| kw_length(Some(&t), b, r.offset, stop, &mut unit)).filter(|&mm| mm != 0.0).map(|mm| mm / 1000.0);
             }
             if dep.is_none() && f.end_type == Some(0) {
                 // a blind depth whose one dimension was renamed (`Key_eng`); not a self-closed

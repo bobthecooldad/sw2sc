@@ -4795,10 +4795,23 @@ fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Pick
                 let mut flat: Vec<&Value> = faces.iter().filter(|x| x.get("plane_normal").is_some_and(|n| !n.is_null())).collect();
                 if let Some(([_, _, n], t)) = frame {
                     let far = f.kind == "boss" && f.end_type == Some(4);
+                    // a boss up to a surface: first the faces at whose level the part has edges
+                    // along the outline, the nearest of them first
+                    if far {
+                        load_ref_edges(ctx);
+                    }
+                    let outline = ctx.by_fname(f.profile.as_deref().unwrap_or("")).and_then(|g| {
+                        let sk = g.sketch.as_ref()?;
+                        let k = ctx.planes.get(&g.name).copied().unwrap_or(0).min(sk.planes.len().checked_sub(1)?);
+                        Some((sk, &sk.planes[k].0))
+                    });
+                    let edges = ctx.ref_edges.as_deref().unwrap_or(&[]);
                     flat.sort_by_cached_key(|x| {
                         let along = (0..3).map(|k| x["plane_normal"][k].as_f64().unwrap_or(0.0) * n[k]).sum::<f64>().abs() < 1e-6;
-                        let away = (0..3).map(|k| (x["point"][k].as_f64().unwrap_or(0.0) - t[k] * 1000.0) * n[k]).sum::<f64>().abs();
-                        (along, if far { -(away * 1000.0) as i64 } else { 0 })
+                        let height = (0..3).map(|k| (x["point"][k].as_f64().unwrap_or(0.0) - t[k] * 1000.0) * n[k]).sum::<f64>();
+                        let away = (height.abs() * 1000.0) as i64;
+                        let marked = far && height.abs() > 1e-6 && outline.is_some_and(|(sk, plane)| outline_on_edges(sk, plane, height, edges) > 0.5);
+                        (along, !marked, if marked { away } else if far { -away } else { 0 })
                     });
                 }
                 for point in flat.into_iter().take(16).map(|x| x["point"].clone())
