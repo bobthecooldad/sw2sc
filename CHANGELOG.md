@@ -5,6 +5,10 @@ Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
 - Sketch relations naming lines past a hidden line are no longer dropped or put on the wrong line.
+- Plugin: a line along an ellipse's axis that closes half an ellipse stays part of the profile.
+- Plugin: an extrusion that reuses an earlier sketch reads its exact depth, not the rounded one shown.
+- Plugin: a boss up to a surface found this way is no longer also treated as through all, and the levels
+  where the part has edges along its outline are tried first.
 - A zero offset dimension (stored when edges are taken onto a sketch) is now kept as a driving dimension.
 - Plugin: a chamfer given as a distance and 45 degrees is also tried that way, which differs from two
   equal distances on a curved face.
