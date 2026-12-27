@@ -4,6 +4,8 @@ Versions follow [semantic versioning](https://semver.org). The version is in `VE
 Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
+- Fixed: a boss extruded through all is written up to the body's far face, so it still ends there when a
+  wall dimension is changed, and rounds that name its edges keep them.
 - Faster rebuild of parts with a shallow cut or boss buried inside them: where only the centre of mass
   shows its direction is reversed, it is turned round before the two solids are compared, and a design
   once turned down is not compared again.

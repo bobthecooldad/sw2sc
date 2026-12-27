@@ -1535,6 +1535,35 @@ fn by_kept_planes(ctx: &mut Ctx, relax_first: bool) -> Option<Value> {
     found
 }
 
+/// A point on each of the flat faces square to the sketch of `f` that lie farthest from its
+/// plane, one on either side, among those of the body built before step `i`.
+fn far_faces(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Picks, f: &Feature) -> Vec<Value> {
+    let Some(sk) = ctx.by_fname(f.profile.as_deref().unwrap_or("")).cloned() else { return vec![] };
+    let Some((n, t)) = sk.sketch.as_ref().and_then(|s| {
+        let k = ctx.planes.get(&sk.name).copied().unwrap_or(0).min(s.planes.len().checked_sub(1)?);
+        let ([_, _, n], t) = s.planes[k].0;
+        Some((n, t))
+    }) else { return vec![] };
+    let d0 = design_before(ctx, sh, i, choices, picks);
+    let faces = ctx.body_faces(&d0);
+    let mut ends: [Option<(f64, Value)>; 2] = [None, None];
+    for face in &faces {
+        let Some(m) = face.get("plane_normal").filter(|v| !v.is_null()) else { continue };
+        if (0..3).map(|k| m[k].as_f64().unwrap_or(0.0) * n[k]).sum::<f64>().abs() < 1.0 - 1e-8 {
+            continue;
+        }
+        let height = (0..3).map(|k| (face["point"][k].as_f64().unwrap_or(0.0) - t[k] * 1000.0) * n[k]).sum::<f64>();
+        if height.abs() <= 1e-6 {
+            continue;
+        }
+        let end = &mut ends[usize::from(height < 0.0)];
+        if end.as_ref().is_none_or(|e| height.abs() > e.0) {
+            *end = Some((height.abs(), face["point"].clone()));
+        }
+    }
+    ends.into_iter().flatten().map(|e| e.1).collect()
+}
+
 /// A matching design that ends on a solid copy of the sheet (`on_solid`), that body made sheet
 /// metal again where SolidCraft recognises it and it still matches.
 fn sheet_again(ctx: &mut Ctx, d: Value) -> Value {
@@ -5474,6 +5503,12 @@ fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Pick
                     tos.push(None);
                 }
             } else {
+                // a boss through all stops at the far end of the body: written up to the face
+                // there, where one is flat and square to it, it goes on doing so when a wall
+                // is changed
+                if f.kind == "boss" && f.through_all && f.end_type == Some(1) && !first {
+                    tos.extend(far_faces(ctx, sh, i, choices, picks, &f).into_iter().map(Some));
+                }
                 tos.push(None);
             }
             if f.kind == "cut" && matches!(f.end_type, Some(2..=5)) && !first {
