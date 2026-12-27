@@ -319,7 +319,23 @@ def look_closer(cli, folder, path, design, name, value, unit):
     before, after = outline(cli, cut), outline(cli, cut, change)
     if moved(fingerprint(base), fingerprint(changed)) or before and after and outline_moved(before, after):
         return "hidden", f"it moves the body {found[1]} makes; a later feature hides it"
+    # a depth that runs well past the material shows only once it is far smaller, where a later
+    # feature may no longer find the edge it names: ask the feature that has the depth
+    if unit == "mm" and sketch_of(design, name) is None:
+        for new in (value * 0.5, value * 0.1):
+            try:
+                changed = common.evaluate(cli, cut, {name: f"{new!r}"})
+            except common.CheckError:
+                continue
+            if not common.problems(changed) and moved(fingerprint(base), fingerprint(changed)):
+                return "hidden", f"past the material here; at {new:g} it moves the body {found[1]} makes"
     return None
+
+
+def sketch_of(design, name):
+    """The sketch feature with a constraint that drives the parameter, or None."""
+    return next((f for f in design.get("features", []) if f.get("type") == "sketch"
+                 and any(c.get("param") == name for c in f["sketch"].get("constraints", []))), None)
 
 
 def try_change(cli, path, name, value, unit, before, depth=False):

@@ -4,6 +4,7 @@ Versions follow [semantic versioning](https://semver.org). The version is in `VE
 Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
+- The dimension check counts a depth that runs well past the material as driving its feature when a much smaller value moves that feature's body, though a later feature then loses an edge.
 - Plugin: a sketch with circles or arcs tries first the plane that puts them about round faces of
   the part's own solid.
 - Fixed: an extrusion ending a distance off a face keeps that distance as its dimension where loops
