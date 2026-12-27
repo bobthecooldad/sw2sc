@@ -292,6 +292,11 @@ struct Ctx<'a> {
     /// The part's own solid, as the rebuild is checked against it.
     reference: Value,
     /// The planes of its flat faces (unit normal, distance from the origin in mm), once looked up.
+    /// The faces of the part's own solid, once asked.
+    ref_faces: Option<Vec<Value>>,
+    /// Whether each step's ways are ranked by the surfaces they leave (`surfaces_off`), the last
+    /// thing tried.
+    by_surfaces: bool,
     ref_planes: Option<Vec<([f64; 3], f64)>>,
     /// The searches from a step on that failed, by all they had to go on but the solid itself
     /// (`going_on_from`): each solid's design, its `solid_key` once asked for, and the `reach`.
@@ -726,6 +731,15 @@ impl Ctx<'_> {
                 if let Some(v) = picks.get(&format!("{k}:{upto}")) {
                     way.push_str(&format!(" {k} {v}"));
                 }
+            }
+            // (with `SW2SC_TRACE_DESIGNS=FOLDER`, each build that works is kept too, to compare
+            // its faces with the part's)
+            if let (Some(dir), Some(v)) = (std::env::var_os("SW2SC_TRACE_DESIGNS"), r.as_ref().filter(|e| e.errors.is_empty()).and_then(|e| e.volume)) {
+                let kept = d.to_string();
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                std::hash::Hash::hash(&kept, &mut h);
+                let file = format!("{upto}-{v:.1}-{:08x}.solidcraft", std::hash::Hasher::finish(&h) as u32);
+                let _ = std::fs::write(std::path::Path::new(&dir).join(file), kept);
             }
             let upto = format!("{upto} {way}");
             match &r {
@@ -1285,6 +1299,7 @@ pub fn rebuild_placed(feats: &mut Vec<Feature>, reference: &Value, name: &str, e
         name: name.into(), feats, planes: HashMap::new(), constraints: true, dimensions_only: false, ev: &mut timed, placing, rf: Some(rf), deadline: until, last_deadline: deadline + budget, out: outcome,
         relax_box: false, box_blocked: false, reach: None, unsupported: HashMap::new(), deepest: 0, fails: HashMap::new(),
         reference: reference.clone(),
+        ref_faces: None, by_surfaces: false,
         ref_planes: None, dead_ends: HashMap::new(), missed: HashMap::new(), ref_edges: None, ref_edge_lengths: Vec::new(),
         solid: false, solid_wanted: false, first_until: deadline - 0.6 * budget, deep_at: deadline - budget, patience: 0.1 * budget,
         unclosed: HashSet::new(), by_curves: HashSet::new(), closed: HashSet::new(), hopeless: None,
@@ -1355,9 +1370,33 @@ pub fn rebuild_placed(feats: &mut Vec<Feature>, reference: &Value, name: &str, e
     if let Some(d) = by_kept_planes(&mut ctx, relax_first) {
         return (Some(sheet_again(&mut ctx, d)), ctx.out);
     }
+    if let Some(d) = by_surfaces(&mut ctx, relax_first, budget) {
+        return (Some(sheet_again(&mut ctx, d)), ctx.out);
+    }
     ctx.out.gave_up = gave_up;
     ctx.out.timed_out |= timed_out;
     (None, ctx.out)
+}
+
+/// The rebuild where nothing else matched, each step going on only from the few ways whose faces
+/// lie most on the part's own surfaces, in time of its own: a wrong early step the box and volume
+/// let through is otherwise never come back to.
+fn by_surfaces(ctx: &mut Ctx, relax_first: bool, budget: f64) -> Option<Value> {
+    let until = ctx.ev.now() + 0.5 * budget;
+    ctx.deadline.set(until);
+    ctx.last_deadline = until;
+    ctx.first_until = until;
+    ctx.refused_until = until;
+    ctx.by_surfaces = true;
+    ctx.left_out.clear();
+    ctx.out.gave_up = None;
+    ctx.hopeless = None;
+    if std::env::var_os("SW2SC_TRACE").is_some() {
+        eprintln!("trace: ways ranked by the part's surfaces");
+    }
+    let found = search_again(ctx, relax_first);
+    ctx.by_surfaces = false;
+    found
 }
 
 /// The ways of constraining the sketches tried once more, after what they are tried with changed.
@@ -4220,6 +4259,63 @@ fn planes_missed(ctx: &mut Ctx, d: &Value) -> usize {
     m
 }
 
+/// Whether two faces lie on one surface: the same flat plane facing the same way, the same
+/// cylinder or the same torus.
+fn same_surface(a: &Value, b: &Value) -> bool {
+    let near = |x: f64, y: f64| (x - y).abs() < 1e-2;
+    let at = |v: &Value| v3(v);
+    if let (Some(n), Some(m)) = (a.get("plane_normal").filter(|v| v.is_array()), b.get("plane_normal").filter(|v| v.is_array())) {
+        let (n, m) = (at(n), at(m));
+        return dot(&n, &m) > 1.0 - 1e-6 && near(dot(&n, &at(&a["point"])), dot(&m, &at(&b["point"])));
+    }
+    // (the same line, whichever way its axis is written)
+    let on_axis = |p: [f64; 3], q: [f64; 3], axis: [f64; 3]| {
+        let d = [0, 1, 2].map(|k| q[k] - p[k]);
+        let t = dot(&d, &axis);
+        (0..3).all(|k| near(d[k], t * axis[k]))
+    };
+    for kind in ["cylinder", "torus"] {
+        let (Some(x), Some(y)) = (a.get(kind).filter(|v| v.is_object()), b.get(kind).filter(|v| v.is_object())) else { continue };
+        let (u, v) = (at(&x["axis"]), at(&y["axis"]));
+        if dot(&u, &v).abs() < 1.0 - 1e-6 {
+            return false;
+        }
+        let num = |c: &Value, k: &str| c[k].as_f64().unwrap_or(0.0);
+        return if kind == "cylinder" {
+            near(num(x, "radius"), num(y, "radius")) && on_axis(at(&x["origin"]), at(&y["origin"]), u)
+        } else {
+            let (c, d) = (at(&x["center"]), at(&y["center"]));
+            (0..3).all(|k| near(c[k], d[k])) && near(num(x, "major"), num(y, "major")) && near(num(x, "minor"), num(y, "minor"))
+        };
+    }
+    false
+}
+
+/// The area (mm2) of a partial build's flat, cylindrical and round faces on surfaces the part's own
+/// solid doesn't have, then (negated) that of its faces on surfaces it does: the less, the likelier
+/// the part was made that way (a later feature trims faces, and seldom makes one on a new surface
+/// where the part has none). Most for a build with no faces.
+fn surfaces_off(ctx: &mut Ctx, d: &Value) -> (i64, i64) {
+    if ctx.ref_faces.is_none() {
+        let r = ctx.reference.clone();
+        ctx.ref_faces = Some(fillets::body_faces(&r, ctx.ev));
+    }
+    let mine = fillets::body_faces(d, ctx.ev);
+    if mine.is_empty() {
+        return (i64::MAX, 0);
+    }
+    let theirs = ctx.ref_faces.as_deref().unwrap_or(&[]);
+    let (mut off, mut on) = (0.0, 0.0);
+    for f in &mine {
+        let area = f["area"].as_f64().unwrap_or(0.0);
+        if theirs.iter().any(|g| same_surface(f, g)) { on += area } else { off += area }
+    }
+    (off.round() as i64, -(on.round() as i64))
+}
+
+/// How many of the ways of a step are gone on from when they are ranked by the part's surfaces.
+const BY_SURFACES_WAYS: usize = 3;
+
 /// How much longer (mm) the edges of a partial build are that aren't on edges of the part's own
 /// solid than those that are: the less, the more of it the part still has.
 fn edges_off(ctx: &mut Ctx, d: &Value) -> i64 {
@@ -5584,6 +5680,43 @@ fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Pick
                     }
                 }
             }
+            let mut unflipped = unflipped;
+            if ctx.by_surfaces {
+                // every way built once, and only the few likeliest gone on from
+                let mut ranked: Vec<((i64, i64), Attempt, GeoKey)> = Vec::new();
+                for a in &attempts[..unflipped] {
+                    if ctx.late() { return false; }
+                    let (side, open, long, to, op, opt, sp, st, dr) = a;
+                    let mut c2 = choices.clone();
+                    c2.insert(f.name.clone(), json!([opt, op]));
+                    let mut p = picks.clone();
+                    if let Some(to) = to {
+                        p = p.with(&format!("to:{}", f.name), to.get("at").unwrap_or(to).clone());
+                        if let Some(off) = to.get("off") { p = p.with(&format!("tooffset:{}", f.name), off.clone()); }
+                    }
+                    if let Some(sp) = sp { p = p.with(&format!("span:{}", f.name), json!(sp)); }
+                    if let Some(st) = st { p = p.with(&format!("start:{}", f.name), json!(st)); }
+                    if let Some(dr) = dr { p = p.with(&format!("drop:{}", f.name), json!(dr)); }
+                    if let Some(side) = side { p = p.with(&format!("thin:{}", f.name), json!(side)); }
+                    if let Some(o) = open { p = p.with(&format!("open:{open_sk}"), json!(o)); }
+                    if let Some(l) = long { p = p.with(&format!("long:{open_sk}"), json!(l)); }
+                    let (d, r) = ctx.prefix(&c2, &p, &f.name);
+                    if !ok_at(ctx, sh, &r, i) { continue; }
+                    let key = geometry_key(r.as_ref().unwrap());
+                    ranked.push((surfaces_off(ctx, &d), a.clone(), key));
+                }
+                ranked.sort_by_key(|x| x.0);
+                let mut seen: Vec<GeoKey> = Vec::new();
+                ranked.retain(|x| { let new = !seen.contains(&x.2); seen.push(x.2.clone()); new });
+                if std::env::var_os("SW2SC_TRACE").is_some() {
+                    for (off, a, _) in ranked.iter().take(6) {
+                        eprintln!("trace: {}: {} from {:?}, {:?} deep, long {:?}: {off:?} mm2 off and on the part's surfaces", f.name, a.5, a.7, a.6, a.2);
+                    }
+                }
+                ranked.truncate(BY_SURFACES_WAYS);
+                attempts = ranked.into_iter().map(|x| x.1).collect();
+                unflipped = attempts.len();
+            }
             let mut mirrored: Vec<(Choices, Picks, Option<f64>, GeoKey)> = Vec::new();
             let mut center_later: Vec<(Choices, Picks, Option<f64>)> = Vec::new();
             let mut defer_by_center = true;
@@ -6612,7 +6745,9 @@ fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Pick
                     .copied()
                     .filter(|a| normal.is_none_or(|n| (a[0] * n[0] + a[1] * n[1] + a[2] * n[2]).abs() < 0.5))
                     .collect();
-                let axes: Vec<[f64; 3]> = if axes.is_empty() { all_axes.to_vec() } else { axes };
+                let mut axes: Vec<[f64; 3]> = if axes.is_empty() { all_axes.to_vec() } else { axes };
+                // a cut repeated through the part's depth runs along that normal: those last
+                axes.extend(all_axes.iter().filter(|a| !axes.contains(a)).copied().collect::<Vec<_>>());
                 // a curve-driven pattern along one straight line: that line's way, either way
                 let axes: Vec<[f64; 3]> = match &f.path {
                     Some(path) => ctx
@@ -6789,6 +6924,13 @@ fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Pick
                         let (edges, lengths) = reference_edge_data(&all);
                         std::cmp::Reverse(edges_in_common(&edge_places(&edges, &lengths), &own))
                     });
+                }
+                if ctx.by_surfaces && built.len() > 1 {
+                    built.sort_by_cached_key(|b| {
+                        let d = ctx.design(choices, &b.1, Some(&f.name));
+                        surfaces_off(ctx, &d)
+                    });
+                    built.truncate(BY_SURFACES_WAYS);
                 }
                 for (_, p2, r, _) in built {
                     if !rounds {
@@ -7447,7 +7589,7 @@ mod rebuild_tests {
                 constraints: false, dimensions_only: false, ev: &mut ev, placing: None, rf: None, deadline: Rc::new(std::cell::Cell::new(10.0)),
                 last_deadline: 10.0, out: Outcome::default(), relax_box: false, box_blocked: false,
                 unsupported: HashMap::new(), reach: None, deepest: 0, fails: HashMap::new(),
-                reference: json!({}), ref_planes: None, dead_ends: HashMap::new(), missed: HashMap::new(), ref_edges: None, ref_edge_lengths: Vec::new(),
+                reference: json!({}), ref_faces: None, by_surfaces: false, ref_planes: None, dead_ends: HashMap::new(), missed: HashMap::new(), ref_edges: None, ref_edge_lengths: Vec::new(),
                 solid: false, solid_wanted: false, first_until: 0.0, deep_at: 0.0, patience: 0.0,
                 unclosed: HashSet::new(), by_curves: HashSet::new(), closed: HashSet::new(), hopeless: None,
                 left_out: vec![], left_out_sets: HashMap::new(), instead: None, turns: 2, turning: false, refused_until: 0.0,
@@ -7955,7 +8097,7 @@ mod rebuild_tests {
             constraints: false, dimensions_only: false, ev: evidence, placing: None, rf: None, deadline: Rc::new(std::cell::Cell::new(10.0)),
             last_deadline: 10.0, out: Outcome::default(), relax_box: false, box_blocked: false,
             unsupported: HashMap::new(), reach: None, deepest: 0, fails: HashMap::new(),
-            reference: json!({}), ref_planes: None, dead_ends: HashMap::new(), missed: HashMap::new(), ref_edges: None, ref_edge_lengths: Vec::new(),
+            reference: json!({}), ref_faces: None, by_surfaces: false, ref_planes: None, dead_ends: HashMap::new(), missed: HashMap::new(), ref_edges: None, ref_edge_lengths: Vec::new(),
             solid: false, solid_wanted: false, first_until: 0.0, deep_at: 0.0, patience: 0.0,
             unclosed: HashSet::new(), by_curves: HashSet::new(), closed: HashSet::new(), hopeless: None, left_out: vec![], left_out_sets: HashMap::new(), instead: None, turns: 2, turning: false, refused_until: 0.0,
         };
@@ -8118,7 +8260,7 @@ mod rebuild_tests {
             constraints: true, dimensions_only: false, ev: evidence, placing: None, rf, deadline: Rc::new(std::cell::Cell::new(10.0)),
             last_deadline: 10.0, out: Outcome::default(), relax_box: false, box_blocked: false,
             unsupported: HashMap::new(), reach: None, deepest: 0, fails: HashMap::new(),
-            reference, ref_planes: None, dead_ends: HashMap::new(), missed: HashMap::new(), ref_edges: None, ref_edge_lengths: Vec::new(),
+            reference, ref_faces: None, by_surfaces: false, ref_planes: None, dead_ends: HashMap::new(), missed: HashMap::new(), ref_edges: None, ref_edge_lengths: Vec::new(),
             solid: false, solid_wanted: false, first_until: 0.0, deep_at: 0.0, patience: 0.0,
             unclosed: HashSet::new(), by_curves: HashSet::new(), closed: HashSet::new(), hopeless: None, left_out: vec![], left_out_sets: HashMap::new(), instead: None, turns: 2, turning: false, refused_until: 0.0,
         };

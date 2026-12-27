@@ -774,6 +774,72 @@ fn flat_loops(name: &str, offset: usize, lines: &BTreeMap<usize, (P3, P3)>) -> O
     Some(sk)
 }
 
+/// The dimensions of a flat 3D sketch between its lines and points, on the sketch made of its
+/// loops (`flat_loops`): a line they measure from that is no side of a loop (a centre line) comes
+/// along as a construction line. One that measures from off that plane is named as not carried.
+fn flat_dims(sk: &mut Sketch, sk3: &SpatialSketch, sides: &BTreeMap<usize, (P3, P3)>) {
+    const NEAR: f64 = 1e-7; // metres
+    let Some(&(([x, y, n], origin), _)) = sk.planes.first() else { return };
+    let same = |p: P3, q: (f64, f64)| {
+        let d = sub(&p, &origin);
+        (dot(&d, &x) - q.0).abs() < NEAR && (dot(&d, &y) - q.1).abs() < NEAR
+    };
+    let on = |p: P3| dot(&sub(&p, &origin), &n).abs() < NEAR;
+    for (nm, value, ops) in &sk3.dims {
+        let mut handles = Vec::new();
+        for &op in ops {
+            match entity(sk3, op) {
+                Some(Shape::Line(a, c)) if on(a) && on(c) => {
+                    let known = sk.curve_of.iter().filter(|(k, _)| k.0 == "line").find_map(|(k, _)| {
+                        let &(i, j) = sides.keys().position(|s| *s == k.1 as usize).and_then(|n| sk.lines.get(n))?;
+                        let (p, q) = (sk.points[&i], sk.points[&j]);
+                        ((same(a, p) && same(c, q)) || (same(a, q) && same(c, p))).then_some(k.1)
+                    });
+                    let id = known.unwrap_or_else(|| {
+                        let id = sk.curve_of.keys().filter(|k| k.0 == "line").map(|k| k.1).max().unwrap_or(0) + 1;
+                        let ends = [a, c].map(|p| {
+                            sk.points.iter().find(|(_, q)| same(p, **q)).map(|(i, _)| *i).unwrap_or_else(|| {
+                                let i = sk.points.keys().max().copied().unwrap_or(0) + 1;
+                                let d = sub(&p, &origin);
+                                sk.points.insert(i, (dot(&d, &x), dot(&d, &y)));
+                                i
+                            })
+                        });
+                        sk.lines.push((ends[0], ends[1]));
+                        sk.construction.insert(sk.lines.len() - 1);
+                        sk.curve_of.insert(("line".into(), id), format!("l{}", sk.lines.len()));
+                        // (a centre line through the origin stays there: what is measured
+                        // from it moves)
+                        let (p, q) = (sk.points[&ends[0]], sk.points[&ends[1]]);
+                        if (p.0 * (q.1 - p.1) - p.1 * (q.0 - p.0)).abs() < NEAR * NEAR {
+                            sk.fixed_points.extend(ends);
+                        }
+                        id
+                    });
+                    handles.push(handle("sgLineHandle", id as usize));
+                }
+                Some(Shape::Point(p)) if on(p) => {
+                    let Some(i) = sk.points.iter().find(|(_, q)| same(p, **q)).map(|(i, _)| *i) else { break };
+                    handles.push(handle("sgPointHandle", i as usize));
+                }
+                _ => break,
+            }
+        }
+        let lines = handles.iter().filter(|h| h.cls == "sgLineHandle").count();
+        let class = match (handles.len() == 2 && ops.len() == 2, lines) {
+            (true, 0) => Some("sgPntPntDist"),
+            (true, 1) => Some("sgPntLineDist"),
+            (true, 2) => Some("sgLLDist"),
+            _ => None,
+        };
+        match class {
+            Some(class) => sk.dims.push(Dim { name: nm.clone(), cls: class.into(), value: *value, handles }),
+            None => sk.problems.push(format!("3D sketch: dimension {nm} is not carried over")),
+        }
+    }
+    sk.problems.extend(sk3.unread.iter().map(|nm| format!("3D sketch: dimension {nm} not read")));
+}
+
 /// A 3D sketch that isn't a hole's placement, in model space: its lines and its own points.
 /// `lines`: those read from the declared line handles alone. None where it has neither.
 pub fn drawn_sketch(name: &str, offset: usize, sk3: &SpatialSketch, lines: Vec<SpatialLine>) -> Option<Sketch> {
@@ -798,7 +864,8 @@ pub fn drawn_sketch(name: &str, offset: usize, sk3: &SpatialSketch, lines: Vec<S
     }
     // (arcs aren't read here, so loops of the lines alone are the whole profile)
     if !sk3.arcs.iter().any(drawn) {
-        if let Some(flat) = flat_loops(name, offset, &found) {
+        if let Some(mut flat) = flat_loops(name, offset, &found) {
+            flat_dims(&mut flat, sk3, &found);
             return Some(flat);
         }
     }
