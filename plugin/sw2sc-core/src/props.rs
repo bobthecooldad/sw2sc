@@ -97,7 +97,10 @@ pub fn apply(sw: &SwFile, design: &mut Value, bodies: &[String], metadata_key: &
     let mut done = Vec::new();
     let mut props = sw.xml("docProps/custom.xml").map(|t| custom_props(&t)).unwrap_or_default();
     // the first configuration's own properties stand over the part's
-    if let Some(t) = sw.xml("docProps/Config-0-Properties.xml") {
+    // (or those of the one configuration the part was cut down to)
+    let own: Vec<&String> = sw.streams.keys().filter(|n| n.starts_with("docProps/Config-") && n.ends_with("-Properties.xml")).collect();
+    let own = if own.len() == 1 { own[0].as_str() } else { "docProps/Config-0-Properties.xml" };
+    if let Some(t) = sw.xml(own) {
         props.extend(custom_props(&t));
     }
     // part number, description, revision, finish: the first property naming each

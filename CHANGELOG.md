@@ -13,6 +13,10 @@ Each release has a survey log in `logs/survey-<version>.md`.
   findings use independently examined files and public format specifications.
 
 ### Added
+- **`sw2sc-linked`**: an assembly as a folder of linked SolidCraft files, one per part and one per
+  (sub)assembly, with SolidWorks' tree and names. Parts placed in several configurations get a
+  file, and the right solid, for each. The result is opened again and compared with
+  SolidWorks' placements.
 - **Draft** (`moDraft_c`) of one face comes across as SolidCraft's draft: its angle from its angle
   parameter (or KeyWords' D1), the neutral face and the face it tilts from its face references
   (each a group naming the face by the sketch entity that swept it, then its neighbours; the

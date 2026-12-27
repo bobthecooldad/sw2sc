@@ -99,6 +99,30 @@ Every joint is checked to leave each part where SolidWorks placed it; the import
 the mates left out and why (most: mates left over in the file from an earlier state of the
 assembly).
 
+## Large assemblies: a folder of linked files
+
+A large assembly opened as one design holds every part's geometry in one file. `sw2sc-linked`
+writes it the way SolidWorks keeps it instead: one `.scprt` per part, one `.scasm` per assembly
+that links its children, with SolidWorks' tree and names. An importer plugin can only hand
+SolidCraft a single design, so this is a program of its own beside the plugin. It uses
+`solidcraft-cli`, which comes with SolidCraft:
+
+```powershell
+cargo build --release --manifest-path plugin/Cargo.toml -p sw2sc-core
+plugin/target/release/sw2sc-linked "My Assembly.SLDASM" "My Assembly (SolidCraft)"
+```
+
+Then open the `.scasm` named after the assembly. It takes the parts as their solids;
+`--features` rebuilds their feature trees, as opening a single part does, and can take hours.
+
+* A part placed in several configurations (a screw's sizes) becomes a file per configuration,
+  where the part file holds their solids.
+* Hidden and suppressed components are hidden, mates become joints where every part stays
+  where it is (`--no-joints` leaves them out). Component patterns come as single placements.
+* The target folder must be new or empty, unless `--overwrite` is given.
+* At the end the program opens the top assembly and compares every part's place and bodies with
+  SolidWorks'. What it couldn't carry over is listed in `import-report.json` in the folder.
+
 ## Project files
 
 * `VERSION` — current version (semantic versioning)

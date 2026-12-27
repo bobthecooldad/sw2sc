@@ -38,6 +38,8 @@ pub struct Model {
     pub id: String,
     pub name: String,
     pub configuration: String,
+    /// SolidWorks' id of the configuration.
+    pub configuration_id: Option<usize>,
     /// The file as SolidWorks saved its path (another computer's, mostly).
     pub file: String,
     /// `PART` or `ASSEMBLY`.
@@ -99,6 +101,7 @@ pub fn parse_tree(xml: &str) -> Option<Tree> {
             id: a.get("id").cloned().unwrap_or_default(),
             name: a.get("swName").cloned().unwrap_or_default(),
             configuration: a.get("swConfigurationName").cloned().unwrap_or_default(),
+            configuration_id: a.get("swConfigurationId").and_then(|n| n.parse().ok()),
             file: f.and_then(|f| f.get("swPath")).cloned().unwrap_or_default(),
             doc_type: f.and_then(|f| f.get("swDocType")).cloned().unwrap_or_default(),
             instances,
@@ -188,7 +191,7 @@ fn split_missing(root_file: &str, missing: Vec<String>) -> (Vec<String>, Vec<Str
     (outside, absent)
 }
 
-fn stem(path: &str) -> String {
+pub(crate) fn stem(path: &str) -> String {
     let b = basename(path);
     b.rsplit_once('.').map_or(b, |(s, _)| s).to_string()
 }
@@ -460,7 +463,7 @@ pub fn convert_assembly(sw: &SwFile, name: &str, open: &mut dyn FnMut(&str) -> O
 /// The colour a part without a solid stands for, where its name or description names a RAL
 /// colour (`RAL 7016 - Anthrazitgrau`, `Farbton - RAL 1003 Signalgelb`): SolidWorks
 /// assemblies place such a part to say what they are painted.
-fn colour_of(component: &Value) -> Option<String> {
+pub(crate) fn colour_of(component: &Value) -> Option<String> {
     static RAL: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let re = RAL.get_or_init(|| regex::Regex::new(r"RAL\s*(\d{4})\s*(?:-\s*)?(\S.*)?$").unwrap());
     let texts = [component["name"].as_str(), component["properties"]["Benennung"].as_str(), component["metadata"]["description"].as_str()];
@@ -885,6 +888,16 @@ fn compose(outer: &Value, inner: &Value) -> Value {
 /// parameters named after it (`Distance1_D1`). Returns how many were taken and the mates left
 /// out, with why.
 pub fn add_joints(sw: &SwFile, design: &mut Value, ev: &mut dyn crate::verify::Evaluator) -> (usize, Vec<(String, String)>) {
+    joints(sw, design, ev, false)
+}
+
+/// As `add_joints`, with every side a frame on its placement and the check on the stand-in
+/// alone: for a design whose parts' solids aren't in it (they are in files of their own).
+pub fn add_joints_on_frames(sw: &SwFile, design: &mut Value, ev: &mut dyn crate::verify::Evaluator) -> (usize, Vec<(String, String)>) {
+    joints(sw, design, ev, true)
+}
+
+fn joints(sw: &SwFile, design: &mut Value, ev: &mut dyn crate::verify::Evaluator, frames: bool) -> (usize, Vec<(String, String)>) {
     let mates = crate::mates::read(sw);
     // (the searches for joints that move parts stop here: what they haven't checked then is left
     // out, or kept on frames)
@@ -894,7 +907,7 @@ pub fn add_joints(sw: &SwFile, design: &mut Value, ev: &mut dyn crate::verify::E
     let mut next = design["next_id"].as_i64().unwrap_or(1);
     let mut faces_of: HashMap<i64, Vec<Value>> = HashMap::new();
     let mut edges_of: HashMap<i64, Vec<Value>> = HashMap::new();
-    let renamed = renamed_instances(&mates, &occs, &feats, next, ev, &mut faces_of);
+    let renamed = if frames { HashMap::new() } else { renamed_instances(&mates, &occs, &feats, next, ev, &mut faces_of) };
     let (mut joints, mut params, mut skipped) = (Vec::new(), Vec::new(), Vec::new());
     let mut pjoints: Vec<Value> = Vec::new();
     // the top-level placements each joint holds (a subassembly moves as a whole)
@@ -1118,7 +1131,7 @@ pub fn add_joints(sw: &SwFile, design: &mut Value, ev: &mut dyn crate::verify::E
             let cid = leaf["component"].as_i64().unwrap_or(0);
             let t = &o["transform"];
             let (p, d) = (to_local(t, e.point, true), to_local(t, e.dir, false));
-            let faces = part_faces(cid, &feats, next, ev, &mut faces_of);
+            let faces = if frames { vec![] } else { part_faces(cid, &feats, next, ev, &mut faces_of) };
             let faces = &faces;
             if std::env::var_os("SW2SC_TRACE_MATES").is_some() && face_for(faces, e, p, d).is_none() {
                 let near: Vec<String> = faces
@@ -1281,7 +1294,7 @@ pub fn add_joints(sw: &SwFile, design: &mut Value, ev: &mut dyn crate::verify::E
         // (a design too large to evaluate whole, or whose rebuild before and after the joints
         // won't be done in time, is checked on the stand-in alone, below)
         let est = rebuild_seconds(step_bytes(&feats, None));
-        let large = too_large(design) || ev.now() + 2.0 * est > LAST_CHECK_SECONDS;
+        let large = frames || too_large(design) || ev.now() + 2.0 * est > LAST_CHECK_SECONDS;
         let t0 = ev.now();
         let before = if large { None } else { ev.evaluate(design) };
         // what a check of the whole design costs, and whether there's time left for one
