@@ -717,7 +717,36 @@ fn solve_skipping(
 /// The edge sets the fillet could round in the design `prefix` (everything before it), each with
 /// the assignments that reach it. Smooth edges (an arc running on from a line) are left out.
 pub fn candidates(prefix: &Value, fillet: &Feature, feats: &[Feature], ev: &mut dyn Evaluator, known: Option<&[Amap]>, part: &[PartEdge]) -> Vec<Solution> {
-    grouped_candidates(prefix, fillet, feats, ev, known, false, part)
+    let out = grouped_candidates(prefix, fillet, feats, ev, known, false, part);
+    if out.is_empty() { through_cut_edges(prefix, fillet, feats, ev) } else { out }
+}
+
+/// A round on the mouth of a cut that goes through: SolidWorks can name the cut's end there, and
+/// SolidCraft's cut has none. The edges where the cut meets the other feature it names, each
+/// alone, then together (the check of the shape says which).
+fn through_cut_edges(prefix: &Value, fillet: &Feature, feats: &[Feature], ev: &mut dyn Evaluator) -> Vec<Solution> {
+    let [(a, b)] = fillet.edges[..] else { return vec![] };
+    let cut = |r: FaceRef| feats.iter().find(|f| f.fid == r.fid && f.kind == "cut");
+    let Some((cut, other)) = cut(b).map(|c| (c, a)).or_else(|| cut(a).map(|c| (c, b))) else { return vec![] };
+    let id = |name: &str| prefix["features"].as_array()?.iter().find(|g| g["name"] == name)?["id"].as_i64();
+    let Some(other) = feats.iter().find(|f| f.fid == other.fid && f.fid != cut.fid) else { return vec![] };
+    let (Some(cut), Some(other)) = (id(&cut.name), id(&other.name)) else { return vec![] };
+    let Some((every, _, _)) = body_edges_records(prefix, ev) else { return vec![] };
+    if every.iter().any(|(p, _, _)| [&p.0, &p.1].iter().any(|f| f.0 == "end" && f.1 == cut)) {
+        return vec![];
+    }
+    let mouths: Vec<(Value, String)> = every.iter()
+        .filter(|(p, _, _)| (p.0 .1, p.1 .1) == (cut, other) || (p.0 .1, p.1 .1) == (other, cut))
+        .map(|(_, mid, name)| (mid.clone(), name.clone()))
+        .collect();
+    if mouths.is_empty() || mouths.len() > 4 {
+        return vec![];
+    }
+    let mut out: Vec<Solution> = mouths.iter().map(|m| (vec![m.clone()], vec![])).collect();
+    if mouths.len() > 1 {
+        out.push((mouths, vec![]));
+    }
+    out
 }
 
 /// Where `candidates` finds none: the edge sets with one of the edges SolidWorks names left out

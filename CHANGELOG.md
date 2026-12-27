@@ -9,6 +9,9 @@ Each release has a survey log in `logs/survey-<version>.md`.
 - Plugin: an extrusion's "From" condition (a face, plane or vertex instead of the sketch's plane) is
   read from the file, and the extrusion is tried from the body's faces parallel to its sketch,
   including spans from one face to another where it has no depth of its own.
+- Plugin: a cut that removes nothing as drawn tries its sketch's other planes before keeping the other side.
+- Plugin: a round on the mouth of a through cut, named by the cut's end, is found.
+- Plugin: a two-direction extrusion with unequal depths tries the recorded way round first.
 - Plugin: a 3D sketch that is not read whole no longer stops the feature tree being rebuilt; the
   shape check still refuses a build where a feature needed it.
 - A sketch used by two features keeps its dimensions shared when the copy leaves out a line.
