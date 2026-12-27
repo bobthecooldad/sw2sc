@@ -172,6 +172,11 @@ fn kw_length(text: Option<&str>, b: &[u8], lo: usize, hi: usize, unit: &mut Opti
         // nothing to look for: any tiny number in the record would do (a denormal read as one)
         return Some(0.0);
     }
+    kw_found(v, dec, b, lo, hi, unit).or_else(|| Some(v * unit.unwrap_or(1.0)))
+}
+
+/// The record's own double that rounds to a shown length, where one does (see `kw_length`).
+fn kw_found(v: f64, dec: i32, b: &[u8], lo: usize, hi: usize, unit: &mut Option<f64>) -> Option<f64> {
     let order: Vec<f64> = match *unit {
         Some(u) => vec![u],
         None => UNITS[..2].to_vec(),
@@ -201,7 +206,7 @@ fn kw_length(text: Option<&str>, b: &[u8], lo: usize, hi: usize, unit: &mut Opti
             return Some(d);
         }
     }
-    Some(v * unit.unwrap_or(1.0))
+    None
 }
 
 /// Whether KeyWords shows this length, in some unit and rounded as it shows it (or shows none).
@@ -1486,13 +1491,16 @@ fn raw_end_specs(b: &[u8], start: usize, end: usize) -> Vec<(u16, u32)> {
 
 /// A chamfer's size beside its distance D1: (its angle D2, None, "D3") or (None, its second
 /// distance, that one's dimension: D3, or D2). 45 degrees where it has neither.
+/// What [`Feature::chamfer_dim2`] says of a chamfer given as a distance and a recorded angle.
+pub(crate) const ANGLE_RECORDED: &str = "angle";
+
 fn chamfer_second(b: &[u8], recs: &[Record], start: usize, end: usize) -> (Option<f64>, Option<f64>, &'static str) {
     let find = |dim: u8| find_in(b, &[0xff, 0xfe, 0xff, 0x02, b'D', 0, dim, 0], start, end);
     let at = find(b'2');
     let second = at.and_then(|j| param_value(b, j));
     let owner = at.and_then(|j| recs.iter().filter(|x| x.offset <= j).next_back());
     if let Some(a) = second.filter(|a| owner.is_some_and(|o| o.cls == "moAngleParameter_c") || (0.1 < *a && *a < std::f64::consts::PI)) {
-        return (Some(py_round(a.to_degrees(), 6)), None, "D3");
+        return (Some(py_round(a.to_degrees(), 6)), None, ANGLE_RECORDED);
     }
     for (distance, dim) in [(second, "D2"), (find(b'3').and_then(|j| param_value(b, j)), "D3")] {
         if let Some(d) = distance.filter(|d| 1e-7 < *d && *d < 10.0) {
@@ -2527,7 +2535,15 @@ fn read_stream(sw: &SwFile, stream: &str) -> Option<Vec<Feature>> {
                 // no distance in its records: KeyWords' D1 for it (a blind depth; through all has none)
                 let re = Regex::new(&format!(r#"(?s)<Extrusion [^>]*Name="{}"[^>/]*>(.*?)</Extrusion>"#, regex::escape(&escape(nm)))).unwrap();
                 let d1 = re.captures(&kw).and_then(|c| kw_dims(&c[1]).into_iter().find(|d| d.0 == "D1")).map(|d| d.1);
-                dep = d1.and_then(|t| kw_length(Some(&t), b, r.offset, end, &mut unit)).filter(|&mm| mm != 0.0).map(|mm| mm / 1000.0);
+                // (a feature using a sketch drawn before has its values past the next sketch: where
+                // the record holds none that rounds to the one shown, look up to the next feature)
+                let own = d1.as_deref().and_then(shown_number).filter(|&(v, _)| v != 0.0);
+                let stop = match own {
+                    Some((v, dec)) if kw_found(v, dec, b, r.offset, end, &mut unit.clone()).is_none() =>
+                        named[n + 1..].iter().find(|x| x.1.cls != SKETCH).map_or(b.len(), |x| x.1.offset),
+                    _ => end,
+                };
+                dep = d1.and_then(|t| kw_length(Some(&t), b, r.offset, stop, &mut unit)).filter(|&mm| mm != 0.0).map(|mm| mm / 1000.0);
             }
             if dep.is_none() && f.end_type == Some(0) {
                 // a blind depth whose one dimension was renamed (`Key_eng`); not a self-closed
@@ -5531,8 +5547,8 @@ mod tests {
         };
         let length = "moLengthParameter_c";
         assert_eq!(second(&[], length), (Some(45.0), None, "D3"));
-        assert_eq!(second(&[(b'2', 0.5)], length), (Some(28.64789), None, "D3"));
-        assert_eq!(second(&[(b'2', 0.05)], "moAngleParameter_c"), (Some(2.864789), None, "D3"));
+        assert_eq!(second(&[(b'2', 0.5)], length), (Some(28.64789), None, ANGLE_RECORDED));
+        assert_eq!(second(&[(b'2', 0.05)], "moAngleParameter_c"), (Some(2.864789), None, ANGLE_RECORDED));
         assert_eq!(second(&[(b'2', 0.01)], length), (None, Some(10.0), "D2"));
         assert_eq!(second(&[(b'3', 0.01)], length), (None, Some(10.0), "D3"));
     }

@@ -111,8 +111,49 @@ pub fn link(design: &Value, ev: &mut dyn Evaluator) -> Option<Value> {
     if !tied {
         return None;
     }
+    let out = hold_under_edits(design, out, ev)?;
     let (a, b) = (ev.evaluate(design)?, ev.evaluate(&out)?);
     (b.errors.is_empty() && same(Some(&b), Some(&a)) && same_volume(Some(&b), Some(&a))).then_some(out)
+}
+
+/// How far a dimension is changed to see whether the projections hold.
+const NUDGE: f64 = 1.01;
+
+/// `design` with the dimension at `n` changed a little, where it is a plain number.
+fn nudged(design: &Value, n: usize) -> Option<Value> {
+    let value: f64 = design["params"][n]["expr"].as_str()?.parse().ok()?;
+    let mut out = design.clone();
+    out["params"][n]["expr"] = json!(format!("{}", value * NUDGE));
+    Some(out)
+}
+
+/// `linked` without the projections of each sketch that fails when a dimension is edited, where
+/// `design`, without any, takes the edit: a corner can be named by faces that meet elsewhere,
+/// or not at all, at other sizes. None where no projection is left.
+fn hold_under_edits(design: &Value, mut linked: Value, ev: &mut dyn Evaluator) -> Option<Value> {
+    let params = design["params"].as_array().map_or(0, |p| p.len());
+    let tied = |d: &Value| d["features"].as_array().map_or(vec![], |f| {
+        (0..f.len()).filter(|&i| f[i]["sketch"].get("links").is_some() && design["features"][i]["sketch"].get("links").is_none()).collect::<Vec<_>>()
+    });
+    for n in 0..params {
+        if tied(&linked).is_empty() {
+            break;
+        }
+        let (Some(bare), Some(with)) = (nudged(design, n), nudged(&linked, n)) else { continue };
+        let Some(with) = ev.evaluate(&with) else { continue };
+        if with.errors.is_empty() || ev.evaluate(&bare).is_none_or(|r| !r.errors.is_empty()) {
+            continue;
+        }
+        let all = tied(&linked);
+        let named: Vec<usize> = all.iter().copied().filter(|&i| {
+            let name = format!("{}:", linked["features"][i]["name"].as_str().unwrap_or(""));
+            with.errors.iter().any(|e| e.contains(&name))
+        }).collect();
+        for i in if named.is_empty() { all } else { named } {
+            linked["features"][i]["sketch"] = design["features"][i]["sketch"].clone();
+        }
+    }
+    (!tied(&linked).is_empty()).then_some(linked)
 }
 
 #[cfg(test)]
