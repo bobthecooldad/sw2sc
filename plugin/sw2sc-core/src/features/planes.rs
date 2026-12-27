@@ -320,6 +320,33 @@ fn square_plane_by_shape(b: &[u8], recs: &[Record], off: usize) -> Option<V3> {
     })
 }
 
+/// The transforms a sketch keeps between `from` and `to`, as frames in the order stored. A
+/// transform is a rotation by rows, a translation t and a scale of 1; the rotation's columns are
+/// the sketch's axes, and a sketch point q lies at R (q - t) (seen: a hole on a face, its sketch's
+/// origin 2.7 mm along the face from the model's).
+pub(crate) fn sketch_transforms(b: &[u8], from: usize, to: usize) -> Vec<Frame> {
+    let mut out: Vec<Frame> = Vec::new();
+    for s in from..to.min(b.len()).saturating_sub(103) {
+        if b[s + 96..s + 104] != 1.0_f64.to_le_bytes() {
+            continue;
+        }
+        let w: [f64; 13] = f64s(b, s);
+        if !w.iter().all(|c| c.is_finite() && c.abs() < 100.0) {
+            continue;
+        }
+        let axes: [V3; 3] = [[w[0], w[3], w[6]], [w[1], w[4], w[7]], [w[2], w[5], w[8]]];
+        if axes.iter().any(|a| (dot(a, a) - 1.0).abs() > 1e-9)
+            || [(0, 1), (0, 2), (1, 2)].iter().any(|&(i, j)| dot(&axes[i], &axes[j]).abs() > 1e-9)
+            || (dot(&cross(&axes[0], &axes[1]), &axes[2]) - 1.0).abs() > 1e-9
+        {
+            continue;
+        }
+        let origin = [0, 1, 2].map(|k| 0.0 - (w[9] * axes[0][k] + w[10] * axes[1][k] + w[11] * axes[2][k]));
+        out.push((axes, origin));
+    }
+    out
+}
+
 /// A face-plane record's data at s0: origin, the face's normal, a flag byte, then the sketch's
 /// x, y and z axes. The sketch faces out of the face: its normal is the face's, y = normal x x.
 /// The full face record stores the rotation by columns and the translation in

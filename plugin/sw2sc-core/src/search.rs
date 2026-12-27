@@ -1218,6 +1218,7 @@ fn sheet_again(ctx: &mut Ctx, d: Value) -> Value {
 }
 
 /// How a plane `half_turned_planes` adds is described (after how the plane it turns was read).
+use crate::features::SKETCH_TRANSFORM;
 const TURNED: &str = ", turned half round its normal";
 
 /// A sketch every plane of which puts some of its points outside the part's box, where the same
@@ -1838,7 +1839,9 @@ fn search(ctx: &mut Ctx, guided: bool) -> Option<Value> {
                 !planes.is_empty() && !plane_has_reference_support(&sk.planes[k].0, planes));
             // the ends of an extrusion's own depth say which plane it starts from
             let unrecorded = |k: usize| extrudeends::depth_misfit(ctx.feats, name, &sk.planes[k].0);
-            ks.sort_by_cached_key(|k| ((unrecorded(*k), unsupported(*k)), turned(*k), on_fold(*k), center_rank(*k), end_face_plane_rank(ctx.feats, name, &sk.planes[*k].1), (on_corners(*k), on_edges(*k)), outside(*k), off_edges(*k), off_face(*k), aligned(*k),
+            // (the sketch's own transform before what was worked out from its plane)
+            let worked_out = |k: usize| sk.planes.get(k).is_none_or(|(_, how)| how != SKETCH_TRANSFORM);
+            ks.sort_by_cached_key(|k| ((unrecorded(*k), unsupported(*k)), worked_out(*k), turned(*k), on_fold(*k), center_rank(*k), end_face_plane_rank(ctx.feats, name, &sk.planes[*k].1), (on_corners(*k), on_edges(*k)), outside(*k), off_edges(*k), off_face(*k), aligned(*k),
                 if guided { plane_source_rank(&sk.planes[*k].1) } else { 0 })); // stable
             ks
         })

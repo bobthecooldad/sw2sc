@@ -4,6 +4,7 @@ Versions follow [semantic versioning](https://semver.org). The version is in `VE
 Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
+- Plugin: a sketch is placed by the transform it keeps, so one turned in its plane, or whose origin is off the model's on its face, lands where it was drawn.
 - Plugin: a curve pattern whose path is a chain of sketch lines and arcs is rebuilt as a pattern along that path.
 - Plugin: a boundary boss or cut is read as a loft between its profiles, and a loft whose second profile is
   stored as a back reference keeps both profiles.
