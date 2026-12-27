@@ -4,6 +4,9 @@ Versions follow [semantic versioning](https://semver.org). The version is in `VE
 Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
+- Plugin: the radial offset between concentric rims is written, and coradial arcs are held equal.
+- Plugin: a point-to-line distance is measured from the origin where the point read would shape nothing.
+- Plugin: curves that a sketch's relations number by place have their points numbered by place too.
 - Plugin: an extrude's "From: Offset" is read and starts it that far from its sketch's plane.
 - Plugin: a cut that KeyWords lists as `Cut` takes its blind depth from there, not through all.
 - Plugin: a construction rectangle holding the points a distance is measured between is drawn, so
