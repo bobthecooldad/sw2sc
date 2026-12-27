@@ -391,6 +391,11 @@ fn set_end(f: &mut Feature, kind: i32) {
             f.through_all = false;
             f.depth_mm = None;
         }
+        // up to a surface: as where the reader finds this itself, no through all
+        4 => {
+            f.through_all = false;
+            f.depth_mm = None;
+        }
         6 => f.mid_plane = true,
         9 => {
             f.through_all = true;
