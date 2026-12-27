@@ -2867,6 +2867,27 @@ fn sketch_constraints(sk: &mut Sketch, index: &IndexMap<u32, usize>, curves: &mu
             sk.dims_skipped.push(format!("{} ({})", d.name, d.cls));
         }
     }
+    for d in sk.dims.clone() {
+        let pname = param_name(&sk.name, &d.name);
+        let at = cons.iter().position(|c| c["param"] == pname.as_str());
+        let had = at.and_then(|n| cons[n].as_object().cloned());
+        let Some(c) = origin_distance(sk, &d, index, curves, &had) else { continue };
+        match at {
+            Some(n) => {
+                cons[n]["p"] = c["p"].clone();
+                cons[n]["l"] = c["l"].clone();
+            }
+            None => {
+                let mut c = c;
+                c.insert("id".into(), json!(format!("k{}", cons.len() + 1)));
+                c.insert("param".into(), json!(pname));
+                c.insert("value".into(), json!(round(d.value * 1000.0, 9)));
+                cons.push(Value::Object(c));
+                params.push(json!({"name": pname, "expr": repr(round(d.value * 1000.0, 9)), "model": true, "unit": "mm"}));
+                sk.dims_skipped.retain(|x| *x != format!("{} ({})", d.name, d.cls));
+            }
+        }
+    }
     for mut c in relation_constraints(sk, index, curves) {
         c.insert("id".into(), json!(format!("k{}", cons.len() + 1)));
         cons.push(Value::Object(c));
@@ -3048,6 +3069,40 @@ fn concentric_gap(sk: &Sketch, crv: &[(String, u16)], cindex: &HashMap<String, u
     if dist(a, b) > 1e-9 || val <= 1e-7 || ((ra - rb).abs() - val).abs() > 1e-8 { return None; }
     let (inner, outer) = if ra < rb { (i, j) } else { (j, i) };
     Some(obj(json!({"type": "circle_circle_distance", "a": inner, "b": outer, "circles": "nested"})))
+}
+
+/// A point-to-line distance that holds from the origin, where the point's number is read as a
+/// point no curve uses, or as none, or as different points for two such distances: the origin,
+/// which is not among the sketch's points.
+fn origin_distance(sk: &Sketch, d: &crate::features::Dim, index: &IndexMap<u32, usize>, curves: &[Value], con: &Option<Map<String, Value>>) -> Option<Map<String, Value>> {
+    if d.cls != "sgPntLineDist" || d.handles.len() != 2 { return None; }
+    let point = d.handles.iter().find(|h| h.cls == "sgPointHandle")?.id;
+    // the line of a distance from this same point, where it is as far from the origin as stated
+    let from_origin = |dim: &crate::features::Dim| -> Option<usize> {
+        if dim.cls != "sgPntLineDist" || dim.handles.len() != 2 || !dim.handles.iter().any(|h| h.cls == "sgPointHandle" && h.id == point) { return None; }
+        let line = dim.handles.iter().find(|h| h.cls == "sgLineHandle")?;
+        let cid = sk.curve_of.get(&curve_key("line", line.id))?;
+        let &(a, b) = sk.lines.get(cid.strip_prefix('l')?.parse::<usize>().ok()?.checked_sub(1)?)?;
+        let (a, b) = (*sk.points.get(&a)?, *sk.points.get(&b)?);
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+        let length = dx.hypot(dy);
+        (length > 0.0 && ((a.0 * dy - a.1 * dx).abs() / length - dim.value).abs() < 1e-9)
+            .then(|| curves.iter().position(|c| c["id"] == cid.as_str())).flatten()
+    };
+    let line = from_origin(d)?;
+    // two distances from one point that both hold from the origin name it even where no record does
+    let shared = sk.dims.iter().filter(|x| from_origin(x).is_some()).count() > 1;
+    if let Some(c) = con {
+        if c["type"] != "point_line_distance" { return None; }
+        let used = c["p"].as_u64()? as usize;
+        let drawn = curves.iter().any(|c| c["construction"] != true && ["a", "b", "c"].iter().any(|k| c[*k].as_u64() == Some(used as u64)));
+        let orphan = !curves.iter().any(|c| ["a", "b", "c"].iter().any(|k| c[*k].as_u64() == Some(used as u64)));
+        // moving a point no curve uses shapes nothing, so such a reading gives way to the origin
+        if index.get(&0) == Some(&used) || !(shared || orphan || (sk.origin_external && !drawn)) { return None; }
+    } else if !(sk.origin_external || shared) {
+        return None;
+    }
+    Some(obj(json!({"type": "point_line_distance", "p": 0, "l": line})))
 }
 
 /// An offset naming no curves, between two circles: the gap between the only two concentric
