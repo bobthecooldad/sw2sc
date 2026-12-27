@@ -8,6 +8,8 @@ Each release has a survey log in `logs/survey-<version>.md`.
   those dimensions move the profile.
 - Plugin: a linear pattern whose renamed count and spacing the records don't hold takes the whole
   number as its count and the decimal as its spacing.
+- Plugin: a circle no whole-circle record draws takes the centre and radius of the one record that
+  starts at its point, and a sketch on a plane offset along itself is put on the offset plane first.
 - Plugin: a round between a mirror's face and a side is tried on the seams where that feature's faces
   meet their mirror images.
 - Plugin: a 3D sketch whose lines close into loops on a plane across a model axis is read as a
