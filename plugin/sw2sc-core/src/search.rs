@@ -5217,7 +5217,18 @@ fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Pick
             // the heights of the body's flat faces over that plane, and where the extrude has no
             // depth of its own, a span from each to each other one
             let mut from_pairs: Vec<(&'static str, Option<f64>, f64)> = Vec::new();
-            if f.start_from.is_some() && !first && i > 0 {
+            if let (Some(3), Some(o)) = (f.start_from, f.start_offset_mm) {
+                // "From: Offset": either way from the sketch's plane, going either way; not at all
+                // where that plane was found where the extrude starts
+                let placed = f.profile.as_deref().and_then(|name| {
+                    let sk = ctx.by_fname(name)?.sketch.as_ref()?;
+                    sk.planes.get(ctx.planes.get(name).copied().unwrap_or(0).min(sk.planes.len().checked_sub(1)?)).map(|p| p.1.starts_with("the base point"))
+                }) == Some(true);
+                for start in if placed { vec![0.0] } else { vec![o, -o] } {
+                    let span = f.depth_mm.filter(|d| *d != 0.0).is_none().then_some(o);
+                    from_pairs.extend([("positive", span, start), ("negative", span, start)]);
+                }
+            } else if f.start_from.is_some() && !first && i > 0 {
                 let frame = f.profile.as_deref().and_then(|name| {
                     let sk = ctx.by_fname(name)?.sketch.as_ref()?;
                     sk.planes.get(ctx.planes.get(name).copied().unwrap_or(0).min(sk.planes.len().checked_sub(1)?)).map(|p| p.0)

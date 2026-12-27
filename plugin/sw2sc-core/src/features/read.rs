@@ -2539,7 +2539,9 @@ fn read_stream(sw: &SwFile, stream: &str) -> Option<Vec<Feature>> {
             let mut dep = depth(b, &recs, k.unwrap(), end);
             if dep.is_none() {
                 // no distance in its records: KeyWords' D1 for it (a blind depth; through all has none)
-                let re = Regex::new(&format!(r#"(?s)<Extrusion [^>]*Name="{}"[^>/]*>(.*?)</Extrusion>"#, regex::escape(&escape(nm)))).unwrap();
+                // (some files name a cut's element `Cut`; not one whose end says through all)
+                let tag = if matches!(f.end_type, None | Some(0)) { "(?:Extrusion|Cut)" } else { "Extrusion" };
+                let re = Regex::new(&format!(r#"(?s)<{tag} [^>]*Name="{}"[^>/]*>(.*?)</{tag}>"#, regex::escape(&escape(nm)))).unwrap();
                 let d1 = re.captures(&kw).and_then(|c| kw_dims(&c[1]).into_iter().find(|d| d.0 == "D1")).map(|d| d.1);
                 // (a feature using a sketch drawn before has its values past the next sketch: where
                 // the record holds none that rounds to the one shown, look up to the next feature)
@@ -2571,6 +2573,9 @@ fn read_stream(sw: &SwFile, stream: &str) -> Option<Vec<Feature>> {
                     dep = None;
                 }
             }
+            // "From: Offset"'s distance, where the records say the feature has one (`extrudeends`)
+            let offset = kw_element(&kw, nm).and_then(|i| kw_dims(&i).into_iter().find(|d| d.0 == "D19")).map(|d| d.1);
+            f.start_offset_mm = kw_length(offset.as_deref(), b, r.offset, end, &mut unit).filter(|&mm| mm > 0.0);
             match dep {
                 None => f.through_all = true,
                 Some(d) => f.depth_mm = Some(d * 1000.0),
