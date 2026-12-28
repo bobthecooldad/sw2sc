@@ -20,6 +20,8 @@ def _out_path(src: str, out: str | None) -> str:
 
 def cmd_convert(a) -> int:
     rc = 0
+    from . import verify
+    verify.KEEP["on"] = a.keep_tree
     for src in a.inputs:
         try:
             design, rep = solidcraft.convert(src, a.search_dir, not a.no_geometry)
@@ -239,6 +241,9 @@ def main(argv=None) -> int:
     c.add_argument("-o", "--output", help="output file or folder (default: next to the input)")
     c.add_argument("--search-dir", help="folder to look in for referenced parts (default: the input's folder)")
     c.add_argument("--no-geometry", action="store_true", help="structure and properties only")
+    c.add_argument("--keep-tree", action="store_true",
+                   help="where the rebuild fails, keep the feature tree as far as it builds instead of the imported "
+                        "solid: failed features are suppressed and named, and the shape will not match")
     c.set_defaults(fn=cmd_convert)
     l = sub.add_parser("linked", help="an assembly as a folder of linked SolidCraft files (.scprt, .scasm)")
     l.add_argument("assembly", help="the .sldasm to import")

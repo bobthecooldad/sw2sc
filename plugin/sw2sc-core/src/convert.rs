@@ -10,7 +10,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use serde_json::{json, Value};
 
 use crate::features::{read, Feature};
-use crate::search::{rebuild_placed, Outcome};
+use crate::search::{readable, rebuild_placed, Outcome, Partial};
 use crate::step::{part_to_step, VERSION};
 use crate::swfile::SwFile;
 use crate::verify::{fully_decoded, mismatch_signature, same, same_volume, same_volume_within, shape_rel, Evaluator};
@@ -55,6 +55,8 @@ pub struct Report {
     /// The tree was rebuilt and matches the solid (but for the rounds `summary` names, where
     /// SolidCraft couldn't build them).
     pub tree: bool,
+    /// The tree was kept as far as it builds, though it isn't the part's shape.
+    pub partial: bool,
     pub summary: String,
     /// (severity, title, subject, message, code)
     pub items: Vec<(String, String, String, String, String)>,
@@ -145,7 +147,7 @@ pub fn convert_part(sw: &SwFile, name: &str, file_name: &str, ev: &mut dyn Evalu
         o.remove("appearances");
     }
     let bodies = ev.evaluate(&plain).map(|e| e.names).unwrap_or_default();
-    if !rep.tree {
+    if !rep.tree && !rep.partial {
         // a sheet metal part whose tree didn't rebuild: its solid recognised as sheet metal, so
         // it has its flat pattern, bend table and DXF (its flanges aren't features to edit)
         if let Some(mut feats) = read(sw) {
@@ -386,15 +388,21 @@ fn convert_shape(sw: &SwFile, name: &str, file_name: &str, ev: &mut dyn Evaluato
         }
     }
     let decoded = fully_decoded(&feats);
-    let (built, outcome): (Option<Value>, Outcome) = if decoded {
-        rebuild_placed(&mut feats, &design, name, ev, Some(&|built, feats| placed(&design, built, feats)))
+    // (with the partial tree wanted, what can be written is tried even where not all is read)
+    let (mut usable, unread) = if !decoded && ev.keep_partial() { readable(&feats) } else { (feats.clone(), vec![]) };
+    let (built, outcome): (Option<Value>, Outcome) = if decoded || (ev.keep_partial() && fully_decoded(&usable)) {
+        rebuild_placed(&mut usable, &design, name, ev, Some(&|built, feats| placed(&design, built, feats)))
     } else { (None, Outcome::default()) };
+    let all = std::mem::replace(&mut feats, usable);
     rep.details = json!({
         "feature_tree": summary,
         "rebuild": {"tries": outcome.tries, "timed_out": outcome.timed_out, "gave_up": outcome.gave_up, "stuck": outcome.stuck, "refused": outcome.refused,
                     "closest": if built.is_none() && decoded { json!(mismatch_signature(outcome.closest.as_ref(), outcome.reference.as_ref())) } else { Value::Null }},
     });
     let Some(built) = built else {
+        if let Some(partial) = &outcome.partial {
+            return Ok((partial_delivery(&design, partial, &unread, &feats, &all, name, &mut rep), rep));
+        }
         if decoded {
             rep.summary = format!("{name}: its solid, with the feature tree in the metadata (the tree's rebuild didn't match the solid)");
             rep.item("degraded", "Feature tree read but not used", name,
@@ -413,6 +421,9 @@ fn convert_shape(sw: &SwFile, name: &str, file_name: &str, ev: &mut dyn Evaluato
         } else {
             rep.summary = format!("{name}: its solid, with the feature tree in the metadata (not every feature converts yet)");
         }
+        if ev.keep_partial() {
+            rep.item("info", "No tree to keep", name, "Nothing that makes a solid could be built, so the part comes in as its imported solid.", "partial_tree_empty");
+        }
         return Ok((design, rep));
     };
     let mut final_design = placed(&design, &built, &feats);
@@ -427,6 +438,11 @@ fn convert_shape(sw: &SwFile, name: &str, file_name: &str, ev: &mut dyn Evaluato
         }
         rep.summary = format!("{name}: its solid, with the feature tree in the metadata (the rebuilt design didn't match)");
         rep.item("degraded", "Feature tree read but not used", name, "the rebuilt design, placed in its component, didn't match the solid", "tree_mismatch");
+        if ev.keep_partial() {
+            let suppressed = outcome.left_out.iter().map(|x| (x.0.clone(), format!("SolidCraft can't build it: {}", x.1))).collect();
+            let partial = Partial { design: built.clone(), suppressed, missing: vec![] };
+            return Ok((partial_delivery(&design, &partial, &unread, &feats, &all, name, &mut rep), rep));
+        }
         return Ok((design, rep));
     }
     rep.tree = true;
@@ -487,6 +503,53 @@ fn convert_shape(sw: &SwFile, name: &str, file_name: &str, ev: &mut dyn Evaluato
     }
     rep.details["colours"] = json!(said);
     Ok((final_design, rep))
+}
+
+/// The tree as far as it builds, in place of the imported solid (`Evaluator::keep_partial`): it
+/// says that the shape does not match, and which features are suppressed or missing.
+fn partial_delivery(design: &Value, partial: &Partial, unread: &[(String, String)], feats: &[Feature], all: &[Feature], name: &str, rep: &mut Report) -> Value {
+    let mut out = placed(design, &partial.design, feats);
+    let missing: Vec<&(String, String)> = unread.iter().chain(&partial.missing).collect();
+    // (the reading's own entries for these are replaced by what became of them)
+    rep.items.retain(|i| i.4 != "tree_mismatch");
+    for (feature, why) in &partial.suppressed {
+        rep.item("degraded", "Suppressed: it didn't build", feature, why, "feature_suppressed");
+    }
+    for (feature, why) in &missing {
+        rep.item("dropped", "Not in the tree", feature, why, "feature_missing");
+    }
+    if let Some(tree) = out["metadata"][METADATA_KEY]["feature_tree"].as_array_mut() {
+        for s in tree {
+            for (list, status) in [(partial.suppressed.iter().collect::<Vec<_>>(), "suppressed"), (missing.clone(), "missing")] {
+                if let Some((_, why)) = list.into_iter().find(|x| s["name"] == x.0.as_str()) {
+                    s["status"] = json!(status);
+                    s["why"] = json!(why);
+                }
+            }
+        }
+    }
+    let names = |list: Vec<&(String, String)>| list.iter().map(|x| x.0.as_str()).collect::<Vec<_>>().join(", ");
+    let suppressed = names(partial.suppressed.iter().collect());
+    let left = names(missing.clone());
+    let mut said = String::from("The shape does NOT match the original.");
+    if !suppressed.is_empty() {
+        said.push_str(&format!(" Suppressed: {suppressed}."));
+    }
+    if !left.is_empty() {
+        said.push_str(&format!(" Not in the tree: {left}."));
+    }
+    if suppressed.is_empty() && left.is_empty() {
+        said.push_str(" Every feature builds, but the result differs: check each against your part.");
+    }
+    rep.item("degraded", "Shape does not match: tree kept as far as it builds", name,
+        &format!("{said} The tree is kept instead of the imported solid because you ticked \"Keep the tree when the rebuild fails\"."), "partial_tree");
+    rep.partial = true;
+    rep.summary = format!("{name}: NOT the original shape: feature tree kept as far as it builds ({} suppressed, {} not in the tree)", partial.suppressed.len(), missing.len());
+    rep.details["feature_tree"] = out["metadata"][METADATA_KEY]["feature_tree"].clone();
+    rep.details["shape_check"] = json!(said);
+    rep.details["suppressed"] = json!(partial.suppressed.iter().map(|x| &x.0).collect::<Vec<_>>());
+    rep.details["sketch_dimensions"] = sketch_dimension_coverage(all, &out);
+    out
 }
 
 /// The design that is delivered: `built`'s features numbered after those of `design` (the part

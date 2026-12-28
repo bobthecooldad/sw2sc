@@ -5,6 +5,18 @@ Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
 
+### Added
+- An option to keep the editable feature tree when the rebuild fails (issue #20). In SolidCraft,
+  tick **Keep the tree when the rebuild fails** when opening a part; on the command line, use
+  `python -m sw2sc convert --keep-tree`. You get the tree as far as it builds instead of the
+  imported solid. Features that fail are suppressed, features that couldn't be read are not in the
+  tree, and the import report names each with the reason. **The shape will not match your part**,
+  and the report says so. Without the option, nothing changes.
+
+### Fixed
+- Long messages in the import report, such as "the fillet is larger than the faces beside its
+  edges allow…", are no longer cut off part-way.
+
 ## [0.19.2] - 2026-12-28
 
 A large update since 0.19.1. Far more parts should open with an editable feature tree, and

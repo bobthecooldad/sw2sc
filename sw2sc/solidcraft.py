@@ -569,6 +569,8 @@ def _feature_tree(design: dict, path: str, name: str, rep: Report) -> dict:
         return design
     cid = design["components"][0]["id"] if design.get("components") else None
     base = design["next_id"]
+    keep = verify.KEEP["on"]
+    verify.KEEP["partial"] = None
 
     def placed(built):
         """The design that is delivered: the rebuilt features in place of the imported solid."""
@@ -577,11 +579,19 @@ def _feature_tree(design: dict, path: str, name: str, rep: Report) -> dict:
                      params=list(design.get("params", [])) + list(built.get("params", [])))
         hide_sketches(final, feats)
         return final
+    # (with the partial tree wanted, what can be written is tried even where not all is read)
+    everything, unread = feats, []
+    if keep and not verify.fully_decoded(feats):
+        feats, unread = verify.readable(feats)
     built = verify.rebuild(feats, design, name, cli, placed)
     suppressed = verify.left_out() if built else []   # (rounds SolidCraft can't build: `left_out`)
     if not built:
+        if keep and verify.KEEP["partial"]:
+            return _partial_delivery(design, verify.KEEP["partial"], unread, placed, everything, name, rep)
         rep.stats["feature_tree"] = "read; kept the imported solid (not every feature converts yet)" \
-            if not verify.fully_decoded(feats) else "read; kept the imported solid (rebuild didn't match)"
+            if not verify.fully_decoded(everything) else "read; kept the imported solid (rebuild didn't match)"
+        if keep:
+            rep.warn(f"{name}: no tree to keep: nothing that makes a solid could be built")
         return design
     # SolidWorks offsets as SolidCraft's own offsets, where that rebuilds the same solid
     from . import native
@@ -606,6 +616,10 @@ def _feature_tree(design: dict, path: str, name: str, rep: Report) -> dict:
         json.dump(final, open(b_, "w", encoding="utf-8"))
         if not verify.checked(final) and (
                 not verify.same(verify.evaluate(cli, b_), verify.evaluate(cli, a)) or not verify.same_shape(cli, a, b_)):
+            if keep:
+                partial = {"design": built, "missing": [],
+                           "suppressed": [(n, f"SolidCraft can't build it: {why}") for n, why in suppressed]}
+                return _partial_delivery(design, partial, unread, placed, everything, name, rep)
             rep.stats["feature_tree"] = "read; kept the imported solid (the rebuilt design didn't match)"
             return design
     if not suppressed:
@@ -636,6 +650,32 @@ def _feature_tree(design: dict, path: str, name: str, rep: Report) -> dict:
         final["appearances"] = looks
     rep.stats["colours"] = said
     return final
+
+
+def _partial_delivery(design: dict, partial: dict, unread: list, placed, everything: list, name: str, rep: Report) -> dict:
+    """The tree as far as it builds, in place of the imported solid (`--keep-tree`): it says that
+    the shape does not match, and which features are suppressed or missing."""
+    from . import verify
+    out = placed(partial["design"])
+    suppressed, missing = partial["suppressed"], unread + partial["missing"]
+    for status, items in (("suppressed", suppressed), ("missing", missing)):
+        for feature, why in items:
+            rep.warn(f"{feature}: {'suppressed' if status == 'suppressed' else 'not in the tree'}: {why}")
+            for s in out["metadata"][METADATA_KEY]["feature_tree"]:
+                if s["name"] == feature:
+                    s.update(status=status, why=why)
+    said = "The shape does NOT match the original."
+    if suppressed:
+        said += f" Suppressed: {', '.join(n for n, _ in suppressed)}."
+    if missing:
+        said += f" Not in the tree: {', '.join(n for n, _ in missing)}."
+    if not suppressed and not missing:
+        said += " Every feature builds, but the result differs: check each against your part."
+    rep.warn(f"{name}: {said}")
+    rep.stats["sketch_dimensions"] = verify.sketch_dimension_coverage(everything, out)
+    rep.stats["feature_tree"] = (f"NOT the original shape: kept as far as it builds "
+                                 f"({len(suppressed)} suppressed, {len(missing)} not in the tree)")
+    return out
 
 
 def write(design: dict, out_path: str) -> None:

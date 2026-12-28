@@ -27,6 +27,12 @@
               "title": "Keep the feature tree when a round differs slightly",
               "description": "SolidCraft finishes some rounds a little differently from SolidWorks. Ticked, the tree is kept and the import report says by how much it differs.",
               "default": false
+            },
+            "keep_tree": {
+              "type": "boolean",
+              "title": "Keep the tree when the rebuild fails",
+              "description": "Instead of the imported solid, keep the editable feature tree as far as it builds. Features that fail are suppressed and named in the import report. The shape will not match the original.",
+              "default": false
             }
           }
         }
