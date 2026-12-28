@@ -132,6 +132,14 @@ cargo build --release --manifest-path plugin/Cargo.toml -p sw2sc-core
 plugin/target/release/sw2sc-linked "My Assembly.SLDASM" "My Assembly (SolidCraft)"
 ```
 
+The Python converter does the same, with the same options (no Rust build needed):
+
+```powershell
+python -m sw2sc linked "My Assembly.SLDASM" "My Assembly (SolidCraft)"
+```
+
+It searches for a part's tree more slowly, so `--part-time` leaves more parts as solids.
+
 Then open the `.scasm` named after the assembly. Each part has its feature tree, with its
 sketches, constraints and dimensions, rebuilt as opening a single part does and checked against
 that part's own solid in the configuration placed; where it doesn't match, or takes longer than

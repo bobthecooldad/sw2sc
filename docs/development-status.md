@@ -5,6 +5,16 @@ lists open work and [clean-room notes](clean-room.md) describe the format eviden
 Keep detailed local diagnostics in the ignored working log. Describe inputs by their
 record structure and behavior. Avoid file-specific tests, identifiers and expectations.
 
+## 2026-12-28: linked files in the Python converter
+
+- `sw2sc/linked.py` (`python -m sw2sc linked`) is the Python side of `sw2sc-linked`. Each part is converted in a
+  process of its own, ended after `--part-time`, then converted as its solid. A part is read as one configuration
+  by `swfile.keep_configuration`. Joints are made on frames over stand-in parts, as in the Rust.
+- On four real assemblies with `--solids` and one with trees, Python and Rust wrote the same files, counts and
+  notes (by what and which). With trees the Python search is slower: on one assembly Rust gave one part a tree
+  within 200 s that Python did not.
+- `test_left_out`'s narrower-fillet test fails with and without this change.
+
 ## 2026-12-28: feature trees and component patterns in linked files
 
 - `sw2sc-linked` rebuilds each part's tree by default, several parts at once. A tree is checked by the converter

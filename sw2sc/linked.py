@@ -18,6 +18,7 @@ import json
 import math
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -978,7 +979,8 @@ def import_assembly(source: str, parts_root: str, folder: str, options: Options,
     os.makedirs(folder, exist_ok=True)
     if not options.overwrite and os.listdir(folder):
         raise ValueError(f"{folder} isn't empty: choose a new folder, or --overwrite")
-    with tempfile.TemporaryDirectory(prefix="sw2sc-linked-", ignore_cleanup_errors=True) as tmp:
+    tmp = tempfile.mkdtemp(prefix="sw2sc-linked-")
+    try:
         runner = Runner(cli, tmp)
         out = Outcome(notes=list(p.notes))
         say(f"{len(p.parts)} parts, {len(p.assemblies)} assemblies")
@@ -1024,6 +1026,8 @@ def import_assembly(source: str, parts_root: str, folder: str, options: Options,
         out.top = os.path.join(folder, p.assemblies[-1].doc.out)
         say("comparing with SolidWorks")
         writer.compare(runner.run(out.top, [{"command": "component.list", "params": {}}])[0], full, out)
+    finally:   # (a file an ended part process left open may stay)
+        shutil.rmtree(tmp, ignore_errors=True)
     return out
 
 

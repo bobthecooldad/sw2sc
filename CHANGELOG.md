@@ -4,6 +4,8 @@ Versions follow [semantic versioning](https://semver.org). The version is in `VE
 Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
+- `python -m sw2sc linked` does in the Python converter what `sw2sc-linked` does: an assembly as a
+  folder of linked `.scprt` and `.scasm` files, with the same options, report and exit codes.
 - `sw2sc-linked` rebuilds each part's feature tree by default, within a time limit per part
   (`--part-time`), and `--solids` takes solids only. Component patterns become SolidCraft
   component patterns in the linked assembly files.
