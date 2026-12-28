@@ -1412,3 +1412,12 @@ record structure and behavior. Avoid file-specific tests, identifiers and expect
   does not establish a complete part conversion. The full shape and dimension checks remain required.
 - Synthetic Python lettering tests passed 7 cases. The two focused Rust promotion tests passed before
   the final frame-pinning regression was added. Recheck that regression in the integration suite.
+
+## 2026-12-28: completed baseline and integrated checks
+
+- The frozen 200-part run completed with 120 fully verified deliveries, compared with 119 in the historical run. There was one gain and no losses. Rechecking the same delivery with the earlier dimension checker showed that gain came from the checker change.
+- The remaining results comprise 71 solid fallbacks, seven trees with dimension failures, one tree with a shape failure and one timeout. Solid fallbacks do not count as editable conversions.
+- The integration includes bounded tangent line/circle profile candidates and clears stale saved-text placement after an ambiguous match. Python passed 960 tests with 29 skips. Rust passed 557 unit tests and the WebAssembly component built successfully. Focused delivery checks are in progress.
+- A separate upstream investigation reproduced a STEP pcurve error within a short knot span. A generic retracking change passed focused upstream tests and a real import check. Review against current upstream is in progress. The official release remains the verification baseline.
+
+Focused checks on the integrated package have verified the tangent-profile and parallel-angle cases with both shape and dimensions. A dimension-only audit improvement and remaining feature-reference failures are being reviewed separately. These focused checks do not establish the full-corpus result.
