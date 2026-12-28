@@ -5,6 +5,35 @@ Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
 
+## [0.19.3] - 2026-12-28
+
+A small update: a new option when opening a part, and fixes.
+
+### What to test
+
+- **Keep the tree when the rebuild fails** (issue #20). In SolidCraft, tick it when opening a part; on
+  the command line, use `python -m sw2sc convert --keep-tree`. Try it on parts that arrived as a plain
+  solid: you should get the tree as far as it builds, with the import report naming what was left
+  out and why. The shape will not match your part, and the report says so.
+- With `python -m sw2sc convert`, parts with rounded grooves, ball ends or ring-shaped faces made by a
+  revolve: more of them should open as closed solids.
+
+<!-- end of release notes -->
+
+### Added
+- An option to keep the editable feature tree when the rebuild fails (issue #20). In SolidCraft,
+  tick **Keep the tree when the rebuild fails** when opening a part; on the command line, use
+  `python -m sw2sc convert --keep-tree`. You get the tree as far as it builds instead of the
+  imported solid. Features that fail are suppressed, features that couldn't be read are not in the
+  tree, and the import report names each with the reason. **The shape will not match your part**,
+  and the report says so. Without the option, nothing changes.
+
+### Fixed
+- Long messages in the import report, such as "the fillet is larger than the faces beside its
+  edges allow…", are no longer cut off part-way.
+- Python converter: a circle spun into a sphere or a torus is written as that exact surface, as the
+  Rust converter does.
+
 ## [0.19.2] - 2026-12-28
 
 A large update since 0.19.1. Far more parts should open with an editable feature tree, and

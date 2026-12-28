@@ -272,7 +272,7 @@ class Converter:
                 along = mul(A, dot(q, A))
                 rad = sub(q, along)
                 return add(B, add(along, add(mul(rad, math.cos(u)), mul(cross(A, rad), math.sin(u)))))
-            pd = self.curve_fn(f["profile"])[1]
+            pd = _spun_half(n) or self.curve_fn(f["profile"])[1]
             dom = ((0.0, 2 * math.pi), pd)
         elif t == "SWEPT_SURF":
             sec, sd = self.curve_fn(f["section"])
@@ -735,11 +735,48 @@ class Converter:
             if exact is not None:
                 return exact
             return self._sampled(idx, loops), False, True
-        if t in ("SPUN_SURF", "SWEPT_SURF"):
+        if t == "SPUN_SURF":
+            return self._spun_exact(idx) or (self._sampled(idx, loops), False, True)
+        if t == "SWEPT_SURF":
             return self._sampled(idx, loops), False, True
         if t == "BLENDED_EDGE":
             return ("blend", idx), None, True  # built per face (needs the face's extent)
         raise GeomError(f"surface type {t} not supported")
+
+    def _spun_exact(self, idx: int):
+        """A circle spun about a point on the axis is a sphere (Parasolid uses half of it, its
+        start and end parameters); a whole one in a plane through the axis, clear of it, a
+        torus. Both are written as such, facing the way Parasolid's normal does."""
+        n = self.p.get(idx)
+        profile = self.p.get(n.f["profile"])
+        while profile is not None and profile.name == "TRIMMED_CURVE":
+            profile = self.p.get(profile.f["basis_curve"])
+        if profile is None or profile.name != "CIRCLE":
+            return None
+        base, axis = n.f["base"], unit(n.f["axis"])
+        o, cn, r = profile.f["centre"], unit(profile.f["normal"]), profile.f["radius"]
+        half = _spun_half(n)
+        off = norm(cross(sub(o, base), axis))
+        sphere = half is not None and off < 1e-9
+        torus = (half is None and abs(dot(cn, axis)) < 1e-9 and abs(dot(cn, sub(o, base))) < 1e-12
+                 and off > r + 1e-9)
+        if not (sphere or torus):
+            return None
+        fn, dom = self.surface_fn(idx)
+        x = n.f["x_axis"]
+        x = unit(sub(x, mul(axis, dot(x, axis))))
+        if sphere:
+            u, v = 0.3, 0.5 * (half[0] + half[1])
+            same = dot(_fd_normal(fn, u, v), sub(fn(u, v), o)) > 0.0
+            return ("sphere", o, axis, x, r), same, False
+        v0, v1 = dom[1] or (0.0, 1.0)
+        u, v = 0.3, 0.37 * v0 + 0.63 * v1
+        p = fn(u, v)
+        c = add(base, mul(axis, dot(sub(o, base), axis)))
+        out = sub(sub(p, c), mul(axis, dot(sub(p, c), axis)))
+        ring = add(c, mul(unit(out), off))
+        same = dot(_fd_normal(fn, u, v), sub(p, ring)) > 0.0
+        return ("torus", c, axis, x, off, r), same, False
 
     def _offset_exact(self, n: Node):
         base = self.p.get(n.f["surface"])
@@ -837,7 +874,7 @@ class Converter:
                 lp = self.p.get(fin.f["loop"])
                 if lp:
                     sn = self.p.get(self.p.get(lp.f["face"]).f["surface"])
-                    if sn is not None and sn.name in ("CYLINDER", "CONE", "SPHERE", "TORUS"):
+                    if sn is not None and sn.name in ("CYLINDER", "CONE", "SPHERE", "TORUS", "SPUN_SURF"):
                         X = sn.f["x_axis"]
                         Xp = sub(X, mul(N, dot(X, N)))
                         if norm(Xp) > 1e-9:
@@ -1239,6 +1276,15 @@ def _fd_normal(fn, u, v, h=1e-6):
     du = sub(fn(u + h, v), p)
     dv = sub(fn(u, v + h), p)
     return unit(cross(du, dv))
+
+
+def _spun_half(n):
+    """The part of a spun surface's profile Parasolid uses, where it gives one (a profile that
+    crosses the axis, as a circle about a point on it does)."""
+    a, b = n.f.get("start_param"), n.f.get("end_param")
+    if (isinstance(a, float) and isinstance(b, float) and abs(a) < 1e9 and abs(b) < 1e9 and b > a):
+        return a, b
+    return None
 
 
 def _sample_surface(fn, du, dv, nu=24, nv=24) -> nurbs.Surface:

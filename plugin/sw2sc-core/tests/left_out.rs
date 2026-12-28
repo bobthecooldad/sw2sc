@@ -164,3 +164,33 @@ fn a_left_out_fillet_hides_no_other_difference() {
         assert!(out.stuck.is_some_and(|s| s.contains("Fillet1") || s.contains("Cut-Extrude1")), "{what}");
     }
 }
+
+/// `Refusing`, with the partial tree asked for.
+struct Keeping(Refusing);
+
+impl Evaluator for Keeping {
+    fn evaluate(&mut self, design: &Value) -> Option<Eval> { self.0.evaluate(design) }
+    fn keep_partial(&self) -> bool { true }
+    fn edges(&mut self, design: &Value) -> Option<Value> { self.0.edges(design) }
+    fn faces(&mut self, design: &Value) -> Option<Value> { self.0.faces(design) }
+    fn difference_volume(&mut self, target: &Value, tool: &Value) -> Option<f64> { self.0.difference_volume(target, tool) }
+    fn difference_pieces(&mut self, target: &Value, tool: &Value) -> Option<Vec<Piece>> { self.0.difference_pieces(target, tool) }
+    fn now(&self) -> f64 { self.0.now() }
+}
+
+#[test]
+fn a_tree_that_doesnt_match_is_kept_only_when_asked_for() {
+    let _guard = CLI_TEST.lock().unwrap_or_else(|e| e.into_inner());
+    // a pocket the tree lacks: never a match
+    let (mut feats, reference) = plate((25.0, 15.0), Some([5.0, 20.0, 9.0]));
+    let Some(cli) = CliEvaluator::find() else { return };
+    let mut ev = Keeping(Refusing(cli));
+    let (built, out) = rebuild(&mut feats, &reference, "t", &mut ev);
+    assert!(built.is_none(), "reported as a match");
+    let partial = out.partial.expect("no tree kept");
+    assert_eq!(round(&partial.design)["suppressed"], true);
+    assert_eq!(partial.suppressed.len(), 1);
+    assert_eq!(partial.suppressed[0].0, "Fillet1");
+    assert!(partial.suppressed[0].1.contains("larger than the faces"), "{}", partial.suppressed[0].1);
+    assert!(partial.design["features"].as_array().unwrap().iter().any(|f| f["operation"] == "cut"));
+}

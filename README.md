@@ -35,7 +35,7 @@ structure still converts, but those parts' properties and feature trees are miss
 
 ## What is migrated
 
-The latest released version is 0.19.2. See the [changelog](CHANGELOG.md) for changes since that release.
+The latest released version is 0.19.3. See the [changelog](CHANGELOG.md) for changes since that release.
 
 The Python converter handles parts and assemblies. The Rust plugin opens `.sldprt` and
 `.sldasm` files directly in SolidCraft (below). Assembly conversion is also available
@@ -118,6 +118,31 @@ tree instead, tick **Keep the feature tree when a round differs slightly** in th
 (off by default). The tree is then kept when it has a fillet and is within 0.01% of the part's
 volume, and the import report says by how much it differs. The box does not change how
 SolidCraft builds the round, and it does not check that the whole difference is at the round.
+
+### Keeping the tree when the rebuild fails
+
+Where the rebuild can't match the part, it opens as its imported solid. To get the editable tree
+instead, as far as it builds, tick **Keep the tree when the rebuild fails** in the import dialog
+(off by default). With the Python converter:
+
+```powershell
+python -m sw2sc convert "Part.SLDPRT" --keep-tree
+```
+
+The plugin usually keeps more of the tree than the Python converter does, so prefer the plugin.
+
+**The shape will not match the original.** The import report says so and names:
+
+- *Suppressed* features: in the tree, but SolidCraft couldn't build them. Unsuppress one, edit
+  it (a smaller radius, other edges) and rebuild.
+- Features *not in the tree*: they couldn't be written at all. Model those by hand.
+
+Testing it: open the part with the box ticked, then send the import report's messages, the
+SolidCraft version, and which named features you could repair by hand.
+
+With the box ticked the search for an exact rebuild gets about two thirds of its usual time, and
+the rest builds the partial tree. A part that only converts after a very long search can
+therefore come in as a partial tree; open it with the box unticked to get the full search.
 
 ## Large assemblies: a folder of linked files
 

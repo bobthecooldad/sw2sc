@@ -29,6 +29,11 @@ SHAPE_REL = 1e-5
 MAX_TRIES = 120
 TIME_BUDGET = int(os.environ.get("SW2SC_TIME_BUDGET", "300"))   # seconds a part's rebuild search may take; past it the part keeps its solid
 _deadline = [float("inf")]
+# The user asked for the tree as far as it builds, rather than the imported solid, where the
+# rebuild fails (`--keep-tree`; Rust: `search::Partial`). `at`: the furthest the search got.
+KEEP = {"on": False, "at": -1, "best": None, "partial": None}
+# the share of the time the search has where a partial tree is wanted: the rest builds it
+PARTIAL_SEARCH_SHARE = 0.65
 # Why a rebuild's search died at each feature (rebuild_triage reports it): feature name -> reason.
 # STOPS records a branch that ended with nothing to try on (no candidate edges, a pending the
 # writer never resolved, every way of an extrude dead); PRUNES the box and volume checks that
@@ -957,8 +962,11 @@ def rebuild(feats: list, reference: dict, name: str, cli: str | None = None, pla
     _FACES.clear()
     _DEAD_ENDS.clear()
     import time
-    _deadline[0] = time.time() + TIME_BUDGET
-    _REFUSED.update(fails={}, deepest=-1, deep_at=time.time(), until=time.time() + 0.5 * TIME_BUDGET, patience=0.1 * TIME_BUDGET,
+    KEEP.update(at=-1, best=None, partial=None, not_compared=None)
+    budget = TIME_BUDGET * (PARTIAL_SEARCH_SHARE if KEEP["on"] else 1.0)
+    partial_until = time.time() + TIME_BUDGET
+    _deadline[0] = time.time() + budget
+    _REFUSED.update(fails={}, deepest=-1, deep_at=time.time(), until=time.time() + 0.5 * budget, patience=0.1 * budget,
                     left=[], sets={}, feats=feats)
     # LOOP PREVENTION: cap the number of _search attempts to prevent infinite loops on
     # pathological feature trees
@@ -975,6 +983,10 @@ def rebuild(feats: list, reference: dict, name: str, cli: str | None = None, pla
         why = _reference_has_no_volume(feats, reference, ref)
         if why:
             stop(name, why)
+            if KEEP["on"]:
+                _deadline[0] = partial_until
+                KEEP["not_compared"] = why
+                KEEP["partial"] = _partial_tree(name, feats, cli, tmp, ref_path)
             return None
         # A coil is a solid. An open reference cannot pass the solid/volume gate.
         sketches = {f.name: f.sketch for f in feats if f.kind == "sketch" and f.sketch}
@@ -982,6 +994,10 @@ def rebuild(feats: list, reference: dict, name: str, cli: str | None = None, pla
                 f.kind in ("sweep", "sweepcut") and getattr(f, "helix", None)
                 and f.path in sketches and sketches[f.path].circles
                 and f.profile in sketches and features.profile_loops(sketches[f.profile]) for f in feats):
+            if KEEP["on"]:
+                _deadline[0] = partial_until
+                KEEP["not_compared"] = "helical sweep: verification requires a closed reference solid"
+                KEEP["partial"] = _partial_tree(name, feats, cli, tmp, ref_path)
             return None
         extr = [f for f in feats if f.kind in ("boss", "cut")]
         revs = [f for f in feats if f.kind in ("revolve", "revcut")]
@@ -1041,11 +1057,133 @@ def rebuild(feats: list, reference: dict, name: str, cli: str | None = None, pla
                     _box["relax"] = False
                     if found:
                         return found
+        if KEEP["on"]:
+            _deadline[0] = partial_until
+            KEEP["partial"] = _partial_tree(name, feats, cli, tmp, ref_path)
         return None
     finally:
         _REFUSED.update(fails={}, left=[], feats=[], until=float("inf"))
         shutil.rmtree(tmp, ignore_errors=True)
         _deadline[0] = float("inf")
+
+
+def readable(feats: list) -> tuple[list, list]:
+    """The features that can be written into a tree at all (those read, and whose sketches are),
+    and the others as (name, why)."""
+    out, missing, gone = [], [], set()
+    for f in feats:
+        why = None
+        if f.kind == "tbd" or (getattr(f, "reason", "") and f.kind != "absorbed"):
+            why = getattr(f, "reason", "") or "not converted yet"
+        elif f.kind == "sketch" and (not f.sketch or not f.sketch.planes or f.sketch.problems):
+            why = "its sketch isn't read whole"
+        elif f.kind == "import" and not f.import_body:
+            why = "its imported body isn't in the file"
+        else:
+            need = next((p for p in (f.profile, getattr(f, "path", None)) if p and p in gone), None)
+            if need:
+                why = f"it needs {need}, which isn't in the tree"
+        if why:
+            gone.add(f.name)
+            missing.append((f.name, why))
+        else:
+            out.append(f)
+    return out, missing
+
+
+def _suppress(d: dict, names: list) -> None:
+    off = {n for n, _why in names}
+    for g in d["features"]:
+        if g["name"] in off:
+            g["suppressed"] = True
+
+
+def _partial_tree(name: str, feats: list, cli: str, tmp: str, ref_path: str) -> dict | None:
+    """The tree built a feature at a time, each feature that doesn't build left suppressed, from
+    the choices the search got furthest with. It is not the part's shape."""
+    from . import fillets
+    choices, picked, planes, constraints = KEEP["best"] or ({}, {}, {}, True)
+    picked = dict(picked)
+    # a round the search had left out is tried again here, on each of its edge sets, so that it
+    # is named with its reason if it stays suppressed
+    for key in [k for k in picked if k.startswith("leave:")]:
+        picked.pop(key)
+        picked.pop(key[len("leave:"):], None)
+    # (the search's record of which face is which belongs to the last round it made: taken for an
+    # earlier round it can leave that one with no edges)
+    picked.pop("", None)
+    feats = list(feats)
+    path = os.path.join(tmp, "partial.solidcraft")
+    suppressed, missing = [], []
+    solid = late = False
+
+    def write(upto=None):
+        d = features.design(name, feats, choices, planes, constraints, picked, upto)
+        return d, d.pop("pending", None)
+
+    def measure(d):
+        _suppress(d, suppressed)
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(d, fh)
+        return evaluate(cli, path)
+
+    for feature in [f.name for f in feats if f.kind not in ("sketch", "absorbed")]:
+        f = next((g for g in feats if g.name == feature), None)
+        if f is None:
+            continue
+        if late:
+            suppressed.append((feature, "not tried: the time ran out"))
+            continue
+        d, pending = write(feature)
+        if pending:
+            if pending != feature or f.kind not in ("fillet", "chamfer"):
+                missing.append((feature, "no way to make it was found"))
+                feats.remove(f)
+                continue
+            # its edges: the first set that builds, else it stays suppressed on the first set
+            # (found on the body as built so far, without what already failed)
+            _suppress(d, suppressed)
+            found = fillets.candidates(d, f, feats, cli, tmp, picked.get(""), _reference_edges(cli, ref_path))
+            why = "not tried: the time ran out" if past_deadline() else "its edges weren't found"
+            for edges, amaps in found[:fillets.choice_limit(f)]:
+                trial = dict(picked, **{feature: edges, "": amaps})
+                d = features.design(name, feats, choices, planes, constraints, trial, feature)
+                d.pop("pending", None)
+                r = measure(d)
+                if r is None:
+                    why, late = "not tried: the time ran out", True
+                    break
+                if not r["errors"]:
+                    picked = trial
+                    break
+                why = f"SolidCraft can't build it: {r['errors'][0]}"
+            else:
+                pass
+            if feature not in picked:
+                picked[feature] = found[0][0] if found else []
+                suppressed.append((feature, why))
+            continue
+        r = measure(d)
+        if r is None:
+            suppressed.append((feature, "not tried: the time ran out"))
+            late = True
+        elif r["errors"]:
+            suppressed.append((feature, f"SolidCraft can't build it: {r['errors'][0]}"))
+        else:
+            solid = solid or bool(r["volume"])
+    while True:
+        d, pending = write()
+        if not pending:
+            break
+        at = next((g for g in feats if g.name == pending), None)
+        if at is None:
+            return None
+        missing.append((pending, "no way to make it was found"))
+        feats.remove(at)
+    _suppress(d, suppressed)
+    written = {g["name"] for g in d["features"]}
+    suppressed = [x for x in suppressed if x[0] in written]
+    return {"design": d, "suppressed": suppressed, "missing": missing} if solid else None
 
 
 class _Product:
@@ -2227,7 +2365,7 @@ def _prefix(name, feats, choices, planes, constraints, picked, upto, cli, tmp):
     if r:
         errors, built = _REFUSED["fails"].get(upto, ({}, 0))
         if r.get("errors"):
-            m = str(r["errors"][0]).split(". ")[0][:160]
+            m = str(r["errors"][0]).split(". ")[0][:700]
             errors[m] = errors.get(m, 0) + 1
         _REFUSED["fails"][upto] = (errors, built + (not r.get("errors")))
     return d, r
@@ -2856,6 +2994,10 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
             progress[0] = max(progress[0], feats.index(order[i]) if i < len(order) else len(feats))
             if progress[0] > _REFUSED["deepest"]:
                 _REFUSED.update(deepest=progress[0], deep_at=__import__("time").time())
+        if KEEP["on"]:
+            at = feats.index(order[i]) if i < len(order) else len(feats)
+            if at > KEEP["at"]:
+                KEEP.update(at=at, best=(dict(choices), dict(picked), dict(planes or {}), constraints))
         if i == len(order):
             d = features.design(name, feats, choices, planes, constraints, picked)
             d.pop("pending", None)

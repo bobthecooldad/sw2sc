@@ -79,6 +79,10 @@ pub trait Evaluator {
     /// placements. A host may stage the unsolved placements instead.
     fn verifies_joint_motion(&self) -> bool { false }
 
+    /// The user asked for the tree as far as it builds, rather than the imported solid, where
+    /// the rebuild fails (`search::Partial`).
+    fn keep_partial(&self) -> bool { false }
+
     /// `model.edges` on the design: the edges with their names and mid points.
     fn edges(&mut self, design: &Value) -> Option<Value>;
     /// `model.faces` on the design.
