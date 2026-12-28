@@ -24,6 +24,56 @@ fn dimension(b: &[u8], digit: u8, start: usize, end: usize) -> Option<(usize, us
     None
 }
 
+/// Renamed dimensions the part's records don't hold either (a Toolbox thread's `Advance` and
+/// `Num_threads`): the count is the whole number where the other is shown with decimals.
+pub(super) fn renamed_as_shown(shown: &[(String, String)]) -> Option<(u32, String)> {
+    let [a, b] = shown else { return None };
+    let count = |v: &str| v.parse::<u32>().ok().filter(|n| (2..10000).contains(n));
+    let length = |v: &str| v.contains('.') && v.parse::<f64>().is_ok_and(|x| x > 0.0);
+    match (count(&a.1), count(&b.1)) {
+        (Some(n), None) if length(&b.1) => Some((n, b.1.clone())),
+        (None, Some(n)) if length(&a.1) => Some((n, a.1.clone())),
+        _ => None,
+    }
+}
+
+/// The count and spacing (mm) of a linear pattern whose two dimensions were renamed in SolidWorks
+/// (`Count`, `Pitch`): a file saved before 2015 keeps their records under those names in the
+/// configuration's stream `c`, not as D1 and D3 in the pattern's record. `shown` is KeyWords'
+/// two names and values. The count is the name a whole number is written under, the spacing the
+/// name a length that shows as its value is; None unless that is one way round only.
+pub(super) fn renamed_values(c: &[u8], shown: &[(String, String)]) -> Option<(u32, f64)> {
+    let [a, b] = shown else { return None };
+    // the eight bytes of each record of the name's value
+    let values = |name: &str| {
+        let mut key = vec![0xff, 0xfe, 0xff, u8::try_from(name.encode_utf16().count()).unwrap_or(0)];
+        key.extend(name.encode_utf16().flat_map(u16::to_le_bytes));
+        let mut out = Vec::new();
+        let mut at = find_in(c, &key, 0, c.len());
+        while let Some(k) = at {
+            let p = k + key.len() + 8;
+            if c.get(p..p + 10) == Some(&[0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0, 0, 0][..]) && p + 18 <= c.len() {
+                out.push(p + 10);
+            }
+            at = find_in(c, &key, k + 1, c.len());
+        }
+        out
+    };
+    let pair = |count: &(String, String), length: &(String, String)| {
+        let n: u32 = count.1.parse().ok().filter(|n| (2..10000).contains(n))?;
+        values(&count.0).iter().any(|&p| u32_at(c, p) == n).then_some(())?;
+        let places = length.1.split_once('.').map_or(0, |(_, d)| d.len()) as i32;
+        let want: f64 = length.1.parse().ok()?;
+        let near = |v: f64| v > 0.0 && (v - want).abs() <= 0.5000001 * 10f64.powi(-places);
+        let v = values(&length.0).iter().map(|&p| 1000.0 * f64_at(c, p)).find(|&v| near(v))?;
+        Some((n, v))
+    };
+    match (pair(a, b), pair(b, a)) {
+        (Some(x), None) | (None, Some(x)) => Some(x),
+        _ => None,
+    }
+}
+
 /// The values a pattern's own dimensions hold.
 #[derive(Default, Debug, PartialEq)]
 pub(super) struct Held {
@@ -124,6 +174,13 @@ pub(super) fn placement(b: &[u8], start: usize, end: usize, kind: &str, second: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn renamed_dimensions_without_records_read_the_whole_number_as_the_count() {
+        let dims = |a: &str, b: &str| vec![("Advance".to_string(), a.to_string()), ("Num_threads".to_string(), b.to_string())];
+        assert_eq!(renamed_as_shown(&dims("0.4", "19")), Some((19, "0.4".into())));
+        assert_eq!(renamed_as_shown(&dims("4", "19")), None);
+    }
 
     fn parameter(digit: u8, value: [u8; 8]) -> Vec<u8> {
         let mut b = vec![4, 0x80, 0xff, 0xfe, 0xff, 2, b'D', 0, digit, 0];

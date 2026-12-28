@@ -18,7 +18,18 @@
         "file_first": true,
         "extensions": [
           "sldprt"
-        ]
+        ],
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "close_rounds": {
+              "type": "boolean",
+              "title": "Keep the feature tree when a round differs slightly",
+              "description": "SolidCraft finishes some rounds a little differently from SolidWorks. Ticked, the tree is kept and the import report says by how much it differs.",
+              "default": false
+            }
+          }
+        }
       },
       {
         "name": "open-assembly",

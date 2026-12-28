@@ -82,6 +82,8 @@ fn base_spec() -> Vec<(i32, &'static str, String)> {
         (141, "GEOMETRIC_OWNER", "owner:p next:p previous:p shared_geometry:p".into()),
         // the reference lists 163 as the curve form and 184 as the surface form, but sample files
         // show node 163 with the surface layout, referenced from SURFACE_DATA
+        // a surface's analytic form held as a point and a direction, referenced from SURFACE_DATA
+        (150, "ANALYTIC_AXIS_FORM", "point:v axis:v".into()),
         (163, "HELIX_SU_FORM", "axis_pt:v axis_dir:v hand:c turns:i pitch:f gap:f tol:f".into()),
         (184, "HELIX_CU_FORM", "axis_pt:v axis_dir:v point:v hand:c turns:i pitch:f tol:f".into()),
     ]

@@ -5,6 +5,26 @@ lists open work and [clean-room notes](clean-room.md) describe the format eviden
 Keep detailed local diagnostics in the ignored working log. Describe inputs by their
 record structure and behavior. Avoid file-specific tests, identifiers and expectations.
 
+## 2026-12-28: linked files in the Python converter
+
+- `sw2sc/linked.py` (`python -m sw2sc linked`) is the Python side of `sw2sc-linked`. Each part is converted in a
+  process of its own, ended after `--part-time`, then converted as its solid. A part is read as one configuration
+  by `swfile.keep_configuration`. Joints are made on frames over stand-in parts, as in the Rust.
+- On four real assemblies with `--solids` and one with trees, Python and Rust wrote the same files, counts and
+  notes (by what and which). With trees the Python search is slower: on one assembly Rust gave one part a tree
+  within 200 s that Python did not.
+- `test_left_out`'s narrower-fillet test fails with and without this change.
+
+## 2026-12-28: feature trees and component patterns in linked files
+
+- `sw2sc-linked` rebuilds each part's tree by default, several parts at once. A tree is checked by the converter
+  against the solid of the configuration placed. Past `--part-time` seconds (300) SolidCraft is ended and the part
+  comes in as its solid, noted. `--solids` skips the trees.
+- Component patterns are found and checked on the placements alone (small cubes stand for the parts), then written
+  into each `.scasm`; where a part would move with them they stay placements. Joints and patterns are each tried
+  and left out if the saved file opens with a part moved.
+- Fixed: the retry without joints started from the file that already held them.
+
 ## 2026-12-28: linked files that were wrong without saying so
 
 - A library screw got another size's solid: the id an assembly saves for a configuration can be out of date.
@@ -27,6 +47,34 @@ record structure and behavior. Avoid file-specific tests, identifiers and expect
 - One machine of about 6,000 placed parts was imported: 6,002 of 6,003 are where SolidWorks has them. The converter
   itself gave the same result as before on all 424 local parts tried (340 rebuilt, none lost).
 - Not done: the Python converter has no counterpart, and patterns come as single placements.
+
+## 2026-12-27: chamfer directions per edge, thin extrudes with no depth
+
+- SolidWorks' chamfer direction goes with each edge's own faces; SolidCraft has one for a whole feature. Where
+  chamfering each edge alone shows some lie on the part's surfaces only the other way round, those are written as
+  a second feature. The part tried with it gets two split chamfers and still does not rebuild: a hole's sketch
+  plane, other chamfer edges and a boss face also differ, and the search runs out of time.
+- A thin extrude whose KeyWords element lists only its thickness was left unread. It is now read as ending at a
+  face. Two parts with such features now read them all; neither rebuilds, for other features, so that end is
+  not yet confirmed against a part.
+
+## 2026-12-25 — Old files: faces written outside a round
+
+- Public test part from issue 20: 0 of 7 fillets read before, 6 now. Three layout causes (longer save record,
+  a second end mark, longer lists) and faces numbered by the stream's records for those written before the first
+  round. The seventh has one face no reading names.
+- A second part from the issue (3 chamfers, 2 face fillets) is unchanged: the records' numbering drifts inside
+  its stream, so the numbers of its faces cannot be told yet.
+
+## 2026-12-25: relations lost with their point handles
+
+- Some files number the point handles in sketch relations by a tag their class numbering gives no handle class
+  (none, or another class's), so every relation naming a point was dropped. The tag is now read as a point
+  where a relation of that sketch needs a point there (two points made level or upright, a midpoint, a
+  symmetry) and no relation uses it as a curve. Each relation's geometry is still checked before it is written.
+- Looked at for dimensions that change nothing: the other cases seen are sketches whose own records leave the
+  geometry free of the dimension, features that remove no material, and single losses not fixed here (a
+  curve handle numbered apart from the lines', an offset relation, an undecoded relation kind 32).
 
 ## 2026-12-24: a circle stored twice
 
@@ -1237,3 +1285,35 @@ record structure and behavior. Avoid file-specific tests, identifiers and expect
   before the last seconds were trimmed as well.
 - The comparison by faces and edges was checked on generated right and wrong solids and on that one part. A
   boolean comparison that starts late can still run past the limit, where faces or edges don't pair up.
+
+## 2026-12-25: issue #20, a fillet with one unnamed face
+
+- One of 22 edges' face numbers names a face that no reader finds (6 edges mention it, 2 of them as
+  a side). Accepting edges with all four faces known left too few (16). Now an unknown face at an
+  edge's end is stood in for by a side, and only the 2 edges with it as a side are dropped. The
+  plugin then reads every feature. The rebuild still does not finish: the delivery is the imported
+  solid. Both converters.
+- Checked: Python reads of 387 public sample parts are unchanged, round for round. Rust library
+  tests 487 pass; 438 Python tests run, 29 skipped. One test fails in each language on the SolidCraft
+  nightly: the hair-smaller fillet workaround is no longer needed there.
+
+## 2026-12-25: issue #20, why the fully read part did not rebuild
+
+- A cut recorded before its own sketch was given the previous sketch. KeyWords names the sketch;
+  it is now used and moved ahead of the cut. Among public sample parts one changes (three gussets).
+- An open profile's last side carried the construction flag although the part has a face on it. The
+  rebuild now also tries it as drawn; the volume comparison decides. The second cut then matches.
+- Still not rebuilt: two rounds of the same radius share a face narrower than twice the radius, and
+  SolidCraft refuses the second ("larger than the faces beside its edges allow"). One fillet of
+  both edges builds but removes far too much. Not worked around.
+
+## Chamfer edges from the chamfer's own faces
+
+- Problem: a part with several chamfers on sides named by number built with some on the wrong
+  edges; later cuts then failed and the search ran out of time.
+- Found: each chamfer's faces in the stored solid carry its feature id, so the edge each was made
+  on follows from the face (it runs along the face's plane, with the face's corners one setback
+  away). The record can also keep naming an edge that a later chamfer took.
+- Changed: edge sets and chamfer directions are ranked and filtered by those faces, in both
+  readers' searches. Ranking the recorded candidates alone did not help: the true edge was not
+  among them.

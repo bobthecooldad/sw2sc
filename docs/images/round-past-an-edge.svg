@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 500 360" width="500" height="360" font-family="sans-serif" font-size="14" fill="#222">
+<rect width="500" height="360" fill="#fff"/>
+<text x="20" y="28" font-weight="bold">The corner where a round runs past a face (much enlarged)</text>
+<path d="M20 92 Q70 131 120 158 Q180 194 245 219 Q305 243 370 260 V340 H20 Z" fill="#d8d8d8"/>
+<path d="M20 60 Q70 99 120 126 Q180 162 245 187 Q305 211 370 228 V260 Q305 243 245 219 Q180 194 120 158 Q70 131 20 92 Z" fill="#fde0cc"/>
+<path d="M20 92 Q70 131 120 158 Q180 194 245 219 Q305 243 370 260" fill="none" stroke="#2563eb" stroke-width="3"/>
+<path d="M20 60 Q70 99 120 126 Q180 162 245 187 Q305 211 370 228 V260" fill="none" stroke="#ea580c" stroke-width="3"/>
+<line x1="370" y1="260" x2="470" y2="260" stroke="#555" stroke-dasharray="4 3"/>
+<line x1="370" y1="260" x2="370" y2="340" stroke="#555"/>
+<circle cx="370" cy="260" r="5" fill="#2563eb"/><circle cx="370" cy="228" r="5" fill="#ea580c"/>
+<text x="210" y="130" fill="#c2410c">SolidCraft: the side face carries on up</text>
+<text x="40" y="290" fill="#1d4ed8">SolidWorks: the round ends on the edge</text>
+<text x="385" y="282">top edge</text>
+<text x="382" y="240">step</text>
+<text x="382" y="320">side face</text>
+</svg>

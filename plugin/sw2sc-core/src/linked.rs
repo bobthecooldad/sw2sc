@@ -12,13 +12,14 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use crate::assembly::{add_joints_on_frames, attrs, basename, colour_of, convert_assembly, lookup_paths, placement, stem, tree, Tree};
+use crate::assembly::{add_joints_on_frames, add_patterns, local_patterns, attrs, basename, colour_of, convert_assembly, lookup_paths, placement, stem, tree, Tree};
 use crate::cli::CliEvaluator;
 use crate::container::Container;
-use crate::convert::{convert_part, convert_solid, METADATA_KEY};
+use crate::convert::{convert_part, convert_solid, Report, METADATA_KEY};
 use crate::step::{configurations_with_solid, keep_configuration, VERSION};
 use crate::swfile::SwFile;
 
@@ -354,6 +355,8 @@ fn as_part_file(mut design: Value) -> Value {
 pub struct Options {
     /// Rebuild each part's feature tree where it matches the solid (minutes for some parts).
     pub features: bool,
+    /// The longest a part's tree may take before it comes in as its solid instead.
+    pub part_time: Option<Duration>,
     /// Take the assemblies' mates as joints.
     pub joints: bool,
     /// How many files are written at once.
@@ -369,6 +372,9 @@ pub struct Outcome {
     pub parts: usize,
     pub parts_with_features: usize,
     pub assemblies: usize,
+    /// SolidWorks' component patterns in the assemblies written, and those carried over.
+    pub patterns: usize,
+    pub patterns_taken: usize,
     pub joints: usize,
     /// Parts SolidWorks places anywhere in the top assembly, those that couldn't be carried over
     /// included, and how many of them SolidCraft shows where SolidWorks has them, with all
@@ -381,7 +387,7 @@ pub struct Outcome {
 impl Outcome {
     pub fn to_json(&self) -> Value {
         json!({"top": self.top.file_name().map(|n| n.to_string_lossy()), "parts": self.parts, "parts_with_features": self.parts_with_features,
-               "assemblies": self.assemblies, "joints": self.joints, "placements": self.placements, "matching": self.matching,
+               "assemblies": self.assemblies, "joints": self.joints, "patterns": self.patterns, "patterns_taken": self.patterns_taken, "placements": self.placements, "matching": self.matching,
                "notes": self.notes.iter().map(|n| json!({"what": n.what, "subject": n.subject, "why": n.why})).collect::<Vec<_>>()})
     }
 }
@@ -462,7 +468,31 @@ struct PartDone {
     notes: Vec<Note>,
 }
 
-fn write_part(doc: &Doc, folder: &Path, features: bool, runner: &Runner) -> PartDone {
+/// A part's design with its feature tree, checked by the converter against the solid of the
+/// configuration `sw` was narrowed to. Where that takes longer than `limit`, or the converter
+/// fails on the part, its solid alone, with a note saying so.
+fn with_tree(sw: &SwFile, doc: &Doc, limit: Option<Duration>, cli: &Path, notes: &mut Vec<Note>) -> Result<(Value, Report), String> {
+    let mut ev = CliEvaluator::new(cli);
+    ev.deadline = limit.map(|l| Instant::now() + l);
+    let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| convert_part(sw, &doc.name, &doc.file, &mut ev)));
+    let why = match made {
+        // (past the deadline nothing was evaluated any more: what it made then isn't used)
+        Ok(made) if !ev.expired() => {
+            if let Ok((_, r)) = &made {
+                if !r.tree && !r.items.iter().any(|i| i.4 == "tree_mismatch") {
+                    notes.push(note("No feature tree", &doc.name, r.summary.clone()));
+                }
+            }
+            return made;
+        }
+        Ok(_) => format!("rebuilding it took more than {} s", limit.unwrap_or_default().as_secs()),
+        Err(_) => "the converter failed while rebuilding it".to_string(),
+    };
+    notes.push(note("No feature tree", &doc.name, format!("{why}; it comes in as its solid")));
+    convert_solid(sw, &doc.name, &doc.file, &mut CliEvaluator::new(cli))
+}
+
+fn write_part(doc: &Doc, folder: &Path, options: &Options, runner: &Runner) -> PartDone {
     let mut done = PartDone::default();
     let Some(source) = &doc.source else { return done };
     // whether the solid is the one of the configuration placed
@@ -473,8 +503,11 @@ fn write_part(doc: &Doc, folder: &Path, features: bool, runner: &Runner) -> Part
             done.unsure = true;
             done.notes.push(note("Configuration's solid not determined", &doc.name, format!("the part file doesn't tell which of its solids is {}, the configuration placed; its first is used", doc.configuration)));
         }
-        let mut ev = CliEvaluator::new(&runner.cli);
-        let made = if features { convert_part(&sw, &doc.name, &doc.file, &mut ev) } else { convert_solid(&sw, &doc.name, &doc.file, &mut ev) };
+        let made = if options.features {
+            with_tree(&sw, doc, options.part_time, &runner.cli, &mut done.notes)
+        } else {
+            convert_solid(&sw, &doc.name, &doc.file, &mut CliEvaluator::new(&runner.cli))
+        };
         made.map_err(|why| {
             // (a colour, placed as a part without a solid: the finish of what it is placed in)
             let mut one = json!({"components": [{"id": 1, "name": doc.name}], "metadata": {}});
@@ -497,8 +530,8 @@ fn write_part(doc: &Doc, folder: &Path, features: bool, runner: &Runner) -> Part
     if own {
         design["metadata"][METADATA_KEY]["configuration"] = json!(doc.configuration);
     }
-    for (_, title, _, message, code) in &report.items {
-        if ["faces_left_out", "tree_mismatch"].contains(&code.as_str()) {
+    for (severity, title, _, message, code) in &report.items {
+        if severity == "degraded" || ["faces_left_out", "tree_mismatch"].contains(&code.as_str()) {
             done.notes.push(note(title, &doc.name, message.clone()));
         }
     }
@@ -656,7 +689,19 @@ struct Writer<'a> {
 struct AssemblyDone {
     written: bool,
     joints: usize,
+    patterns: usize,
+    patterns_taken: usize,
     notes: Vec<Note>,
+}
+
+/// What an assembly's component patterns add to its saved file.
+struct Patterns {
+    names: Vec<String>,
+    features: Vec<Value>,
+    params: Vec<Value>,
+    /// The placements the patterns make.
+    made: HashSet<i64>,
+    next_id: i64,
 }
 
 impl Writer<'_> {
@@ -731,27 +776,84 @@ impl Writer<'_> {
         for (m, why) in &joints.left_out {
             done.notes.push(note("Mate left out", &format!("{m} in {}", a.doc.name), why.clone()));
         }
-        // the joints only where every part stays: SolidCraft solves them as it opens the file
-        for with_joints in [true, false] {
-            if with_joints && joints.joints.is_empty() {
-                continue;
-            }
-            match self.finish(a, &path, &children, &ids, full, with_joints.then_some(&joints)) {
+        let Ok(saved) = std::fs::read(&path) else {
+            done.notes.push(note("Assembly not written", &a.doc.name, "the saved file couldn't be read back"));
+            return done;
+        };
+        let patterns = self.patterns_of(a, &saved, &children, &ids, &mut done);
+        // patterns and joints only where every part stays: SolidCraft applies both as it opens
+        // the file. Each try starts from the file as saved, without what the last one added
+        let mut tries = vec![(true, true), (false, true), (true, false), (false, false)];
+        tries.retain(|&(j, p)| (!j || !joints.joints.is_empty()) && (!p || patterns.is_some()));
+        for (with_joints, with_patterns) in tries {
+            let j = with_joints.then_some(&joints);
+            let p = patterns.as_ref().filter(|_| with_patterns);
+            let n = match self.finish(a, &path, &saved, &children, &ids, full, j, p) {
+                Ok(n) => n,
                 Err(why) => {
                     done.notes.push(note("Assembly not written", &a.doc.name, why));
                     return done;
                 }
-                Ok(n) if with_joints && !self.stays(&path, &children, &ids) => {
-                    done.notes.push(note("Joints left out", &a.doc.name, format!("with its {n} joints a part moves from where SolidWorks placed it")));
-                }
-                Ok(n) => {
-                    done.joints = n;
-                    break;
-                }
+            };
+            if (with_joints || with_patterns) && !self.stays(&path, &children, &ids) {
+                continue;
             }
+            done.joints = n;
+            done.patterns_taken = p.map_or(0, |p| p.names.len());
+            if !with_joints && !joints.joints.is_empty() {
+                done.notes.push(note("Joints left out", &a.doc.name, format!("with its {} joints a part moves from where SolidWorks placed it", joints.joints.len())));
+            }
+            if let (false, Some(p)) = (with_patterns, &patterns) {
+                done.notes.push(note("Component patterns kept as placements", &format!("{} in {}", p.names.join(", "), a.doc.name), "with them SolidCraft moves a part from where SolidWorks placed it"));
+            }
+            break;
         }
         done.written = true;
         done
+    }
+
+    /// The assembly's own component patterns over its placements, as the plugin's single-design
+    /// import takes them; counts and explains them in `done`.
+    fn patterns_of(&self, a: &Assembly, saved: &[u8], children: &[&Child], ids: &[i64], done: &mut AssemblyDone) -> Option<Patterns> {
+        let sw = SwFile::open(a.doc.source.as_ref()?).ok()?;
+        done.patterns = local_patterns(&sw).len();
+        if done.patterns == 0 {
+            return None;
+        }
+        let file = Container::read(saved)?;
+        let occs = file.design["occurrences"].as_array()?;
+        let component = |id: i64| occs.iter().find(|o| o["id"].as_i64() == Some(id)).and_then(|o| o["component"].as_i64());
+        let next = file.design["next_id"].as_i64()?;
+        // the placements alone, under the ids they have in the file: the patterns are found and
+        // checked on these, each component standing in as a few small cubes
+        let (mut comps, mut places) = (Vec::new(), Vec::new());
+        for (c, &id) in children.iter().zip(ids) {
+            let cid = component(id)?;
+            if !comps.contains(&cid) {
+                comps.push(cid);
+            }
+            places.push(json!({"id": id, "component": cid, "parent": 0, "name": c.name, "transform": c.transform, "grounded": true}));
+        }
+        let mut design = json!({
+            "format": file.design["format"], "name": a.doc.name, "units": "mm", "params": [],
+            "components": comps.iter().map(|c| json!({"id": c, "name": format!("part {c}"), "parent": 0})).collect::<Vec<_>>(),
+            "occurrences": places,
+            "features": comps.iter().map(|c| json!({"component": c})).collect::<Vec<_>>(),
+            "next_id": next,
+        });
+        let (names, left) = add_patterns(&sw, &mut design, &mut CliEvaluator::new(&self.runner.cli));
+        for (p, why) in &left {
+            done.notes.push(note("Component pattern kept as placements", &format!("{p} in {}", a.doc.name), why.clone()));
+        }
+        for p in local_patterns(&sw).iter().filter(|p| !names.contains(p) && !left.iter().any(|l| &l.0 == *p)) {
+            done.notes.push(note("Component pattern kept as placements", &format!("{p} in {}", a.doc.name), "not a linear or circular pattern with a count and spacing that can be read"));
+        }
+        if names.is_empty() {
+            return None;
+        }
+        let features: Vec<Value> = design["features"].as_array()?.iter().filter(|f| f["type"] == "pattern").cloned().collect();
+        let made = features.iter().flat_map(|f| f["occurrences"].as_array().into_iter().flatten().filter_map(Value::as_i64)).collect();
+        Some(Patterns { names, features, params: design["params"].as_array()?.clone(), made, next_id: design["next_id"].as_i64()? })
     }
 
     /// Whether the saved file opens with each of its placements where it belongs.
@@ -763,8 +865,9 @@ impl Writer<'_> {
 
     /// Writes into the saved file what its commands don't: the placements' names, which are
     /// held, what is hidden, the assembly's properties and its joints. Returns how many joints.
-    fn finish(&self, a: &Assembly, path: &Path, children: &[&Child], ids: &[i64], full: &[bool], joints: Option<&Joints>) -> Result<usize, String> {
-        let mut file = std::fs::read(path).ok().and_then(|b| Container::read(&b)).ok_or("the saved file couldn't be read back")?;
+    #[allow(clippy::too_many_arguments)]
+    fn finish(&self, a: &Assembly, path: &Path, saved: &[u8], children: &[&Child], ids: &[i64], full: &[bool], joints: Option<&Joints>, patterns: Option<&Patterns>) -> Result<usize, String> {
+        let mut file = Container::read(saved).ok_or("the saved file couldn't be read back")?;
         let d = &mut file.design;
         let mut names: HashMap<i64, String> = ids.iter().copied().zip(children.iter().map(|c| c.name.clone())).collect();
         let id_of: HashMap<&str, i64> = children.iter().map(|c| c.name.as_str()).zip(ids.iter().copied()).collect();
@@ -786,6 +889,20 @@ impl Writer<'_> {
             d.as_object_mut().map(|d| d.remove("visibility"));
         }
         self.properties(a, d);
+        if let Some(p) = patterns {
+            // (what a pattern makes is held by the pattern, not where it was put)
+            for o in d["occurrences"].as_array_mut().into_iter().flatten() {
+                if o["id"].as_i64().is_some_and(|id| p.made.contains(&id)) {
+                    o["grounded"] = json!(false);
+                }
+            }
+            for (key, more) in [("features", &p.features), ("params", &p.params)] {
+                let mut list = d[key].as_array().cloned().unwrap_or_default();
+                list.extend(more.iter().cloned());
+                d[key] = json!(list);
+            }
+            d["next_id"] = json!(p.next_id.max(d["next_id"].as_i64().unwrap_or(1)));
+        }
         let mut count = 0;
         if let Some(j) = joints {
             let mut next = d["next_id"].as_i64().unwrap_or(1);
@@ -961,9 +1078,13 @@ pub fn import(source: &Path, parts_root: &Path, folder: &Path, options: &Options
 
     let count = AtomicUsize::new(0);
     let mut parts = side_by_side(&plan.parts, options.jobs, |p| {
-        let r = write_part(p, folder, options.features, &runner);
+        let t = Instant::now();
+        let r = write_part(p, folder, options, &runner);
         let n = count.fetch_add(1, Ordering::Relaxed) + 1;
-        if n % 10 == 0 || n == plan.parts.len() {
+        if options.features {
+            let got = if r.tree { "feature tree" } else if r.bodies > 0 { "solid only" } else { "no body" };
+            say(&format!("part {n} of {}: {}: {got} ({:.0} s)", plan.parts.len(), p.name, t.elapsed().as_secs_f64()));
+        } else if n % 10 == 0 || n == plan.parts.len() {
             say(&format!("parts: {n} of {}", plan.parts.len()));
         }
         r
@@ -988,6 +1109,8 @@ pub fn import(source: &Path, parts_root: &Path, folder: &Path, options: &Options
             full[i] = d.written;
             out.assemblies += d.written as usize;
             out.joints += d.joints;
+            out.patterns += d.patterns;
+            out.patterns_taken += d.patterns_taken;
             out.notes.append(&mut d.notes);
         }
         say(&format!("assemblies: {} of {}", out.assemblies, plan.assemblies.len()));
@@ -1165,7 +1288,7 @@ mod tests {
         // SolidCraft built nothing of the shim; the rest are fine
         let parts: Vec<PartDone> = plan.parts.iter().map(|d| PartDone { bodies: usize::from(d.name != "shim"), ..Default::default() }).collect();
         let runner = Runner { cli: PathBuf::new(), dir: std::env::temp_dir().join("sw2sc-linked-test-none"), n: AtomicUsize::new(0) };
-        let options = Options { features: false, joints: false, jobs: 1, overwrite: false };
+        let options = Options { features: false, part_time: None, joints: false, jobs: 1, overwrite: false };
         let w = Writer { plan: &plan, folder: Path::new("."), runner: &runner, parts: &parts, options: &options };
         let mut out = Outcome::default();
         w.compare(&json!({"components": []}), &[true, true], &mut out);
@@ -1186,7 +1309,7 @@ mod tests {
         let plan = plan(&t, &|f| (!f.contains("lost")).then(|| PathBuf::from(f)), &listed(&["Default"], &[0]));
         let parts: Vec<PartDone> = plan.parts.iter().map(|d| PartDone { bodies: usize::from(d.source.is_some()), ..Default::default() }).collect();
         let runner = Runner { cli: PathBuf::new(), dir: std::env::temp_dir().join("sw2sc-linked-test-none"), n: AtomicUsize::new(0) };
-        let options = Options { features: false, joints: false, jobs: 1, overwrite: false };
+        let options = Options { features: false, part_time: None, joints: false, jobs: 1, overwrite: false };
         let w = Writer { plan: &plan, folder: Path::new("."), runner: &runner, parts: &parts, options: &options };
         // the one shim that can be placed is where it belongs
         let list = json!({"components": [
@@ -1202,7 +1325,7 @@ mod tests {
         let plan = plan(&machine(), &found, &listed(SIZES, &[0, 1, 2]));
         let parts: Vec<PartDone> = plan.parts.iter().map(|_| PartDone { bodies: 1, ..Default::default() }).collect();
         let runner = Runner { cli: PathBuf::new(), dir: std::env::temp_dir().join("sw2sc-linked-test-none"), n: AtomicUsize::new(0) };
-        let options = Options { features: false, joints: false, jobs: 1, overwrite: false };
+        let options = Options { features: false, part_time: None, joints: false, jobs: 1, overwrite: false };
         let w = Writer { plan: &plan, folder: Path::new("."), runner: &runner, parts: &parts, options: &options };
         let (p0, p100, p200, p300) = (placement(&at(0.0)).unwrap(), placement(&at(0.1)).unwrap(), placement(&at(0.2)).unwrap(), placement(&at(0.3)).unwrap());
         // as SolidCraft saves it: the wheel's own placements once, numbered its way
@@ -1230,7 +1353,7 @@ mod tests {
         ]);
         let plan = plan(&t, &found, &listed(&[], &[]));
         let runner = Runner { cli: PathBuf::new(), dir: std::env::temp_dir().join("sw2sc-linked-test-none"), n: AtomicUsize::new(0) };
-        let options = Options { features: false, joints: false, jobs: 1, overwrite: false };
+        let options = Options { features: false, part_time: None, joints: false, jobs: 1, overwrite: false };
         let w = Writer { plan: &plan, folder: Path::new("."), runner: &runner, parts: &[], options: &options };
         let names: Vec<&str> = plan.assemblies[2].children.iter().map(|c| w.name(c.target)).collect();
         assert_eq!(names, ["arm", "arm [long]"]);

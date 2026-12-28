@@ -15,6 +15,7 @@ pub mod extrudeends;
 pub mod planes;
 pub mod read;
 pub mod regions;
+mod lofts;
 pub mod ribs;
 pub mod sketch;
 pub mod splines;
@@ -62,6 +63,7 @@ pub const FILLET: &str = "Fillet_c";
 pub const CHAMFER: &str = "Chamfer_c";
 pub const HOLE: &str = "moHoleWzd_c";
 pub const MIRRORS: [&str; 2] = ["moMirrorPattern_c", "moMirrorSolid_c"];
+pub const GUSSET: &str = "moGusset_c";
 pub const THREAD: &str = "moSweepThread_c";
 pub const CUT: &str = "moICE_c";
 /// Sheet metal: the part's sheet metal settings (thickness, bend radius, K-factor) and its first
@@ -210,6 +212,8 @@ pub fn straight_pattern_directions(sk: &Sketch, choice: usize) -> Vec<V3> {
 
 #[derive(Clone, Debug, Default)]
 pub struct Sketch {
+    /// The plane its own transform puts it on, tried only where no other way matches.
+    pub kept_plane: Option<Frame>,
     pub name: String,
     pub offset: usize,
     /// One past the sketch's records (its feature boundary).
@@ -316,6 +320,9 @@ pub struct Sketch {
     pub shown: IndexMap<String, String>,
     /// The unit it shows lengths in, as mm.
     pub shown_unit: Option<f64>,
+    /// The sketch's further offsets as its file places them: entry number, signed distance and
+    /// a point on the source curve with the point of the offset one beside it (m).
+    pub offset_entries: Vec<(u32, f64, [(f64, f64); 2])>,
     /// Model parameters its dimensions drive (filled by the design writer).
     pub params: Vec<serde_json::Value>,
     /// Offset loops: {loop, sources, param, value} (SolidCraft ids).
@@ -332,6 +339,9 @@ pub struct Sketch {
     pub long_arcs: BTreeSet<usize>,
     /// Arc index -> the end its record starts at, going anticlockwise.
     pub arc_starts: BTreeMap<usize, u32>,
+    /// (start, end, centre) of arcs as their curve records say they are drawn anticlockwise:
+    /// only the way the search tries first.
+    pub arc_senses: BTreeSet<(u32, u32, u32)>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -355,7 +365,10 @@ pub struct Relation {
     pub groups: Vec<Vec<Handle>>,
 }
 
-fn same_frame(a: &Frame, b: &Frame) -> bool {
+/// How a plane taken from the sketch's own transform is marked.
+pub(crate) const SKETCH_TRANSFORM: &str = "the sketch's transform";
+
+pub(crate) fn same_frame(a: &Frame, b: &Frame) -> bool {
     a.0.iter().zip(b.0.iter()).all(|(u, v)| u.iter().zip(v).all(|(p, q)| (p - q).abs() < 1e-9))
         && a.1.iter().zip(b.1.iter()).all(|(p, q)| (p - q).abs() < 1e-9)
 }
@@ -426,6 +439,9 @@ impl Sketch {
         self.planes.get(self.choice).map_or_else(|| "no plane reference found".into(), |p| p.1.clone())
     }
 }
+
+/// A flat face of the part's solid: (a point on it, its normal, its vertices), mm.
+pub type OwnFace = ([f64; 3], [f64; 3], Vec<[f64; 3]>);
 
 #[derive(Clone, Debug, Default)]
 pub struct Feature {
@@ -516,6 +532,13 @@ pub struct Feature {
     pub alt_kind: Option<String>,
     /// A boss that doesn't join the bodies it touches.
     pub own_body: bool,
+    /// An extrude whose "From" is not its sketch's plane: 1 a surface, face or plane, 2 a vertex, 3 an offset.
+    pub start_from: Option<u8>,
+    /// The distance of an extrude's "From: Offset" (`start_from` 3).
+    pub start_offset_mm: Option<f64>,
+    /// A cut limited to some of the part's bodies: per body it names, the feature whose face
+    /// names it. Empty: every body the cut reaches.
+    pub scope: Vec<u32>,
     /// An extrude of a sketch with no curves of its own: a face of the body's outline (chosen in the rebuild).
     pub from_face: bool,
     /// A mirror's (or shell's) face.
@@ -549,8 +572,14 @@ pub struct Feature {
     pub combine_bodies: Vec<u32>,
     /// A sweep's path sketch (its profile sketch is `profile`).
     pub path: Option<String>,
+    /// A loft's profile sketches, in the order it goes through them.
+    pub sections: Vec<String>,
+    /// The sketches a loft's guide curves are drawn in.
+    pub guides: Vec<String>,
     /// A helical sweep's recorded pitch in mm and number of turns.
     pub helix: Option<(f64, f64)>,
+    /// A sweep of a circle of this diameter (mm) along its path: no profile sketch is drawn.
+    pub circle_mm: Option<f64>,
     /// A scale's factors (x, y, z).
     pub scale: Option<[f64; 3]>,
     /// A body move's translation (mm).
@@ -571,6 +600,9 @@ pub struct Feature {
     pub edge_lines: Vec<Option<[[f64; 3]; 2]>>,
     /// A fillet's own faces in the part's solid, where all are cylinders: (point, axis, radius), mm.
     pub round_axes: Vec<([f64; 3], [f64; 3], f64)>,
+    /// A chamfer's own flat faces in the part's solid, where any survive: what the search's edge
+    /// choices are checked against (never a source of the edges).
+    pub own_faces: Vec<OwnFace>,
     /// A draft's angle (degrees).
     pub draft_deg: Option<f64>,
     /// Earlier side source id, side count, and neutral-end source id.

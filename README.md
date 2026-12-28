@@ -66,6 +66,11 @@ models, and some feature and surface layouts. The converters retain saved placem
 a joint or pattern cannot be verified. See [ISSUES.md](ISSUES.md) and
 [ROADMAP.md](ROADMAP.md) for current work.
 
+**Known limitation: swept round bars.** SolidWorks can save the bends of a circle swept along
+arcs as spline surfaces a few thousandths of a millimetre off the true shape. The rebuilt tree
+uses the true shape, so its volume can differ from the saved solid by a few thousandths of a
+percent. The converter accepts up to 0.005% for such files (0.001% otherwise).
+
 ## SolidCraft plugin: open `.sldprt` and `.sldasm` files directly
 
 `plugin/` is the same converter in Rust, built as a SolidCraft importer plugin: File › Open
@@ -99,6 +104,21 @@ Every joint is checked to leave each part where SolidWorks placed it; the import
 the mates left out and why (most: mates left over in the file from an earlier state of the
 assembly).
 
+### Rounds that differ slightly
+
+Where an inside round (a fillet at the foot of a boss, say) is wider than the face it runs onto,
+SolidWorks keeps that face's edge and ends the round on it. SolidCraft carries the side face on
+up and trims the round with it. That leaves a very small step, and a volume a little different
+from the original:
+
+![A cut through the corner: SolidCraft's round ends slightly above the top edge, SolidWorks' on it](docs/images/round-past-an-edge.svg)
+
+The plugin normally rejects such a rebuild and opens the part as its solid. To keep the feature
+tree instead, tick **Keep the feature tree when a round differs slightly** in the import dialog
+(off by default). The tree is then kept when it has a fillet and is within 0.01% of the part's
+volume, and the import report says by how much it differs. The box does not change how
+SolidCraft builds the round, and it does not check that the whole difference is at the round.
+
 ## Large assemblies: a folder of linked files
 
 A large assembly opened as one design holds every part's geometry in one file. `sw2sc-linked`
@@ -112,13 +132,27 @@ cargo build --release --manifest-path plugin/Cargo.toml -p sw2sc-core
 plugin/target/release/sw2sc-linked "My Assembly.SLDASM" "My Assembly (SolidCraft)"
 ```
 
-Then open the `.scasm` named after the assembly. It takes the parts as their solids;
-`--features` rebuilds their feature trees, as opening a single part does, and can take hours.
+The Python converter does the same, with the same options (no Rust build needed):
+
+```powershell
+python -m sw2sc linked "My Assembly.SLDASM" "My Assembly (SolidCraft)"
+```
+
+It searches for a part's tree more slowly, so `--part-time` leaves more parts as solids.
+
+Then open the `.scasm` named after the assembly. Each part has its feature tree, with its
+sketches, constraints and dimensions, rebuilt as opening a single part does and checked against
+that part's own solid in the configuration placed; where it doesn't match, or takes longer than
+`--part-time` seconds (default 300), the part comes in as its solid and the report says so.
+`--solids` skips the trees, which is much faster.
 
 * A part placed in several configurations (a screw's sizes) becomes a file per configuration,
   where the part file holds their solids.
 * Hidden and suppressed components are hidden, mates become joints where every part stays
-  where it is (`--no-joints` leaves them out). Component patterns come as single placements.
+  where it is (`--no-joints` leaves them out).
+* The assemblies' own linear and circular component patterns become SolidCraft component patterns,
+  in the top assembly and in each subassembly. One that isn't found among the placements, or
+  would move a part, stays single placements, with a note.
 * The target folder must be new or empty, unless `--overwrite` is given.
 * At the end the program opens the top assembly and compares every part's place and bodies with
   SolidWorks'. What it couldn't carry over is listed in `import-report.json` in the folder.

@@ -55,6 +55,8 @@ class Report:
     stats: dict[str, int] = field(default_factory=dict)
     # component id -> the SolidWorks file it was read from (parts and subassemblies)
     component_files: dict[int, str] = field(default_factory=dict)
+    # component id -> the path SolidWorks saved for its file
+    model_paths: dict[int, str] = field(default_factory=dict)
 
     def warn(self, msg: str) -> None:
         if msg not in self.warnings:
@@ -261,6 +263,7 @@ def convert(path: str, search_dir: str | None = None, with_geometry: bool = True
             comp: dict = {"id": cid, "name": short, "parent": parent_comp}
             d = doc_for(md.file_path) if md.file_path else None
             found = index.find(md.file_path, here) if md.file_path else None
+            rep.model_paths[cid] = md.file_path
             if found:
                 rep.component_files[cid] = found
             if found and d is not None and md.doc_type != "ASSEMBLY" and not found.lower().endswith(".sldasm"):
@@ -445,6 +448,9 @@ def _renumbered_features(built: dict, base: int, cid) -> list:
         g = dict(f, id=remap[f["id"]])
         if "sketch" in g and isinstance(g["sketch"], int):
             g["sketch"] = remap[g["sketch"]]
+        for key in ("sections", "rails"):      # a loft's profiles and guide curves
+            if g.get(key):
+                g[key] = [dict(x, sketch=remap[x["sketch"]]) if x.get("sketch") in remap else x for x in g[key]]
         if g.get("path_sketch") is not None:
             g["path_sketch"] = remap[g["path_sketch"]]   # a sweep's path
         if isinstance(g.get("points"), dict) and isinstance(g["points"].get("sketch"), int):

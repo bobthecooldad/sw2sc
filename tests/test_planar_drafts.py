@@ -181,6 +181,10 @@ def test_recorded_draft_reads_plane_direction_and_points():
         return recorded_draft(b, 1, len(b))
     assert read() == ([[10, 0, 5], [0, 10, 5]], [0, 0, 2], [0, 0, 1], [7, 7])
     assert read(zeros=12) == read()                     # the older form
+    b = draft_record()
+    at = b.index(header(), 2) + len(header())
+    far = b[:at] + bytes(101) + b[at:]                  # a face named 120 bytes into its wrapper
+    assert recorded_draft(far, 1, len(far)) == read()
     assert read(reverse=1)[2] == [0, 0, -1]
     assert read(reverse=2) is None                      # unknown direction word
     assert read(form=1) is None                         # another form of draft

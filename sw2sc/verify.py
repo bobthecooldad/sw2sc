@@ -791,10 +791,10 @@ def fully_decoded(feats: list | None) -> bool:
         return False
     # a part whose whole solid is imported bodies has nothing left to decode: its tree
     # rebuilds from the imports alone (verified: 2x5 header, M3 Square Nut match exactly)
-    if not (kinds & {"boss", "cut", "revolve", "revcut", "sweep", "sheetbase"}) and \
+    if not (kinds & {"boss", "cut", "revolve", "revcut", "sweep", "loft", "sheetbase"}) and \
             any(f.kind == "import" and f.import_body for f in feats):
         return True
-    return bool(kinds & {"boss", "cut", "revolve", "revcut", "sweep", "sheetbase"})  # fillets need a solid first
+    return bool(kinds & {"boss", "cut", "revolve", "revcut", "sweep", "loft", "sheetbase"})  # fillets need a solid first
 
 
 def dimension_is_linked(name: str, params: dict, linked: set) -> bool:
@@ -830,7 +830,7 @@ def _reference_has_no_volume(feats: list, reference: dict, ref: dict) -> str | N
     solid, that it opens as surfaces is a fault of its own. A surface part whose tree deletes
     bodies can still end as surfaces."""
     kinds = {f.kind for f in feats}
-    if ref["volume"] or not kinds & {"boss", "revolve", "sweep", "rib", "sheetbase"}:
+    if ref["volume"] or not kinds & {"boss", "revolve", "sweep", "loft", "rib", "sheetbase"}:
         return None
     steps = [f["step"] for f in reference.get("features", []) if isinstance(f.get("step"), str)]
     if any("MANIFOLD_SOLID_BREP" in s or "BREP_WITH_VOIDS" in s for s in steps):
@@ -1165,6 +1165,116 @@ def _line_length(sk):
                if n not in sk.construction and p in sk.points and q in sk.points)
 
 
+def _near_edge(face, ends, reach):
+    """How far the furthest corner of a face is from the line of a straight edge, where the edge
+    runs along the face's plane, just off it, with all the face's corners within `reach` of it and
+    some of the face beside it; None elsewhere."""
+    tol = 0.01
+    p, n, corners = face
+    a, b = ends
+    along = [b[i] - a[i] for i in range(3)]
+    length = math.sqrt(sum(x * x for x in along))
+    if length < 1e-6 or not corners:
+        return None
+    u = [x / length for x in along]
+    off = abs(sum((a[i] - p[i]) * n[i] for i in range(3)))
+    if abs(sum(u[i] * n[i] for i in range(3))) > 1e-5 or off < tol or off > reach - tol:
+        return None
+    far, ts = 0.0, []
+    for c in corners:
+        r = [c[i] - a[i] for i in range(3)]
+        t = sum(r[i] * u[i] for i in range(3))
+        far = max(far, math.sqrt(max(sum(x * x for x in r) - t * t, 0.0)))
+        ts.append(t)
+    return far if far < reach + tol and max(ts) > tol and min(ts) < length - tol else None
+
+
+def _made_by(face, ends, back):
+    """Whether chamfering the straight edge between `ends`, set back by `back`, could have left
+    this flat face: near it, with a corner one setback from it and none further."""
+    far = _near_edge(face, ends, max(back))
+    return far is not None and any(abs(far - d) < 0.01 for d in back)
+
+
+def _on_plane(built, face):
+    """Whether a built face lies in the plane of one of the part's faces."""
+    p, n, _corners = face
+    m, q = built.get("plane_normal"), built.get("point")
+    return (bool(m) and bool(q) and abs(sum(m[i] * n[i] for i in range(3))) > 1 - 1e-6
+            and abs(sum((q[i] - p[i]) * n[i] for i in range(3))) < 1e-2)
+
+
+def _ways_on_own_faces(cli, tmp, f, flips, build):
+    """Only the ways that leave the most of a chamfer's own faces where the part has them: two ways
+    can share their volume and area (a corner's two setbacks swapped)."""
+    from . import fillets
+    missed = []
+    for flip in flips:
+        d, r = build(flip)
+        if not r or r["errors"]:
+            missed.append(None)   # (it may still build without the tangent chain)
+            continue
+        built = fillets.body_faces(d, cli, tmp) or []
+        missed.append(sum(not any(_on_plane(b, face) for b in built) for face in f.own_faces))
+    least = min((m for m in missed if m is not None), default=None)
+    return [w for w, m in zip(flips, missed) if m is None or m == least]
+
+
+def _by_own_faces(cli, design, tmp, f, feats, found):
+    """A chamfer's edge sets, checked against the chamfers' own faces in the part's solid. Edges
+    that fit this chamfer's faces are added to each set that has room, and an edge that fits a later
+    chamfer's faces (and none of this one's) may be taken out: SolidWorks can keep naming an edge
+    that was since given to another chamfer. Those that could have made more of this one's faces go
+    first, then those with fewer of a later one's edges, then those with more edges, then those with
+    fewer edges that made no face (a face may be gone since)."""
+    from . import fillets
+    at = next((i for i, g in enumerate(feats) if g.name == f.name), 0)
+    later = [g for g in feats[at + 1:] if g.kind == "chamfer" and g.own_faces]
+    if not f.own_faces and not later:
+        return found
+
+    def backs(g):
+        first = g.radius_mm or 0.0
+        second = g.chamfer_mm2
+        if second is None:
+            second = first if g.chamfer_deg is None else first * math.tan(math.radians(g.chamfer_deg))
+        return first, second
+    records = []
+    fillets.body_edges(design, cli, tmp, records=records)
+    edges = {r["name"]: (r["mid"], r["start"], r["end"]) for r in records
+             if r.get("name") and r.get("mid") and r.get("start") and r.get("end")}
+
+    def fits(g, name):
+        e = edges.get(name)
+        return e is not None and any(_made_by(face, e[1:], backs(g)) for face in g.own_faces)
+    own = [n for n in edges if fits(f, n)]
+    # a chamfer with faces of its own that no edge here could have made: an earlier step left its
+    # edges gone
+    # (a face a later step trimmed may reach no setback from its edge: looked for loosely here)
+    reach = 3 * max(backs(f))
+    if f.own_faces and not any(_near_edge(face, e[1:], reach) is not None for face in f.own_faces for e in edges.values()):
+        return []
+    claimed = {n for n in edges if n not in own and any(fits(g, n) for g in later)}
+
+    def names(s):
+        return frozenset(n for _mid, n in s[0])
+    count = len(f.edges)
+    more = []
+    for chosen, amaps in list(found) + [([], [])]:
+        kept = [(m, n) for m, n in chosen if n not in claimed]
+        kept += [(edges[n][0], n) for n in own if all(n != k for _m, k in kept)]
+        s = (kept, amaps)
+        if 0 < len(names(s)) <= count and all(names(o) != names(s) for o in list(found) + more):
+            more.append(s)
+
+    def key(solution):
+        chosen = names(solution)
+        lines = [edges[n][1:] for n in chosen if n in edges]
+        lost = sum(not any(_made_by(face, e, backs(f)) for e in lines) for face in f.own_faces)
+        return lost, len(chosen & claimed), -min(len(chosen), count), len(chosen - set(own))
+    return sorted(list(found) + more, key=key)
+
+
 def _design_edges(cli, design, tmp, seams=True):
     """Every edge of the design's bodies as (start, end, mid, length), mm. Without `seams`, not
     those one face alone has: a round face is slit there, a place no shape shows."""
@@ -1435,6 +1545,13 @@ def _search(name, feats, extr, revs, sk_list, options, rev_opts, path, cli, ref,
     edges = _reference_edges(cli, ref_path) if needs_edges else []
     needs_planes = any(f.name in next_sketches and len(f.sketch.planes) > 1 for f in sk_list)
     reference_planes = _reference_planes(cli, ref_path) if needs_planes else []
+    # the part's own round faces, where a sketch with circles or arcs has more than one plane
+    from . import fillets
+    faces = []
+    if ref_path and os.path.isfile(ref_path) and any(len(f.sketch.planes) > 1 and (f.sketch.circles or f.sketch.arcs) for f in sk_list):
+        with open(ref_path, encoding="utf-8") as fh, tempfile.TemporaryDirectory(prefix="sw2sc-faces-") as work:
+            faces = fillets.body_faces(json.load(fh), cli, work) or []
+
     def frame_rank(f, k):
         hole = any(g.kind == "hole" and g.profile == f.name for g in feats)
         tab = any(g.kind == "sheettab" and g.profile == f.name for g in feats)
@@ -1450,7 +1567,10 @@ def _search(name, feats, extr, revs, sk_list, options, rev_opts, path, cli, ref,
                        if f.name in next_sketches and reference_planes else False)
         # the ends of an extrusion's own depth say which plane it starts from
         unrecorded = depth_misfit(feats, f.name, frame)
-        return (unrecorded, unsupported, center_rank, _end_face_plane_rank(feats, f.name, f.sketch.planes[k][2]), on_edges, outside(f, k), aligned,
+        # circles and arcs drawn where the part has a round face of that size about their axis
+        extruded = any(g.kind in ("boss", "cut") for g in users)
+        off_rounds = -_on_rounds(f.sketch, frame, faces) if extruded and faces else 0
+        return (unrecorded, unsupported, center_rank, _end_face_plane_rank(feats, f.name, f.sketch.planes[k][2]), off_rounds, on_edges, outside(f, k), aligned,
                 _plane_source_rank(f.sketch.planes[k][2]) if guided else 0)
     plane_orders = [sorted(range(len(f.sketch.planes)), key=lambda k, f=f: frame_rank(f, k)) for f in sk_list]
     shown = {"sweeps:" + f.name: frozenset(turned) for f, order in zip(sk_list, plane_orders) if order and edges
@@ -1536,6 +1656,27 @@ def _first_extrude_directions(feats, sketch, frame):
     return ("negative", "positive", "symmetric") if not f.mid_plane and offset < -0.05 else normal_order
 
 
+def _on_rounds(sk, frame, faces) -> int:
+    """How many of a sketch's circles and arcs, on `frame`, lie about the axis of a cylinder of the
+    same radius among `faces`."""
+    (x, y, n), t = frame
+    rounds = [(sk.points[c], r) for i, (c, r) in enumerate(sk.circles)
+              if i not in sk.construction_circles and c in sk.points]
+    rounds += [(sk.points[c], math.hypot(sk.points[a][0] - sk.points[c][0], sk.points[a][1] - sk.points[c][1]))
+               for i, (a, _b, c) in enumerate(sk.arcs)
+               if i not in sk.construction_arcs and i not in sk.arc_construction and a in sk.points and c in sk.points]
+
+    def about(c, r, cyl):
+        if abs(cyl["radius"] - r * 1000) > 0.01:
+            return False
+        d = [(t[i] + c[0] * x[i] + c[1] * y[i]) * 1000 - cyl["origin"][i] for i in range(3)]
+        along = sum(a * b for a, b in zip(d, cyl["axis"]))
+        off = math.sqrt(max(sum(v * v for v in d) - along * along, 0.0))
+        return abs(sum(a * b for a, b in zip(cyl["axis"], n))) > 1 - 1e-6 and off < 0.01
+
+    return sum(any(f.get("cylinder") and about(c, r, f["cylinder"]) for f in faces) for c, r in rounds)
+
+
 def _end_face_plane_rank(feats, sketch, source):
     """Prefer a recorded face frame to an inferred offset for an end reference."""
     if not any(f.kind in ("boss", "cut") and getattr(f, "profile", None) == sketch and getattr(f, "end_face", None)
@@ -1588,7 +1729,7 @@ def _can_trim_after(feats, f):
     if at is None:
         return False
     prior_cut = any(x.kind in ("cut", "hole") for x in feats[:at + 1])
-    trims = ("cut", "hole", "revcut", "sweepcut", "fillet", "chamfer", "draft", "sheetconvert", "deletebody", "thicken", "split", "surfcut",
+    trims = ("cut", "hole", "revcut", "sweepcut", "loftcut", "fillet", "chamfer", "draft", "sheetconvert", "deletebody", "thicken", "split", "surfcut", "combine",
              "sheetbase", "sheettab", "sheetedge", "sheetcorner", "sheetclose", "sheetfold")
     return any(x.kind in trims or getattr(x, "alt_kind", None) == "cut"
                or (x.kind in ("pattern", "mirror") and prior_cut) for x in feats[at + 1:])
@@ -2194,7 +2335,7 @@ def _copies_nothing_added(order, k) -> bool:
     names = _record_sources(order[k], order[:k])
     if not names:
         return False
-    return all(any(g.name == n and (g.kind in ("cut", "hole", "revcut", "sweepcut") and g.alt_kind != "boss"
+    return all(any(g.name == n and (g.kind in ("cut", "hole", "revcut", "sweepcut", "loftcut") and g.alt_kind != "boss"
                                     or g.kind in ("pattern", "mirror") and _copies_nothing_added(order, j))
                    for j, g in enumerate(order[:k])) for n in names)
 
@@ -2202,7 +2343,7 @@ def _copies_nothing_added(order, k) -> bool:
 def _only_takes_away(rest) -> bool:
     """Whether these features can only take material away. A fillet or chamfer fills an inside
     corner, and a pattern or mirror may copy a boss: they may add."""
-    return all(f.kind in ("sketch", "absorbed", "plane", "hole", "revcut", "sweepcut", "shell", "surfcut")
+    return all(f.kind in ("sketch", "absorbed", "plane", "hole", "revcut", "sweepcut", "loftcut", "shell", "surfcut")
                or (f.kind == "cut" and getattr(f, "alt_kind", None) != "boss") for f in rest)
 
 
@@ -2497,7 +2638,7 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
     import math as _m
     sheet_ops = ("sheetbase", "sheettab", "sheetedge", "sheetcorner", "sheetclose", "sheetfold", "sheetconvert", "thicken")
     order = [f for f in feats if f.kind in ("boss", "cut", "revolve", "revcut", "fillet", "chamfer", "hole", "mirror", "thread", "pattern", "dome", "rib", "split",
-                                            "sweep", "sweepcut", "shell", "scale", "draft", "moveface", "surfcut", "deletebody", *sheet_ops)]
+                                            "sweep", "sweepcut", "loft", "loftcut", "shell", "scale", "draft", "moveface", "surfcut", "deletebody", "combine", *sheet_ops)]
     # a scale changes the solid's size and place: before it, neither the volume bounds nor the
     # part's box say anything about the solid built so far
     first_scale = next((k for k, f in enumerate(order) if f.kind == "scale"), len(order))
@@ -2545,7 +2686,7 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
         f = order[k]
         if f.kind == "boss" or f.kind == "cut" and f.alt_kind == "boss":
             return most(f)
-        if f.kind in ("cut", "hole", "revcut", "sweepcut", "shell") and f.alt_kind in (None, "cut"):
+        if f.kind in ("cut", "hole", "revcut", "sweepcut", "loftcut", "shell") and f.alt_kind in (None, "cut"):
             return 0.0
         if f.kind in ("fillet", "chamfer"):
             return _rounds_fill(f, ext / 2) if ext else None
@@ -2569,7 +2710,7 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
             return 0.0, _hole_takes(f, feats)
         if f.kind in ("fillet", "chamfer"):
             return (_round_changes(f, lengths),) * 2
-        if f.kind in ("cut", "revcut", "sweepcut", "shell"):
+        if f.kind in ("cut", "revcut", "sweepcut", "loftcut", "shell"):
             return (most(f) if f.kind == "cut" and f.alt_kind == "boss" else 0.0), None
         if f.kind in ("mirror", "pattern"):
             return (0.0 if _copies_nothing_added(order, k) else None), None
@@ -2614,7 +2755,7 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
 
     # whether anything still to come after step i can add material (and so grow the solid's box):
     # cuts, holes, fillets, chamfers and shells never reach past the solid they work on
-    add_after = [any(x.kind in ("boss", "revolve", "sweep", "mirror", "pattern", "thread", "dome", "rib", "scale", "import", *sheet_ops)
+    add_after = [any(x.kind in ("boss", "revolve", "sweep", "loft", "mirror", "pattern", "thread", "dome", "rib", "scale", "import", *sheet_ops)
                      or getattr(x, "alt_kind", None) == "boss" for x in feats[feats.index(f) + 1:]) for f in order]
 
     takes_only = [_only_takes_away(feats[feats.index(f) + 1:]) for f in order]
@@ -2764,7 +2905,7 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                 yield from step(i, choices, dict(picked, **{"profile_lines:" + f.profile: lines}), vol, planes)
         if f.kind in ("boss", "cut"):
             seen = []
-            first = not any(x.kind in ("boss", "cut", "revolve", "revcut", "sweep", *sheet_ops) for x in order[:i]) and \
+            first = not any(x.kind in ("boss", "cut", "revolve", "revcut", "sweep", "loft", *sheet_ops) for x in order[:i]) and \
                 not any(x.kind == "import" for x in feats[:feats.index(f)])
             ops = _extrude_ops(f, first)
             if getattr(f, "from_face", False):
@@ -3168,6 +3309,17 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                 seen.append(key)
                 yield from advance(choices, p2, res["volume"])
             return
+        if f.kind in ("loft", "loftcut"):
+            # ruled from section to section where the guides run so, following the guides as
+            # rails, then without them
+            for way in ("ruled", "rails", "plain"):
+                if (way != "plain" and not f.guides) or (way == "ruled" and len(f.sections) < 3):
+                    continue
+                p2 = dict(picked, **{"loft:" + f.name: way})
+                _d, res = _prefix(name, feats, choices, planes, constraints, p2, f.name, cli, tmp)
+                if ok(res, i, planes) and reachable(res, i):
+                    yield from advance(choices, p2, res["volume"])
+            return
         if f.kind in ("sweep", "sweepcut"):
             if f.helix:
                 # The circle supplies the axis, while the sweep sketch supplies the section.
@@ -3219,8 +3371,10 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
             for side in (None, 0, 1, -1):
                 if (side is None and not f.rib) or (side is not None and f.rib and built):
                     continue
-                for extend, flip in ((True, False), (True, True), (False, False), (False, True)):
-                    p2 = dict(picked, **{"rib:" + f.name: (flip, extend, side)})
+                # (a drafted wall may lean either way: its record doesn't say)
+                for extend, flip, lean in ((e, fl, n) for n in ((False, True) if f.draft_deg else (False,))
+                                           for e, fl in ((True, False), (True, True), (False, False), (False, True))):
+                    p2 = dict(picked, **{"rib:" + f.name: (flip, extend, side, lean)})
                     d, res = _prefix(name, feats, choices, planes, constraints, p2, f.name, cli, tmp)
                     if not any(g["name"] == f.name for g in d["features"]):
                         break
@@ -3433,6 +3587,26 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                 return
             yield from advance(choices, picked, r["volume"])
             return
+        if f.kind == "combine":
+            # as many bodies as there are so far: all of them joined, or the others cut from one
+            _d, r0 = _prefix(name, feats, choices, planes, constraints, picked, f.name, cli, tmp)
+            names = list((r0 or {}).get("bodies") or [])
+            if len(names) < 2 or len(names) != len(f.combine_bodies):
+                return
+            seen = []
+            for op in [o for o in ("join", "cut") if f.combine in (None, o)]:
+                for target in names[:1] if op == "join" else names:
+                    got = {"target": target, "tools": [n for n in names if n != target], "op": op}
+                    p2 = dict(picked, **{"combine:" + f.name: got})
+                    _d, r = _prefix(name, feats, choices, planes, constraints, p2, f.name, cli, tmp)
+                    if not ok(r, i, planes) or not reachable(r, i):
+                        continue
+                    key = geometry_key(r)
+                    if key in seen:
+                        continue
+                    seen.append(key)
+                    yield from advance(choices, p2, r["volume"])
+            return
         if f.kind == "deletebody":
             # which body or bodies it removed: the split-off pieces (one cut can leave several),
             # any one body, or the cutting sheets
@@ -3483,6 +3657,8 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
             return
         flips = [False, True] if f.kind == "chamfer" and (f.chamfer_mm2 is not None or abs(f.chamfer_deg - 45) > 1e-6) else [False]
         found = fillets.rounded_first(fillets.candidates(d, f, feats, cli, tmp, picked.get(""), ref_edges), ref_edges)
+        if f.kind == "chamfer" and any(g.kind == "chamfer" and g.own_faces for g in feats):
+            found = _by_own_faces(cli, d, tmp, f, feats, found)
         if f.name in rounds_gone:
             # SolidCraft can't build it: kept suppressed, on the edges that fit best
             found = [x for x in found if x[0]]
@@ -3495,7 +3671,12 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
             half = fillets.full_round_radius(d, edges, cli, tmp) if f.full_round else None
             if f.full_round and half is None:
                 continue
-            for flip in flips:
+            ways = flips
+            if f.kind == "chamfer" and f.own_faces and len(flips) > 1:
+                ways = _ways_on_own_faces(cli, tmp, f, flips, lambda flip: _prefix(
+                    name, feats, choices, planes, constraints, dict(picked, **{f.name: edges, "": amaps, "flip:" + f.name: flip}),
+                    f.name, cli, tmp))
+            for flip in ways:
                 p2 = dict(picked, **{f.name: edges, "": amaps, "flip:" + f.name: flip})
                 if f.full_round:
                     p2["round:" + f.name] = half
@@ -3506,6 +3687,18 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                     _d, r3 = _prefix(name, feats, choices, planes, constraints, p3, f.name, cli, tmp)
                     if r3 and not r3["errors"]:
                         p2, r = p3, r3
+                if f.kind == "fillet" and not f.full_round and r and len(edges) > 1:
+                    # one picked edge SolidCraft says the round takes the whole of: the others
+                    # without it (the shape check then says whether SolidWorks rounded it)
+                    at = next((a for a in map(_left_out.whole_edge_at, r["errors"]) if a), None)
+                    if at:
+                        far = lambda e: sum((e[0][k] - at[k]) ** 2 for k in range(3))
+                        worst = min(range(len(edges)), key=lambda n: far(edges[n]))
+                        if far(edges[worst]) < 1e-4:
+                            p3 = dict(p2, **{f.name: edges[:worst] + edges[worst + 1:]})
+                            _d, r3 = _prefix(name, feats, choices, planes, constraints, p3, f.name, cli, tmp)
+                            if r3 and not r3["errors"]:
+                                p2, r = p3, r3
                 if f.kind == "chamfer" and r and r["errors"]:
                     # the chain ran on along edges SolidWorks didn't name: without it, on every
                     # piece of each circle's rim

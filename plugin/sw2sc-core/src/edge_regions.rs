@@ -27,7 +27,7 @@ type P = (f64, f64);
 
 /// A curve in the sketch's plane, in metres; an arc runs anticlockwise from its first end.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Curve {
+pub(crate) enum Curve {
     Line(P, P),
     Arc(P, P, P),
     Circle(P, f64),
@@ -59,7 +59,7 @@ fn on(p: P, c: Curve) -> bool {
 }
 
 /// Whether two curves meet, each between its ends.
-fn meet(a: Curve, b: Curve) -> bool {
+pub(crate) fn meet(a: Curve, b: Curve) -> bool {
     let mut at: Vec<P> = Vec::new();
     for c in [a, b] {
         if let Curve::Line(p, q) | Curve::Arc(p, q, _) = c { at.extend([p, q]); }
@@ -93,7 +93,7 @@ fn meet(a: Curve, b: Curve) -> bool {
     at.into_iter().any(|p| on(p, a) && on(p, b))
 }
 
-fn drawn(sk: &Sketch, id: &str) -> Option<Curve> {
+pub(crate) fn drawn(sk: &Sketch, id: &str) -> Option<Curve> {
     let n = id.get(1..)?.parse::<usize>().ok()?.checked_sub(1)?;
     let at = |pid: u32| sk.points.get(&pid).copied();
     Some(match id.as_bytes()[0] {

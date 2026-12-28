@@ -33,6 +33,17 @@ def _sw_string_before(blob: bytes, end: int) -> str:
 
 def parasolid_sources(sw: SwFile) -> list[tuple[str, bytes]]:
     """[(body name or '', transmit bytes)] for the first configuration that has geometry."""
+    found = _solids(sw)
+    return found[min(found)] if found else []
+
+
+def configurations_with_solid(sw: SwFile) -> list[int]:
+    """The configurations the part file holds a solid of, by SolidWorks' ids."""
+    return sorted(_solids(sw))
+
+
+def _solids(sw: SwFile) -> dict[int, list[tuple[str, bytes]]]:
+    """The solids of the configurations that have one, by configuration."""
     by_config: dict[int, list[tuple[str, bytes]]] = {}
     for n, blob in sw.streams.items():
         cfg = _config_of(n)
@@ -51,6 +62,7 @@ def parasolid_sources(sw: SwFile) -> list[tuple[str, bytes]]:
                     name = re.sub(r"_\d+$", "", _sw_string_before(blob, i))
                     by_config.setdefault(cfg, []).append((name, sec))
                 i = blob.find(ZLB_GUID, i + 16)
+    out: dict = {}
     for cfg in sorted(by_config):
         found = [(nm, sec) for nm, sec in by_config[cfg] if _has_body(sec)]
         # where the partition holds the part's solid, the named local bodies beside it are bodies
@@ -58,8 +70,8 @@ def parasolid_sources(sw: SwFile) -> list[tuple[str, bytes]]:
         if any(not nm for nm, _sec in found):
             found = [(nm, sec) for nm, sec in found if not nm]
         if found:
-            return found
-    return []
+            out[cfg] = found
+    return out
 
 
 def local_bodies(sw: SwFile) -> dict:
@@ -82,6 +94,22 @@ def local_bodies(sw: SwFile) -> dict:
                     out[name] = sec
             i = blob.find(ZLB_GUID, i + 16)
     return out
+
+
+def record_body(records: bytes) -> bytes | None:
+    """The one body a feature's own records hold (an imported body as it was imported, where the
+    local bodies don't keep it). None if they hold none, or more than one."""
+    found = []
+    i = records.find(ZLB_GUID)
+    while i >= 0:
+        try:
+            sec = unzlb(records[i:])
+        except Exception:
+            sec = b""
+        if sec[:4] == b"PS\x00\x00" and b"(deltas)" not in sec[:80] and b"(partition)" not in sec[:80]:
+            found.append(sec)
+        i = records.find(ZLB_GUID, i + 16)
+    return found[0] if len(found) == 1 else None
 
 
 def body_step(data: bytes, name: str) -> str | None:

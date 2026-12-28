@@ -7,6 +7,7 @@ so a hole, slot or boss that is missing or elsewhere still rejects the rebuild."
 from __future__ import annotations
 
 import math
+import re
 
 SHAPE_REL = 1e-5   # as verify.SHAPE_REL
 # How much smaller (mm) a fillet is made that is exactly as wide as a round or bore beside its
@@ -25,6 +26,18 @@ def refusal(message: str) -> bool:
 def as_wide_as_a_face(errors) -> bool:
     """Whether SolidCraft refused a fillet only because it is as wide as a face beside its edge."""
     return bool(errors) and all("not supported yet" in m and "as wide as a face" in m for m in errors)
+
+
+def whole_edge_at(message: str):
+    """Where the edge is that SolidCraft says a round takes the whole of."""
+    m = re.search(r"at the edge at \(([^)]*)\): its corners take the whole of the edge", message)
+    if not m:
+        return None
+    try:
+        v = [float(x) for x in m.group(1).split(",")]
+    except ValueError:
+        return None
+    return v if len(v) == 3 else None
 
 
 def _point(v):

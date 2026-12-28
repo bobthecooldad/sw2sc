@@ -23,6 +23,7 @@ streams already unpacked and the suffix dropped.
 from __future__ import annotations
 
 import os
+import re
 import struct
 import zlib
 
@@ -94,6 +95,20 @@ def zlb_sections(blob: bytes) -> list[bytes]:
     return out
 
 
+def _config_number(stream: str) -> int | None:
+    m = re.search(r"config-([0-9]+)-", stream, re.IGNORECASE)
+    return int(m[1]) if m else None
+
+
+# Files to be read as one of their configurations: path -> configuration id (`keep_configuration`).
+_ONLY: dict[str, int] = {}
+
+
+def keep_configuration(path: str, config: int) -> None:
+    """From now on in this process, `path` reads without its other configurations' streams."""
+    _ONLY[os.path.normcase(os.path.abspath(path))] = config
+
+
 class SwFile:
     def __init__(self, path: str):
         self.path = path
@@ -112,6 +127,9 @@ class SwFile:
             self._load_v2015(data)
         else:
             raise SwFormatError("not a recognised SolidWorks file")
+        only = _ONLY.get(os.path.normcase(os.path.abspath(path)))
+        if only is not None:
+            self.streams = {n: v for n, v in self.streams.items() if _config_number(n) in (only, None)}
 
     def _load_cfb(self, data: bytes) -> None:
         try:

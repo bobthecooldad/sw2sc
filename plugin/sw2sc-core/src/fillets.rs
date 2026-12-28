@@ -10,6 +10,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::OnceLock;
 
 use regex::Regex;
+use indexmap::IndexMap;
 use serde_json::Value;
 
 use crate::features::{Edge, FaceRef, Feature};
@@ -168,6 +169,14 @@ fn faces_typed(name: &str, type_of: &dyn Fn(i64) -> Option<String>) -> Option<Sc
         if let Some(m) = numbered.captures(&part) {
             // a sheet metal plate's faces that no curve names (its arcs, its holes): numbered
             out.push(("side", m[1].parse().ok()?, format!("face:{}", &m[2])));
+            continue;
+        }
+        static INNER: OnceLock<Regex> = OnceLock::new();
+        let inner = INNER.get_or_init(|| Regex::new(r"^F(\d+):(inner\([^|]*\))(?:#\d+)?$").unwrap());
+        if let Some(m) = inner.captures(&part) {
+            // a shell's inside faces (`F3:inner(F2:side:l4)`): SolidWorks names each as a side of the
+            // shell
+            out.push(("side", m[1].parse().ok()?, m[2].to_string()));
             continue;
         }
         static PAST: OnceLock<Regex> = OnceLock::new();
@@ -708,7 +717,36 @@ fn solve_skipping(
 /// The edge sets the fillet could round in the design `prefix` (everything before it), each with
 /// the assignments that reach it. Smooth edges (an arc running on from a line) are left out.
 pub fn candidates(prefix: &Value, fillet: &Feature, feats: &[Feature], ev: &mut dyn Evaluator, known: Option<&[Amap]>, part: &[PartEdge]) -> Vec<Solution> {
-    grouped_candidates(prefix, fillet, feats, ev, known, false, part)
+    let out = grouped_candidates(prefix, fillet, feats, ev, known, false, part);
+    if out.is_empty() { through_cut_edges(prefix, fillet, feats, ev) } else { out }
+}
+
+/// A round on the mouth of a cut that goes through: SolidWorks can name the cut's end there, and
+/// SolidCraft's cut has none. The edges where the cut meets the other feature it names, each
+/// alone, then together (the check of the shape says which).
+fn through_cut_edges(prefix: &Value, fillet: &Feature, feats: &[Feature], ev: &mut dyn Evaluator) -> Vec<Solution> {
+    let [(a, b)] = fillet.edges[..] else { return vec![] };
+    let cut = |r: FaceRef| feats.iter().find(|f| f.fid == r.fid && f.kind == "cut");
+    let Some((cut, other)) = cut(b).map(|c| (c, a)).or_else(|| cut(a).map(|c| (c, b))) else { return vec![] };
+    let id = |name: &str| prefix["features"].as_array()?.iter().find(|g| g["name"] == name)?["id"].as_i64();
+    let Some(other) = feats.iter().find(|f| f.fid == other.fid && f.fid != cut.fid) else { return vec![] };
+    let (Some(cut), Some(other)) = (id(&cut.name), id(&other.name)) else { return vec![] };
+    let Some((every, _, _)) = body_edges_records(prefix, ev) else { return vec![] };
+    if every.iter().any(|(p, _, _)| [&p.0, &p.1].iter().any(|f| f.0 == "end" && f.1 == cut)) {
+        return vec![];
+    }
+    let mouths: Vec<(Value, String)> = every.iter()
+        .filter(|(p, _, _)| (p.0 .1, p.1 .1) == (cut, other) || (p.0 .1, p.1 .1) == (other, cut))
+        .map(|(_, mid, name)| (mid.clone(), name.clone()))
+        .collect();
+    if mouths.is_empty() || mouths.len() > 4 {
+        return vec![];
+    }
+    let mut out: Vec<Solution> = mouths.iter().map(|m| (vec![m.clone()], vec![])).collect();
+    if mouths.len() > 1 {
+        out.push((mouths, vec![]));
+    }
+    out
 }
 
 /// Where `candidates` finds none: the edge sets with one of the edges SolidWorks names left out
@@ -1212,10 +1250,46 @@ fn numbered_faces(fillet: &Feature, feats: &[Feature], design_id: &HashMap<u32, 
     out
 }
 
+/// Each edge of the round between a mirror's face and a side: the seams where faces of that
+/// feature meet their own images on the mirror plane, where there are as many as the round's
+/// edges. SolidWorks numbers a mirror's faces apart, so which image it means isn't said.
+fn mirror_seams(fillet: &Feature, design_id: &HashMap<u32, Vec<i64>>, features: &[Value], sc: &[ScEdge]) -> Option<Solution> {
+    let mirrors: HashSet<i64> = features.iter().filter(|f| f["type"] == "mirror").filter_map(|f| f["id"].as_i64()).collect();
+    let mirror_of = |r: &FaceRef| design_id.get(&r.fid)?.iter().copied().find(|d| mirrors.contains(d));
+    let mut wanted = HashSet::new();
+    for (a, b) in &fillet.edges {
+        let (m, side) = match (mirror_of(a), mirror_of(b)) {
+            (Some(m), None) => (m, b),
+            (None, Some(m)) => (m, a),
+            _ => return None,
+        };
+        wanted.insert((m, *design_id.get(&side.fid)?.first()?));
+    }
+    let seams: Vec<(Value, String)> = sc.iter().filter(|((a, b), _, _)| {
+        wanted.iter().any(|&(m, id)| a.0 == "side" && b.0 == "side" && [(a, b), (b, a)].iter().any(|(x, y)| {
+            // a mirrored face is the mirror's own, named for the face it copied
+            x.1 == id && y.1 == m && y.2.starts_with(&format!("F{id}:side:{}@", x.2))
+        }))
+    }).map(|(_, mid, name)| (mid.clone(), name.clone())).collect();
+    (!seams.is_empty() && seams.len() == fillet.edges.len()).then(|| (seams, vec![]))
+}
+
+/// Marks a rib's flat face among its sides (see `candidates_with`).
+const RIB_FLAT: &str = "rib:";
+
 fn candidates_with(prefix: &Value, fillet: &Feature, feats: &[Feature], ev: &mut dyn Evaluator, known: Option<&[Amap]>, less_one: bool, part: &[PartEdge]) -> Vec<Solution> {
     // (a solid's bends: each SolidWorks edge a SolidCraft edge of its own)
     let distinct = fillet.kind == "sheetconvert";
-    let Some((every, raw, records)) = body_edges_records(prefix, ev) else { return vec![] };
+    let Some((mut every, raw, records)) = body_edges_records(prefix, ev) else { return vec![] };
+    // SolidWorks numbers a rib's two flat faces as sides; SolidCraft calls them its start and end
+    let ribs: HashSet<i64> = prefix["features"].as_array().into_iter().flatten().filter(|f| f["type"] == "rib").filter_map(|f| f["id"].as_i64()).collect();
+    for e in &mut every {
+        for face in [&mut e.0 .0, &mut e.0 .1] {
+            if face.0 == "end" && ribs.contains(&face.1) {
+                *face = ("side", face.1, format!("{RIB_FLAT}{}", face.2));
+            }
+        }
+    }
     if every.is_empty() {
         return vec![];
     }
@@ -1264,14 +1338,17 @@ fn candidates_with(prefix: &Value, fillet: &Feature, feats: &[Feature], ev: &mut
             curves.insert(f["id"].as_i64().unwrap_or(0), ids);
         }
     }
+    for id in &ribs {
+        curves.entry(*id).or_default().extend([format!("{RIB_FLAT}start"), format!("{RIB_FLAT}end")]);
+    }
     // a sheet metal plate's numbered faces stand for curves of its sketch too, and an imported
     // body's, and a mirror's or pattern's copies, for the curves they have none of
-    for f in feats_json.iter().filter(|f| f["type"].as_str().is_some_and(|t| t.starts_with("sheet_") || matches!(t, "import" | "mirror" | "pattern"))) {
+    for f in feats_json.iter().filter(|f| f["type"].as_str().is_some_and(|t| t.starts_with("sheet_") || matches!(t, "import" | "mirror" | "pattern" | "shell"))) {
         let id = f["id"].as_i64().unwrap_or(0);
         let mut extra: Vec<String> = Vec::new();
         for e in &sc {
             for fc in [&e.0 .0, &e.0 .1] {
-                let own = fc.2.starts_with("face:") || (matches!(f["type"].as_str(), Some("sheet_flange" | "sheet_tab")) && fc.0 == "side") || fc.2.starts_with("far:") || fc.2.starts_with("near:") || fc.2.contains('@');
+                let own = fc.2.starts_with("face:") || (matches!(f["type"].as_str(), Some("sheet_flange" | "sheet_tab")) && fc.0 == "side") || fc.2.starts_with("far:") || fc.2.starts_with("near:") || fc.2.starts_with("inner(") || fc.2.contains('@');
                 if fc.1 == id && own && !extra.contains(&fc.2) {
                     extra.push(fc.2.clone());
                 }
@@ -1316,8 +1393,14 @@ fn candidates_with(prefix: &Value, fillet: &Feature, feats: &[Feature], ev: &mut
             }
         }
         let out = prefer_own_faces(out, fillet, &raw, &every);
-        let out = include_inherited_edges(out, fillet, &design_id, &sc, prefix, ev);
-        return rank_by_edge_ends(out, fillet, &design_id, &every, &records);
+        let mut out = include_inherited_edges(out, fillet, &design_id, &sc, prefix, ev);
+        out.splice(0..0, shell_loops(fillet, feats, &every));
+        let mut out = rank_by_edge_ends(out, fillet, &design_id, &every, &records);
+        for s in mirror_seams(fillet, &design_id, &feats_json, &sc) {
+            out.retain(|o| o.0 != s.0);
+            out.insert(0, s);
+        }
+        return out;
     }
     let mut more: Vec<Solution> = Vec::new();
     for k in 0..fillet.edges.len() {
@@ -1367,6 +1450,24 @@ fn candidates_with(prefix: &Value, fillet: &Feature, feats: &[Feature], ev: &mut
     };
     more.sort_by_key(|s| clashes(s)); // stable
     include_inherited_edges(more, fillet, &design_id, &sc, prefix, ev)
+}
+
+/// The edge loops round a shell's inside faces that have as many edges as a fillet or chamfer on
+/// the shell's faces names (a tub's floor): SolidWorks can give every inside face one number, so
+/// those numbers don't tell its edges apart.
+fn shell_loops(fillet: &Feature, feats: &[Feature], every: &[ScEdge]) -> Vec<Solution> {
+    let on_shell = |r: &FaceRef| r.side && feats.iter().any(|f| f.fid == r.fid && f.kind == "shell");
+    if !fillet.edges.iter().all(|e| on_shell(&e.0) || on_shell(&e.1)) {
+        return vec![];
+    }
+    let inner = |f: &ScFace| f.2.starts_with("inner(");
+    let mut loops: IndexMap<&ScFace, Vec<(Value, String)>> = IndexMap::new();
+    for ((a, b), mid, name) in every.iter().filter(|e| inner(&e.0 .0) && inner(&e.0 .1)) {
+        for face in [a, b] {
+            loops.entry(face).or_default().push((mid.clone(), name.clone()));
+        }
+    }
+    loops.into_values().filter(|l| l.len() == fillet.edges.len()).map(|l| (l, vec![])).collect()
 }
 
 fn include_inherited_edges(
@@ -1523,6 +1624,22 @@ fn smooth_pairs(design: &Value) -> HashSet<(i64, (String, String))> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_round_on_a_shells_faces_is_offered_each_inside_loop_of_as_many_edges() {
+        let mut shell = crate::features::Feature::new("shell", "Shell1", 0, "");
+        shell.fid = 48;
+        let face = super::FaceRef { side: true, fid: 48, v: 7 };
+        let mut fillet = crate::features::Feature::new("fillet", "Fillet1", 0, "");
+        fillet.edges = vec![(face, face); 3];
+        // a three sided tub: the floor's three edges, and each wall's two beside its neighbours
+        let edge = |a: &str, b: &str| ((("side", 3, format!("inner({a})")), ("side", 3, format!("inner({b})"))), serde_json::json!([0, 0, 0]), format!("{a}|{b}"));
+        let every: Vec<_> = [("w1", "floor"), ("w2", "floor"), ("w3", "floor"), ("w1", "w2"), ("w2", "w3")].iter().map(|(a, b)| edge(a, b)).collect();
+        let out = super::shell_loops(&fillet, &[shell, fillet.clone()], &every);
+        assert_eq!(out.len(), 2); // the floor, and the middle wall's loop
+        assert!(out.iter().any(|s| s.0.iter().all(|x| x.1.ends_with("|floor"))));
+        assert!(super::shell_loops(&fillet, &[fillet.clone()], &every).is_empty());
+    }
+
     #[test]
     fn a_full_rounds_radius_is_half_the_distance_between_its_edges() {
         let line = |name: &str, y: f64| json!({"name": name, "start": [0.0, y, 20.0], "end": [40.0, y, 20.0], "mid": [20.0, y, 20.0], "length": 40.0});
