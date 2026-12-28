@@ -947,7 +947,8 @@ def _only_rounds_differ(cli, d, placed, tmp, ref, ref_path):
     return None
 
 
-def rebuild(feats: list, reference: dict, name: str, cli: str | None = None, placing=None) -> dict | None:
+def rebuild(feats: list, reference: dict, name: str, cli: str | None = None, placing=None,
+            saved_vertices=None) -> dict | None:
     """The feature tree as a SolidCraft design whose rebuild matches `reference` (a design with
     the part's own solid), or None. `placing` turns a design into the one that is delivered: that
     one is compared (`checked`)."""
@@ -1118,7 +1119,7 @@ def _partial_tree(name: str, feats: list, cli: str, tmp: str, ref_path: str) -> 
     solid = late = False
 
     def write(upto=None):
-        d = features.design(name, feats, choices, planes, constraints, picked, upto)
+        d = features.design(name, feats, choices, planes, constraints, picked, upto, saved_vertices)
         return d, d.pop("pending", None)
 
     def measure(d):
@@ -1147,7 +1148,7 @@ def _partial_tree(name: str, feats: list, cli: str, tmp: str, ref_path: str) -> 
             why = "not tried: the time ran out" if past_deadline() else "its edges weren't found"
             for edges, amaps in found[:fillets.choice_limit(f)]:
                 trial = dict(picked, **{feature: edges, "": amaps})
-                d = features.design(name, feats, choices, planes, constraints, trial, feature)
+                d = features.design(name, feats, choices, planes, constraints, trial, feature, saved_vertices)
                 d.pop("pending", None)
                 r = measure(d)
                 if r is None:

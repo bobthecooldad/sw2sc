@@ -10,6 +10,8 @@ Each release has a survey log in `logs/survey-<version>.md`.
 
 - Read stored sketch text contours, font names and size fields for diagnosis in both
   readers. Editable text delivery remains gated on verified placement and geometry.
+- Add an opt-in saved-solid placement gate and frozen native text links that retain the
+  stored contour samples in both design writers.
 
 ## [0.19.3] - 2026-12-28
 

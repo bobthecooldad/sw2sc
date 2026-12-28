@@ -12,7 +12,7 @@ use indexmap::IndexMap;
 use serde_json::{json, Map, Value};
 
 use crate::features::sketch::{select_sketch_loops, with_centres};
-use crate::features::{ribs, Feature, Handle, Sketch};
+use crate::features::{ribs, Feature, Handle, Sketch, V3};
 use crate::pyfmt::{g, repr, round};
 
 pub type Choices = HashMap<String, Value>;
@@ -66,6 +66,31 @@ pub fn param_name(sketch: &str, dim: &str) -> String {
 #[cfg(test)]
 mod external_origin_tests {
     use super::*;
+    use crate::features::sketch_text::{Segment, Text};
+
+    #[test]
+    fn stored_text_requires_a_unique_saved_placement_and_writes_a_frozen_link() {
+        let text = Text {
+            words: "R".into(), display_position: [0.5, 0.0, 0.0], mode: 1,
+            font: Some("Example font".into()), height: Some(0.008), size_hint: Some(0),
+            contours: vec![vec![Segment { kind: 1, points: vec![[0.0,0.0,0.0],[1.0,0.0,0.0]] }]],
+        };
+        let frame = (crate::features::FRONT, [0.0; 3]);
+        let vertices = [[0.5,0.0,0.0], [1.5,0.0,0.0]];
+        let mut sk = Sketch::new("S", 0);
+        sk.planes = vec![(frame, "first".into()), (frame, "duplicate".into())];
+        sk.texts = vec![text.clone()];
+        let written = sketch_feature_with_saved_text(&mut sk, 1, false, &vertices);
+        assert_eq!(written["sketch"]["links"][0]["kind"], "text");
+        assert_eq!(written["sketch"]["links"][0]["frozen"], true);
+        assert_eq!(written["sketch"]["curves"][0]["link"], "j1");
+
+        let shifted = (crate::features::FRONT, [0.0, 1.0, 0.0]);
+        sk.planes.push((shifted, "second placement".into()));
+        let ambiguous_vertices = [vertices.as_slice(), &[[0.5,1.0,0.0],[1.5,1.0,0.0]]].concat();
+        let fallback = sketch_feature_with_saved_text(&mut sk, 1, false, &ambiguous_vertices);
+        assert!(fallback["sketch"].get("links").is_none());
+    }
 
     #[test]
     fn external_origin_coincidence_uses_the_fixed_origin_and_omits_circle_radius_records() {
@@ -971,6 +996,104 @@ pub fn sketch_feature(sk: &mut Sketch, fid: i64, constraints: bool) -> Value {
         result["sketch"]["wire_constraints"] = json!(held);
     }
     result
+}
+
+/// Write stored straight text only where its recorded outline has one corroborated placement on
+/// the saved solid. Otherwise leave the ordinary sketch writer's fallback intact.
+pub fn sketch_feature_with_saved_text(sk: &mut Sketch, fid: i64, constraints: bool, vertices: &[V3]) -> Value {
+    let Some(plane) = unique_saved_text_plane(sk, vertices) else {
+        return sketch_feature(sk, fid, constraints);
+    };
+    sk.choice = plane;
+    let mut feature = sketch_feature(sk, fid, constraints);
+    write_stored_text(&mut feature, &sk.texts[0]);
+    feature
+}
+
+fn unique_saved_text_plane(sk: &Sketch, vertices: &[V3]) -> Option<usize> {
+    const TOL: f64 = 1e-8;
+    if sk.texts.len() != 1 || vertices.is_empty() {
+        return None;
+    }
+    let text = &sk.texts[0];
+    if text.mode != 1 || text.font.as_deref().is_none_or(str::is_empty)
+        || !text.height.is_some_and(|h| h.is_finite() && h > 0.0) || text.contours.is_empty()
+    {
+        return None;
+    }
+    let mut local = Vec::new();
+    for contour in &text.contours {
+        for segment in contour {
+            let Some(first) = segment.points.first() else { return None };
+            let Some(last) = segment.points.last() else { return None };
+            local.push([first[0] + text.display_position[0], first[1] + text.display_position[1]]);
+            local.push([last[0] + text.display_position[0], last[1] + text.display_position[1]]);
+        }
+    }
+    if local.is_empty() {
+        return None;
+    }
+    let dist = |a: V3, b: V3| ((a[0]-b[0]).powi(2) + (a[1]-b[1]).powi(2) + (a[2]-b[2]).powi(2)).sqrt();
+    let mut placements: Vec<(Vec<V3>, usize)> = Vec::new();
+    for (index, (axes, origin)) in sk.planes.iter().map(|(frame, _)| frame).enumerate() {
+        let world: Vec<V3> = local.iter().map(|p| [
+            origin[0] + p[0] * axes[0][0] + p[1] * axes[1][0],
+            origin[1] + p[0] * axes[0][1] + p[1] * axes[1][1],
+            origin[2] + p[0] * axes[0][2] + p[1] * axes[1][2],
+        ]).collect();
+        if world.iter().any(|p| vertices.iter().map(|v| dist(*p, *v)).fold(f64::INFINITY, f64::min) > TOL) {
+            continue;
+        }
+        if placements.iter().any(|(candidate, _)| {
+            candidate.iter().zip(&world).all(|(a, b)| dist(*a, *b) <= TOL)
+        }) {
+            continue;
+        }
+        placements.push((world, index));
+    }
+    (placements.len() == 1).then_some(placements[0].1)
+}
+
+fn write_stored_text(feature: &mut Value, text: &crate::features::sketch_text::Text) {
+    let (Some(font), Some(height)) = (text.font.as_ref(), text.height) else { return };
+    if text.mode != 1 || font.is_empty() || !height.is_finite() || height <= 0.0 {
+        return;
+    }
+    let mut sketch = feature["sketch"].clone();
+    let Some(points) = sketch["points"].as_array_mut() else { return };
+    let mut points = std::mem::take(points);
+    let Some(curves) = sketch["curves"].as_array_mut() else { return };
+    let mut curves = std::mem::take(curves);
+    let Some(counters) = sketch["counters"].as_object() else { return };
+    let mut line_no = counters.get("l").and_then(Value::as_u64).unwrap_or(0) as usize;
+    let point = |p: [f64; 3], points: &mut Vec<Value>| {
+        let id = points.len();
+        points.push(json!({"id": format!("text_p{id}"), "pos": [1000.0*(p[0]+text.display_position[0]), 1000.0*(p[1]+text.display_position[1])], "fixed": true, "link": "j1"}));
+        id
+    };
+    for contour in &text.contours {
+        let starts: Vec<usize> = contour.iter().map(|segment| point(segment.points[0], &mut points)).collect();
+        for (i, segment) in contour.iter().enumerate() {
+            let mut path = vec![starts[i]];
+            if segment.kind == 2 {
+                for &sample in segment.points.iter().skip(1).take(segment.points.len().saturating_sub(2)) {
+                    path.push(point(sample, &mut points));
+                }
+            }
+            path.push(starts[(i + 1) % starts.len()]);
+            for pair in path.windows(2) {
+                line_no += 1;
+                curves.push(json!({"id": format!("l{line_no}"), "type": "line", "a": pair[0], "b": pair[1], "link": "j1"}));
+            }
+        }
+    }
+    sketch["points"] = json!(points);
+    sketch["curves"] = json!(curves);
+    sketch["counters"]["l"] = json!(line_no);
+    sketch["counters"]["j"] = json!(1);
+    feature["sketch"] = sketch;
+    feature["sketch"]["links"] = json!([{"id":"j1", "kind":"text", "frozen":true,
+        "source":{"type":"text", "text":text.words, "at":[1000.0*text.display_position[0],1000.0*text.display_position[1]], "font":font, "height":1000.0*height}}]);
 }
 
 fn curve_key(kind: &str, h: u32) -> (String, u16) {

@@ -1,7 +1,8 @@
 """Synthetic records for the independently read sketch lettering layout."""
 import struct
+from types import SimpleNamespace
 
-from sw2sc import sketchtext
+from sw2sc import design, features, sketchtext
 
 
 def wide(s):
@@ -61,3 +62,50 @@ def test_font_declared_at_the_start_of_the_format_record():
     found, texts = sketchtext.read(b, {}, 0, len(b))
     assert found and len(texts) == 1
     assert (texts[0].font, texts[0].height) == ("Example font", .008)
+
+
+def test_text_plane_needs_all_endpoints_and_one_distinct_saved_placement():
+    points = [(0., 0., 0.), (1., 0., 0.)]
+    text = SimpleNamespace(mode=1, font="Example font", height=.008,
+                           display_position=(.5, 0., 0.),
+                           contours=[[SimpleNamespace(points=points)]])
+    frame = (((1., 0., 0.), (0., 1., 0.), (0., 0., 1.)), (0., 0., 0.), "candidate")
+    duplicate = (frame[0], frame[1], "duplicate record")
+    shifted = (frame[0], (0., 1., 0.), "other placement")
+    vertices = [(0.5, 0., 0.), (1.5, 0., 0.)]
+    assert sketchtext.unique_saved_plane([text], [frame, duplicate], vertices) == 0
+    assert sketchtext.unique_saved_plane([text], [frame], vertices[:1]) is None
+    assert sketchtext.unique_saved_plane([text], [frame, shifted], vertices +
+                                         [(0.5, 1., 0.), (1.5, 1., 0.)]) is None
+    assert sketchtext.unique_saved_plane([text], [frame], vertices[:1] + [(1.5, .001, 0.)]) is None
+
+
+def test_unique_saved_text_plane_writes_frozen_native_text_link():
+    text = sketchtext.Text("R", (.5, 0., 0.), 1, "Example font", .008, 0,
+                           [[sketchtext.Segment(1, [(0., 0., 0.), (1., 0., 0.)])]])
+    frame = (((1., 0., 0.), (0., 1., 0.), (0., 0., 1.)), (0., 0., 0.), "source frame")
+    duplicate = (frame[0], frame[1], "duplicate frame")
+    shifted = (frame[0], (0., 1., 0.), "other placement")
+
+    def sketch(planes):
+        result = features.Sketch("Sketch1", 0)
+        result.planes = planes
+        result.texts = [text]
+        return result
+
+    vertices = [(0.5, 0., 0.), (1.5, 0., 0.)]
+    written = design.sketch_feature(sketch([frame, duplicate]), 1, constraints=False,
+                                    saved_vertices=vertices)
+    assert written["plane"]["plane"]["origin"] == [0., 0., 0.]
+    assert written["sketch"]["links"] == [{"id": "j1", "kind": "text", "frozen": True,
+        "source": {"type": "text", "text": "R", "at": [500., 0.],
+                   "font": "Example font", "height": 8.}}]
+    assert all(curve.get("link") == "j1" for curve in written["sketch"]["curves"])
+
+    owner = features.Feature("sketch", "Sketch1", 0, "moProfileFeature_c", sketch=sketch([frame]))
+    document = design.design("Text control", [owner], {}, constraints=False, saved_vertices=vertices)
+    assert document["features"][0]["sketch"]["links"][0]["kind"] == "text"
+
+    ambiguous = design.sketch_feature(sketch([frame, shifted]), 1, constraints=False,
+                                      saved_vertices=vertices + [(0.5, 1., 0.), (1.5, 1., 0.)])
+    assert "links" not in ambiguous["sketch"]

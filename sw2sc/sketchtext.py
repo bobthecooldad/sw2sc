@@ -177,3 +177,42 @@ def read(b, tags, start, end):
         if value is not None:
             texts.append(value)
     return True, texts
+
+
+def unique_saved_plane(texts, planes, vertices, tolerance=1e-8):
+    """Return the unique sketch plane on which every stored text endpoint meets the saved solid.
+
+    The contours and display position are already in sketch-local metres. A candidate is accepted
+    only when every endpoint is within ``tolerance`` metres of a saved-solid vertex. Candidate
+    planes that place the endpoints at the same world coordinates are one placement; zero or more
+    than one distinct matching placement leaves the source frame unresolved.
+    """
+    texts = [t for t in texts if t.mode == 1 and t.font and t.height and t.height > 0
+             and t.contours]
+    if len(texts) != 1:
+        return None
+    vertices = [tuple(v) for v in vertices]
+    if not vertices or not math.isfinite(tolerance) or tolerance <= 0:
+        return None
+    text = texts[0]
+    endpoints = []
+    for loop in text.contours:
+        for segment in loop:
+            endpoints.extend((segment.points[0], segment.points[-1]))
+    if not endpoints:
+        return None
+    local = [(p[0] + text.display_position[0], p[1] + text.display_position[1])
+             for p in endpoints]
+    placements = []
+    for index, (axes, origin, _how) in enumerate(planes):
+        x, y, _normal = axes
+        world = [tuple(origin[k] + u * x[k] + v * y[k] for k in range(3)) for u, v in local]
+        if any(min(math.dist(p, q) for q in vertices) > tolerance for p in world):
+            continue
+        same = next((i for i, (prior, _indices) in enumerate(placements)
+                     if all(math.dist(a, b) <= tolerance for a, b in zip(prior, world))), None)
+        if same is None:
+            placements.append((world, [index]))
+        else:
+            placements[same][1].append(index)
+    return placements[0][1][0] if len(placements) == 1 else None

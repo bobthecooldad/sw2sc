@@ -1356,3 +1356,16 @@ record structure and behavior. Avoid file-specific tests, identifiers and expect
   constraint links the same point pair and the point distance follows the parameter change.
   `sketch_only` verifies that dimension's effect in the sketch; it does not establish solid
   shape agreement.
+
+## 2026-12-28: saved-solid-gated text placement
+
+- Added matching placement gates and frozen native text links to the Python and Rust design writers.
+  Every stored contour endpoint must match a saved-solid vertex, and equivalent frames collapse to
+  one placement. The batch verifier accepts saved-solid vertices as optional input. Missing
+  endpoints, multiple placements and non-positive text heights keep fallback.
+- A SolidCraft 0.76.0 host check rejected the fitted spline approximation with `Bad CurveCusp`.
+  Writing the stored samples as linked line segments allowed the text-only extrusion to rebuild.
+- The complete random-part checks still do not reach geometry or dimension comparison: the accepted
+  text placement has a separate unread sketch in its feature tree; another text record has a
+  non-positive height sentinel and an unresolved 3D sketch. No complete part gained a verified
+  editable delivery. A third text case has no exact saved-solid placement, so it remains fallback.

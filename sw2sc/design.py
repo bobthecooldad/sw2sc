@@ -454,9 +454,15 @@ def _retain_sketch_dimensions(feature: dict) -> None:
     sketch["counters"]["k"] = len(cons)
 
 
-def sketch_feature(sk: Sketch, fid: int, constraints: bool = True) -> dict:
+def sketch_feature(sk: Sketch, fid: int, constraints: bool = True, saved_vertices=None) -> dict:
     """A SolidCraft sketch feature: the sketch on a custom plane (origin, x and y directions in
     model space, mm), its points and curves."""
+    text_plane = None
+    if saved_vertices is not None and sk.texts:
+        from .sketchtext import unique_saved_plane
+        text_plane = unique_saved_plane(sk.texts, sk.planes, saved_vertices)
+        if text_plane is not None:
+            sk.choice = text_plane
     sk.ensure_implicit_origin()
     _settle_origin(sk)
     if sk.plane is None:
@@ -539,6 +545,8 @@ def sketch_feature(sk: Sketch, fid: int, constraints: bool = True) -> dict:
               "sketch": {"constraints": cons, "curves": curves, "points": pts,
                          "counters": {"a": len(sk.arcs), "c": len(sk.circles), "e": len(getattr(sk, "ellipses", [])),
                                       "k": len(cons), "l": len(sk.lines), "n": len(getattr(sk, "conics", [])), "s": len(sk.splines)}}}
+    if text_plane is not None:
+        _write_stored_text(result, sk.texts[0])
     if sk.patterns:
         result["sketch"]["patterns"] = sk.patterns
         result["sketch"]["counters"]["pat"] = len(sk.patterns)
@@ -572,6 +580,41 @@ def sketch_feature(sk: Sketch, fid: int, constraints: bool = True) -> dict:
         result["sketch"]["wire_constraints"] = held
         result["sketch"]["counters"]["k"] += len(held)
     return result
+
+
+def _write_stored_text(feature: dict, text) -> None:
+    """Keep a native text link while its frozen sketch curves retain the saved outlines."""
+    if text.mode != 1 or not text.font or not text.height or text.height <= 0:
+        return
+    sketch = feature["sketch"]
+    points, curves, counters = sketch["points"], sketch["curves"], sketch["counters"]
+    link = "j1"
+
+    def point(p):
+        index = len(points)
+        points.append({"id": f"text_p{index}",
+                       "pos": [1000 * (p[0] + text.display_position[0]),
+                               1000 * (p[1] + text.display_position[1])],
+                       "fixed": True, "link": link})
+        return index
+
+    for contour in text.contours:
+        ends = [point(segment.points[0]) for segment in contour]
+        for i, segment in enumerate(contour):
+            a, b = ends[i], ends[(i + 1) % len(ends)]
+            if segment.kind == 1:
+                path = [a, b]
+            else:
+                path = [a, *(point(p) for p in segment.points[1:-1]), b]
+            for first, last in zip(path, path[1:]):
+                counters["l"] += 1
+                curves.append({"id": f"l{counters['l']}", "type": "line", "a": first, "b": last,
+                               "link": link})
+    counters["j"] = 1
+    x, y, _z = text.display_position
+    sketch["links"] = [{"id": link, "kind": "text", "frozen": True,
+                        "source": {"type": "text", "text": text.words, "at": [1000 * x, 1000 * y],
+                                   "font": text.font, "height": 1000 * text.height}}]
 
 
 def param_name(sketch: str, dim: str) -> str:
@@ -2694,7 +2737,8 @@ def turned_chamfer(g, turned):
 
 
 def design(name: str, feats: list[Feature], choices: dict, planes: dict | None = None,
-           constraints: bool | str = True, fillets: dict | None = None, upto: str | None = None) -> dict:
+           constraints: bool | str = True, fillets: dict | None = None, upto: str | None = None,
+           saved_vertices=None) -> dict:
     """A single-body SolidCraft design from fully decoded features. `choices` gives each extrude's
     (direction, operation) by name; defaults: positive, new body first then join (cut for cuts).
     `upto`: stop after that feature."""
@@ -2722,7 +2766,8 @@ def design(name: str, feats: list[Feature], choices: dict, planes: dict | None =
                 continue
             at = face_of.get(g.name)
             body = next((x["body_names"][0] for x in out if x.get("body_names")), None)
-            feature = face_sketch(g.name, nid, at, body) if at and body else sketch_feature(sk2, nid, bool(constraints))
+            feature = (face_sketch(g.name, nid, at, body) if at and body else
+                       sketch_feature(sk2, nid, bool(constraints), saved_vertices))
             if constraints == "dimensions":
                 _retain_sketch_dimensions(feature)
             out.append(feature)
@@ -2765,7 +2810,8 @@ def design(name: str, feats: list[Feature], choices: dict, planes: dict | None =
                 return d
             at = face_of.get(f.name)
             body = next((g["body_names"][0] for g in out if g.get("body_names")), None)
-            g = face_sketch(f.name, nid, at, body) if at and body else sketch_feature(sk, nid, bool(constraints))
+            g = (face_sketch(f.name, nid, at, body) if at and body else
+                 sketch_feature(sk, nid, bool(constraints), saved_vertices))
             if constraints == "dimensions":
                 _retain_sketch_dimensions(g)
             if (fillets or {}).get("line_region:" + f.name) is not None and not (at and body):

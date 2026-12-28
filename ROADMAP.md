@@ -176,6 +176,9 @@ histories without editable features remain separate outcomes.
 Both readers retain stored sketch text contours in the layouts described in
 [the clean-room notes](docs/clean-room.md#sketch-lettering). Source placement, curves between
 samples and path references still need verification before the converter can deliver editable text.
+An opt-in placement gate now accepts a frame only when all stored endpoints match the saved solid
+and there is exactly one distinct matching placement. Text links retain the saved samples as frozen
+lines. Full part shape and dimension checks still block acceptance.
 
 ## Priority 2: rebuild search and deterministic diagnosis
 
