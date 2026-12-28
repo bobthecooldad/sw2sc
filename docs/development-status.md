@@ -1369,3 +1369,16 @@ record structure and behavior. Avoid file-specific tests, identifiers and expect
   text placement has a separate unread sketch in its feature tree; another text record has a
   non-positive height sentinel and an unresolved 3D sketch. No complete part gained a verified
   editable delivery. A third text case has no exact saved-solid placement, so it remains fallback.
+
+## 2026-12-28: random-set dimension failures on SolidCraft 0.76.0
+
+- Rechecked the current candidate deliveries with the official SolidCraft 0.76.0 CLI. Three shape-matching trees
+  now pass every dimension that drives their delivered shape. Two earlier dimension failures were only dimensions
+  with no solid effect; the other dimensions responded, or were references/hidden dimensions. The isolated loose-point
+  distance now passes as `sketch_only` after confirming the delivered point pair moves with its parameter.
+- Two other shape-matching trees remain dimension-incomplete. One has five edit failures: downstream fillet edge
+  references disappear after some sketch edits, and other edits flip a sketch. The other has two: a picked edge
+  reference disappears, or the sketch solver reports conflicting constraints. These are reproduced dimension-edit
+  failures; no generic converter change is supported by the evidence yet.
+- This was a targeted pass over the available partial random-set results, not a complete 200-part rerun. No converter
+  code changed, and no new part gains beyond the three confirmed complete cases are claimed.
