@@ -112,6 +112,12 @@ cargo build --release --manifest-path plugin/Cargo.toml -p sw2sc-core
 plugin/target/release/sw2sc-linked "My Assembly.SLDASM" "My Assembly (SolidCraft)"
 ```
 
+The Python reference does the same, with the same options:
+
+```powershell
+python -m sw2sc linked "My Assembly.SLDASM" "My Assembly (SolidCraft)"
+```
+
 Then open the `.scasm` named after the assembly. It takes the parts as their solids;
 `--features` rebuilds their feature trees, as opening a single part does, and can take hours.
 

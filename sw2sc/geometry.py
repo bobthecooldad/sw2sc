@@ -16,9 +16,12 @@ from .swfile import ZLB_GUID, SwFile, unzlb, zlb_sections
 _CONFIG = re.compile(r"Config-(\d+)-", re.I)
 
 
+_NO_CONFIG = 1 << 30   # a stream that belongs to no configuration
+
+
 def _config_of(name: str) -> int:
     m = _CONFIG.search(name)
-    return int(m.group(1)) if m else 1 << 30
+    return int(m.group(1)) if m else _NO_CONFIG
 
 
 def _sw_string_before(blob: bytes, end: int) -> str:
@@ -33,6 +36,25 @@ def _sw_string_before(blob: bytes, end: int) -> str:
 
 def parasolid_sources(sw: SwFile) -> list[tuple[str, bytes]]:
     """[(body name or '', transmit bytes)] for the first configuration that has geometry."""
+    return next((found for _cfg, found in _solids(sw)), [])
+
+
+def configurations_with_solid(sw: SwFile) -> list[int]:
+    """The configurations the part file holds a solid of, by SolidWorks' ids."""
+    return [cfg for cfg, _found in _solids(sw)]
+
+
+def keep_configuration(sw: SwFile, cid: int) -> bool:
+    """Drops the other configurations' streams, so that the part reads as configuration `cid`.
+    False, and nothing dropped, where the file holds no solid of it."""
+    if cid not in configurations_with_solid(sw):
+        return False
+    sw.streams = {n: b for n, b in sw.streams.items() if _config_of(n) in (cid, _NO_CONFIG)}
+    return True
+
+
+def _solids(sw: SwFile):
+    """(configuration, its solid) for each configuration that has one, in their order."""
     by_config: dict[int, list[tuple[str, bytes]]] = {}
     for n, blob in sw.streams.items():
         cfg = _config_of(n)
@@ -58,8 +80,7 @@ def parasolid_sources(sw: SwFile) -> list[tuple[str, bytes]]:
         if any(not nm for nm, _sec in found):
             found = [(nm, sec) for nm, sec in found if not nm]
         if found:
-            return found
-    return []
+            yield cfg, found
 
 
 def local_bodies(sw: SwFile) -> dict:

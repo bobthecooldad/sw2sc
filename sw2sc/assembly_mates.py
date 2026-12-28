@@ -716,8 +716,11 @@ def _recover_legacy_planes(mates, occs, part_files, expired, model_paths=None):
             m.entities = list(matches[0])
 
 
-def add_joints(mates, design, ev, part_files=None, model_paths=None):
-    """Add joints only when their evaluated placements remain where they were saved."""
+def add_joints(mates, design, ev, part_files=None, model_paths=None, frames=False):
+    """Add joints only when their evaluated placements remain where they were saved.
+
+    `frames`: every side a frame on its placement and the check on the stand-in alone, for a
+    design whose parts' solids aren't in it (they are in files of their own)."""
     if not mates:
         return 0, []
     occs = design.get("occurrences", [])
@@ -736,10 +739,10 @@ def add_joints(mates, design, ev, part_files=None, model_paths=None):
                 cache[cid] = ev.faces(part) if kind == "faces" else ev.geometry(part, "edges")
         return cache[cid]
     def faces(cid):
-        return geometry(cid, "faces", face_cache)
+        return [] if frames else geometry(cid, "faces", face_cache)
     def edges(cid):
-        return geometry(cid, "edges", edge_cache)
-    renamed = renamed_instances(mates, occs, faces)
+        return [] if frames else geometry(cid, "edges", edge_cache)
+    renamed = {} if frames else renamed_instances(mates, occs, faces)
     candidates, skipped = [], []
     next_id = design.get("next_id", 1)
     for m in mates:
@@ -755,8 +758,8 @@ def add_joints(mates, design, ev, part_files=None, model_paths=None):
     if not candidates:
         return 0, skipped
     first = next((o["id"] for o in occs if o.get("parent") == 0), None)
-    def build(base, indices, frames=False):
-        joints = [candidates[i][1 if frames else 0] for i in indices]
+    def build(base, indices, framed=False):
+        joints = [candidates[i][1 if framed else 0] for i in indices]
         held = {oid for i in indices for oid in candidates[i][3]} - {first, 0}
         params = [p for i in indices for p in candidates[i][2]]
         fmt = base.get("format", "solidcraft/74")
@@ -770,7 +773,7 @@ def add_joints(mates, design, ev, part_files=None, model_paths=None):
                     occurrences=[dict(o, grounded=False) if o["id"] in held else o for o in base.get("occurrences", [])])
 
     all_indices = list(range(len(candidates)))
-    large = sum(len(f.get("step") or "") for f in features) > 232*1024*1024
+    large = frames or sum(len(f.get("step") or "") for f in features) > 232*1024*1024
     before = None if large else ev.evaluate(design)
     if not large and before is None:
         return 0, skipped + [(c[0]["name"], "the assembly could not be checked") for c in candidates]
@@ -782,7 +785,7 @@ def add_joints(mates, design, ev, part_files=None, model_paths=None):
         pbefore = ev.evaluate(proxy)
         if same_placements(pbefore, pbefore):
             good, moving, unchecked = _culprits(all_indices, 60, lambda ids: same_placements(ev.evaluate(build(proxy, ids, True)), pbefore))
-            final = build(design, good, frames=large)
+            final = build(design, good, large)
             if good and not large and not same_placements(ev.evaluate(final), before):
                 framed = build(design, good, True)
                 if same_placements(ev.evaluate(framed), before):

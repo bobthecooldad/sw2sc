@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import json
 import os
 import sys
 import time
@@ -35,6 +36,28 @@ def cmd_convert(a) -> int:
             rc = 1
             print(f"{src}: FAILED: {e}", file=sys.stderr)
     return rc
+
+
+def cmd_linked(a) -> int:
+    from . import linked
+    source = a.input
+    folder = a.folder or os.path.splitext(source)[0] + " (SolidCraft)"
+    t0 = time.time()
+    try:
+        out = linked.import_assembly(source, folder, a.parts_root, a.features, not a.no_joints, a.jobs, a.overwrite,
+                                     lambda s: print(f"[{time.time() - t0:4.0f} s] {s}", file=sys.stderr))
+    except (OSError, ValueError, RuntimeError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    report = os.path.join(folder, "import-report.json")
+    with open(report, "w", encoding="utf-8") as f:
+        json.dump(out, f, indent=2, ensure_ascii=False)
+    print(f"{out['parts']} parts ({out['parts_with_features']} with their features), "
+          f"{out['assemblies']} assemblies, {out['joints']} joints")
+    print(f"{out['matching']} of {out['placements']} placed parts are where SolidWorks has them")
+    print(f"{len(out['notes'])} notes in {report}")
+    print(f"open: {os.path.join(folder, out['top'])}")
+    return 0 if out["matching"] == out["placements"] else 2
 
 
 def cmd_inspect(a) -> int:
@@ -240,6 +263,15 @@ def main(argv=None) -> int:
     c.add_argument("--search-dir", help="folder to look in for referenced parts (default: the input's folder)")
     c.add_argument("--no-geometry", action="store_true", help="structure and properties only")
     c.set_defaults(fn=cmd_convert)
+    ln = sub.add_parser("linked", help="import an assembly as a folder of linked SolidCraft files")
+    ln.add_argument("input", help="a .sldasm")
+    ln.add_argument("folder", nargs="?", help="folder to write (default: named after the assembly, beside it)")
+    ln.add_argument("--features", action="store_true", help="rebuild the parts' feature trees where they match (can take hours)")
+    ln.add_argument("--no-joints", action="store_true", help="place the parts only, without the mates as joints")
+    ln.add_argument("--parts-root", help="look for the parts below this folder instead of the assembly's")
+    ln.add_argument("--jobs", type=int, default=4, help="files written at once (default 4)")
+    ln.add_argument("--overwrite", action="store_true", help="write into a folder that has files in it")
+    ln.set_defaults(fn=cmd_linked)
     i = sub.add_parser("inspect", help="print what the converter reads from a file")
     i.add_argument("input")
     i.set_defaults(fn=cmd_inspect)

@@ -435,6 +435,40 @@ def convert(path: str, search_dir: str | None = None, with_geometry: bool = True
     return design, rep
 
 
+def _part_base(name: str, file_name: str) -> dict:
+    """An empty design of one part: component 1, placed once."""
+    return {
+        "format": FORMAT, "name": name, "units": "mm", "params": [],
+        "metadata": {METADATA_KEY: {"converter": f"sw2sc {__version__}"}},
+        "components": [{"id": 1, "name": name, "parent": 0, "metadata": {METADATA_KEY: {"file": file_name}}}],
+        "occurrences": [{"id": 2, "component": 1, "parent": 0, "name": f"{name}:1", "transform": _matrix([]),
+                         "grounded": True}],
+        "features": [], "next_id": 3,
+    }
+
+
+def solid_design(sw: SwFile, name: str, file_name: str, rep: Report) -> tuple[dict | None, str]:
+    """(the design that holds the part's saved solid as an import feature, "") or (None, why)."""
+    text, warnings, stats = geometry.part_to_step(sw, name)
+    for w in warnings:
+        if not w.startswith("face "):
+            rep.warn(f"{name}: {w}")
+    if stats.get("faces_left_out"):
+        rep.stats["faces_left_out"] = stats["faces_left_out"]
+    if not text:
+        return None, warnings[0] if warnings else "no geometry in the part"
+    design = _part_base(name, file_name)
+    design["features"] = [{"id": 3, "name": name, "suppressed": False, "component": 1, "type": "import",
+                           "file": file_name, "step": text}]
+    design["next_id"] = 4
+    return design, ""
+
+
+def sketches_without_solid(name: str, file_name: str, sw: SwFile, rep: Report) -> dict | None:
+    """A part's readable sketches, where it has no solid at all."""
+    return _sketches_without_solid(_part_base(name, file_name), sw.path, name, rep, sw)
+
+
 def _renumbered_features(built: dict, base: int, cid) -> list:
     """The rebuilt features, renumbered after the part's own ids and placed in its component.
     Every reference a feature makes to another feature follows the renumbering: its sketch, a
@@ -464,11 +498,11 @@ def _renumbered_features(built: dict, base: int, cid) -> list:
     return feats_out
 
 
-def _sketches_without_solid(design: dict, path: str, name: str, rep: Report) -> dict | None:
+def _sketches_without_solid(design: dict, path: str, name: str, rep: Report, sw=None) -> dict | None:
     """Preserve readable sketches when no saved solid could be decoded or checked."""
     from . import design as writer, features as tree, verify
     try:
-        feats = tree.read(SwFile(path))
+        feats = tree.read(sw or SwFile(path))
     except Exception:  # An unreadable tree cannot supply a partial design.
         return None
     if not feats or any(f.kind not in ("sketch", "absorbed") for f in feats):
@@ -502,13 +536,13 @@ def _sketches_without_solid(design: dict, path: str, name: str, rep: Report) -> 
     return result
 
 
-def _feature_tree(design: dict, path: str, name: str, rep: Report) -> dict:
+def _feature_tree(design: dict, path: str, name: str, rep: Report, sw=None) -> dict:
     """A part's own feature tree (F-006): recorded in the metadata, and used in place of the
     imported solid when every feature is decoded and its rebuild in SolidCraft matches the solid
     SolidWorks saved. Otherwise the part keeps its imported solid."""
     from . import features as tree, verify
     try:
-        sw = SwFile(path)
+        sw = sw or SwFile(path)
         feats = tree.read(sw)
     except Exception as e:  # noqa: BLE001 - an unreadable tree must not lose the part
         rep.warn(f"{name}: feature tree not read ({type(e).__name__}: {e})")
@@ -623,7 +657,7 @@ def _feature_tree(design: dict, path: str, name: str, rep: Report) -> dict:
     # the part's colours, which the imported solid carried in its STEP styles (F-014)
     from . import colours
     try:
-        looks, said = colours.appearances(SwFile(path), [n for g in feats_out for n in g.get("body_names", [])])
+        looks, said = colours.appearances(sw, [n for g in feats_out for n in g.get("body_names", [])])
     except Exception as e:  # noqa: BLE001 - colours must not lose the rebuilt tree
         looks, said = None, f"colours not carried ({type(e).__name__}: {e})"
     if looks:
