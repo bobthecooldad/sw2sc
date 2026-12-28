@@ -1,5 +1,12 @@
 # Development working log
 
+## 2026-12-28: circular sweep profiles in Python
+
+The Python reader now recognizes a sweep with one diameter dimension and a path sketch. The writer
+creates an editable circular profile square to the path, as the Rust writer already does. Synthetic
+tests cover the diameter record, profile frame, and linked parameter. A source-record check confirms
+the diameter and path are read. Full-part shape and dimension verification remains open.
+
 This log records shareable findings and handoff information. The [roadmap](../ROADMAP.md)
 lists open work and [clean-room notes](clean-room.md) describe the format evidence.
 Keep detailed local diagnostics in the ignored working log. Describe inputs by their

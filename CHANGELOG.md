@@ -5,6 +5,8 @@ Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
 
+- Read circular sweep diameters and write their editable profiles in Python, matching the Rust converter.
+
 - Verify editable distances to placed points outside a blind extrusion profile by
   measuring the solved sketch after an edit.
 

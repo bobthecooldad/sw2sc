@@ -270,6 +270,14 @@ def _straight_pattern_line(sk: Sketch):
     return (p, q) if math.isfinite(length) and length >= 1e-12 else None
 
 
+def _circular_profile(kw: str, name: str) -> tuple[str, str] | None:
+    """A circular sweep's only listed dimension is its diameter."""
+    feature = re.search(r'<Feature [^>]*Name="%s"[^>]*>(.*?)</Feature>' % re.escape(html.escape(name)), kw, re.S)
+    dim = re.fullmatch(r'\s*<Dimension Name="([^"]+)">([^<]*)</Dimension>\s*', feature.group(1), re.S) if feature else None
+    shown = html.unescape(dim.group(2)) if dim else ""
+    return (dim.group(1), shown[len("<MOD-DIAM>"):]) if shown.startswith("<MOD-DIAM>") else None
+
+
 def _straight_pattern_path(b: bytes, start: int, end: int, feats: list) -> str | None:
     """The unique unused one-line sketch named by a curve profile reference."""
     found = []
@@ -541,6 +549,8 @@ class Feature:
     sections: list = field(default_factory=list)  # a loft's profile sketches, in the order it goes through them
     guides: list = field(default_factory=list)    # the sketches a loft's guide curves are drawn in
     helix: tuple | None = None    # a helical sweep's pitch (mm) and turns
+    circle_mm: float | None = None  # a circular sweep's diameter, without a profile sketch
+    circle_dim: str | None = None  # the source diameter dimension
     scale: tuple | None = None    # a scale's factors (x, y, z)
     translate: tuple | None = None  # a body move's translation (mm)
     rotation: tuple | None = None   # a body move's rotation rows (9 values)
@@ -1403,7 +1413,22 @@ def read(sw) -> list[Feature] | None:
             # a closed loop; the search tries them the other way round too)
             f = Feature("sweep" if r.cls == "moSweep_c" else "sweepcut", nm, r.offset, r.cls)
             two = [x for x in out if x.kind == "sketch"][-2:]
-            if len(two) == 2:
+            circle = _circular_profile(kw, nm)
+            if circle:
+                dim, shown = circle
+                mm = _kw_length(shown, b, r.offset, end, unit)
+                if mm and mm > 0 and two:
+                    path = two[-1]
+                    f.path, f.circle_mm, f.circle_dim = path.name, mm, dim
+                    path.sketch.used = True
+                    for ref in reversed(_plane_refs(b, recs, path.offset, r.offset)):
+                        pl, how = _plane_from_ref(b, recs, ref, by_id, by_off)
+                        if pl:
+                            path.sketch.add_plane(pl, "plane reference after the path sketch: " + how,
+                                                  first=how == "rotation in the plane reference")
+                else:
+                    f.kind, f.reason = "tbd", "circular sweep's diameter or path not read"
+            elif len(two) == 2:
                 a, c = two
                 closed = lambda x: bool(profile_loops(x.sketch))  # noqa: E731
                 prof, path = (a, c) if closed(a) and not closed(c) else (c, a)

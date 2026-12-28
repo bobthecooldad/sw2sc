@@ -2605,6 +2605,38 @@ def relation_constraints(sk: Sketch, index: dict, curves: list) -> list:
 
 
 
+def _path_start_frame(sk: Sketch) -> tuple | None:
+    """A plane square to the path at its free end, in model millimetres."""
+    if sk.plane is None:
+        return None
+    ends = []
+    for cid in _sweep_path_curves(sk):
+        n = int(cid[1:]) - 1
+        if cid.startswith("l") and n < len(sk.lines):
+            a, b = (sk.points.get(p) for p in sk.lines[n])
+            if a is None or b is None:
+                return None
+            ends.extend(((a, (b[0]-a[0], b[1]-a[1])), (b, (a[0]-b[0], a[1]-b[1]))))
+        elif cid.startswith("a") and n < len(sk.arcs):
+            a, b, c = (sk.points.get(p) for p in sk.arcs[n])
+            if a is None or b is None or c is None:
+                return None
+            ends.extend((p, (c[1]-p[1], p[0]-c[0])) for p in (a,b))
+    if not ends:
+        return None
+    shared = lambda p: sum(math.dist(p, q) < 1e-7 for q, _ in ends) > 1  # noqa: E731
+    p, d = next((e for e in ends if not shared(e[0])), ends[0])
+    length = math.hypot(*d)
+    if length < 1e-12:
+        return None
+    (x, y, normal), origin = sk.plane
+    along = [(d[0]*x[k]+d[1]*y[k])/length for k in range(3)]
+    across = [along[1]*normal[2]-along[2]*normal[1], along[2]*normal[0]-along[0]*normal[2],
+              along[0]*normal[1]-along[1]*normal[0]]
+    at = [round(1000*(origin[k]+p[0]*x[k]+p[1]*y[k]), 9) for k in range(3)]
+    return at, across, normal
+
+
 def _sweep_perp_profile(prof: Sketch, path: Sketch) -> tuple | None:
     """A sweep cut of one round profile along a path that lies in the profile's own plane, which
     SolidCraft's sweep refuses ("the profile lies along the path"). The fix: sweep a synthetic
@@ -3159,6 +3191,36 @@ def design(name: str, feats: list[Feature], choices: dict, planes: dict | None =
                 if n + 1 < len(pieces):
                     nid += 1
         elif f.kind in ("sweep", "sweepcut"):
+            if f.circle_mm is not None:
+                path = sk_of.get(f.path)
+                frame = _path_start_frame(path) if path else None
+                if frame is None:
+                    d = pend_tail(out, nid)
+                    skip(f.name, "the circular sweep path has no usable start frame")
+                    d["pending"] = f.name
+                    return d
+                origin, x_dir, y_dir = frame
+                pname = param_name(f.name, f.circle_dim or "D1")
+                out.append({"id": nid, "name": f.name + " profile", "type": "sketch", "suppressed": False,
+                            "plane": {"type": "custom", "plane": {"origin": origin, "x_dir": x_dir, "y_dir": y_dir}},
+                            "sketch": {"constraints": [{"id": "k1", "type": "diameter", "c": 0, "param": pname,
+                                                        "value": round(f.circle_mm, 9)}],
+                                       "points": [{"fixed": True, "id": "origin", "pos": [0.0, 0.0]}],
+                                       "curves": [{"c": 0, "construction": False, "id": "c1",
+                                                   "r": round(f.circle_mm / 2, 9), "type": "circle"}]}})
+                profile_id = nid
+                nid += 1
+                apart = (fillets or {}).get("apart:" + f.name, False)
+                op = "new_body" if first or apart else ("cut" if f.kind == "sweepcut" else "join")
+                out.append({"id": nid, "name": f.name, "type": "sweep", "suppressed": False, "sketch": profile_id,
+                            "profiles": {"type": "curves", "loops": [["c1"]]}, "path_sketch": ids[f.path],
+                            "path": _sweep_path_curves(path), "operation": op,
+                            **({"body_names": [f.name]} if op == "new_body" else {})})
+                first = False
+                nid += 1
+                if f.name == upto:
+                    break
+                continue
             if f.helix:
                 chosen = (fillets or {}).get("helix:" + f.name)
                 if chosen is None:
@@ -3628,6 +3690,8 @@ def design_tail(name: str, feats: list[Feature], out: list, nid: int, fillets: d
     params += [{"name": param_name(f.name, k), "expr": repr(v), "model": True, "unit": "mm"}
                for f in feats if f.kind == "hole" and f.name in written for k, v in f.hole.items()
                if k in ("diameter", "depth", "cs_diameter", "cb_diameter", "cb_depth")]
+    params += [{"name": param_name(f.name, f.circle_dim or "D1"), "expr": repr(round(f.circle_mm, 9)),
+                "model": True, "unit": "mm"} for f in feats if f.circle_mm is not None and f.name in written]
     for g in out:  # each extrude's depth as a model parameter, named after SolidWorks' D1@<feature>
         ext = g.get("extent") if g.get("type") == "extrude" else None
         held = _end_at_sketch_point(g, feats, out) if ext else None
