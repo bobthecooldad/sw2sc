@@ -364,8 +364,9 @@ pub struct Outcome {
     pub parts_with_features: usize,
     pub assemblies: usize,
     pub joints: usize,
-    /// Parts placed anywhere in the top assembly, and how many of them SolidCraft shows where
-    /// SolidWorks has them, with all their bodies.
+    /// Parts SolidWorks places anywhere in the top assembly, those that couldn't be carried over
+    /// included, and how many of them SolidCraft shows where SolidWorks has them, with all
+    /// their bodies.
     pub placements: usize,
     pub matching: usize,
     pub notes: Vec<Note>,
@@ -506,6 +507,14 @@ fn write_part(doc: &Doc, folder: &Path, features: bool, runner: &Runner) -> Part
     match saved {
         Ok(r) => {
             done.bodies = r[0]["bodies"].as_array().map_or(0, Vec::len);
+            // SolidCraft can refuse a solid and still save the file, empty or short of a body:
+            // that has to be said, or the part just disappears from the assembly
+            let refused = refusal(&r[0]["timeline"]);
+            if done.bodies == 0 || refused.is_some() {
+                done.unsure = true;
+                let why = refused.unwrap_or_else(|| "it shows no body".into());
+                done.notes.push(note("Part SolidCraft couldn't build", &doc.name, why));
+            }
             // the solid against the box SolidWorks saved for the configuration: placements and
             // body counts would be the same with another configuration's solid
             if let (Some(want), Some(have)) = (doc.bounds, bounds_of(&r[0]["bodies"])) {
@@ -518,6 +527,11 @@ fn write_part(doc: &Doc, folder: &Path, features: bool, runner: &Runner) -> Part
         Err(why) => done.notes.push(note("Part not written", &doc.name, why)),
     }
     done
+}
+
+/// The first error in the timeline of `document.inspect`'s reply.
+fn refusal(timeline: &Value) -> Option<String> {
+    timeline.as_array()?.iter().find_map(|f| f["error"].as_str()).map(|e| e.chars().take(400).collect())
 }
 
 /// The box around the bodies of `document.inspect`'s reply: the lower corner, then the upper.
@@ -861,19 +875,30 @@ impl Writer<'_> {
         let part_of = |o: &Value| o["component"].as_i64().and_then(|c| comps.get(&c)).copied();
         let have: Vec<(&str, &Value)> = inside.iter().map(|o| (part_of(o).and_then(|c| c["name"].as_str()).unwrap_or(""), &o["transform"])).collect();
         let want: Vec<(&str, &Value)> = children.iter().map(|c| (self.name(c.target), &c.transform)).collect();
-        for (c, m) in children.iter().zip(matched(&want, &have)) {
+        let at_place: Vec<Option<&Value>> = matched(&want, &have).into_iter().map(|m| m.map(|i| inside[i])).collect();
+        let mut linked = children.iter().zip(at_place).peekable();
+        // (every child SolidWorks places, linked or not: one left out must not leave the count)
+        for c in &a.children {
+            let linked = linked.next_if(|l| std::ptr::eq(*l.0, c));
+            let found = linked.and_then(|l| l.1);
             let path = format!("{at}{}", c.name);
-            let found = m.map(|i| inside[i]);
             let mut say = |why: String| out.notes.push(note("Not as SolidWorks has it", &path, why));
             match c.target {
                 Target::Part(i) => {
+                    let part = &self.parts[i];
+                    // (a part that only names a colour has no solid in SolidWorks either)
+                    if part.bodies == 0 && part.colour.is_some() {
+                        continue;
+                    }
                     let bodies = found.and_then(part_of).and_then(|c| c["bodies"].as_array()).map_or(0, Vec::len);
-                    if found.is_none() {
+                    if part.bodies == 0 {
+                        say("left out: it has no body".into());
+                    } else if found.is_none() {
                         say("not at its place".into());
-                    } else if bodies != self.parts[i].bodies {
-                        say(format!("{bodies} of its {} bodies", self.parts[i].bodies));
-                    } else if self.parts[i].unsure {
-                        say("its solid may be another configuration's".into());
+                    } else if bodies != part.bodies {
+                        say(format!("{bodies} of its {} bodies", part.bodies));
+                    } else if part.unsure {
+                        say("its solid may not be the one SolidWorks shows".into());
                     } else {
                         out.matching += 1;
                     }
@@ -881,7 +906,7 @@ impl Writer<'_> {
                 }
                 Target::Assembly(i) => {
                     if found.is_none() {
-                        say("not at its place".into());
+                        say(if linked.is_some() { "not at its place" } else { "left out" }.into());
                     }
                     self.compare_in(comps, found.and_then(|o| o["component"].as_i64()).unwrap_or(-1), i, &format!("{path}/"), full, out);
                 }
@@ -1126,6 +1151,21 @@ mod tests {
         let (p, q) = (placement(&at(0.0)).unwrap(), placement(&at(0.5)).unwrap());
         assert_eq!(matched(&[("nut", &p), ("nut", &q), ("nut", &q), ("bolt", &p)], &[("nut", &q), ("nut (2)", &p), ("nuts", &q), ("bolt", &q)]), [Some(1), Some(0), None, None]);
         assert_eq!(row_major(&q), [1.0, 0.0, 0.0, 500.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0].map(|v| json!(v)));
+    }
+
+    #[test]
+    fn a_part_without_a_body_is_counted_and_not_matching() {
+        let plan = plan(&machine(), &found, &listed(SIZES, &[0, 1, 2]));
+        // SolidCraft built nothing of the plate; the rest are fine
+        let parts: Vec<PartDone> = plan.parts.iter().map(|d| PartDone { bodies: usize::from(d.name != "plate"), ..Default::default() }).collect();
+        let runner = Runner { cli: PathBuf::new(), dir: std::env::temp_dir().join("sw2sc-linked-test-none"), n: AtomicUsize::new(0) };
+        let options = Options { features: false, joints: false, jobs: 1, overwrite: false };
+        let w = Writer { plan: &plan, folder: Path::new("."), runner: &runner, parts: &parts, options: &options };
+        let mut out = Outcome::default();
+        w.compare(&json!({"components": []}), &[true, true], &mut out);
+        assert_eq!((out.placements, out.matching), (placements(&plan) - 2, 0));
+        assert!(out.notes.iter().any(|n| n.subject == "plate:1" && n.why == "left out: it has no body"));
+        assert_eq!(refusal(&json!([{"error": null}, {"error": "STEP import: no bodies"}])).as_deref(), Some("STEP import: no bodies"));
     }
 
     #[test]
