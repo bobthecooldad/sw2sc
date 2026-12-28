@@ -5,6 +5,8 @@ Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
 
+- Retain collinear angles as reference dimensions when the same lines have a recorded parallel relation.
+
 - Read circular sweep diameters and write their editable profiles in Python, matching the Rust converter.
 
 - Verify editable distances to placed points outside a blind extrusion profile by

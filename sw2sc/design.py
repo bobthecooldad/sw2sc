@@ -16,6 +16,20 @@ from .sketchread import (_arc_ends, _inside, _loops, _read_sketch, profile_loops
                         revolve_axes, revolve_axis_options, select_sketch_loops, with_centres, with_sweeps)
 
 
+def _mark_parallel_angles_reference(cons, relations):
+    """An angle forced by a recorded parallel relation cannot independently drive its lines."""
+    def pair(c):
+        a, b = c.get("a"), c.get("b")
+        return frozenset((a, b)) if isinstance(a, int) and isinstance(b, int) and a != b else None
+
+    parallel = {pair(c) for c in relations if c.get("type") == "parallel"} - {None}
+    for c in cons:
+        value = c.get("value")
+        if (c.get("type") == "angle" and isinstance(value, (int, float)) and math.isfinite(value)
+                and abs(math.sin(value)) < 1e-9 and pair(c) in parallel):
+            c["driven"] = True
+
+
 def _origin_point(sk):
     """The point named by handle zero, when it is actually at the origin."""
     pid = 1 + getattr(sk, "handle_shift", 0)
@@ -1608,7 +1622,9 @@ def sketch_constraints(sk: Sketch, index: dict, curves: list) -> tuple[list, lis
             params.append({"name": pname, "expr": repr(round(val * 1000, 9)), "model": True, "unit": "mm"})
         else:
             sk.dims_skipped.append(f"{nm} ({cls})")
-    for con in relation_constraints(sk, index, curves):
+    relations = relation_constraints(sk, index, curves)
+    _mark_parallel_angles_reference(cons, relations)
+    for con in relations:
         con["id"] = f"k{len(cons) + 1}"
         cons.append(con)
     sk.patterns = []

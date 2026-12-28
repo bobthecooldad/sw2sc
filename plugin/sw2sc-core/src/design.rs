@@ -3060,13 +3060,35 @@ fn sketch_constraints(sk: &mut Sketch, index: &IndexMap<u32, usize>, curves: &mu
             }
         }
     }
-    for mut c in relation_constraints(sk, index, curves) {
+    let relations = relation_constraints(sk, index, curves);
+    mark_parallel_angles_reference(&mut cons, &relations);
+    for mut c in relations {
         c.insert("id".into(), json!(format!("k{}", cons.len() + 1)));
         cons.push(Value::Object(c));
     }
     sk.patterns.clear();
     write_patterns(sk, &p, index, curves, &mut cons, &mut params);
     (cons, params)
+}
+
+/// An angle forced by a recorded parallel relation cannot independently drive its lines.
+fn mark_parallel_angles_reference(cons: &mut [Value], relations: &[Map<String, Value>]) {
+    fn pair(c: &Map<String, Value>) -> Option<(u64, u64)> {
+        let (a, b) = (c.get("a")?.as_u64()?, c.get("b")?.as_u64()?);
+        (a != b).then_some((a.min(b), a.max(b)))
+    }
+    let parallel: HashSet<_> = relations.iter()
+        .filter(|c| c.get("type").and_then(Value::as_str) == Some("parallel"))
+        .filter_map(pair).collect();
+    for c in cons {
+        let Some(obj) = c.as_object_mut() else { continue };
+        if obj.get("type").and_then(Value::as_str) != Some("angle") { continue; }
+        let Some(value) = obj.get("value").and_then(Value::as_f64) else { continue };
+        if value.is_finite() && value.sin().abs() < 1e-9
+            && pair(obj).is_some_and(|p| parallel.contains(&p)) {
+            obj.insert("driven".into(), json!(true));
+        }
+    }
 }
 
 fn obj(v: Value) -> Map<String, Value> {
@@ -8839,6 +8861,20 @@ mod tests {
         assert_eq!((turned["edge_names"].clone(), turned["flip"].clone(), turned["name"].clone()),
                    (json!(["b"]), json!(true), json!("Chamfer1 turned")));
         assert!(turned_chamfer(&g, &[json!("c")]).is_none());
+    }
+
+    #[test]
+    fn only_recorded_parallel_relations_make_collinear_angles_references() {
+        let mut cons = vec![
+            json!({"type":"angle", "a":0, "b":1, "value":std::f64::consts::PI}),
+            json!({"type":"angle", "a":0, "b":1, "value":1.0}),
+            json!({"type":"angle", "a":0, "b":2, "value":std::f64::consts::PI}),
+        ];
+        let relations = vec![obj(json!({"type":"parallel", "a":1, "b":0}))];
+        mark_parallel_angles_reference(&mut cons, &relations);
+        assert_eq!(cons[0]["driven"], true);
+        assert!(cons[1].get("driven").is_none());
+        assert!(cons[2].get("driven").is_none());
     }
 
     #[test]

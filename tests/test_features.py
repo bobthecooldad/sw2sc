@@ -666,6 +666,19 @@ class SavedSketchGeometryTests(unittest.TestCase):
         self.assertEqual(selected.construction, {1})
         self.assertEqual(len(selected.lines), 2)
 
+    def test_only_recorded_parallel_relation_makes_angle_reference(self):
+        from sw2sc.design import _mark_parallel_angles_reference
+        cons = [{"type": "angle", "a": 0, "b": 1, "value": math.pi},
+                {"type": "angle", "a": 0, "b": 1, "value": 1.0},
+                {"type": "angle", "a": 0, "b": 2, "value": math.pi}]
+        _mark_parallel_angles_reference(cons, [{"type": "parallel", "a": 1, "b": 0}])
+        self.assertTrue(cons[0]["driven"])
+        self.assertNotIn("driven", cons[1])
+        self.assertNotIn("driven", cons[2])
+        cons[0].pop("driven")
+        _mark_parallel_angles_reference(cons, [])
+        self.assertNotIn("driven", cons[0])
+
     def test_angle_dimension_uses_two_distinct_lines_with_exact_direction_change(self):
         sk = sketch({1: (0, 0), 2: (10, 0), 3: (0, 0), 4: (10 * math.cos(math.pi / 6), 10 * math.sin(math.pi / 6))},
                     lines=[(1, 2), (3, 4)])

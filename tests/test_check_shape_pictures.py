@@ -23,6 +23,25 @@ class Pictures(unittest.TestCase):
     def count(self, first, second):
         return check_shape.differing(first, second).histogram()[255]
 
+    def test_front_camera_avoids_exact_axis_raster_degeneracy(self):
+        import json
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+        from types import SimpleNamespace
+
+        def render(args, **kwargs):
+            Path(args[args.index("--out") + 1]).touch()
+            return SimpleNamespace(returncode=0, stderr="")
+
+        with TemporaryDirectory() as tmp, patch.object(check_shape.subprocess, "run", side_effect=render) as run:
+            check_shape.draw("cli", Path(tmp) / "model", Path(tmp) / "image.png",
+                             [0, 0, 0], [100, 20, 50], "front")
+        args = run.call_args.args[0]
+        camera = json.loads(args[args.index("--camera") + 1])
+        self.assertGreater(camera["yaw"], 0)
+        self.assertLessEqual(camera["yaw"], 1e-5)
+        self.assertEqual(camera["pitch"], 0)
+
     def test_an_outline_drawn_darker_in_one_is_no_difference(self):
         self.assertEqual(self.count(disc((20, 20, 60, 60), (30, 30, 30)), disc((20, 20, 60, 60), None)), 0)
 

@@ -29,7 +29,9 @@ TOLERANCE_MM = 0.01
 WIDTH, HEIGHT = 640, 480
 SPECKS = 10   # pixels: two meshes of one shape can leave a few odd ones along an edge
 QUARTER = math.pi / 2
-CAMERAS = {"front": (0, 0), "right": (QUARTER, 0), "back": (2 * QUARTER, 0), "left": (-QUARTER, 0),
+# A tiny yaw avoids a software rasterization singularity at exactly front-on.
+# At the comparison resolution this is far below one pixel of movement.
+CAMERAS = {"front": (1e-6, 0), "right": (QUARTER, 0), "back": (2 * QUARTER, 0), "left": (-QUARTER, 0),
            "top": (0, QUARTER - 1e-3), "bottom": (0, -QUARTER + 1e-3), "above": (0.7, 0.6), "below": (0.7 + 2 * QUARTER, -0.6)}
 SECTIONS = {"cut x": ("x", 0), "cut y": ("y", 1), "cut z": ("z", 2)}
 

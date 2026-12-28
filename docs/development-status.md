@@ -1,5 +1,13 @@
 # Development working log
 
+## 2026-12-28: parallel angle dimensions and front-view comparison
+
+An angle of zero or 180 degrees on the same two lines as a recorded parallel relation is
+retained as a reference dimension. Synthetic controls keep unrelated and non-collinear angles
+driving. A slight front-view yaw avoids a rasterization artifact observed at exact alignment.
+The shape comparison thresholds and surface checks remain unchanged. Focused controls still
+reject a displaced shape. Full corpus verification remains open.
+
 ## 2026-12-28: circular sweep profiles in Python
 
 The Python reader now recognizes a sweep with one diameter dimension and a path sketch. The writer

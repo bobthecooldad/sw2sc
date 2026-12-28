@@ -146,9 +146,9 @@ As of 2026-12-25. Bench results are reported and ticked in issue #4.
 | [#4](https://github.com/bobthecooldad/sw2sc/issues/4) | Sheet metal: T33 | Unknown | Not yet tested |
 | [#4](https://github.com/bobthecooldad/sw2sc/issues/4) | Sketch relations, angles, construction geometry: T34 to T36 | Unknown | Not yet tested |
 
-## Active claim — random-set editable shape and dimension failures
+## Active claim — random-set conversion failures
 
-Branch `codex/full-conversion-20261228`: work through parts in the random 200 set that already build editable trees but fail shape or meaningful dimension checks, one at a time from easiest. Skip dimensions that have no effect or are non-driving references. Verify each generic fix against shape and dimensions before committing. Do not push.
+Branch `codex/full-integration-20261228`: investigate the random 200 set, including editable trees that fail shape or meaningful dimension checks and solid-only fallbacks. Verify generic fixes against shape and dimensions. Keep source evidence and synthetic controls for each change. Do not push unverified work.
 ## Priority 1: shared readers that unlock whole groups
 
 These tasks normally change `sw2sc/features.py`, the corresponding modules under
