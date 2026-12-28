@@ -475,7 +475,7 @@ def auxiliary_distance_responds(cli, path, design, name, sketch, dim, value):
             return None
 
     before = positions([])
-    if not before or not math.isclose(math.dist(*(before[p] for p in ids)), value, abs_tol=1e-6):
+    if not before or any(p not in before for p in ids) or not math.isclose(math.dist(*(before[p] for p in ids)), value, abs_tol=1e-6):
         return False
     step = max(abs(value) * 0.01, 0.05)
     for new in (value + step, value - step):
