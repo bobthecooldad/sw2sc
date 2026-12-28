@@ -35,7 +35,7 @@ structure still converts, but those parts' properties and feature trees are miss
 
 ## What is migrated
 
-The latest released version is 0.19.2. See the [changelog](CHANGELOG.md) for changes since that release.
+The latest released version is 0.19.3. See the [changelog](CHANGELOG.md) for changes since that release.
 
 The Python converter handles parts and assemblies. The Rust plugin opens `.sldprt` and
 `.sldasm` files directly in SolidCraft (below). Assembly conversion is also available

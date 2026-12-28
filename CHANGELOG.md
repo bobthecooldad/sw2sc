@@ -5,6 +5,22 @@ Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
 
+## [0.19.3] - 2026-12-28
+
+A small bug fix. The SolidCraft plugin behaves the same as in 0.19.2; the change is in the Python
+converter.
+
+### What to test
+
+- With `python -m sw2sc convert`, parts with rounded grooves, ball ends or ring-shaped faces made by a
+  revolve: they should open as closed solids.
+
+<!-- end of release notes -->
+
+### Fixed
+- Python converter: a circle spun into a sphere or a torus is written as that exact surface, as the Rust converter
+  does.
+
 ## [0.19.2] - 2026-12-28
 
 A large update since 0.19.1. Far more parts should open with an editable feature tree, and
