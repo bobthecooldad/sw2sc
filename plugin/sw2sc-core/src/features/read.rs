@@ -4487,7 +4487,7 @@ fn kw_angle(text: &str, b: &[u8], lo: usize, hi: usize) -> Option<f64> {
     let mut i = lo;
     while i + 8 < hi && i + 8 <= b.len() {
         let d = f64_at(b, i);
-        if d == d && 1e-6 < d && d < std::f64::consts::PI && (d.to_degrees() - v).abs() <= half {
+        if 1e-6 < d && d < std::f64::consts::PI && (d.to_degrees() - v).abs() <= half {
             return Some(d.to_degrees());
         }
         i += 1;

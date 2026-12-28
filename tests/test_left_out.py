@@ -136,7 +136,9 @@ class Rebuilt(unittest.TestCase):
             built = verify.rebuild(feats, ref, "t", CLI)
         self.assertTrue(built)
         g = next(f for f in built["features"] if f["type"] == "fillet")
-        self.assertEqual((g["radius"], g["suppressed"]), ("Fillet1_D1 - 0.0001", False))
+        # (released versions refuse the full width; later ones build it)
+        self.assertIn(g["radius"], ["Fillet1_D1 - 0.0001", "Fillet1_D1"])
+        self.assertEqual(g["suppressed"], False)
         self.assertEqual(verify.left_out(), [])
         # its dimension shows the original radius and still drives the fillet
         tools = Path(__file__).parents[1] / "plugin" / "tools"

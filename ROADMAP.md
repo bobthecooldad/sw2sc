@@ -132,7 +132,7 @@ As of 2026-12-25. Bench results are reported and ticked in issue #4.
 | Issue | Item | Whose fault | State |
 |---|---|---|---|
 | [#20](https://github.com/bobthecooldad/sw2sc/issues/20) | Old-file fillets and chamfers: sizes read, edges not (face words given by number) | Ours | TBD |
-| [#20](https://github.com/bobthecooldad/sw2sc/issues/20) | Rib draft not decoded | Ours | TBD |
+| [#20](https://github.com/bobthecooldad/sw2sc/issues/20) | Rib draft not decoded | Ours | Read, not proven on a real part |
 | [#20](https://github.com/bobthecooldad/sw2sc/issues/20) | Face fillets (between two faces, no edge picked) not read | Ours | TBD |
 | [#20](https://github.com/bobthecooldad/sw2sc/issues/20) | Keep the editable tree with a refused fillet suppressed and named in the report | Ours (request) | TBD |
 | [#20](https://github.com/bobthecooldad/sw2sc/issues/20) | Fillet corner where a convex and a concave round leave a vertex along one tangent is refused | SolidCraft; not covered by tangency-labs 39487 or 39488 | Waits on SolidCraft |
