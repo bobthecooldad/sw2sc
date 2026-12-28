@@ -522,6 +522,8 @@ Each release has a survey log in `logs/survey-<version>.md`.
   feature SolidCraft refused most often as not supported yet, and how often.
 
 ### Fixed
+- A body with a ball-like band (a rod end, a grease nipple, a tyre: a torus whose tube crosses its axis) was read as loose
+  surfaces: the surface written for it had its seam across the face. The seam is now beyond the axis. Rust converter only.
 - Work with SolidCraft 0.69: it now notes that a cut removes all of a body, which the plugin took
   for a failed check, so every part arrived as its plain solid.
 

@@ -2438,6 +2438,9 @@ fn at_ext(f: &SurfFn, du: (f64, f64), dv: (f64, f64), u: f64, v: f64) -> V {
     add(q, add(mul(su, u - uc), mul(sv, v - vc)))
 }
 
+/// The whole torus as one rational surface. The profile circle starts and ends on the tube's inner
+/// side, which in a spindle torus lies beyond the axis: a face is on the outer side, and SolidCraft
+/// reads a body with a face across that seam as loose surfaces.
 fn torus_surface(center: V, axis: V, x_axis: V, major: f64, minor: f64) -> Result<Surface, GeomError> {
     let axis = unit(axis);
     let x = unit(sub(x_axis, mul(axis, dot(x_axis, axis))));
@@ -2451,7 +2454,7 @@ fn torus_surface(center: V, axis: V, x_axis: V, major: f64, minor: f64) -> Resul
     let weights: Vec<f64> = (0..9).map(|i| if i % 2 == 0 { 1.0 } else { 0.5_f64.sqrt() }).collect();
     let knots = vec![0., 0., 0., 1., 1., 2., 2., 3., 3., 4., 4., 4.];
     let grid: Vec<Vec<V>> = circle.iter().map(|&(cu, su)| circle.iter().map(|&(cv, sv)| {
-        add(center, add(mul(add(mul(x, cu), mul(y, su)), major + minor * cv), mul(axis, minor * sv)))
+        add(center, add(mul(add(mul(x, cu), mul(y, su)), major - minor * cv), mul(axis, -minor * sv)))
     }).collect()).collect();
     let w = weights.iter().map(|u| weights.iter().map(|v| u * v).collect()).collect();
     Ok(Surface::new(2, 2, knots.clone(), knots, grid, Some(w))?)
@@ -2467,6 +2470,20 @@ fn sample_surface(f: &SurfFn, du: (f64, f64), dv: (f64, f64), nu: usize, nv: usi
 #[cfg(test)]
 mod torus_surface_tests {
     use super::*;
+
+    #[test]
+    fn a_spindle_surfaces_profile_starts_beyond_the_axis() {
+        // (a ball's band, the tube's outer side, would otherwise lie across the seam)
+        let (center, axis, x) = ([2., -3., 4.], [0., 1., 0.], [1., 0., 0.]);
+        for major in [0.2, 0.9] {
+            let s = torus_surface(center, axis, x, major, 1.0).unwrap();
+            let ((u0, _), (v0, v1)) = s.domain();
+            for v in [v0, v1] {
+                assert!((dot(sub(s.at(u0, v), center), x) - (major - 1.0)).abs() < 1e-12);
+            }
+            assert!((dot(sub(s.at(u0, (v0 + v1) / 2.0), center), x) - (major + 1.0)).abs() < 1e-12);
+        }
+    }
 
     #[test]
     fn spindle_surface_is_exact_after_rotation_and_translation() {
