@@ -506,9 +506,15 @@ fn read_sketch_once(
     sk.dropped.extend(one_ended);
     tangent_centres(sk);
     alternative_centres(sk);
-    if tags.values().any(|v| v == "sgTextHandle") && find_in(b, b"sgTextHandle", s, e).is_some() {
-        // the words, size and place are stored, not the letters' outlines (see the Python)
-        sk.problems.push("sketch text: SolidWorks keeps the words, size and place but not the letters' shapes, so SolidCraft's own lettering can't be matched to the solid exactly".into());
+    let (has_text, texts) = super::sketch_text::read(b, &tags, s, e);
+    sk.texts = texts;
+    if has_text || (tags.values().any(|v| v == "sgTextHandle") && find_in(b, b"sgTextHandle", s, e).is_some()) {
+        let detail = if sk.texts.is_empty() {
+            "source contours could not be read"
+        } else {
+            "source contours read; placement and editable text remain unverified"
+        };
+        sk.problems.push(format!("sketch text: {detail}"));
     }
     read_dimensions(b, &tags, base, sk, s, e);
     sk.offset_entries = offset_entries(b, s, e);

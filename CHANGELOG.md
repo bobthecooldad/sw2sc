@@ -5,6 +5,9 @@ Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
 
+- Read stored sketch text contours, font names and size fields for diagnosis in both
+  readers. Editable text delivery remains gated on verified placement and geometry.
+
 ## [0.19.3] - 2026-12-28
 
 A small update: a new option when opening a part, and fixes.

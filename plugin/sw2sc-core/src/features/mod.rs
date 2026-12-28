@@ -18,6 +18,7 @@ pub mod regions;
 mod lofts;
 pub mod ribs;
 pub mod sketch;
+pub mod sketch_text;
 pub mod splines;
 mod sources;
 pub mod spatial;
@@ -282,6 +283,8 @@ pub struct Sketch {
     /// Candidates: (frame, how).
     pub planes: Vec<(Frame, String)>,
     pub problems: Vec<String>,
+    /// Lettering records and their saved contours.
+    pub texts: Vec<sketch_text::Text>,
     /// (line/arc, file curve id) -> SolidCraft curve id.
     pub curve_of: IndexMap<(String, u16), String>,
     /// (name, SolidWorks class, value m/rad, handles)

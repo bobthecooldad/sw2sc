@@ -2,6 +2,7 @@
 
 Use compare_delivered.py to check the actual converted timeline and reference solid.
 """
+from dataclasses import asdict
 import json
 import math
 import os
@@ -61,6 +62,7 @@ def py_feature(f):
         "raw_points": list(s.raw_point_ids), "record_lines": [list(x) if x else None for x in s.record_lines],
         "record_rounds": [list(x) if x else None for x in s.record_circles], "splines": len(s.splines),
         "planes": [[frame((p[0], p[1])), p[2]] for p in s.planes], "problems": list(s.problems),
+        "texts": [asdict(t) for t in s.texts],
         "curve_of": [[k[0], k[1], v] for k, v in s.curve_of.items()],
         "dims": [[d[0], d[1], d[2], [list(h) for h in d[3]]] for d in s.dims],
         "relations": [[r[0], [[list(h) for h in g] for g in r[1]]] for r in s.relations],

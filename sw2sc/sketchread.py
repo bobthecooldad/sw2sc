@@ -623,10 +623,12 @@ def _read_sketch_once(b: bytes, tags: dict, sk: Sketch, s: int, e: int, learned:
     # tag is not enough to tell an arc whose other end wasn't written from a circle.
     _tangent_centres(sk)
     _alternative_centres(sk)
-    if any(v == "sgTextHandle" for v in tags.values()) and b.find(b"sgTextHandle", s, e) >= 0:
-        # the words, their size and place are stored (moDimText_c, utCharFormat_c), not the letters'
-        # outlines: SolidCraft would draw its own, which the rebuild check can't match exactly
-        sk.problems.append("sketch text: SolidWorks keeps the words, size and place but not the letters' shapes, so SolidCraft's own lettering can't be matched to the solid exactly")
+    from . import sketchtext
+    has_text, sk.texts = sketchtext.read(b, tags, s, e)
+    if has_text or ("sgTextHandle" in tags.values() and b.find(b"sgTextHandle", s, e) >= 0):
+        detail = ("source contours read; placement and editable text remain unverified" if sk.texts
+                  else "source contours could not be read")
+        sk.problems.append("sketch text: " + detail)
     _read_dimensions(b, tags, sk, s, e, declared=base)
     _dimensioned_circles(sk)
     _read_relations(b, tags, sk, s, e)

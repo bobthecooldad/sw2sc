@@ -421,6 +421,7 @@ class Sketch:
     handle_shift: int = 0                             # offset in point-handle numbering
     planes: list = field(default_factory=list)        # candidates: ((x, y, normal), translation, how)
     problems: list = field(default_factory=list)
+    texts: list = field(default_factory=list)  # lettering records and their saved contours
     curve_of: dict = field(default_factory=dict)      # (line/arc, file curve id) -> SolidCraft curve id
     dims: list = field(default_factory=list)          # (name, SolidWorks class, value m/rad, handles)
     dims_skipped: list = field(default_factory=list)  # dimensions not written (meaning not decoded)

@@ -146,6 +146,9 @@ As of 2026-12-25. Bench results are reported and ticked in issue #4.
 | [#4](https://github.com/bobthecooldad/sw2sc/issues/4) | Sheet metal: T33 | Unknown | Not yet tested |
 | [#4](https://github.com/bobthecooldad/sw2sc/issues/4) | Sketch relations, angles, construction geometry: T34 to T36 | Unknown | Not yet tested |
 
+## Active claim — random-part full conversion and editable text
+
+Branch `codex/full-conversion-20261228`: remeasure the 200-part conversion set, classify incomplete parts by first feature, shape, or dimension blocker, and implement verified generic fixes, starting with editable sketch text when it blocks completion. A part counts only when shape and dimensions both pass. Keep this investigation and code on this branch to avoid overlap with the 0.19.3 release work.
 ## Priority 1: shared readers that unlock whole groups
 
 These tasks normally change `sw2sc/features.py`, the corresponding modules under
@@ -170,9 +173,9 @@ references. Three readable trees still fell back after rebuild search. Use the f
 and a reference-shape comparison to investigate these cases. Imported geometry and source
 histories without editable features remain separate outcomes.
 
-Sketch text is a known limitation rather than a straightforward reader task: SolidWorks stores the
-words, size and placement but not the letter outlines. Do not promise an exact geometric match until
-that limitation is resolved or the benchmark explicitly excludes it.
+Both readers retain stored sketch text contours in the layouts described in
+[the clean-room notes](docs/clean-room.md#sketch-lettering). Source placement, curves between
+samples and path references still need verification before the converter can deliver editable text.
 
 ## Priority 2: rebuild search and deterministic diagnosis
 

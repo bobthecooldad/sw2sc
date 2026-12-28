@@ -29,6 +29,13 @@ fn feature(f: &Feature) -> Value {
             "region": s.region, "chain": s.chain, "arcs": s.arcs, "circles": s.circles,
             "planes": s.planes.iter().map(|(f, h)| json!([frame(f), h])).collect::<Vec<_>>(),
             "problems": s.problems,
+            "texts": s.texts.iter().map(|t| json!({
+                "words": t.words, "display_position": t.display_position, "mode": t.mode,
+                "font": t.font, "height": t.height, "size_hint": t.size_hint,
+                "contours": t.contours.iter().map(|c| c.iter().map(|p| json!({
+                    "kind": p.kind, "points": p.points
+                })).collect::<Vec<_>>()).collect::<Vec<_>>(),
+            })).collect::<Vec<_>>(),
             "curve_of": s.curve_of.iter().map(|(k, v)| json!([k.0, k.1, v])).collect::<Vec<_>>(),
             "dims": s.dims.iter().map(|d| json!([d.name, d.cls, d.value, d.handles.iter().map(|h| json!([h.cls, h.id])).collect::<Vec<_>>()])).collect::<Vec<_>>(),
             "relations": s.relations.iter().map(|r| json!([r.kind, r.groups.iter().map(|g| g.iter().map(|h| json!([h.cls, h.id])).collect::<Vec<_>>()).collect::<Vec<_>>()])).collect::<Vec<_>>(),

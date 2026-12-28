@@ -1366,6 +1366,27 @@ one of them four circles are picked as regions and two by a curve, and the solid
 In a third the three regions add up to the saved volume, but SolidCraft fills two holes that a line
 crosses, so it is not rebuilt.
 
+### Sketch lettering
+
+A confirmed `sgTextHandle` precedes a `moDimText_c` record with counted UTF-16 words,
+three doubles for the displayed position and a layout discriminator. In mode 1
+a declaration of or a reference to `utCharFormat_c` precedes a counted UTF-16 font
+name and the format block. A positive double at the start of that block is the
+height in metres. Negative values were observed with a following integer hint.
+The hint's units and the other format fields are unresolved. In mode 3 there is
+a short numeric block in place of the inline font information.
+
+Both layouts contain a contour table. It stores a contour count, segments per
+contour, the kind and point count of each segment, then planar triples of
+doubles. Kind 1 stores two points and kind 2 stores intermediate samples.
+Adjacent segments share endpoints, including closure. Multiple public files
+contain these tables, and two saves of one public part have identical contour
+tables despite different font names. Two other checked files with solid
+lettering place the endpoints on the saved solid when the stored position is
+added to the points in the sketch's frame. This has not established the transform
+for all records. The exact curves between samples and references for text on a
+path remain open. Neither reader uses the saved solid as a source of lettering.
+
 ### Display states
 
 `ThirdPtyStore/VisualStates` names the features that have a state of their own. Each record is:

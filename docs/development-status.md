@@ -5,6 +5,17 @@ lists open work and [clean-room notes](clean-room.md) describe the format eviden
 Keep detailed local diagnostics in the ignored working log. Describe inputs by their
 record structure and behavior. Avoid file-specific tests, identifiers and expectations.
 
+## 2026-12-28: reading sketch lettering records
+
+- Both readers retain text and closed contour samples, including an inline definition
+  of a font record in addition to a class reference. The reader parity tool compares
+  those fields with the rest of the sketch. The converter keeps the saved solid where
+  text still blocks a rebuild.
+- A generated SolidCraft 0.75.0 control kept supplied outlines on a frozen straight
+  text link, including after reopening the extrusion. Editing its words and height
+  rebuilt the outlines and extrusion. A frozen link on a guide still regenerated its
+  outlines during the path pass.
+
 ## 2026-12-28: linked files in the Python converter
 
 - `sw2sc/linked.py` (`python -m sw2sc linked`) is the Python side of `sw2sc-linked`. Each part is converted in a
