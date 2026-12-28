@@ -15,7 +15,7 @@ use std::sync::Mutex;
 
 use serde_json::{json, Value};
 
-use crate::assembly::{add_joints_on_frames, basename, colour_of, convert_assembly, lookup_paths, placement, stem, tree, Tree};
+use crate::assembly::{add_joints_on_frames, attrs, basename, colour_of, convert_assembly, lookup_paths, placement, stem, tree, Tree};
 use crate::cli::CliEvaluator;
 use crate::container::Container;
 use crate::convert::{convert_part, convert_solid, METADATA_KEY};
@@ -71,8 +71,14 @@ pub struct Doc {
     /// The SolidWorks file's name, and the configuration placed.
     pub file: String,
     pub configuration: String,
-    /// Of a part: the configuration whose solid the file is to hold.
+    /// Of a part: the configuration whose solid the file is to hold, by the part file's own id.
     pub solid_of: Option<usize>,
+    /// Of a part: the part file doesn't tell which of its solids is the configuration placed.
+    pub undetermined: bool,
+    /// Of a part: the box SolidWorks saved for the configuration placed, and whether the file
+    /// has several configurations.
+    pub bounds: Option<[f64; 6]>,
+    pub several: bool,
     /// The file to write, its name alone.
     pub out: String,
 }
@@ -132,17 +138,54 @@ fn file_name(name: &str) -> String {
     if device { format!("_{short}") } else { short }
 }
 
+/// What a part file says of its configurations: its own list of them, by name, and those it
+/// holds a solid of.
+#[derive(Clone, Debug, Default)]
+pub struct Configs {
+    pub ids: Vec<(String, usize)>,
+    pub solids: Vec<usize>,
+}
+
+impl Configs {
+    pub fn of(sw: &SwFile) -> Self {
+        let listed = |stream: &str, tag: &str, name: &str, id: &str| -> Vec<(String, usize)> {
+            let Some(xml) = sw.xml(stream) else { return vec![] };
+            let re = regex::Regex::new(&format!(r"<{tag}\b[^>]*>")).unwrap();
+            re.find_iter(&xml).filter_map(|m| { let a = attrs(m.as_str()); Some((a.get(name)?.clone(), a.get(id)?.parse().ok()?)) }).collect()
+        };
+        let mut ids = listed("swXmlContents/KeyWords", "Configuration", "Name", "id");
+        if ids.is_empty() {
+            ids = listed("swXmlContents/Features", "swConfiguration", "swName", "swID");
+        }
+        Configs { ids, solids: configurations_with_solid(sw) }
+    }
+
+    /// The id of the solid that is configuration `name`'s, or None where the file doesn't tell.
+    /// By name: the id an assembly saved is the one the configuration had then, and a part
+    /// (a library screw, say) can have been renumbered since.
+    pub fn solid_for(&self, name: &str) -> Option<usize> {
+        // (one configuration, one solid: there is nothing to choose)
+        if self.ids.len() <= 1 && self.solids.len() == 1 {
+            return Some(self.solids[0]);
+        }
+        let id = self.ids.iter().find(|c| c.0 == name).map(|c| c.1)?;
+        self.solids.contains(&id).then_some(id)
+    }
+}
+
 struct Planner<'a> {
     tree: &'a Tree,
     find: &'a dyn Fn(&str) -> Option<PathBuf>,
-    solids: &'a dyn Fn(&Path) -> Vec<usize>,
+    configs: &'a dyn Fn(&Path) -> Configs,
     plan: Plan,
     /// Definitions planned already, by their id in the tree; parts also by their file and the
     /// configuration whose solid they take.
     done: HashMap<String, Target>,
     part_of: HashMap<(String, Option<usize>), usize>,
-    /// Of each part file placed in several configurations, those it has solids of.
-    several: HashMap<String, Vec<usize>>,
+    /// The part files placed in several configurations.
+    several: HashSet<String>,
+    /// What each part file says of its configurations, read once.
+    read: HashMap<String, Configs>,
     /// The configurations each part is placed as.
     configurations: HashMap<usize, Vec<String>>,
     open: HashSet<String>,
@@ -169,7 +212,7 @@ impl Planner<'_> {
         let name = if m.file.is_empty() { m.name.clone() } else { stem(&m.file) };
         let (file, configuration, source) = (basename(&m.file).to_string(), m.configuration.clone(), (self.find)(&m.file));
         let hint = if extension == "scasm" { configuration.clone() } else { String::new() };
-        Doc { out: self.out(&name, &hint, extension), name, source, file, configuration, solid_of: m.configuration_id }
+        Doc { out: self.out(&name, &hint, extension), name, source, file, configuration, solid_of: None, undetermined: false, bounds: m.bounds, several: false }
     }
 
     /// What tells a part's file from others: where it was found, else its saved path.
@@ -177,39 +220,37 @@ impl Planner<'_> {
         (self.find)(saved).map_or_else(|| saved.to_lowercase(), |p| p.to_string_lossy().to_lowercase())
     }
 
-    /// Looks up which part files are placed in several configurations, a screw's sizes, and
-    /// which of them each file holds a solid of.
-    fn read_several(&mut self) {
-        let mut placed: HashMap<String, (String, HashSet<Option<usize>>)> = HashMap::new();
+    /// Looks up which part files are placed in several configurations, a screw's sizes.
+    fn find_several(&mut self) {
+        let mut placed: HashMap<String, HashSet<&str>> = HashMap::new();
         for m in self.tree.models.values().filter(|m| m.doc_type != "ASSEMBLY" && m.id != self.tree.root) {
-            placed.entry(self.file_key(&m.file)).or_insert_with(|| (m.file.clone(), HashSet::new())).1.insert(m.configuration_id);
+            placed.entry(self.file_key(&m.file)).or_default().insert(&m.configuration);
         }
-        for (key, (file, ids)) in placed {
-            if ids.len() > 1 {
-                let solids = (self.find)(&file).map_or(vec![], |p| (self.solids)(&p));
-                self.several.insert(key, solids);
-            }
-        }
+        self.several = placed.into_iter().filter(|p| p.1.len() > 1).map(|p| p.0).collect();
     }
 
     fn part(&mut self, id: &str) -> Target {
         let m = &self.tree.models[id];
         let file = self.file_key(&m.file);
-        let own = self.several.get(&file).map(|solids| m.configuration_id.filter(|c| solids.contains(c)));
-        // (configurations without a solid of their own share the file's first)
-        let key = (file, own.flatten());
+        let source = (self.find)(&m.file);
+        let read = self.configs;
+        let configs = self.read.entry(file.clone()).or_insert_with(|| source.as_deref().map(read).unwrap_or_default());
+        let (solid, several) = (configs.solid_for(&m.configuration), configs.ids.len() > 1);
+        // (a file of its own for each configuration whose solid is known; the others share the
+        // file's first)
+        let split = self.several.contains(&file);
+        let key = (file, solid.filter(|_| split));
         let i = match self.part_of.get(&key) {
             Some(&i) => i,
             None => {
                 let mut doc = self.doc(id, "scprt");
-                if let Some(own) = own {
-                    doc.solid_of = own;
-                    if own.is_some() {
-                        // (`nut M8` of nut.sldprt tells enough; `Default` doesn't)
-                        doc.name = if m.configuration.starts_with(&doc.name) { m.configuration.clone() } else { format!("{} [{}]", doc.name, m.configuration) };
-                        self.names.remove(&doc.out.to_lowercase());
-                        doc.out = self.out(&doc.name, "", "scprt");
-                    }
+                (doc.solid_of, doc.several) = (solid, several);
+                doc.undetermined = source.is_some() && solid.is_none();
+                if split && solid.is_some() {
+                    // (`nut M8` of nut.sldprt tells enough; `Default` doesn't)
+                    doc.name = if m.configuration.starts_with(&doc.name) { m.configuration.clone() } else { format!("{} [{}]", doc.name, m.configuration) };
+                    self.names.remove(&doc.out.to_lowercase());
+                    doc.out = self.out(&doc.name, "", "scprt");
                 }
                 self.plan.parts.push(doc);
                 self.part_of.insert(key, self.plan.parts.len() - 1);
@@ -265,10 +306,10 @@ impl Planner<'_> {
 }
 
 /// The files an assembly becomes. `find` gives a referenced file by the path SolidWorks saved,
-/// `solids` the configurations a part file holds a solid of.
-pub fn plan(tree: &Tree, find: &dyn Fn(&str) -> Option<PathBuf>, solids: &dyn Fn(&Path) -> Vec<usize>) -> Plan {
-    let mut p = Planner { tree, find, solids, several: HashMap::new(), plan: Plan::default(), done: HashMap::new(), part_of: HashMap::new(), configurations: HashMap::new(), open: HashSet::new(), names: HashSet::new() };
-    p.read_several();
+/// `configs` what a part file says of its configurations.
+pub fn plan(tree: &Tree, find: &dyn Fn(&str) -> Option<PathBuf>, configs: &dyn Fn(&Path) -> Configs) -> Plan {
+    let mut p = Planner { tree, find, configs, several: HashSet::new(), read: HashMap::new(), plan: Plan::default(), done: HashMap::new(), part_of: HashMap::new(), configurations: HashMap::new(), open: HashSet::new(), names: HashSet::new() };
+    p.find_several();
     p.add(&tree.root, 0);
     for (i, d) in p.plan.parts.iter().enumerate() {
         if d.source.is_none() {
@@ -276,7 +317,7 @@ pub fn plan(tree: &Tree, find: &dyn Fn(&str) -> Option<PathBuf>, solids: &dyn Fn
         }
         let confs = &p.configurations[&i];
         if confs.len() > 1 {
-            p.plan.notes.push(note("One solid for several configurations", &d.name, format!("the part file holds no solid of their own; placed as {}", confs.join(", "))));
+            p.plan.notes.push(note("One solid for several configurations", &d.name, format!("the part file doesn't tell which solid is each one's; placed as {}", confs.join(", "))));
         }
     }
     p.plan
@@ -406,6 +447,9 @@ fn side_by_side<T: Sync, R: Send>(items: &[T], jobs: usize, work: impl Fn(&T) ->
 #[derive(Default)]
 struct PartDone {
     bodies: usize,
+    /// Its solid may not be that of the configuration placed: its placements don't count as
+    /// matching.
+    unsure: bool,
     tree: bool,
     colour: Option<String>,
     notes: Vec<Note>,
@@ -418,8 +462,9 @@ fn write_part(doc: &Doc, folder: &Path, features: bool, runner: &Runner) -> Part
     let mut own = false;
     let made = SwFile::open(source).map_err(|e| e.to_string()).and_then(|mut sw| {
         own = doc.solid_of.is_some_and(|c| keep_configuration(&mut sw, c));
-        if doc.solid_of.is_some() && !own && !configurations_with_solid(&sw).is_empty() {
-            done.notes.push(note("Another configuration's solid", &doc.name, format!("the part file holds no solid of {}, the configuration placed", doc.configuration)));
+        if doc.undetermined {
+            done.unsure = true;
+            done.notes.push(note("Configuration's solid not determined", &doc.name, format!("the part file doesn't tell which of its solids is {}, the configuration placed; its first is used", doc.configuration)));
         }
         let mut ev = CliEvaluator::new(&runner.cli);
         let made = if features { convert_part(&sw, &doc.name, &doc.file, &mut ev) } else { convert_solid(&sw, &doc.name, &doc.file, &mut ev) };
@@ -453,16 +498,53 @@ fn write_part(doc: &Doc, folder: &Path, features: bool, runner: &Runner) -> Part
     let work = runner.dir.join(format!("part-{}.solidcraft", runner.n.fetch_add(1, Ordering::Relaxed)));
     let saved = std::fs::write(&work, design.to_string()).map_err(|e| e.to_string()).and_then(|_| {
         runner.run(Some(&work), &[
-            json!({"command": "document.inspect", "params": {"measure": false, "bodies": true, "sketch_counts": false, "history": false}}),
+            json!({"command": "document.inspect", "params": {"measure": true, "bodies": true, "sketch_counts": false, "history": false}}),
             json!({"command": "file.save_as", "params": {"path": folder.join(&doc.out), "overwrite": true}}),
         ])
     });
     let _ = std::fs::remove_file(&work);
     match saved {
-        Ok(r) => done.bodies = r[0]["bodies"].as_array().map_or(0, Vec::len),
+        Ok(r) => {
+            done.bodies = r[0]["bodies"].as_array().map_or(0, Vec::len);
+            // the solid against the box SolidWorks saved for the configuration: placements and
+            // body counts would be the same with another configuration's solid
+            if let (Some(want), Some(have)) = (doc.bounds, bounds_of(&r[0]["bodies"])) {
+                if !fits(&have, &want, doc.several) {
+                    done.unsure = true;
+                    done.notes.push(note("Not the size SolidWorks saved", &doc.name, format!("its solid spans {}, SolidWorks' box for {} {}", spans(&have), doc.configuration, spans(&want))));
+                }
+            }
+        }
         Err(why) => done.notes.push(note("Part not written", &doc.name, why)),
     }
     done
+}
+
+/// The box around the bodies of `document.inspect`'s reply: the lower corner, then the upper.
+fn bounds_of(bodies: &Value) -> Option<[f64; 6]> {
+    let mut all: Option<[f64; 6]> = None;
+    for b in bodies.as_array()? {
+        let corner = |end: &str, k: usize| b["bbox"][end][k].as_f64();
+        let one = [corner("min", 0)?, corner("min", 1)?, corner("min", 2)?, corner("max", 0)?, corner("max", 1)?, corner("max", 2)?];
+        all = Some(all.map_or(one, |a| std::array::from_fn(|k| if k < 3 { a[k].min(one[k]) } else { a[k].max(one[k]) })));
+    }
+    all
+}
+
+/// Whether a solid's box agrees with the one SolidWorks saved. That one is rough and often
+/// larger, so a solid may only not stick out of it; `both` asks for every side to agree, where
+/// the file has other configurations whose smaller solid would also lie inside.
+fn fits(have: &[f64; 6], want: &[f64; 6], both: bool) -> bool {
+    let size = (0..3).map(|k| want[k + 3] - want[k]).fold(0.0, f64::max);
+    let tolerance = 0.3 + 0.02 * size;
+    (0..6).all(|k| {
+        let out = if k < 3 { want[k] - have[k] } else { have[k] - want[k] };
+        out <= tolerance && (!both || -out <= tolerance)
+    })
+}
+
+fn spans(b: &[f64; 6]) -> String {
+    format!("{:.1} x {:.1} x {:.1} mm", b[3] - b[0], b[4] - b[1], b[5] - b[2])
 }
 
 /// The largest difference between two placements' numbers.
@@ -790,6 +872,8 @@ impl Writer<'_> {
                         say("not at its place".into());
                     } else if bodies != self.parts[i].bodies {
                         say(format!("{bodies} of its {} bodies", self.parts[i].bodies));
+                    } else if self.parts[i].unsure {
+                        say("its solid may be another configuration's".into());
                     } else {
                         out.matching += 1;
                     }
@@ -823,8 +907,8 @@ pub fn import(source: &Path, parts_root: &Path, folder: &Path, options: &Options
     drop(sw);
     let files = Files::below(parts_root);
     let root_file = tree.models.get(&tree.root).map_or(String::new(), |m| m.file.clone());
-    let solids = |p: &Path| SwFile::open(p).map(|sw| configurations_with_solid(&sw)).unwrap_or_default();
-    let mut plan = plan(&tree, &|f| files.find(&root_file, f), &solids);
+    let configs = |p: &Path| SwFile::open(p).map(|sw| Configs::of(&sw)).unwrap_or_default();
+    let mut plan = plan(&tree, &|f| files.find(&root_file, f), &configs);
     let top = plan.assemblies.last_mut().ok_or("the assembly has nothing in it")?;
     // (the file asked for, under the name it has now)
     top.doc.source = Some(source.into());
@@ -911,7 +995,7 @@ mod tests {
 
     fn model(id: &str, file: &str, conf: (&str, usize), instances: Vec<Instance>) -> Model {
         let doc_type = if file.ends_with("sldasm") { "ASSEMBLY" } else { "PART" };
-        Model { id: id.into(), name: file.into(), configuration: conf.0.into(), configuration_id: Some(conf.1), file: format!("X:\\work\\{file}"), doc_type: doc_type.into(), instances }
+        Model { id: id.into(), name: file.into(), configuration: conf.0.into(), configuration_id: Some(conf.1), bounds: None, file: format!("X:\\work\\{file}"), doc_type: doc_type.into(), instances }
     }
 
     fn tree_of(models: Vec<Model>) -> Tree {
@@ -941,9 +1025,41 @@ mod tests {
         (parts, p.assemblies.iter().map(|a| a.doc.out.as_str()).collect())
     }
 
+    /// A part file that lists `names` as configurations 0, 1, ... and holds solids of `solids`.
+    fn listed(names: &'static [&'static str], solids: &'static [usize]) -> impl Fn(&Path) -> Configs {
+        move |_| Configs { ids: names.iter().enumerate().map(|(i, n)| (n.to_string(), i)).collect(), solids: solids.to_vec() }
+    }
+
+    const SIZES: &[&str] = &["Default", "nut M8", "wide"];
+
+    #[test]
+    fn a_configuration_s_solid_is_found_by_its_name() {
+        // (renumbered since the assembly was saved: the part's own list is the one that holds)
+        let part = Configs { ids: vec![("short".into(), 45), ("long".into(), 38)], solids: vec![38, 45] };
+        assert_eq!((part.solid_for("short"), part.solid_for("long")), (Some(45), Some(38)));
+        // no solid of its own, or a name the part doesn't have: not told
+        let part = Configs { ids: vec![("a".into(), 0), ("b".into(), 1)], solids: vec![0] };
+        assert_eq!((part.solid_for("a"), part.solid_for("b"), part.solid_for("c")), (Some(0), None, None));
+        // one configuration and one solid, whatever it is called
+        assert_eq!(Configs { ids: vec![("renamed".into(), 0)], solids: vec![0] }.solid_for("old"), Some(0));
+        assert_eq!(Configs { ids: vec![], solids: vec![0, 1] }.solid_for("a"), None);
+    }
+
+    #[test]
+    fn a_solid_of_another_size_does_not_fit_the_saved_box() {
+        let saved = [-2.0, -2.0, 0.0, 2.0, 2.0, 8.0];
+        assert!(fits(&saved, &saved, true));
+        // longer than the box: never right. Shorter: right only where the box is just rough
+        assert!(!fits(&[-2.0, -2.0, 0.0, 2.0, 2.0, 46.0], &saved, false));
+        let shorter = [-2.0, -2.0, 0.0, 2.0, 2.0, 6.0];
+        assert!(fits(&shorter, &saved, false) && !fits(&shorter, &saved, true));
+        let bodies = json!([{"bbox": {"min": [0, 0, 0], "max": [1, 1, 1]}}, {"bbox": {"min": [-1, 0, 0], "max": [0, 2, 1]}}]);
+        assert_eq!(bounds_of(&bodies), Some([-1.0, 0.0, 0.0, 1.0, 2.0, 1.0]));
+    }
+
     #[test]
     fn each_file_is_written_once_and_children_come_first() {
-        let p = plan(&machine(), &found, &|_| vec![1, 2]);
+        let p = plan(&machine(), &found, &listed(SIZES, &[0, 1, 2]));
         assert_eq!(outs(&p), (vec!["nut M8.scprt", "nut [wide].scprt", "plate.scprt"], vec!["wheel.scasm", "machine.scasm"]));
         let names: Vec<&str> = p.assemblies[1].children.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, ["wheel:1", "wheel:2", "plate:1", "nut:1"]);
@@ -956,9 +1072,10 @@ mod tests {
 
     #[test]
     fn configurations_without_a_solid_share_the_files_first() {
-        let p = plan(&machine(), &found, &|_| vec![0]);
+        let p = plan(&machine(), &found, &listed(SIZES, &[0]));
         assert_eq!(outs(&p).0, ["nut.scprt", "plate.scprt"]);
         assert_eq!(p.parts.iter().find(|d| d.name == "nut").unwrap().solid_of, None);
+        assert!(p.parts.iter().find(|d| d.name == "nut").unwrap().undetermined);
         assert_eq!(p.notes[0].what, "One solid for several configurations");
     }
 
@@ -973,7 +1090,7 @@ mod tests {
         ]);
         t.models.get_mut("2").unwrap().file = "X:\\a\\plate.sldprt".into();
         t.models.get_mut("3").unwrap().file = "X:\\b\\PLATE.sldprt".into();
-        let p = plan(&t, &|f| Some(PathBuf::from(f)), &|_| vec![0]);
+        let p = plan(&t, &|f| Some(PathBuf::from(f)), &listed(&["Default"], &[0]));
         assert_eq!(outs(&p), (vec!["PLATE (2).scprt", "plate.scprt"], vec!["arm.scasm", "arm [long_ 2].scasm", "top.scasm"]));
     }
 
@@ -988,7 +1105,7 @@ mod tests {
             model("3", "plate.sldprt", ("Default", 0), vec![]),
             model("4", "lost.sldprt", ("Default", 0), vec![]),
         ]);
-        let p = plan(&t, &|f| (!f.contains("lost")).then(|| PathBuf::from(f)), &|_| vec![0]);
+        let p = plan(&t, &|f| (!f.contains("lost")).then(|| PathBuf::from(f)), &listed(&["Default"], &[0]));
         assert_eq!(outs(&p), (vec!["lost.scprt"], vec!["sub.scasm", "top.scasm"]));
         let said: Vec<(&str, &str)> = p.notes.iter().map(|n| (n.what.as_str(), n.subject.as_str())).collect();
         assert_eq!(said, [("Not placed", "top:1 in sub"), ("Not placed", "sub:1 in sub"), ("Not placed", "plate:1 in top"), ("Not placed", "gone:1 in top"), ("Part not found", "lost")]);
@@ -1013,7 +1130,7 @@ mod tests {
 
     #[test]
     fn hidden_placements_are_found_at_every_depth() {
-        let plan = plan(&machine(), &found, &|_| vec![1, 2]);
+        let plan = plan(&machine(), &found, &listed(SIZES, &[0, 1, 2]));
         let parts: Vec<PartDone> = plan.parts.iter().map(|_| PartDone { bodies: 1, ..Default::default() }).collect();
         let runner = Runner { cli: PathBuf::new(), dir: std::env::temp_dir().join("sw2sc-linked-test-none"), n: AtomicUsize::new(0) };
         let options = Options { features: false, joints: false, jobs: 1, overwrite: false };
@@ -1042,7 +1159,7 @@ mod tests {
             model("2", "arm.sldasm", ("short", 0), vec![]),
             model("3", "arm.sldasm", ("long", 1), vec![]),
         ]);
-        let plan = plan(&t, &found, &|_| vec![]);
+        let plan = plan(&t, &found, &listed(&[], &[]));
         let runner = Runner { cli: PathBuf::new(), dir: std::env::temp_dir().join("sw2sc-linked-test-none"), n: AtomicUsize::new(0) };
         let options = Options { features: false, joints: false, jobs: 1, overwrite: false };
         let w = Writer { plan: &plan, folder: Path::new("."), runner: &runner, parts: &[], options: &options };

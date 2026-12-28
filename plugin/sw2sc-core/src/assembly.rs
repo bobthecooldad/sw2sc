@@ -40,6 +40,9 @@ pub struct Model {
     pub configuration: String,
     /// SolidWorks' id of the configuration.
     pub configuration_id: Option<usize>,
+    /// The box SolidWorks saved for this configuration, in the part's own coordinates, mm:
+    /// the lower corner, then the upper. It is rough, and may be larger than the solid.
+    pub bounds: Option<[f64; 6]>,
     /// The file as SolidWorks saved its path (another computer's, mostly).
     pub file: String,
     /// `PART` or `ASSEMBLY`.
@@ -53,7 +56,7 @@ pub struct Tree {
     pub root: String,
 }
 
-fn attrs(tag: &str) -> HashMap<String, String> {
+pub(crate) fn attrs(tag: &str) -> HashMap<String, String> {
     static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
     let re = RE.get_or_init(|| Regex::new(r#"(\w+)\s*=\s*(?:"([^"]*)"|'([^']*)')"#).unwrap());
     re.captures_iter(tag).map(|c| {
@@ -102,6 +105,10 @@ pub fn parse_tree(xml: &str) -> Option<Tree> {
             name: a.get("swName").cloned().unwrap_or_default(),
             configuration: a.get("swConfigurationName").cloned().unwrap_or_default(),
             configuration_id: a.get("swConfigurationId").and_then(|n| n.parse().ok()),
+            bounds: a.get("swBoundingBox").and_then(|b| {
+                let v: Vec<f64> = b.split_whitespace().filter_map(|n| n.parse::<f64>().ok()).map(|n| n * 1000.0).collect();
+                <[f64; 6]>::try_from(v).ok().filter(|v| v.iter().all(|n| n.is_finite()) && (0..3).all(|k| v[k] <= v[k + 3]))
+            }),
             file: f.and_then(|f| f.get("swPath")).cloned().unwrap_or_default(),
             doc_type: f.and_then(|f| f.get("swDocType")).cloned().unwrap_or_default(),
             instances,
