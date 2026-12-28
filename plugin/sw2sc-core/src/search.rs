@@ -7850,6 +7850,17 @@ fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Pick
             if pending.as_ref().and_then(Value::as_str) != Some(f.name.as_str()) {
                 return false;
             }
+            // A round taller than its circular boss can meet the boss's base. Try the
+            // source-linked radial section once before enumerating ordinary fillet edges.
+            if f.kind == "fillet" && !f.full_round && i > 0 && i + 1 == sh.order.len()
+                && sh.order[i-1].kind == "boss"
+                && sh.order[i-1].depth_mm.zip(f.radius_mm).is_some_and(|(h,r)| 0.0 < h && h < r) {
+                let p2 = picks.with(&format!("round_boss:{}", f.name), json!(true));
+                let candidate = ctx.raw_design(choices, &p2, None);
+                if candidate.get("pending").is_none() && try_pick(ctx, sh, i, choices, p2, &mut Vec::new(), true, sink) {
+                    return true;
+                }
+            }
             let known = picks.known.clone();
             let mut cands = if f.kind == "sheetedge" {
                 sheet_edge_candidates(ctx, &d, &f)

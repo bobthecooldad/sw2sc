@@ -3824,6 +3824,15 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
         d = features.design(name, feats, choices, planes, constraints, picked)
         if d.pop("pending", None) != f.name:
             return
+        if (f.kind == 'fillet' and not f.full_round and i > 0 and i + 1 == len(order)
+                and order[i-1].kind == 'boss' and order[i-1].depth_mm and f.radius_mm
+                and 0 < order[i-1].depth_mm < f.radius_mm):
+            p2 = dict(picked, **{'round_boss:' + f.name: True})
+            candidate = features.design(name, feats, choices, planes, constraints, p2)
+            if not candidate.get('pending'):
+                _d, r = _prefix(name, feats, choices, planes, constraints, p2, f.name, cli, tmp)
+                if ok(r, i, planes) and reachable(r, i):
+                    yield from advance(choices, p2, r['volume'])
         flips = [False, True] if f.kind == "chamfer" and (f.chamfer_mm2 is not None or abs(f.chamfer_deg - 45) > 1e-6) else [False]
         found = fillets.rounded_first(fillets.candidates(d, f, feats, cli, tmp, picked.get(""), ref_edges), ref_edges)
         if f.kind == "chamfer" and any(g.kind == "chamfer" and g.own_faces for g in feats):

@@ -15,6 +15,9 @@ use crate::features::sketch::{select_sketch_loops, with_centres};
 use crate::features::{ribs, Feature, Handle, Sketch, V3};
 use crate::pyfmt::{g, repr, round};
 
+#[path = "rounded_boss.rs"]
+mod rounded_boss;
+
 pub type Choices = HashMap<String, Value>;
 
 /// The rebuild check's picks: JSON values by key (as the Python's `fillets` dict), and the
@@ -5771,6 +5774,13 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
         }
         let f = &feats[fi];
         let kind = f.kind.clone();
+        if kind == "fillet" && fi + 1 == feats.len() && fi > 0
+            && pick(&format!("round_boss:{}", f.name)).and_then(Value::as_bool) == Some(true) {
+            if let Some(after) = rounded_boss::replace(&mut out, nid, &feats[fi-1], f) {
+                nid = after;
+                continue;
+            }
+        }
         // a cut SolidCraft refuses on sheet metal (across a bend, or leaving walls not square to
         // the sheet), as SolidWorks cuts the folded part: on a solid copy of the sheet's body (a
         // box intersected with it), the sheet then gone
@@ -7639,6 +7649,22 @@ pub fn design_tail(name: &str, feats: &[Feature], mut out: Vec<Value>, nid: i64)
             if let Some(v) = v.filter(|_| g["extent"][field].as_str().is_some_and(|t| t.trim_start_matches('-') == pname)) {
                 params.push(json!({"name": pname, "expr": format!("{} deg", repr(round(v, 9))), "model": true, "unit": "deg"}));
             }
+        }
+    }
+    let used: HashSet<String> = out.iter().filter(|g| g["type"] == "sketch")
+        .filter_map(|g| g["sketch"]["constraints"].as_array()).flatten()
+        .filter_map(|c| c["param"].as_str().map(String::from)).collect();
+    for f in feats.iter().filter(|f| f.kind == "boss") {
+        let pname = param_name(&f.name, "D1");
+        if let Some(h) = f.depth_mm.filter(|_| used.contains(&pname) && !params.iter().any(|p| p["name"] == pname)) {
+            params.push(json!({"name":pname,"expr":repr(round(h, 9)),"model":true,"unit":"mm"}));
+        }
+    }
+    for p in params.clone() {
+        let Some(name) = p["name"].as_str() else { continue };
+        let derived = format!("{name}_radius");
+        if used.contains(&derived) && !params.iter().any(|p| p["name"] == derived) {
+            params.push(json!({"name":derived,"expr":format!("{name} / 2"),"model":true,"unit":"mm"}));
         }
     }
     crate::redundant::mark(&mut out, &mut params);

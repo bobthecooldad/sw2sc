@@ -19,6 +19,7 @@ required checks.
 
 | Work | Result |
 |---|---|
+| Circular bosses with large terminal rounds | A bounded rebuild candidate uses source-linked radial sections when the final round is taller than the boss and names every circular end edge. Full-shape and dimension checks remain required. |
 | Assembly delivery audit | Compare the delivered component graph, occurrence transforms, visibility and geometry presence with the saved assembly tree. Check component shapes and joint behavior separately. The host uses source-local joint frames when it cannot verify face-driven motion. Reference-plane and other unsupported mates remain open under F-005. |
 | Sketch record recovery | Both readers reconcile reciprocal arc centres when two unique segment records corroborate the exchange. Both writers can retain independently readable straight and circular sketches beside an unchanged imported body. Ambiguous frames and incomplete curves remain TBD. |
 | B-028, F-038 | Two independent saved distances can corroborate raw point numbering for three circle centres at a right angle. A unique stored attachment and raw point record can identify a missing projected line for a point-line dimension. Other missing operands remain open. |

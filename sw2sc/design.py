@@ -2874,7 +2874,14 @@ def design(name: str, feats: list[Feature], choices: dict, planes: dict | None =
             nid += 1
         return design_tail(name, feats, _loose_curves(out, ids, sk_of), nid, fillets)
 
-    for f in feats:
+    for fi, f in enumerate(feats):
+        if (f.kind == 'fillet' and fi == len(feats)-1 and fi > 0
+                and (fillets or {}).get('round_boss:' + f.name)):
+            from .rounded_boss import replace
+            after = replace(out, nid, feats[fi-1], f)
+            if after is not None:
+                nid = after
+                continue
         if f.kind == "sketch":
             f.sketch.choice = (planes or {}).get(f.name, 0)
             sk = with_sweeps(with_centres(f.sketch, choices.get("arcs:" + f.name)),
@@ -3843,6 +3850,15 @@ def design_tail(name: str, feats: list[Feature], out: list, nid: int, fillets: d
         for field, k, n in (("taper", "D3", 0), ("taper2", "D4", 1)):
             if g.get("type") == "extrude" and str(g["extent"].get(field, "")).lstrip("-") == param_name(g["name"], k):
                 params.append({"name": param_name(g["name"], k), "expr": f"{round(drafts[g['name']][n], 9)} deg", "model": True, "unit": "deg"})
+    used = {c.get('param') for g in out if g.get('type') == 'sketch' for c in g['sketch']['constraints']}
+    for f in feats:
+        pname = param_name(f.name, 'D1')
+        if f.kind == 'boss' and f.depth_mm is not None and pname in used and not any(p['name'] == pname for p in params):
+            params.append({'name': pname, 'expr': repr(round(f.depth_mm, 9)), 'model': True, 'unit': 'mm'})
+    for p in list(params):
+        derived = p['name'] + '_radius'
+        if derived in used and not any(q['name'] == derived for q in params):
+            params.append({'name': derived, 'expr': p['name'] + ' / 2', 'model': True, 'unit': 'mm'})
     d = {"format": "solidcraft/55", "name": name, "units": "mm", "params": params, "features": out, "next_id": nid}
     f = next((f for f in feats if f.kind == "sheetrule"), None)
     if f:

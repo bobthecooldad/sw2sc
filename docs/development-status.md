@@ -1,5 +1,14 @@
 # Development working log
 
+## 2026-12-28: circular bosses with terminal rounds
+
+When a final round is taller than a circular boss and its source edges identify all of the boss's
+circular ends, both rebuild searches can try radial revolutions. The section centers follow linked
+sketch points, and the source diameter, boss height and round radius drive the section dimensions.
+The ordinary fillet remains a separate candidate. A source-backed prototype and a Rust writer output
+with selected preceding features passed the shape and dimension checks. Automatic search selection
+and broader corpus verification remain open.
+
 ## 2026-12-28: parallel angle dimensions and front-view comparison
 
 An angle of zero or 180 degrees on the same two lines as a recorded parallel relation is
