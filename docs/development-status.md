@@ -1383,3 +1383,5 @@ record structure and behavior. Avoid file-specific tests, identifiers and expect
   change is supported by the evidence yet.
 - This was a targeted pass over the available partial random-set results, not a complete 200-part rerun. No converter
   code changed, and no new part gains beyond the three confirmed complete cases are claimed.
+- Verification after the audit change: the full Python suite passed 952 tests with 29 skipped, and the Rust release
+  suite passed.
