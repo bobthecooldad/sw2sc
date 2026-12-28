@@ -22,6 +22,8 @@ pub struct CliEvaluator {
     broken: usize,
     /// When to stop: SolidCraft still running then is ended, and nothing more is evaluated.
     pub deadline: Option<Instant>,
+    /// Keep the tree as far as it builds where the rebuild fails (`Evaluator::keep_partial`).
+    pub keep_partial: bool,
 }
 
 /// Fewer features than this open as fast whole as in a session.
@@ -248,7 +250,7 @@ impl CliEvaluator {
         let k = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!("sw2sc-rs-{}-{k}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
-        CliEvaluator { cli: cli.into(), dir, start: Instant::now(), n: 0, session: None, broken: 0, deadline: None }
+        CliEvaluator { cli: cli.into(), dir, start: Instant::now(), n: 0, session: None, broken: 0, deadline: None, keep_partial: false }
     }
 
     /// SOLIDCRAFT_CLI, else the installed app's.
@@ -350,6 +352,7 @@ impl CliEvaluator {
 
 impl Evaluator for CliEvaluator {
     fn verifies_joint_motion(&self) -> bool { true }
+    fn keep_partial(&self) -> bool { self.keep_partial }
 
     fn evaluate(&mut self, design: &Value) -> Option<Eval> {
         if let Some(s) = self.session(design) {

@@ -241,6 +241,8 @@ impl Memory {
 }
 
 struct HostEvaluator {
+    /// The user ticked "Keep the tree when the rebuild fails".
+    keep_partial: bool,
     memory: Memory,
     /// SolidCraft's clock returns Unix seconds. Zero means the clock was not granted.
     start_seconds: u64,
@@ -461,6 +463,8 @@ impl HostEvaluator {
 }
 
 impl Evaluator for HostEvaluator {
+    fn keep_partial(&self) -> bool { self.keep_partial }
+
     fn evaluate(&mut self, d: &Value) -> Option<Eval> {
         // (the timeline as a summary, each feature's error where it has one: an assembly's whole
         // timeline is more than the 1 MiB a reply may be)
@@ -625,7 +629,8 @@ struct Importer;
 
 impl Guest for Importer {
     fn import_file(_entry: String, file: source::FileInfo, options: String) -> Result<String, PluginError> {
-        let close = serde_json::from_str::<Value>(&options).is_ok_and(|o| o["close_rounds"] == true);
+        let options = serde_json::from_str::<Value>(&options).unwrap_or_default();
+        let close = options["close_rounds"] == true;
         sw2sc_core::verify::CLOSE_ROUNDS.store(close, std::sync::atomic::Ordering::Relaxed);
         let mut bytes = Vec::with_capacity(file.size as usize);
         while (bytes.len() as u64) < file.size {
@@ -645,7 +650,7 @@ impl Guest for Importer {
         }
         .map_err(|e| invalid("file", e.0))?;
         drop(bytes);
-        let mut ev = HostEvaluator { memory: Memory::default(), start_seconds: clock::now(), evals: std::cell::Cell::new(0), shape_failure: None, shape_note: None, last_error: Default::default(), last_seconds: Default::default() };
+        let mut ev = HostEvaluator { keep_partial: options["keep_tree"] == true, memory: Memory::default(), start_seconds: clock::now(), evals: std::cell::Cell::new(0), shape_failure: None, shape_note: None, last_error: Default::default(), last_seconds: Default::default() };
         let (d, mut report) = if sw.streams.contains_key("swXmlContents/COMPINSTANCETREE") {
             open_assembly(&sw, &name, &mut ev)?
         } else {

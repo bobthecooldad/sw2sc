@@ -134,7 +134,26 @@ pub struct Outcome {
     /// The rounds and chamfers the design keeps suppressed because SolidCraft can't build them
     /// (name, SolidCraft's message): it is the part but for those (`left_out`), never a match.
     pub left_out: Vec<(String, String)>,
+    /// Where nothing matched and the user asked for it (`Evaluator::keep_partial`).
+    pub partial: Option<Partial>,
+    /// Why the part's own solid can't be compared with any tree.
+    pub not_compared: Option<String>,
 }
+
+/// The tree as far as it builds. It is not the part's shape, and is never reported as a match.
+#[derive(Clone, Debug)]
+pub struct Partial {
+    pub design: Value,
+    /// Features in the tree, suppressed (name, why).
+    pub suppressed: Vec<(String, String)>,
+    /// Features that couldn't be written into the tree at all (name, why).
+    pub missing: Vec<(String, String)>,
+    /// Rounds and chamfers that build only without one of the edges SolidWorks names.
+    pub short: Vec<String>,
+}
+
+/// The share of the time the search has where a partial tree is wanted: the rest builds it.
+const PARTIAL_SEARCH_SHARE: f64 = 0.65;
 
 /// Turns a design the search made into the one that is delivered: numbered after the part's own
 /// features, in its component.
@@ -198,6 +217,7 @@ impl Timed<'_> {
 }
 
 impl Evaluator for Timed<'_> {
+    fn keep_partial(&self) -> bool { self.inner.keep_partial() }
     fn evaluate(&mut self, design: &Value) -> Option<Eval> {
         if design.is_null() || self.inner.now() > self.deadline.get() || self.inner.out_of_time() {
             return None;
@@ -336,6 +356,8 @@ struct Ctx<'a> {
     left_out: Vec<(String, String)>,
     /// The edge sets each of them may be on, as the search last found them.
     left_out_sets: HashMap<String, Vec<Value>>,
+    keep_partial: bool,
+    best: Option<Best>,
     /// The design accepted in place of the one judged (`only_rounds_differ`).
     instead: Option<Value>,
     /// How many designs may still be tried with a sketch turned (`turned_back`), and whether one is.
@@ -579,7 +601,11 @@ fn turn_to_faces(ctx: &mut Ctx, budget: f64) -> Option<Value> {
         })
         .collect();
     let to_next: HashSet<String> = ctx.feats.iter().filter(|f| f.kind == "cut" && f.end_type == Some(2)).map(|f| f.name.clone()).collect();
-    let until = ctx.ev.now() + budget;
+    // (a tree asked for is built in what is left: no time of its own past the search's)
+    let until = if ctx.keep_partial { ctx.last_deadline } else { ctx.ev.now() + budget };
+    if ctx.ev.now() > until {
+        return None;
+    }
     ctx.deadline.set(until);
     let reference = ctx.reference.clone();
     let part = surface_areas(&ctx.body_faces(&reference));
@@ -672,6 +698,27 @@ fn geometry_key(r: &Eval) -> GeoKey {
     GeoKey { volume: k6(r.volume), area: k6(r.area), bounds, com: r.com, tol: REL * size }
 }
 
+/// A refusal's first sentence, whole: the import report quotes it, so only a runaway one is cut
+/// (short of the report's 1024 characters).
+fn first_sentence(msg: &str) -> String {
+    const MOST: usize = 700;
+    let s = msg.split(". ").next().unwrap_or("");
+    match s.char_indices().nth(MOST) {
+        Some((end, _)) => format!("{}…", &s[..end]),
+        None => s.to_string(),
+    }
+}
+
+/// The furthest the search got, and how (`partial_tree`).
+struct Best {
+    at: usize,
+    choices: Choices,
+    picks: Picks,
+    planes: HashMap<String, usize>,
+    constraints: bool,
+    dimensions_only: bool,
+}
+
 impl Ctx<'_> {
     fn late(&mut self) -> bool {
         if self.out.gave_up.is_some() || self.hopeless.is_some() {
@@ -736,7 +783,7 @@ impl Ctx<'_> {
         if let Some(e) = &r {
             let f = self.fails.entry(upto.to_string()).or_default();
             match e.errors.first() {
-                Some(msg) => *f.0.entry(msg.split(". ").next().unwrap_or("").chars().take(160).collect()).or_default() += 1,
+                Some(msg) => *f.0.entry(first_sentence(msg)).or_default() += 1,
                 None => f.1 += 1,
             }
             let tally = self.unsupported.entry(upto.to_string()).or_insert((0, 0));
@@ -1342,23 +1389,29 @@ pub fn rebuild_placed(feats: &mut Vec<Feature>, reference: &Value, name: &str, e
     let Some(rf) = rf.filter(|r| r.volume.is_some_and(|v| v != 0.0) || r.area.is_some_and(|a| a != 0.0)) else {
         return (None, outcome);
     };
-    if let Some(why) = reference_has_no_volume(feats, reference, &rf) {
+    let keep_partial = ev.keep_partial();
+    // nothing can match such a reference: no search, but a tree asked for is still built
+    let blocked = reference_has_no_volume(feats, reference, &rf).or_else(|| {
+        helix_needs_solid_reference(feats, &rf).then_some("helical sweep: verification requires a closed reference solid")
+    });
+    if let Some(why) = blocked {
         outcome.stuck = Some(why.into());
-        return (None, outcome);
-    }
-    if helix_needs_solid_reference(feats, &rf) {
-        outcome.stuck = Some("helical sweep: verification requires a closed reference solid".into());
-        return (None, outcome);
+        outcome.not_compared = Some(why.into());
+        if !keep_partial {
+            return (None, outcome);
+        }
     }
     if std::env::var_os("SW2SC_TRACE").is_some() {
         eprintln!("trace: reference: volume {:?} area {:?} box {:?}..{:?} com {:?}", rf.volume, rf.area, rf.lo, rf.hi, rf.com);
     }
     // `SW2SC_BUDGET` (seconds): a shorter search, for surveying many parts (`SW2SC_TIME_BUDGET`,
     // the Python's name, as well)
-    let budget = ["SW2SC_BUDGET", "SW2SC_TIME_BUDGET"]
+    let whole = ["SW2SC_BUDGET", "SW2SC_TIME_BUDGET"]
         .iter()
         .find_map(|k| std::env::var(k).ok().and_then(|s| s.parse::<f64>().ok()))
         .unwrap_or(TIME_BUDGET);
+    let budget = if keep_partial { PARTIAL_SEARCH_SHARE * whole } else { whole };
+    let partial_until = ev.now() + whole;
     let deadline = ev.now() + budget;
     if let (Some(lo), Some(hi)) = (rf.lo, rf.hi) {
         half_turned_planes(feats, lo, hi);
@@ -1366,7 +1419,7 @@ pub fn rebuild_placed(feats: &mut Vec<Feature>, reference: &Value, name: &str, e
     let until = std::rc::Rc::new(std::cell::Cell::new(deadline));
     let mut timed = Timed { inner: ev, deadline: until.clone(), seen: HashMap::new(), evals: HashMap::new(), built: vec![], unlike: HashSet::new(), hits: 0, misses: 0 };
     let mut ctx = Ctx {
-        name: name.into(), feats, planes: HashMap::new(), constraints: true, dimensions_only: false, ev: &mut timed, placing, rf: Some(rf), deadline: until, last_deadline: deadline + budget, out: outcome,
+        name: name.into(), feats, planes: HashMap::new(), constraints: true, dimensions_only: false, ev: &mut timed, placing, rf: Some(rf), deadline: until, last_deadline: if keep_partial { deadline } else { deadline + budget }, out: outcome,
         relax_box: false, box_blocked: false, reach: None, unsupported: HashMap::new(), deepest: 0, fails: HashMap::new(),
         reference: reference.clone(),
         ref_faces: None, by_surfaces: false,
@@ -1374,7 +1427,13 @@ pub fn rebuild_placed(feats: &mut Vec<Feature>, reference: &Value, name: &str, e
         solid: false, solid_wanted: false, first_until: deadline - 0.6 * budget, deep_at: deadline - budget, patience: 0.1 * budget,
         unclosed: HashSet::new(), by_curves: HashSet::new(), closed: HashSet::new(), hopeless: None,
         left_out: vec![], left_out_sets: HashMap::new(), instead: None, turns: 2, turning: false, flips: MASS_FLIPS, refused: HashSet::new(), refused_until: deadline - 0.5 * budget,
+        keep_partial, best: None,
     };
+    if blocked.is_some() {
+        ctx.deadline.set(partial_until);
+        ctx.out.partial = partial_tree(&mut ctx);
+        return (None, ctx.out);
+    }
     // a part with a surface cut discards pieces the box check can't foresee: the relaxed pass
     // (which admits them) goes first (a body delete alone keeps the usual order: `deletebody`)
     // (and so does a first extrusion wider than the part itself: only a later cut can bring it
@@ -1445,7 +1504,166 @@ pub fn rebuild_placed(feats: &mut Vec<Feature>, reference: &Value, name: &str, e
     }
     ctx.out.gave_up = gave_up;
     ctx.out.timed_out |= timed_out;
+    if ctx.keep_partial {
+        ctx.deadline.set(partial_until);
+        ctx.out.partial = partial_tree(&mut ctx);
+    }
     (None, ctx.out)
+}
+
+/// The features that can be written into a tree at all: those read, and whose sketches are.
+pub fn readable(feats: &[Feature]) -> (Vec<Feature>, Vec<(String, String)>) {
+    let mut missing: Vec<(String, String)> = Vec::new();
+    let mut gone: HashSet<&str> = HashSet::new();
+    let mut out = Vec::new();
+    for f in feats {
+        let sketch_bad = f.kind == "sketch" && f.sketch.as_ref().is_none_or(|s| s.planes.is_empty() || !s.problems.is_empty());
+        let why = if f.kind == "tbd" || (!f.reason.is_empty() && f.kind != "absorbed") {
+            Some(if f.reason.is_empty() { "not converted yet".to_string() } else { f.reason.clone() })
+        } else if sketch_bad {
+            Some("its sketch isn't read whole".to_string())
+        } else if f.kind == "import" && f.import_body.is_none() {
+            Some("its imported body isn't in the file".to_string())
+        } else {
+            [f.profile.as_deref(), f.path.as_deref()].into_iter().flatten().find(|p| gone.contains(p))
+                .map(|p| format!("it needs {p}, which isn't in the tree"))
+        };
+        match why {
+            Some(why) => {
+                gone.insert(f.name.as_str());
+                missing.push((f.name.clone(), why));
+            }
+            None => out.push(f.clone()),
+        }
+    }
+    (out, missing)
+}
+
+fn suppress(d: &mut Value, names: &[(String, String)]) {
+    for g in d["features"].as_array_mut().into_iter().flatten() {
+        if names.iter().any(|x| g["name"] == x.0.as_str()) {
+            g["suppressed"] = json!(true);
+        }
+    }
+}
+
+/// The tree built a feature at a time, each feature that doesn't build left suppressed, from the
+/// choices the search got furthest with.
+fn partial_tree(ctx: &mut Ctx) -> Option<Partial> {
+    let (choices, mut picks) = match ctx.best.take() {
+        Some(b) => {
+            ctx.planes = b.planes;
+            ctx.constraints = b.constraints;
+            ctx.dimensions_only = b.dimensions_only;
+            (b.choices, b.picks)
+        }
+        None => (Choices::new(), Picks::new()),
+    };
+    // a round the search had left out is tried again here, on each of its edge sets, so that it
+    // is named with its reason if it stays suppressed
+    let left: Vec<String> = picks.v.keys().filter_map(|k| k.strip_prefix("leave:").map(String::from)).collect();
+    for name in &left {
+        picks.v.shift_remove(&format!("leave:{name}"));
+        picks.v.shift_remove(name);
+    }
+    ctx.left_out.clear();
+    ctx.out.gave_up = None;
+    ctx.hopeless = None;
+    ctx.solid_wanted = false;
+    ctx.refused_until = f64::INFINITY;
+    // (the search's record of which face is which belongs to the last round it made: taken for
+    // an earlier round it can leave that one with no edges)
+    picks.known = None;
+    let mut suppressed: Vec<(String, String)> = Vec::new();
+    let mut missing: Vec<(String, String)> = Vec::new();
+    let mut short: Vec<String> = Vec::new();
+    let order: Vec<String> = ctx.feats.iter().filter(|f| f.kind != "sketch" && f.kind != "absorbed").map(|f| f.name.clone()).collect();
+    // whether anything makes a solid so far
+    let mut solid = false;
+    let mut late = false;
+    for name in &order {
+        let Some(at) = ctx.feats.iter().position(|f| &f.name == name) else { continue };
+        let f = ctx.feats[at].clone();
+        if late {
+            suppressed.push((name.clone(), "not tried: the time ran out".into()));
+            continue;
+        }
+        let mut d = ctx.raw_design(&choices, &picks, Some(name));
+        let pending = d.as_object_mut().and_then(|o| o.remove("pending"));
+        if let Some(p) = pending.as_ref().and_then(Value::as_str) {
+            if p != name || !["fillet", "chamfer"].contains(&f.kind.as_str()) {
+                missing.push((name.clone(), "no way to make it was found".into()));
+                ctx.feats.remove(at);
+                continue;
+            }
+            // its edges: the first set that builds, else it stays suppressed on the first set
+            let known = picks.known.clone();
+            load_ref_edges(ctx);
+            // (found on the body as built so far, without what already failed)
+            suppress(&mut d, &suppressed);
+            let mut cands = fillets::candidates(&d, &f, ctx.feats, ctx.ev, known.as_deref().map(|v| v.as_slice()), ctx.ref_edges.as_deref().unwrap_or(&[]));
+            // (as the search does: an edge it names may be gone before it)
+            let less = cands.is_empty();
+            if less {
+                cands = fillets::candidates_less_one(&d, &f, ctx.feats, ctx.ev, known.as_deref().map(|v| v.as_slice()));
+            }
+            let mut why = if ctx.ev.now() > ctx.deadline.get() { "not tried: the time ran out" } else { "its edges weren't found" }.to_string();
+            let mut chosen = None;
+            for (edges, amaps) in cands.iter().take(fillets::choice_limit(&f)) {
+                let mut p2 = picks.with(name, edges_value(edges));
+                p2.known = Some(Rc::new(amaps.clone()));
+                let mut d = ctx.design(&choices, &p2, Some(name));
+                suppress(&mut d, &suppressed);
+                match ctx.ev.evaluate(&d) {
+                    Some(e) if e.errors.is_empty() => {
+                        chosen = Some(p2);
+                        break;
+                    }
+                    Some(e) => why = format!("SolidCraft can't build it: {}", e.errors[0]),
+                    None => {
+                        why = "not tried: the time ran out".into();
+                        late = true;
+                        break;
+                    }
+                }
+            }
+            match chosen {
+                Some(p2) => {
+                    picks = p2;
+                    if less {
+                        short.push(name.clone());
+                    }
+                }
+                None => {
+                    let edges = cands.first().map_or_else(|| json!([]), |c| edges_value(&c.0));
+                    picks = picks.with(name, edges);
+                    suppressed.push((name.clone(), why));
+                }
+            }
+            continue;
+        }
+        suppress(&mut d, &suppressed);
+        match ctx.ev.evaluate(&d) {
+            Some(e) if e.errors.is_empty() => solid |= e.volume.is_some_and(|v| v > 0.0),
+            Some(e) => suppressed.push((name.clone(), format!("SolidCraft can't build it: {}", e.errors[0]))),
+            None => {
+                suppressed.push((name.clone(), "not tried: the time ran out".into()));
+                late = true;
+            }
+        }
+    }
+    // the whole of it, less what a later pending feature cut off
+    let mut design = loop {
+        let mut d = ctx.raw_design(&choices, &picks, None);
+        let pending = d.as_object_mut().and_then(|o| o.remove("pending"));
+        let Some(p) = pending.as_ref().and_then(Value::as_str) else { break d };
+        let at = ctx.feats.iter().position(|f| f.name == p)?;
+        missing.push((p.to_string(), "no way to make it was found".into()));
+        ctx.feats.remove(at);
+    };
+    suppress(&mut design, &suppressed);
+    suppressed.retain(|x| design["features"].as_array().into_iter().flatten().any(|g| g["name"] == x.0.as_str()));
+    solid.then_some(Partial { design, suppressed, missing, short })
 }
 
 /// The rebuild where nothing else matched, each step going on only from the few ways whose faces
@@ -1455,7 +1673,7 @@ pub fn rebuild_placed(feats: &mut Vec<Feature>, reference: &Value, name: &str, e
 /// takes much longer, that ran parts past the host's limit, and they came in as nothing rather
 /// than as their solid.
 fn by_surfaces(ctx: &mut Ctx, relax_first: bool, deadline: f64, budget: f64) -> Option<Value> {
-    let until = if ctx.ev.may_overrun() { ctx.ev.now() + 0.5 * budget } else { deadline };
+    let until = if ctx.ev.may_overrun() && !ctx.keep_partial { ctx.ev.now() + 0.5 * budget } else { deadline };
     if ctx.ev.now() > until {
         return None;
     }
@@ -5267,6 +5485,9 @@ fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Pick
         ctx.deepest = at;
         ctx.further();
     }
+    if ctx.keep_partial && ctx.best.as_ref().is_none_or(|b| at > b.at) {
+        ctx.best = Some(Best { at, choices: choices.clone(), picks: picks.clone(), planes: ctx.planes.clone(), constraints: ctx.constraints, dimensions_only: ctx.dimensions_only });
+    }
     if i == sh.order.len() {
         let d = ctx.design(choices, picks, None);
         return sink(ctx, d);
@@ -7924,7 +8145,7 @@ mod rebuild_tests {
                 reference: json!({}), ref_faces: None, by_surfaces: false, ref_planes: None, dead_ends: HashMap::new(), missed: HashMap::new(), ref_edges: None, ref_edge_lengths: Vec::new(),
                 solid: false, solid_wanted: false, first_until: 0.0, deep_at: 0.0, patience: 0.0,
                 unclosed: HashSet::new(), by_curves: HashSet::new(), closed: HashSet::new(), hopeless: None,
-                left_out: vec![], left_out_sets: HashMap::new(), instead: None, turns: 2, turning: false, flips: MASS_FLIPS, refused: HashSet::new(), refused_until: 0.0,
+                left_out: vec![], left_out_sets: HashMap::new(), instead: None, turns: 2, turning: false, flips: MASS_FLIPS, refused: HashSet::new(), refused_until: 0.0, keep_partial: false, best: None,
             };
             ctx.planes = [("Sketch2".to_string(), 0), ("Sketch3".to_string(), 0)].into();
             ctx.planes.insert(plane.0.into(), plane.1);
@@ -8431,7 +8652,7 @@ mod rebuild_tests {
             unsupported: HashMap::new(), reach: None, deepest: 0, fails: HashMap::new(),
             reference: json!({}), ref_faces: None, by_surfaces: false, ref_planes: None, dead_ends: HashMap::new(), missed: HashMap::new(), ref_edges: None, ref_edge_lengths: Vec::new(),
             solid: false, solid_wanted: false, first_until: 0.0, deep_at: 0.0, patience: 0.0,
-            unclosed: HashSet::new(), by_curves: HashSet::new(), closed: HashSet::new(), hopeless: None, left_out: vec![], left_out_sets: HashMap::new(), instead: None, turns: 2, turning: false, flips: MASS_FLIPS, refused: HashSet::new(), refused_until: 0.0,
+            unclosed: HashSet::new(), by_curves: HashSet::new(), closed: HashSet::new(), hopeless: None, left_out: vec![], left_out_sets: HashMap::new(), instead: None, turns: 2, turning: false, flips: MASS_FLIPS, refused: HashSet::new(), refused_until: 0.0, keep_partial: false, best: None,
         };
         split_face_tools(&mut ctx, &split, &Choices::new(), &Picks::new())
     }
@@ -8594,7 +8815,7 @@ mod rebuild_tests {
             unsupported: HashMap::new(), reach: None, deepest: 0, fails: HashMap::new(),
             reference, ref_faces: None, by_surfaces: false, ref_planes: None, dead_ends: HashMap::new(), missed: HashMap::new(), ref_edges: None, ref_edge_lengths: Vec::new(),
             solid: false, solid_wanted: false, first_until: 0.0, deep_at: 0.0, patience: 0.0,
-            unclosed: HashSet::new(), by_curves: HashSet::new(), closed: HashSet::new(), hopeless: None, left_out: vec![], left_out_sets: HashMap::new(), instead: None, turns: 2, turning: false, flips: MASS_FLIPS, refused: HashSet::new(), refused_until: 0.0,
+            unclosed: HashSet::new(), by_curves: HashSet::new(), closed: HashSet::new(), hopeless: None, left_out: vec![], left_out_sets: HashMap::new(), instead: None, turns: 2, turning: false, flips: MASS_FLIPS, refused: HashSet::new(), refused_until: 0.0, keep_partial: false, best: None,
         };
         let as_found = ctx.judge(&json!({"id": "candidate"}));
         // the same evidence decides where the design is placed for delivery first, and the placed
