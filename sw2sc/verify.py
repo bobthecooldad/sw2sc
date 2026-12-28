@@ -3807,6 +3807,20 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                 seen.append(key)
                 yield from advance(choices, p2, r["volume"])
             return
+        # Adjacent rounds can consume the entire neck between a shoulder
+        # and an axial arc. Try the source radii in the revolve sketch.
+        if (f.kind == "fillet" and i + 1 < len(order) and order[i + 1].kind == "fillet"
+                and "round_revolve:" + f.name not in picked
+                and not any(k.startswith("round_revolve:") for k in picked)):
+            from .round_profiles import revolve_plan
+            second = order[i + 1]
+            for rev in (x for x in order[:i] if x.kind in ("revolve", "revcut") and x.profile):
+                sk = next((x.sketch for x in feats if x.name == rev.profile), None)
+                if sk and revolve_plan(rev, sk, f, second, {"type": "sketch_axis", "axis": "y"}):
+                    p2 = dict(picked, **{"round_revolve:" + f.name: second.name})
+                    _d, r = _prefix(name, feats, choices, planes, constraints, p2, second.name, cli, tmp)
+                    if ok(r, i + 1, planes) and reachable(r, i + 1):
+                        yield from step(i + 2, choices, p2, r["volume"], planes)
         d = features.design(name, feats, choices, planes, constraints, picked)
         if d.pop("pending", None) != f.name:
             return
@@ -3864,6 +3878,16 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                 if not ok(r, i, planes) or not reachable(r, i):
                     continue
                 yield from advance(choices, p2, r["volume"])
+        if (f.kind == "fillet" and "round_cut:" + f.name not in picked
+                and not any(k.startswith("round_cut:") for k in picked)):
+            from .round_profiles import cut_plan
+            for cut in (x for x in order[:i] if x.kind == "cut" and x.profile):
+                sk = next((x.sketch for x in feats if x.name == cut.profile), None)
+                if sk and cut_plan(cut, sk, f):
+                    p2 = dict(picked, **{"round_cut:" + f.name: cut.name})
+                    _d, r = _prefix(name, feats, choices, planes, constraints, p2, f.name, cli, tmp)
+                    if ok(r, i, planes) and reachable(r, i):
+                        yield from advance(choices, p2, r["volume"])
 
     yield from step(0, choices, {}, None, planes)
 

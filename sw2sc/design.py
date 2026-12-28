@@ -2833,6 +2833,13 @@ def design(name: str, feats: list[Feature], choices: dict, planes: dict | None =
     (direction, operation) by name; defaults: positive, new body first then join (cut for cuts).
     `upto`: stop after that feature."""
     out, ids, sk_of = [], {}, {}
+    rounded_loops, embedded = {}, set()
+    by_feature_name = {f.name: f for f in feats}
+    round_pairs = [(by_feature_name[a], by_feature_name[b]) for key, b in (fillets or {}).items()
+                   if key.startswith("round_revolve:") and (a := key.split(":", 1)[1]) in by_feature_name
+                   and isinstance(b, str) and b in by_feature_name]
+    round_cuts = [(by_feature_name[a], b) for key, b in (fillets or {}).items()
+                  if key.startswith("round_cut:") and (a := key.split(":", 1)[1]) in by_feature_name]
     nid = 1
     first = True
     selected = {f.profile: f.selected_loops for f in feats if f.profile and f.selected_loops is not None}
@@ -2900,6 +2907,24 @@ def design(name: str, feats: list[Feature], choices: dict, planes: dict | None =
                 return d
             at = face_of.get(f.name)
             body = next((g["body_names"][0] for g in out if g.get("body_names")), None)
+            # The sketch writer can add construction geometry to its input.
+            # Resolve source face numbers before that happens.
+            from .round_profiles import apply_revolve, apply_cut, revolve_plan, cut_plan
+            round_plans = []
+            operations = ([x for x in feats if x.profile == f.name and x.kind in ("revolve", "revcut", "cut")]
+                          if (round_pairs or round_cuts) and sum(x.profile == f.name for x in feats) == 1 else [])
+            for op in operations if len(operations) == 1 else []:
+                if op.kind in ("revolve", "revcut"):
+                    pair = next(iter(round_pairs), None)
+                    if pair:
+                        plan = revolve_plan(op, sk, *pair, {"type": "sketch_axis", "axis": "y"})
+                        if plan:
+                            round_plans.append(("revolve", op, pair, plan))
+                else:
+                    for fil in (x for x, cut_name in round_cuts if cut_name == op.name):
+                        plan = cut_plan(op, sk, fil)
+                        if plan:
+                            round_plans.append(("cut", op, (fil,), plan))
             g = (face_sketch(f.name, nid, at, body) if at and body else
                  sketch_feature(sk, nid, bool(constraints), saved_vertices))
             if constraints == "dimensions":
@@ -2913,6 +2938,18 @@ def design(name: str, feats: list[Feature], choices: dict, planes: dict | None =
             if tangent and not (at and body):
                 from .tangent_regions import apply_tangent_region
                 apply_tangent_region(g, sk, tangent)
+            # When adjacent solid rounds overlap, their exact source radii can
+            # sometimes be represented by tangent arcs in the axial sketch.
+            for kind, op, pair, plan in round_plans:
+                trial = json.loads(json.dumps(g["sketch"]))
+                if kind == "revolve":
+                    loops = apply_revolve(trial, profile_loops(sk), plan, param_name, sk)
+                else:
+                    loops = apply_cut(trial, profile_loops(sk), plan, param_name)
+                if loops:
+                    g["sketch"] = trial
+                    rounded_loops[op.name] = loops
+                    embedded.update(x.name for x in pair)
             out.append(g)
             ids[f.name] = nid; sk_of[f.name] = sk
             f.sketch.params = sk.params   # (a copy with an arc turned holds them)
@@ -2937,6 +2974,8 @@ def design(name: str, feats: list[Feature], choices: dict, planes: dict | None =
             drop_loops = frozenset((fillets or {}).get("drop:" + f.name) or ())
             profiles = profile_loops(sk_of[f.profile], drop_loops,
                                      outer=bool((fillets or {}).get("outer:" + f.name)))
+            if f.name in rounded_loops:
+                profiles = rounded_loops[f.name]
             region = (fillets or {}).get("line_region:" + f.profile)
             if f.regions:       # the record says which parts of the sketch
                 from .regions import profiles as region_profiles
@@ -3018,12 +3057,20 @@ def design(name: str, feats: list[Feature], choices: dict, planes: dict | None =
             op = "new_body" if first else ("cut" if f.kind == "revcut" else "join")
             closure = (fillets or {}).get("revolve_profile:" + f.name)
             out.append({"id": nid, "name": f.name, "type": "revolve", "sketch": ids[f.profile], "suppressed": False,
-                        "operation": op, "profiles": {"type": "curves", "loops": [closure["loop"]] if closure else profile_loops(sk)},
-                        "axis": {"type": "sketch_axis", "axis": closure["axis"]} if closure else axes[ai % len(axes)],
+                        "operation": op, "profiles": {"type": "curves", "loops": rounded_loops.get(f.name) or ([closure["loop"]] if closure else profile_loops(sk))},
+                        "axis": ({"type": "sketch_axis", "axis": "y"} if f.name in rounded_loops else
+                                 {"type": "sketch_axis", "axis": closure["axis"]} if closure else axes[ai % len(axes)]),
                         "angle": repr(round(sign * f.angle_deg, 9)), "convention": "sketch_normal",
                         **({"body_names": [f.name]} if op == "new_body" else {})})
             first = False
         elif f.kind in ("fillet", "chamfer"):
+            if f.name in embedded:
+                out.append({"id": nid, "name": f.name, "type": "fillet", "suppressed": True,
+                            "edges": [], "edge_names": [], "radius": param_name(f.name, "D1")})
+                nid += 1
+                if upto == f.name:
+                    return design_tail(name, feats, out, nid, fillets)
+                continue
             picked = (fillets or {}).get(f.name)
             if picked is None:      # its edges are found in the design up to here (sw2sc.fillets)
                 d = pend_tail(out, nid)

@@ -5494,6 +5494,23 @@ fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Pick
     }
     let f = sh.order[i].clone();
     let rf = ctx.rf.clone();
+    if f.kind == "fillet" && !picks.v.keys().any(|k| k.starts_with("round_revolve:")) {
+        if let Some(second) = sh.order.get(i + 1).filter(|g| g.kind == "fillet") {
+            let possible = sh.order[..i].iter().filter(|x| matches!(x.kind.as_str(), "revolve" | "revcut"))
+                .any(|op| op.profile.as_deref().and_then(|p| ctx.by_fname(p)).and_then(|g| g.sketch.as_ref())
+                    .and_then(|sk| crate::round_profiles::revolve_plan(op, sk, &f, second)).is_some());
+            if possible {
+                let p2 = picks.with(&format!("round_revolve:{}", f.name), json!(second.name));
+                let (_, r) = ctx.prefix(choices, &p2, &second.name);
+                if ok_at(ctx, sh, &r, i + 1) {
+                    if let Some(r) = r {
+                        if sh.reachable(ctx.rf.as_ref(), &r, i + 1) &&
+                            step(ctx, sh, i + 2, choices, &p2, r.volume, sink) { return true; }
+                    }
+                }
+            }
+        }
+    }
     // A sketch can bound a region with short pieces of its full circle, or
     // with the concentric circles alone. Keep the recorded reading as a candidate.
     if matches!(f.kind.as_str(), "boss" | "cut") && !f.from_face && f.thin_mm.is_none()
@@ -8127,6 +8144,22 @@ fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Pick
                 }
                 if step(ctx, sh, i + 1, choices, &p3, r.unwrap().volume, sink) {
                     return true;
+                }
+            }
+            if f.kind == "fillet" && !picks.v.keys().any(|k| k.starts_with("round_cut:")) {
+                let cuts: Vec<String> = sh.order[..i].iter().filter(|x| x.kind == "cut")
+                    .filter(|op| op.profile.as_deref().and_then(|p| ctx.by_fname(p)).and_then(|g| g.sketch.as_ref())
+                        .and_then(|sk| crate::round_profiles::cut_plan(op, sk, &f)).is_some())
+                    .map(|op| op.name.clone()).collect();
+                for cut in cuts {
+                    let p2 = picks.with(&format!("round_cut:{}", f.name), json!(cut));
+                    let (_, r) = ctx.prefix(choices, &p2, &f.name);
+                    if ok_at(ctx, sh, &r, i) {
+                        if let Some(r) = r {
+                            if sh.reachable(ctx.rf.as_ref(), &r, i) &&
+                                step(ctx, sh, i + 1, choices, &p2, r.volume, sink) { return true; }
+                        }
+                    }
                 }
             }
             false

@@ -5727,6 +5727,8 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
     let mut out: Vec<Value> = Vec::new();
     let mut ids: HashMap<String, i64> = HashMap::new();
     let mut sk_of: HashMap<String, Sketch> = HashMap::new();
+    let mut rounded_loops: HashMap<String, Vec<Vec<String>>> = HashMap::new();
+    let mut embedded: BTreeSet<String> = BTreeSet::new();
     let mut nid: i64 = 1;
     let mut first = true;
     let mut selected: HashMap<String, Vec<Vec<String>>> = HashMap::new();
@@ -5810,6 +5812,30 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                     let (sk, regions) = &**feats.iter().find_map(|g| g.edge_regions.as_ref().filter(|_| g.profile.as_ref() == Some(&f.name)))?;
                     crate::edge_regions::apply(sk, regions, way)
                 });
+                let has_rounds = picks.v.keys().any(|k| k.starts_with("round_revolve:") || k.starts_with("round_cut:"));
+                let unique_profile = has_rounds && feats.iter().filter(|op|
+                    op.profile.as_ref() == Some(&f.name)).count() == 1;
+                let round_sources: Vec<(Feature, Feature, Option<Feature>)> = feats.iter()
+                    .filter(|_| unique_profile)
+                    .filter(|op| op.profile.as_ref() == Some(&f.name))
+                    .filter_map(|op| {
+                        if matches!(op.kind.as_str(), "revolve" | "revcut") {
+                            let (a,b) = feats.iter().find_map(|a| {
+                                let b = pick(&format!("round_revolve:{}", a.name))?.as_str()?;
+                                Some((a, feats.iter().find(|f| f.name == b)?))
+                            })?;
+                            Some((op.clone(), a.clone(), Some(b.clone())))
+                        } else if op.kind == "cut" {
+                            None
+                        } else { None }
+                    }).collect();
+                let cut_sources: Vec<(Feature, Feature)> = feats.iter()
+                    .filter(|_| unique_profile)
+                    .filter(|op| op.kind == "cut" && op.profile.as_ref() == Some(&f.name))
+                    .flat_map(|op| feats.iter().filter_map(|fil| {
+                        (pick(&format!("round_cut:{}", fil.name)).and_then(Value::as_str) == Some(op.name.as_str()))
+                            .then(|| (op.clone(), fil.clone()))
+                    })).collect();
                 let fm = &mut feats[fi];
                 let skm = fm.sketch.as_mut().unwrap();
                 skm.choice = choice;
@@ -5840,7 +5866,32 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                 if let Some(side) = open {
                     close_open_chain(&mut sk, side);
                 }
+                let revolve_plans: Vec<_> = round_sources.iter().filter_map(|(op,a,b)| {
+                    let b = b.as_ref()?;
+                    Some((op.name.clone(), a.name.clone(), b.name.clone(),
+                        crate::round_profiles::revolve_plan(op, &sk, a, b)?))
+                }).collect();
+                let cut_plans: Vec<_> = cut_sources.iter().filter_map(|(op,fil)| {
+                    Some((op.name.clone(), fil.name.clone(), crate::round_profiles::cut_plan(op, &sk, fil)?))
+                }).collect();
+                let original_loops = if !revolve_plans.is_empty() || !cut_plans.is_empty() { profile_loops(&sk) } else { vec![] };
                 let mut g = sketch_feature(&mut sk, nid, constraints);
+                for (op,a,b,plan) in revolve_plans {
+                    let mut trial = g["sketch"].clone();
+                    if let Some(loops) = crate::round_profiles::apply_revolve(&mut trial, &original_loops, &plan, &mut sk) {
+                        g["sketch"] = trial;
+                        rounded_loops.insert(op, loops);
+                        embedded.extend([a,b]);
+                    }
+                }
+                for (op,fil,plan) in cut_plans {
+                    let mut trial = g["sketch"].clone();
+                    if let Some(loops) = crate::round_profiles::apply_cut(&mut trial, &original_loops, &plan) {
+                        g["sketch"] = trial;
+                        rounded_loops.insert(op, loops);
+                        embedded.insert(fil);
+                    }
+                }
                 if pick("dimensions_only").and_then(Value::as_bool) == Some(true) {
                     retain_sketch_dimensions(&mut g);
                 }
@@ -5912,6 +5963,7 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                 }
                 let to = pick(&format!("to:{}", f.name));
                 let all = to.is_some_and(|t| t.as_str() == Some("all"));
+                if let Some(loops) = rounded_loops.get(&f.name) { profiles = loops.clone(); }
                 let mut g = extrude_feature(f, nid, ids[&prof], &d, &op, &profiles, to.filter(|_| !all));
                 match pick(&format!("tangent_region:{prof}")).and_then(Value::as_str) {
                     Some("annulus") => g["profiles"] = json!({"type":"drawn_material"}),
@@ -6026,6 +6078,10 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                                    "operation": op, "profiles": {"type": "curves", "loops": profile_loops(sk)},
                                    "axis": axes[ai.rem_euclid(axes.len() as i64) as usize],
                                    "angle": repr(round(sign * f.angle_deg, 9)), "convention": "sketch_normal"});
+                if let Some(loops) = rounded_loops.get(&f.name) {
+                    g["profiles"] = json!({"type": "curves", "loops": loops});
+                    g["axis"] = json!({"type": "sketch_axis", "axis": "y"});
+                }
                 if let Some(p) = pick(&format!("revolve_profile:{}", f.name)) {
                     g["profiles"] = json!({"type": "curves", "loops": [p["loop"]]});
                     g["axis"] = json!({"type": "sketch_axis", "axis": p["axis"]});
@@ -6042,6 +6098,12 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                 first = false;
             }
             "fillet" | "chamfer" => {
+                if embedded.contains(&f.name) {
+                    out.push(json!({"id": nid, "name": f.name, "type": "fillet", "suppressed": true,
+                        "edges": [], "edge_names": [], "radius": param_name(&f.name, "D1")}));
+                    nid += 1;
+                    continue;
+                }
                 let Some(picked) = pick(&f.name).and_then(Value::as_array) else {
                     return pending(name, feats, planes, choices, constraints, &selected, &face_of, loose_curves(out, &ids, &sk_of), nid, &feats[fi].name.clone());
                 };
