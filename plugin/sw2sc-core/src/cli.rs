@@ -188,7 +188,10 @@ impl Session {
 
 impl CliEvaluator {
     pub fn new(cli: impl Into<PathBuf>) -> Self {
-        let dir = std::env::temp_dir().join(format!("sw2sc-rs-{}", std::process::id()));
+        // (one folder each: evaluators may run side by side)
+        static MADE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let k = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("sw2sc-rs-{}-{k}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         CliEvaluator { cli: cli.into(), dir, start: Instant::now(), n: 0, session: None, broken: 0 }
     }

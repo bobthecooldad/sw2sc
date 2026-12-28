@@ -266,8 +266,19 @@ fn recognise_sheet(design: &mut Value, bodies: &[String], rules: &[Value], ev: &
     kept
 }
 
-fn convert_shape(sw: &SwFile, name: &str, file_name: &str, ev: &mut dyn Evaluator) -> Result<(Value, Report), String> {
+/// The part as its saved solid alone, with its properties and material: no feature tree is
+/// read, so it takes seconds where a rebuild can take minutes.
+pub fn convert_solid(sw: &SwFile, name: &str, file_name: &str, ev: &mut dyn Evaluator) -> Result<(Value, Report), String> {
     let mut rep = Report::default();
+    let mut design = solid_design(sw, name, file_name, &mut rep)?;
+    let bodies = ev.evaluate(&design).map(|e| e.names).unwrap_or_default();
+    crate::props::apply(sw, &mut design, &bodies, METADATA_KEY);
+    rep.summary = format!("{name}: its solid");
+    Ok((design, rep))
+}
+
+/// The design that holds the part's saved solid as an import feature.
+fn solid_design(sw: &SwFile, name: &str, file_name: &str, rep: &mut Report) -> Result<Value, String> {
     let (step, warnings, left_out) = part_to_step(sw, name);
     for w in warnings.iter().filter(|w| !w.starts_with("face ")) {
         rep.item("info", "Notes from reading the geometry", name, w, "geometry");
@@ -276,19 +287,24 @@ fn convert_shape(sw: &SwFile, name: &str, file_name: &str, ev: &mut dyn Evaluato
         rep.item("degraded", "Faces left out of the solid", name, &format!("{left_out} faces left out; the body will be open"), "faces_left_out");
     }
     let Some(step) = step else {
-        if let Some(result) = read(sw).and_then(|feats| sketches_without_solid(name, file_name, feats)) {
-            return Ok(result);
-        }
         return Err(warnings.first().cloned().unwrap_or_else(|| "no geometry in the part".into()));
     };
-    let base = json!({
+    Ok(json!({
         "format": FORMAT, "name": name, "units": "mm", "params": [],
         "metadata": {METADATA_KEY: {"converter": format!("sw2sc {} (plugin)", VERSION.trim())}},
         "components": [{"id": 1, "name": name, "parent": 0, "metadata": {METADATA_KEY: {"file": file_name}}}],
         "occurrences": [{"id": 2, "component": 1, "parent": 0, "name": format!("{name}:1"), "transform": identity(), "grounded": true}],
         "features": [{"id": 3, "name": name, "suppressed": false, "component": 1, "type": "import", "file": file_name, "step": step}],
         "next_id": 4,
-    });
+    }))
+}
+
+fn convert_shape(sw: &SwFile, name: &str, file_name: &str, ev: &mut dyn Evaluator) -> Result<(Value, Report), String> {
+    let mut rep = Report::default();
+    let base = match solid_design(sw, name, file_name, &mut rep) {
+        Ok(design) => design,
+        Err(why) => return read(sw).and_then(|feats| sketches_without_solid(name, file_name, feats)).ok_or(why),
+    };
     let feats = match read(sw) {
         Some(f) => f,
         None => {

@@ -431,13 +431,16 @@ pub fn write(bodies: &[Body], name: &str) -> String {
 }
 
 // --- where a part keeps its bodies (port of sw2sc/geometry.py) ------------------------------
+/// What `config_of` gives a stream that belongs to no configuration.
+const NO_CONFIG: usize = 1 << 30;
+
 fn config_of(name: &str) -> usize {
     let lower = name.to_ascii_lowercase();
     lower.find("config-").and_then(|i| {
         let rest = &name[i + 7..];
         let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
         (!digits.is_empty() && rest[digits.len()..].starts_with('-')).then(|| digits.parse().ok()).flatten()
-    }).unwrap_or(1 << 30)
+    }).unwrap_or(NO_CONFIG)
 }
 
 fn sw_string_before(blob: &[u8], end: usize) -> String {
@@ -463,6 +466,28 @@ fn has_body(sec: &[u8]) -> bool {
 
 /// [(body name or "", transmit bytes)] for the first configuration that has geometry.
 pub fn parasolid_sources(sw: &SwFile) -> Vec<(String, Vec<u8>)> {
+    solids(sw, true).into_iter().next().map(|(_, s)| s).unwrap_or_default()
+}
+
+/// The configurations the part file holds a solid of, by SolidWorks' ids: the number in their
+/// streams' names is the id an assembly's tree gives the configuration placed.
+pub fn configurations_with_solid(sw: &SwFile) -> Vec<usize> {
+    solids(sw, false).into_iter().map(|(c, _)| c).collect()
+}
+
+/// Drops the other configurations' streams, so that the part reads as configuration `id`.
+/// False, and nothing dropped, where the file holds no solid of it.
+pub fn keep_configuration(sw: &mut SwFile, id: usize) -> bool {
+    if !configurations_with_solid(sw).contains(&id) {
+        return false;
+    }
+    sw.streams.retain(|n, _| [id, NO_CONFIG].contains(&config_of(n)));
+    true
+}
+
+/// The solids of the configurations that have one, in the configurations' order; the first
+/// alone where that is all that is asked for.
+fn solids(sw: &SwFile, first: bool) -> Vec<(usize, Vec<(String, Vec<u8>)>)> {
     let mut by_config: std::collections::BTreeMap<usize, Vec<(String, Vec<u8>)>> = Default::default();
     for (n, blob) in &sw.streams {
         let cfg = config_of(n);
@@ -489,7 +514,8 @@ pub fn parasolid_sources(sw: &SwFile) -> Vec<(String, Vec<u8>)> {
             }
         }
     }
-    for (_, v) in by_config {
+    let mut out = Vec::new();
+    for (c, v) in by_config {
         let mut found: Vec<(String, Vec<u8>)> = v.into_iter().filter(|(_, s)| has_body(s)).collect();
         // where the partition holds the part's solid, the named local bodies beside it are bodies
         // as they were imported (an import feature's own)
@@ -497,10 +523,13 @@ pub fn parasolid_sources(sw: &SwFile) -> Vec<(String, Vec<u8>)> {
             found.retain(|(n, _)| n.is_empty());
         }
         if !found.is_empty() {
-            return found;
+            out.push((c, found));
+            if first {
+                break;
+            }
         }
     }
-    vec![]
+    out
 }
 
 /// The named bodies of `FeatureBodies/LocalBodies`, first configuration first: name -> the

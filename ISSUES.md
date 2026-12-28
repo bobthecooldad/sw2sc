@@ -45,7 +45,7 @@ set and preserve previously matched models.
 | F-010 | Virtual components (stored inside the assembly) | open | Placed and named, but their own properties and features are not read |
 | F-011 | Open the output in SolidCraft automatically to confirm it loads | open | `tools/check_steps.py` opens STEP files for checks. Automatic opening and confirmation in `survey` remain to be implemented. |
 | F-012 | Stand models up: SolidWorks is Y-up, SolidCraft Z-up | open | Models come in lying on their side. Needs one rotation applied consistently to placements and geometry |
-| F-013 | Only the first configuration's geometry is converted | open |  |
+| F-013 | Only the first configuration's geometry is converted | open | `sw2sc-linked` takes the configuration placed; opening a part or an assembly as one design still takes the first |
 | F-014 | Body and face colours from Parasolid attributes | fixed in 0.19.1 | Body and face colours are read from Parasolid attributes and retained when a feature tree rebuilds as one body. Multi-body colour retention remains outside this verified scope. |
 | F-015 | GUI with folder selection: pick a folder, convert everything in it | fixed in 0.6.0 | `Vault.cmd` or `python -m sw2sc gui`: a local window in the browser with folder pickers, import progress and a vault browser (search, details, contains, where-used, import history) |
 | F-016 | Vault import into SolidCraft linked designs (PDM-style) | fixed in 0.4.0 | `sw2sc vault import`: mirrored tree, one design per file, assemblies linked to part designs, `vault.json` index, Git history, incremental re-import, `where-used` and `bom`. See `docs/vault.md` |

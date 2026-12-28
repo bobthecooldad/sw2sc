@@ -17,6 +17,9 @@ pub mod fillets;
 pub mod search;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod cli;
+pub mod container;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod linked;
 pub mod nurbs;
 pub mod parasolid;
 pub mod xtgeom;
