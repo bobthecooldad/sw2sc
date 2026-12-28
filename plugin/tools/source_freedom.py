@@ -253,6 +253,127 @@ def non_profile_point_distance(sketch, name):
     return None
 
 
+def auxiliary_distance(sketch, name, change=0.01):
+    """Return the endpoints of a distance that can vary with all curves held fixed.
+
+    The endpoints must be auxiliary points or belong only to construction lines.
+    Relations involving them are solved with every other source point held. This
+    also covers points sliding on a circle or fixed at the middle of an arc.
+    """
+    if any(sketch.get(k) for k in ("splines", "ellipses", "conics", "spatial_lines",
+                                   "spatial_points", "problems", "dropped", "texts")):
+        return None
+    try:
+        eq = Equations(sketch)
+        dim, = (d for d in sketch["dims"] if d[0] == name)
+        if dim[1] != "sgPntPntDist" or len(dim[3]) != 2 or any(k != POINTS for k, _h in dim[3]):
+            return None
+        ends = tuple(eq.names(*h)[1] for h in dim[3])
+        if len(set(ends)) != 2 or dim[2] <= HOLDS or abs(math.dist(*(eq.at[p] for p in ends)) - dim[2]) > HOLDS:
+            return None
+        moving = set(ends)
+        # A point defining a round or a non-construction line can move the profile.
+        # Construction lines may move with the points, subject to their relations.
+        if (moving.intersection(sketch.get("fixed_points") or [])
+                or any(math.hypot(*eq.at[p]) < 1e-12 for p in moving)
+                or any(moving.intersection(a) for a in sketch["arcs"])
+                or any(moving.intersection(line) for i, line in enumerate(sketch["lines"])
+                       if i not in sketch["construction"])
+                or any(c in moving for c, _r in sketch["circles"])):
+            return None
+        if any(r and moving.intersection(r[:2]) for r in eq.rounds):
+            return None
+        if any(r and r[2] and moving.intersection(r[:2]) for r in eq.lines):
+            return None
+
+        def touches(handles):
+            for kind, h in handles:
+                try:
+                    k, obj = eq.names(kind, h)
+                except Unknown:
+                    continue  # An unrelated missing record is never used as an equation.
+                if k == POINTS and obj in moving or k in (LINES, ROUNDS) and moving.intersection(obj[:2]):
+                    return True
+            return False
+
+        for kind, groups in sketch["relations"]:
+            for group in groups:
+                if touches(group):
+                    if kind == 17:
+                        return None
+                    eq.relation(kind, group)
+        for other, cls, value, handles in sketch["dims"]:
+            if other != name and touches(handles):
+                eq.dimension(cls, value, handles)
+        at = len(eq.rows)
+        eq.dimension(dim[1], dim[2], dim[3])
+        if len(eq.rows) != at + 1 or any(abs(f(*(eq.at[p] for p in pts))) > HOLDS for pts, f, _ in eq.rows):
+            return None
+        fixed = set(eq.at) - moving
+        step = max(abs(dim[2]) * change, 0.00005)
+        if any(_solves(eq, fixed, at, s) for s in (step, -step)):
+            return ends
+    except (Unknown, KeyError, IndexError, TypeError, ValueError, StopIteration):
+        pass
+    return None
+
+
+def internal_circle(sketch, name, feature):
+    """Find an inner circle whose two adjacent regions the source selected.
+
+    Its diameter or radius can change while their union stays the same. Require
+    concentric circles, a clear annulus, and explicit selections on both sides.
+    """
+    if any(sketch.get(k) for k in ("splines", "ellipses", "conics", "spatial_lines", "problems", "dropped", "texts")):
+        return None
+    try:
+        dim, = (d for d in sketch["dims"] if d[0] == name)
+        if dim[1] != "sgCircleDim" or len(dim[3]) != 1 or dim[3][0][0] != ROUNDS:
+            return None
+        curve_of = {(kind, h): cid for kind, h, cid in sketch["curve_of"]}
+        inner = curve_of.get(("arc", dim[3][0][1]))
+        if not inner or not inner.startswith("c"):
+            return None
+        circles = {f"c{i + 1}": (c, r) for i, (c, r) in enumerate(sketch["circles"])
+                   if i not in sketch["construction_circles"]}
+        center, radius = circles[inner]
+        at = {p[0]: p[1:3] for p in sketch["points"]}
+        if radius <= HOLDS or min(abs(abs(dim[2]) - radius), abs(abs(dim[2]) - 2 * radius)) > HOLDS:
+            return None
+        outer = [(r, cid) for cid, (c, r) in circles.items() if cid != inner and c == center and r > radius + HOLDS]
+        if not outer:
+            return None
+        r, outer = min(outer)
+
+        def line_distance(a, b):
+            a, b, c = at[a], at[b], at[center]
+            v = [b[i] - a[i] for i in (0, 1)]
+            vv = sum(x * x for x in v)
+            t = max(0, min(1, sum((c[i] - a[i]) * v[i] for i in (0, 1)) / vv)) if vv else 0
+            return math.dist(c, [a[i] + t * v[i] for i in (0, 1)])
+
+        # Other drawn curves must stay outside the enclosing disk. Full-circle
+        # bounds on arcs are conservative and avoid guessing about their trims.
+        if any(abs(math.dist(at[c], at[center]) - rr) < r - HOLDS
+               for cid, (c, rr) in circles.items() if cid not in (inner, outer)):
+            return None
+        if any(line_distance(a, b) < r - HOLDS for i, (a, b) in enumerate(sketch["lines"])
+               if i not in sketch["construction"]):
+            return None
+        if any(abs(math.dist(at[c], at[center]) - math.dist(at[c], at[a])) < r - HOLDS
+               for i, (a, _b, c) in enumerate(sketch["arcs"]) if i not in sketch["arc_construction"]):
+            return None
+        regions = feature.get("regions") or feature.get("edge_regions") or []
+        inside = [[[inner, "inside"]], [[outer, "inside"]]]
+        if any(region not in regions for region in inside):
+            return None
+        if any(region not in inside and [outer, "outside"] not in region for region in regions):
+            return None
+        return inner, outer
+    except (KeyError, IndexError, TypeError, ValueError, StopIteration):
+        return None
+
+
 def shapes_nothing(sketch, name, change=0.01):
     """Whether dimension `name` can change by that share, up or down, while every relation and the other
     dimensions settle the sketch's whole profile."""
