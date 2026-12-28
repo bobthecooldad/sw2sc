@@ -4,8 +4,9 @@
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::time::Instant;
+use std::process::{Child, ChildStdin, ChildStdout, Command, Output, Stdio};
+use std::sync::mpsc::Receiver;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
@@ -19,6 +20,8 @@ pub struct CliEvaluator {
     session: Option<Session>,
     /// How often a session failed; after a few, each design is opened whole as before.
     broken: usize,
+    /// When to stop: SolidCraft still running then is ended, and nothing more is evaluated.
+    pub deadline: Option<Instant>,
 }
 
 /// Fewer features than this open as fast whole as in a session.
@@ -41,7 +44,9 @@ struct Step {
 struct Session {
     child: Child,
     stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
+    /// SolidCraft's replies, read on a thread of their own so that waiting can be given up.
+    replies: Receiver<String>,
+    deadline: Option<Instant>,
     id: u64,
     /// The design without its features, parameters and name (its units, its sheet rules …).
     head: Value,
@@ -53,6 +58,57 @@ impl Drop for Session {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+fn lines_of(mut from: BufReader<ChildStdout>) -> Receiver<String> {
+    let (send, receive) = std::sync::mpsc::channel();
+    std::thread::spawn(move || loop {
+        let mut line = String::new();
+        if from.read_line(&mut line).unwrap_or(0) == 0 || send.send(line).is_err() {
+            break;
+        }
+    });
+    receive
+}
+
+/// `Command::output`, ending the program at the deadline (None then).
+fn output_by(command: &mut Command, deadline: Option<Instant>) -> Option<Output> {
+    let Some(deadline) = deadline else { return command.output().ok() };
+    if Instant::now() >= deadline {
+        return None;
+    }
+    let mut child = command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().ok()?;
+    // (both pipes drained meanwhile: a program with a full one never ends)
+    fn drain(from: Option<impl std::io::Read + Send + 'static>) -> std::thread::JoinHandle<Vec<u8>> {
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            if let Some(mut f) = from {
+                let _ = f.read_to_end(&mut bytes);
+            }
+            bytes
+        })
+    }
+    let (out, err) = (drain(child.stdout.take()), drain(child.stderr.take()));
+    let status = loop {
+        if let Some(s) = child.try_wait().ok()? {
+            break s;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    };
+    Some(Output { status, stdout: out.join().ok()?, stderr: err.join().ok()? })
+}
+
+impl Drop for CliEvaluator {
+    fn drop(&mut self) {
+        // (the session first: it has a file of the folder open)
+        self.session = None;
+        let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
 
@@ -107,7 +163,7 @@ fn steps_of(design: &Value) -> Option<Vec<Step>> {
 }
 
 impl Session {
-    fn start(cli: &Path, dir: &Path, design: &Value, head: Value) -> Option<Self> {
+    fn start(cli: &Path, dir: &Path, design: &Value, head: Value, deadline: Option<Instant>) -> Option<Self> {
         let mut base = design.clone();
         base["params"] = json!([]);
         base["features"] = json!([]);
@@ -123,7 +179,7 @@ impl Session {
             .spawn()
             .ok()?;
         let (stdin, stdout) = (child.stdin.take()?, BufReader::new(child.stdout.take()?));
-        let mut s = Session { child, stdin, stdout, id: 0, head, steps: Vec::new(), adds: 0 };
+        let mut s = Session { child, stdin, replies: lines_of(stdout), deadline, id: 0, head, steps: Vec::new(), adds: 0 };
         s.request("initialize", json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "client", "version": "1"}}))?;
         writeln!(s.stdin, "{}", json!({"jsonrpc": "2.0", "method": "notifications/initialized"})).ok()?;
         Some(s)
@@ -133,12 +189,11 @@ impl Session {
         self.id += 1;
         writeln!(self.stdin, "{}", json!({"jsonrpc": "2.0", "id": self.id, "method": method, "params": params})).ok()?;
         self.stdin.flush().ok()?;
-        let mut line = String::new();
         loop {
-            line.clear();
-            if self.stdout.read_line(&mut line).ok()? == 0 {
-                return None;
-            }
+            let line = match self.deadline {
+                Some(d) => self.replies.recv_timeout(d.saturating_duration_since(Instant::now())).ok()?,
+                None => self.replies.recv().ok()?,
+            };
             let Ok(mut v) = serde_json::from_str::<Value>(&line) else { continue };
             if v["id"].as_u64() == Some(self.id) {
                 return v.get_mut("result").map(Value::take);
@@ -193,7 +248,7 @@ impl CliEvaluator {
         let k = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!("sw2sc-rs-{}-{k}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
-        CliEvaluator { cli: cli.into(), dir, start: Instant::now(), n: 0, session: None, broken: 0 }
+        CliEvaluator { cli: cli.into(), dir, start: Instant::now(), n: 0, session: None, broken: 0, deadline: None }
     }
 
     /// SOLIDCRAFT_CLI, else the installed app's.
@@ -201,6 +256,11 @@ impl CliEvaluator {
         let env = std::env::var("SOLIDCRAFT_CLI").ok().map(PathBuf::from);
         let installed = PathBuf::from(r"C:\Program Files\SolidCraft\solidcraft-cli.exe");
         [env, Some(installed)].into_iter().flatten().find(|p| p.is_file()).map(Self::new)
+    }
+
+    /// Whether the deadline has passed.
+    pub fn expired(&self) -> bool {
+        self.deadline.is_some_and(|d| Instant::now() >= d)
     }
 
     fn write(&mut self, design: &Value) -> PathBuf {
@@ -216,7 +276,7 @@ impl CliEvaluator {
         if script.is_some() {
             command.arg("--in").arg(path);
         }
-        let out = command.output().ok()?;
+        let out = output_by(&mut command, self.deadline)?;
         // Failed scripts may still print partial measurements. Plain evaluations
         // retain their timeline errors for the rebuild search to diagnose.
         if script.is_some() && !out.status.success() { return None; }
@@ -231,7 +291,10 @@ impl CliEvaluator {
         let head = head_of(design)?;
         let steps = steps_of(design)?;
         if self.session.as_ref().is_none_or(|s| s.head != head || s.adds > SESSION_ADDS) {
-            self.session = Session::start(&self.cli, &self.dir, design, head);
+            self.session = Session::start(&self.cli, &self.dir, design, head, self.deadline);
+        }
+        if let Some(s) = &mut self.session {
+            s.deadline = self.deadline;
         }
         match self.session.as_mut().and_then(|s| s.to(steps)) {
             Some(true) => self.session.as_mut(),
@@ -278,7 +341,7 @@ impl CliEvaluator {
         let cmds: Vec<Value> = names.iter().map(|n| json!({"command": format!("model.{what}"), "params": {"body": n}})).collect();
         std::fs::write(&script, serde_json::to_vec(&json!({"commands": cmds})).ok()?).ok()?;
         let _ = std::fs::remove_file(&out);
-        Command::new(&self.cli).arg("run").arg(&script).arg("--in").arg(&src).arg("--results").arg("--json-out").arg(&out).output().ok()?;
+        output_by(Command::new(&self.cli).arg("run").arg(&script).arg("--in").arg(&src).arg("--results").arg("--json-out").arg(&out), self.deadline)?;
         let res: Value = serde_json::from_slice(&std::fs::read(&out).ok()?).ok()?;
         let all: Vec<Value> = res.as_array()?.iter().flat_map(|r| r[key].as_array().cloned().unwrap_or_default()).collect();
         Some(Value::Array(all))
@@ -315,6 +378,10 @@ impl Evaluator for CliEvaluator {
         crate::verify::pieces_from(&self.difference(target, tool)?["bodies"])
     }
 
+    fn out_of_time(&self) -> bool {
+        self.expired()
+    }
+
     fn now(&self) -> f64 {
         self.start.elapsed().as_secs_f64()
     }
@@ -348,7 +415,8 @@ impl CliEvaluator {
             let reply = tmp.join("insert-result.json");
             let script = json!({"commands": [{"command": "component.insert_design", "params": {"path": tool_path, "name": "Reference"}}]});
             std::fs::write(&insert, serde_json::to_vec(&script).ok()?).ok()?;
-            let result = Command::new(&self.cli)
+            let mut command = Command::new(&self.cli);
+            command
                 .arg("run")
                 .arg(&insert)
                 .arg("--in")
@@ -357,9 +425,8 @@ impl CliEvaluator {
                 .arg("--json-out")
                 .arg(&reply)
                 .arg("--save")
-                .arg(&combined)
-                .output()
-                .ok()?;
+                .arg(&combined);
+            let result = output_by(&mut command, self.deadline)?;
             if !result.status.success() {
                 return None;
             }
@@ -379,5 +446,27 @@ impl CliEvaluator {
         })();
         let _ = std::fs::remove_dir_all(&tmp);
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_program_still_running_at_the_deadline_is_ended() {
+        let mut slow = if cfg!(windows) { Command::new("ping") } else { Command::new("sleep") };
+        slow.args(if cfg!(windows) { &["-n", "30", "127.0.0.1"][..] } else { &["30"][..] });
+        let t = Instant::now();
+        assert!(output_by(&mut slow, Some(t + Duration::from_millis(200))).is_none());
+        assert!(t.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn a_passed_deadline_stops_the_evaluator() {
+        let mut ev = CliEvaluator::new("no-such-program");
+        assert!(!ev.out_of_time());
+        ev.deadline = Some(Instant::now());
+        assert!(ev.expired() && ev.out_of_time());
     }
 }

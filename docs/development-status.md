@@ -5,6 +5,16 @@ lists open work and [clean-room notes](clean-room.md) describe the format eviden
 Keep detailed local diagnostics in the ignored working log. Describe inputs by their
 record structure and behavior. Avoid file-specific tests, identifiers and expectations.
 
+## 2026-12-28: feature trees and component patterns in linked files
+
+- `sw2sc-linked` rebuilds each part's tree by default, several parts at once. A tree is checked by the converter
+  against the solid of the configuration placed. Past `--part-time` seconds (300) SolidCraft is ended and the part
+  comes in as its solid, noted. `--solids` skips the trees.
+- Component patterns are found and checked on the placements alone (small cubes stand for the parts), then written
+  into each `.scasm`; where a part would move with them they stay placements. Joints and patterns are each tried
+  and left out if the saved file opens with a part moved.
+- Fixed: the retry without joints started from the file that already held them.
+
 ## 2026-12-28: linked files that were wrong without saying so
 
 - A library screw got another size's solid: the id an assembly saves for a configuration can be out of date.

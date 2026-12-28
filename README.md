@@ -132,13 +132,19 @@ cargo build --release --manifest-path plugin/Cargo.toml -p sw2sc-core
 plugin/target/release/sw2sc-linked "My Assembly.SLDASM" "My Assembly (SolidCraft)"
 ```
 
-Then open the `.scasm` named after the assembly. It takes the parts as their solids;
-`--features` rebuilds their feature trees, as opening a single part does, and can take hours.
+Then open the `.scasm` named after the assembly. Each part has its feature tree, with its
+sketches, constraints and dimensions, rebuilt as opening a single part does and checked against
+that part's own solid in the configuration placed; where it doesn't match, or takes longer than
+`--part-time` seconds (default 300), the part comes in as its solid and the report says so.
+`--solids` skips the trees, which is much faster.
 
 * A part placed in several configurations (a screw's sizes) becomes a file per configuration,
   where the part file holds their solids.
 * Hidden and suppressed components are hidden, mates become joints where every part stays
-  where it is (`--no-joints` leaves them out). Component patterns come as single placements.
+  where it is (`--no-joints` leaves them out).
+* The assemblies' own linear and circular component patterns become SolidCraft component patterns,
+  in the top assembly and in each subassembly. One that isn't found among the placements, or
+  would move a part, stays single placements, with a note.
 * The target folder must be new or empty, unless `--overwrite` is given.
 * At the end the program opens the top assembly and compares every part's place and bodies with
   SolidWorks'. What it couldn't carry over is listed in `import-report.json` in the folder.

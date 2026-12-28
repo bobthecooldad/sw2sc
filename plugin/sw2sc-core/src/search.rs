@@ -182,7 +182,7 @@ impl Timed<'_> {
     }
 
     fn cached(&mut self, what: u8, design: &Value, f: impl FnOnce(&mut dyn Evaluator, &Value) -> Option<Value>) -> Option<Value> {
-        if design.is_null() || self.inner.now() > self.deadline.get() {
+        if design.is_null() || self.inner.now() > self.deadline.get() || self.inner.out_of_time() {
             return None;
         }
         let k = (what, key_of(design));
@@ -199,7 +199,7 @@ impl Timed<'_> {
 
 impl Evaluator for Timed<'_> {
     fn evaluate(&mut self, design: &Value) -> Option<Eval> {
-        if design.is_null() || self.inner.now() > self.deadline.get() {
+        if design.is_null() || self.inner.now() > self.deadline.get() || self.inner.out_of_time() {
             return None;
         }
         let k = key_of(design);
@@ -225,13 +225,13 @@ impl Evaluator for Timed<'_> {
         self.cached(2, &design, |ev, d| ev.faces(d))
     }
     fn difference_volume(&mut self, target: &Value, tool: &Value) -> Option<f64> {
-        if self.inner.now() > self.deadline.get() { None } else { self.inner.difference_volume(target, tool) }
+        if self.inner.now() > self.deadline.get() || self.inner.out_of_time() { None } else { self.inner.difference_volume(target, tool) }
     }
     fn difference_pieces(&mut self, target: &Value, tool: &Value) -> Option<Vec<crate::left_out::Piece>> {
-        if self.inner.now() > self.deadline.get() { None } else { self.inner.difference_pieces(target, tool) }
+        if self.inner.now() > self.deadline.get() || self.inner.out_of_time() { None } else { self.inner.difference_pieces(target, tool) }
     }
     fn shape_matches(&mut self, reference: &Value, candidate: &Value) -> bool {
-        if self.inner.now() > self.deadline.get() {
+        if self.inner.now() > self.deadline.get() || self.inner.out_of_time() {
             return false;
         }
         // (a design found not to be the part isn't cut from it again in another pass)
@@ -253,7 +253,7 @@ impl Evaluator for Timed<'_> {
         self.inner.now()
     }
     fn out_of_time(&self) -> bool {
-        self.inner.now() > self.deadline.get()
+        self.inner.now() > self.deadline.get() || self.inner.out_of_time()
     }
 }
 

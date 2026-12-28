@@ -1937,6 +1937,22 @@ fn find_ring(v: &[&Value], n: usize, step: f64, seed_ok: &dyn Fn(i64) -> bool, c
     None
 }
 
+/// The names of the assembly's own (`Local …`) component patterns of every kind, those
+/// `add_patterns` doesn't take included (a pattern driven by a part's feature, say).
+pub fn local_patterns(sw: &SwFile) -> Vec<String> {
+    let Some(kw) = sw.xml("swXmlContents/KeyWords") else { return vec![] };
+    let re = Regex::new(r"<Feature\b([^>]*?)/?>").unwrap();
+    re.captures_iter(&kw).map(|c| attrs(&c[1])).filter(|a| a.get("Type").is_some_and(|t| (t.starts_with("Local") || t.starts_with("Lokales")) && (t.contains("Pattern") || t.contains("Muster"))))
+        .map(|a| a.get("Name").cloned().unwrap_or_default()).collect()
+}
+
+/// Whether a KeyWords feature type is a local component pattern, and whether a circular one.
+fn local_pattern(ty: &str) -> Option<bool> {
+    let linear = ty.contains("lineares Muster") || ty.contains("Linear Pattern") || ty.contains("LPattern");
+    let circular = ty.contains("Kreismuster") || ty.contains("Circular Pattern") || ty.contains("CirPattern");
+    ((ty.starts_with("Lokales") || ty.starts_with("Local")) && (linear || circular)).then_some(circular)
+}
+
 /// The assembly's own linear component patterns (`Local Linear
 /// Pattern`: KeyWords gives the count as D1 and the spacing as D3), each as a SolidCraft
 /// component pattern: the instances it made are the placements of one component in a row, the
@@ -1970,11 +1986,7 @@ pub fn add_patterns(sw: &SwFile, design: &mut Value, ev: &mut dyn crate::verify:
     for c in feat_re.captures_iter(&kw) {
         let a = attrs(&c[1]);
         let (name, ty) = (a.get("Name").cloned().unwrap_or_default(), a.get("Type").cloned().unwrap_or_default());
-        let linear = ty.contains("lineares Muster") || ty.contains("Linear Pattern") || ty.contains("LPattern");
-        let circular = ty.contains("Kreismuster") || ty.contains("Circular Pattern") || ty.contains("CirPattern");
-        if !ty.starts_with("Lokales") && !ty.starts_with("Local") || !(linear || circular) {
-            continue;
-        }
+        let Some(circular) = local_pattern(&ty) else { continue };
         if circular {
             // the count (D1) and the angle between copies (D2) or the whole angle shared evenly
             // (D3; 360°: all round)
@@ -2208,6 +2220,14 @@ pub fn add_patterns(sw: &SwFile, design: &mut Value, ev: &mut dyn crate::verify:
 #[cfg(test)]
 mod tests {
     use super::{coaxial, joint_for_check, legacy_owner_issue, lookup_paths, outer_centre, parse_tree, placement, saved_path_ends, split_missing, unique_legacy_pair};
+
+    #[test]
+    fn only_local_linear_and_circular_patterns_are_component_patterns() {
+        assert_eq!(super::local_pattern("Local Linear Pattern"), Some(false));
+        assert_eq!(super::local_pattern("Local Circular Pattern"), Some(true));
+        assert_eq!(super::local_pattern("Linear Pattern"), None);
+        assert_eq!(super::local_pattern("Local Sketch Pattern"), None);
+    }
 
     #[test]
     fn legacy_owner_does_not_bind_an_unplaced_part_to_its_copy() {

@@ -4,6 +4,10 @@ Versions follow [semantic versioning](https://semver.org). The version is in `VE
 Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
+- `sw2sc-linked` rebuilds each part's feature tree by default, within a time limit per part
+  (`--part-time`), and `--solids` takes solids only. Component patterns become SolidCraft
+  component patterns in the linked assembly files.
+- Fixed: a linked assembly whose joints moved a part no longer keeps those joints in its file.
 - Fixed: a boss extruded through all is written up to the body's far face, so it still ends there when a
   wall dimension is changed, and rounds that name its edges keep them.
 - Faster rebuild of parts with a shallow cut or boss buried inside them: where only the centre of mass
