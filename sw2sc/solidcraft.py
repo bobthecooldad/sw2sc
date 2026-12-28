@@ -55,6 +55,8 @@ class Report:
     stats: dict[str, int] = field(default_factory=dict)
     # component id -> the SolidWorks file it was read from (parts and subassemblies)
     component_files: dict[int, str] = field(default_factory=dict)
+    # component id -> the path SolidWorks saved for its file
+    model_paths: dict[int, str] = field(default_factory=dict)
 
     def warn(self, msg: str) -> None:
         if msg not in self.warnings:
@@ -261,6 +263,7 @@ def convert(path: str, search_dir: str | None = None, with_geometry: bool = True
             comp: dict = {"id": cid, "name": short, "parent": parent_comp}
             d = doc_for(md.file_path) if md.file_path else None
             found = index.find(md.file_path, here) if md.file_path else None
+            rep.model_paths[cid] = md.file_path
             if found:
                 rep.component_files[cid] = found
             if found and d is not None and md.doc_type != "ASSEMBLY" and not found.lower().endswith(".sldasm"):
