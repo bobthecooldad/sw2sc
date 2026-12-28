@@ -5,6 +5,17 @@ lists open work and [clean-room notes](clean-room.md) describe the format eviden
 Keep detailed local diagnostics in the ignored working log. Describe inputs by their
 record structure and behavior. Avoid file-specific tests, identifiers and expectations.
 
+## 2026-12-28: dimensions on points outside a profile
+
+- A blind extrusion passed all shape and picture checks. Its checker reported one failure
+  because a dimension moved only a placed point on a construction line. The checker now
+  verifies that distance in the solved SolidCraft sketch after an edit. This applies only
+  when the source distance measures a point outside the curves of the sole extrusion
+  profile, and the edited distance must agree between the same points.
+- The existing delivery now passes all 51 dimension checks. Fifty change the solid and
+  one changes the sketch. Generated controls also refuse this result when the source
+  point belongs to a profile curve.
+
 ## 2026-12-28: reading sketch lettering records
 
 - Both readers retain text and closed contour samples, including an inline definition

@@ -5,6 +5,9 @@ Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
 
+- Verify editable distances to placed points outside a blind extrusion profile by
+  measuring the solved sketch after an edit.
+
 - Read stored sketch text contours, font names and size fields for diagnosis in both
   readers. Editable text delivery remains gated on verified placement and geometry.
 

@@ -16,6 +16,7 @@ without errors and move the solid. Outcomes per dimension:
     wrong_value      the parameter does not hold the source value
     breaks           every change tried makes a feature or sketch fail
     no_effect        the change rebuilds but the solid stays as it was
+    sketch_only      the distance to a sketch point outside the profile changes as requested
     reference_only   no effect, and the source's own records settle every profile curve without it
     unread           SolidWorks lists it for a sketch, but it was not decoded from the source
     outdated         decoded with another value than SolidWorks lists
@@ -24,13 +25,14 @@ The last two do not trust the reader: the part file lists each sketch's dimensio
 SolidWorks shows (its KeyWords stream), and every one must be read and agree as far as it is
 rounded there. Depths, radii and holes in that list are not compared.
 
-A part is verified when every dimension responds, or is hidden, reference or reference_only, and the delivery holds no
-import the source lacks. Agreement here says nothing about the shape: use check_shape.py for that.
+A part is verified when every dimension responds where it is used, is a reference, or is shared with a
+dimension that responds, and the delivery holds no import the source lacks. Agreement here says nothing about the shape: use check_shape.py for that.
 """
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 import copy
 import html
+import json
 import math
 from pathlib import Path
 import re
@@ -43,7 +45,7 @@ import source_freedom
 from sw2sc.design import param_name
 from sw2sc.swfile import SwFile
 
-ACCEPTED = {"responds", "hidden", "reference_only", "reference", "shared"}
+ACCEPTED = {"responds", "hidden", "reference_only", "reference", "shared", "sketch_only"}
 UNITS_MM = (1, 25.4, 10, 1000, 304.8)
 HOLE_SIZES = ("diameter", "depth", "cs_diameter", "cb_diameter", "cb_depth")
 
@@ -366,6 +368,62 @@ def try_change(cli, path, name, value, unit, before, depth=False):
     return "breaks", "; ".join(errors)
 
 
+def isolated_distance_responds(cli, path, source, design, name, sketch, dim, value):
+    """Check a dimension on a loose point in the only profile of a blind extrusion.
+
+    A loose point in a hole placement or in a sketch used to place another
+    feature is not eligible. The distance in the delivered sketch itself must
+    follow an edit, measured between the same two source point identities.
+    """
+    solid = [f for f in source if f["kind"] not in ("plane", "sketch", "absorbed")]
+    if sum(f["kind"] == "sketch" for f in source) != 1 or len(solid) != 1 or not sketch or not dim:
+        return False
+    boss = solid[0]
+    if (boss["kind"] != "boss" or boss.get("profile") != sketch or boss.get("end_type") != 0
+            or boss.get("end_point") or boss.get("from_face") or boss.get("through_all")):
+        return False
+    record = next((f["sketch"] for f in source if f["kind"] == "sketch" and f["name"] == sketch), None)
+    pair = source_freedom.non_profile_point_distance(record, dim[0]) if record else None
+    feature = sketch_of(design, name)
+    if not pair or not feature or feature.get("name") != sketch:
+        return False
+    moving, anchor = (f"p{i}" for i in pair)
+    target = feature["sketch"]
+    points = target["points"]
+    indexes = {i for i, p in enumerate(points) if p["id"] in (moving, anchor)}
+    constraints = [c for c in target["constraints"] if c.get("param") == name]
+    if len(indexes) != 2 or len(constraints) != 1:
+        return False
+    constraint = constraints[0]
+    if constraint.get("type") != "distance" or {constraint.get("p"), constraint.get("q")} != indexes:
+        return False
+    if any(p.get("kind", {}).get("center") == moving for p in target.get("patterns", [])):
+        return False
+
+    recipe = json.dumps([{"command": "sketch.inspect", "params": {"sketch": feature["id"]}}])
+    new = value + max(abs(value) * 0.01, 0.05)
+
+    def positions(overrides):
+        try:
+            reply = subprocess.run([cli, "run", "-", "--in", path, "--quiet", "--results", *overrides],
+                                   input=recipe, capture_output=True, text=True, encoding="utf-8", timeout=90)
+            if reply.returncode:
+                return None
+            result = json.loads(reply.stdout)
+            view, = result["results"] if isinstance(result, dict) else result
+            if view.get("failing"):
+                return None
+            at = {p["id"]: p["at"] for p in view["points"]}
+            return at[moving], at[anchor]
+        except (OSError, subprocess.TimeoutExpired, KeyError, TypeError, ValueError):
+            return None
+
+    before, after = positions([]), positions(["--param", f"{name}={new!r}"])
+    return bool(before and after and math.dist(before[1], after[1]) <= 1e-6
+                and math.isclose(math.dist(*before), value, abs_tol=1e-6)
+                and math.isclose(math.dist(*after), new, abs_tol=1e-6))
+
+
 def extra_imports(source, design):
     """Imported solids the source does not have. The delivery's own summary is not consulted."""
     if any(f.get("kind") == "import" for f in source):
@@ -417,6 +475,8 @@ def check(cli, folder, source, design, jobs=3, listed=None):
         outcome, note = try_change(cli, path, name, now, unit, before, depth=sketch is None)
         if outcome == "no_effect":
             outcome, note = look_closer(cli, folder, path, design, name, now, unit) or (outcome, note)
+        if outcome == "no_effect" and isolated_distance_responds(cli, path, source, design, name, sketch, dim, now):
+            outcome, note = "sketch_only", "the distance to a sketch point outside the profile follows the edit"
         if outcome == "no_effect" and dim and source_freedom.shapes_nothing(sketches.get(sketch) or {}, dim[0]):
             outcome = "reference_only"
         return name, outcome, note

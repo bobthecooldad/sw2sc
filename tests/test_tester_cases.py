@@ -220,3 +220,44 @@ def test_a_saved_design_keeps_its_imported_solid(tmp_path):
         archive.writestr("blobs/a.step", "ISO-10303-21;")
         archive.writestr("document.json", json.dumps({"features": [{"type": "import", "step_blob": "blobs/a.step"}, {"type": "box"}]}))
     assert delivery_common.read_design(saved)["features"] == [{"type": "import", "step": "ISO-10303-21;"}, {"type": "box"}]
+
+
+def test_isolated_point_distance_requires_a_placed_point_outside_the_profile():
+    sketch = {"points": [[1, 0, 0], [2, .01, 0], [3, .01, .01], [4, .02, 0]],
+              "raw_points": [1, 2, 3, 4], "record_lines": [[1, 2, False, False], [2, 3, False, False], [3, 1, False, False]],
+              "record_rounds": [], "lines": [[1, 2], [2, 3], [3, 1]], "arcs": [], "circles": [],
+              "placed_points": [4], "relations": [], "problems": [],
+              "dims": [["D1", "sgPntPntDist", .02, [["sgPointHandle", 0], ["sgPointHandle", 3]]]]}
+    assert source_freedom.non_profile_point_distance(sketch, "D1") == (4, 1)
+    assert source_freedom.non_profile_point_distance(dict(sketch, placed_points=[]), "D1") is None
+    assert source_freedom.non_profile_point_distance(dict(sketch, lines=[[2, 4]]), "D1") is None
+    assert source_freedom.non_profile_point_distance(dict(sketch, relations=[[9, [[["point", 3], ["point", 2]]]]]), "D1") is None
+    shared = sketch["dims"] + [["D2", "sgPntPntHorDist", .02, [["sgPointHandle", 0], ["sgPointHandle", 3]]]]
+    assert source_freedom.non_profile_point_distance(dict(sketch, dims=shared), "D1") is None
+    guide = [[9, [[["line", 0], ["point", 3]]]]]
+    assert source_freedom.non_profile_point_distance(dict(sketch, relations=guide), "D1") is None
+    construction = [[1, 2, False, True], *sketch["record_lines"][1:]]
+    assert source_freedom.non_profile_point_distance(
+        dict(sketch, relations=guide, record_lines=construction), "D1") == (4, 1)
+
+
+@pytest.mark.skipif(not CLI, reason="needs solidcraft-cli")
+def test_dimension_check_measures_an_edit_to_a_non_profile_point(tmp_path):
+    model = tester_cases.Model()
+    lines = [(1, 2), (2, 3), (3, 4), (4, 1)]
+    sketch_id = model.sketch("Sketch1", 0, [(5, 2), (15, 2), (15, 8), (5, 8), (30, 2)], lines,
+                             dims=[("D1", "sgPntPntDist", 25, {"type": "distance", "p": 1, "q": 5})])
+    model.extrude("Boss-Extrude1", sketch_id, 3, tester_cases.BOX, new=True)
+    sketch = model.source[0]["sketch"]
+    sketch.update({"raw_points": [1, 2, 3, 4, 5], "record_lines": [[a, b, False, False] for a, b in lines],
+                   "record_rounds": [], "placed_points": [5]})
+    sketch["dims"][0][3] = [["sgPointHandle", 0], ["sgPointHandle", 4]]
+    for point in model.features[0]["sketch"]["points"][1:5]:
+        point["fixed"] = True
+    result = check_dimensions.check(CLI, tmp_path, model.source, model.design(), jobs=1)
+    assert result["status"] == "verified"
+    assert result["dimensions"]["Sketch1_D1"] == "sketch_only"
+    sketch["record_lines"].append([1, 5, False, False])
+    result = check_dimensions.check(CLI, tmp_path, model.source, model.design(), jobs=1)
+    assert result["status"] == "failed"
+    assert result["dimensions"]["Sketch1_D1"] == "no_effect"

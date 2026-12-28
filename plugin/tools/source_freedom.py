@@ -210,6 +210,49 @@ def profile(sketch):
     return points, own("circles", "construction_circles")
 
 
+def non_profile_point_distance(sketch, name):
+    """Return (placed point, other point) for a distance to a point outside all sketch curves."""
+    if any(sketch.get(key) for key in ("splines", "ellipses", "conics", "spatial_lines",
+                                      "spatial_points", "problems", "dropped", "texts")):
+        return None
+    try:
+        eq = Equations(sketch)
+        dim, = (d for d in sketch["dims"] if d[0] == name)
+        if dim[1] != "sgPntPntDist" or len(dim[3]) != 2 or any(k != POINTS for k, _ in dim[3]):
+            return None
+        ends = tuple(eq.names(k, h)[1] for k, h in dim[3])
+        if dim[2] <= HOLDS or abs(math.dist(*(eq.at[p] for p in ends)) - dim[2]) > HOLDS:
+            return None
+        used = {p for key in ("lines", "arcs") for curve in sketch[key] for p in curve}
+        used.update(p for p, _ in sketch["circles"])
+        used.update(p for refs in (eq.lines, eq.rounds) for row in refs if row for p in row[:2])
+        def names_point(handle, pid):
+            k, h = handle
+            return k in (POINTS, "point") and 0 <= h < len(eq.raw) and eq.raw[h] == pid
+
+        candidates = [p for p in ends if p in sketch["placed_points"] and p not in used]
+        if len(candidates) != 1:
+            return None
+        moving, = candidates
+        anchor = ends[1] if moving == ends[0] else ends[0]
+        if any(names_point(h, moving) for d in sketch["dims"] if d is not dim for h in d[3]):
+            return None
+        for kind, groups in sketch["relations"]:
+            for group in groups:
+                if not any(names_point(h, moving) for h in group):
+                    continue
+                guides = [eq.names(k, h)[1] for k, h in group if k in (LINES, "line")]
+                # It can slide on a construction line from the same anchor.
+                # A coincidence or midpoint would tie it to another point.
+                if (kind != 9 or len(group) != 2 or len(guides) != 1
+                        or not guides[0][3] or anchor not in guides[0][:2]):
+                    return None
+        return moving, anchor
+    except (Unknown, KeyError, IndexError, TypeError, ValueError):
+        pass
+    return None
+
+
 def shapes_nothing(sketch, name, change=0.01):
     """Whether dimension `name` can change by that share, up or down, while every relation and the other
     dimensions settle the sketch's whole profile."""
