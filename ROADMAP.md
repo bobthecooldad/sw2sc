@@ -35,6 +35,7 @@ required checks.
 | Axis-closed revolutions | Both searches can close a unique open profile along a recorded construction axis. Ambiguous paths remain unresolved. |
 | Spindle torus reference geometry | Both writers use an exact rational surface for tori that cross the axis. The saved solid remains the verification reference. |
 | Sketch origin and circle records | Both writers attach corroborated external-origin coincidences to the fixed sketch origin. Unreferenced circle-radius records are omitted while points used by curves or constraints are retained. |
+| Circular model-edge relations | Both writers retain a point's incidence on a missing model-edge circle when its raw point and recorded centre and rim agree. The circle is construction geometry and the recorded edge points remain fixed. |
 | Cubic sketch splines | Both readers reconstruct checked interpolation-point records as explicit cubic splines. Shared endpoints are retained and unsupported record layouts remain reported. |
 | Concentric sketch profiles | Both searches try isolated disks from concentric circles when the file has no saved contour selection. Mixed or ambiguous profiles retain the existing search. |
 | Named extrusion ends | Both searches try bounded start and end offsets from parallel faces of the rebuilt prefix. Explicitly referenced source faces are preferred and the final shape must pass verification. |

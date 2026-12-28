@@ -8,6 +8,15 @@ driving. A slight front-view yaw avoids a rasterization artifact observed at exa
 The shape comparison thresholds and surface checks remain unchanged. Focused controls still
 reject a displaced shape. Full corpus verification remains open.
 
+## 2026-12-28: point relations on circular model edges
+
+Both writers retain a point's incidence on a model-edge circle when the source record names the
+edge and its centre, rim and raw point agree geometrically. The writers add a construction circle
+and hold the recorded edge points while allowing the related point to move along it. Synthetic
+tests cover incidence, reuse and rejection of conflicting records. A source-backed delivery probe
+passed the affected dimension responses and the full shape check. The selected rebuild and broader
+corpus still require verification with the updated writers.
+
 ## 2026-12-28: circular sweep profiles in Python
 
 The Python reader now recognizes a sweep with one diameter dimension and a path sketch. The writer

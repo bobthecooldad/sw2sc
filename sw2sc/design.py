@@ -2431,6 +2431,42 @@ def _placed_curves(sk: Sketch, index: dict, curves: list, mode: str) -> dict | N
     return _curves_by_place(sk, index, curves)
 
 
+def _recorded_edge_circle_point(sk: Sketch, index: dict, curves: list, group: list) -> list | None:
+    """Retain a point's relation to a circular model edge as construction geometry."""
+    if len(group) != 2:
+        return None
+    point, arc = group if group[0][0] == "point" else reversed(group)
+    if point[0] != "point" or arc[0] != "arc" or ("arc", arc[1]) in sk.curve_of:
+        return None
+    row = sk.record_circles[arc[1]] if 0 <= arc[1] < len(sk.record_circles) else None
+    pid = sk.raw_point_ids[point[1]] if 0 <= point[1] < len(sk.raw_point_ids) else None
+    if not row or not row[2]:
+        return None
+    centre, rim, _ = row
+    if pid in (centre, rim) or any(q not in index or q not in sk.points for q in (centre, rim, pid)):
+        return None
+    radius = math.dist(sk.points[centre], sk.points[rim])
+    if not math.isfinite(radius) or radius <= 1e-9 or abs(math.dist(sk.points[centre], sk.points[pid]) - radius) > 1e-9:
+        return None
+    drawn = {q for n, ends in enumerate(sk.lines) if n not in sk.construction for q in ends}
+    drawn.update(q for arc in sk.arcs for q in arc)
+    drawn.update(c for c, _ in sk.circles)
+    n = next((n for n, (c, r) in enumerate(sk.circles) if n in sk.construction_circles
+              and c == centre and abs(r - radius) < 1e-9), None)
+    if n is None:
+        n = len(sk.circles)
+        sk.circles.append((centre, radius))
+        sk.construction_circles.add(n)
+    cid = f"c{n + 1}"
+    at = next((i for i, c in enumerate(curves) if c["id"] == cid), None)
+    if at is None:
+        at = len(curves)
+        curves.append({"c": index[centre], "construction": True, "id": cid, "r": radius * 1000, "type": "circle"})
+    sk.outside_points.update({centre, rim} - drawn)
+    return [{"type": "point_on_curve", "p": index[rim], "c": at},
+            {"type": "point_on_curve", "p": index[pid], "c": at}]
+
+
 def relation_constraints(sk: Sketch, index: dict, curves: list) -> list:
     import copy
     out = []        # (constraints, kind, group, the shift their curve handles were read at)
@@ -2474,6 +2510,12 @@ def relation_constraints(sk: Sketch, index: dict, curves: list) -> list:
     import itertools
     for kind, groups in sk.relations:
         for group in itertools.chain.from_iterable(_relation_subgroups(kind, g) for g in groups):
+            if kind == 9:
+                cons = _recorded_edge_circle_point(sk, index, curves, group)
+                if cons is not None:
+                    out.append((cons, kind, group, 0))
+                    sk.relations_written += 1
+                    continue
             cons, shift = None, 0
             amb = 0   # how many readings validated at one tier: >1 means the file is ambiguous
             matches = {}

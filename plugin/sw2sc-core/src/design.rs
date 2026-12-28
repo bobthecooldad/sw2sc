@@ -200,6 +200,41 @@ mod record_position_tests {
         doc["constraints"].as_array().unwrap().iter().map(|c| c["type"].as_str().unwrap()).collect()
     }
 
+    #[test]
+    fn a_point_on_a_recorded_model_circle_keeps_its_incidence() {
+        let mut sk = sketch(&[(1, (0.02, 0.01)), (2, (0.026, 0.01)), (3, (0.02, 0.016))],
+                            &[Some(1), Some(2), Some(3)], &[1, 2, 3]);
+        sk.record_circles = vec![Some((1, 2, true))];
+        sk.relations = vec![relation(9, &[("point", 2), ("arc", 0)])];
+        let (doc, _) = written(&mut sk);
+        let circle = doc["curves"].as_array().unwrap().iter().position(|c| c["id"] == "c1").unwrap();
+        assert_eq!(doc["curves"][circle]["construction"], true);
+        assert!((doc["curves"][circle]["r"].as_f64().unwrap() - 6.0).abs() < 1e-9);
+        let on: Vec<_> = doc["constraints"].as_array().unwrap().iter().filter(|c| c["type"] == "point_on_curve").collect();
+        assert_eq!(on.len(), 2);
+        assert!(on.iter().all(|c| c["c"] == circle));
+        for id in ["p1", "p2"] {
+            assert!(doc["points"].as_array().unwrap().iter().any(|p| p["id"] == id && p["fixed"] == true));
+        }
+        assert!(doc["points"].as_array().unwrap().iter().any(|p| p["id"] == "p3" && p["fixed"] == false));
+        assert!(loops(&sk).is_empty());
+
+        let grp = vec![Handle { cls: "point".into(), id: 2 }, Handle { cls: "arc".into(), id: 0 }];
+        let index = [(1, 1), (2, 2), (3, 3)].into_iter().collect();
+        let mut curves = doc["curves"].as_array().unwrap().clone();
+        let count = curves.len();
+        assert!(recorded_edge_circle_point(&mut sk, &index, &mut curves, &grp).is_some());
+        assert_eq!(curves.len(), count); // reuse the same construction circle
+        sk.points.insert(3, (0.02, 0.017));
+        assert!(recorded_edge_circle_point(&mut sk, &index, &mut curves, &grp).is_none());
+        sk.points.insert(3, (0.02, 0.016));
+        sk.record_circles[0] = Some((1, 2, false));
+        assert!(recorded_edge_circle_point(&mut sk, &index, &mut curves, &grp).is_none());
+        sk.record_circles[0] = Some((1, 2, true));
+        sk.curve_of.insert(("arc".into(), 0), "a1".into());
+        assert!(recorded_edge_circle_point(&mut sk, &index, &mut curves, &grp).is_none());
+    }
+
     /// A line and three free points; the records in between are not points of the sketch.
     fn row(first: f64, second: f64) -> Sketch {
         let mut sk = sketch(&[(1, (0.0, 0.0)), (2, (0.1, 0.0)), (3, (0.01, 0.03)), (4, (0.03, 0.03)), (5, (0.06, 0.08))],
@@ -4279,6 +4314,39 @@ fn placed_curves(sk: &mut Sketch, index: &IndexMap<u32, usize>, curves: &mut Vec
     Some(curves_by_place(sk, index, curves))
 }
 
+/// A point on a circular model edge can name an edge record absent from the sketch's curves.
+/// Keep its recorded centre and radius as construction geometry, with the recorded rim point
+/// setting the radius. The point in the relation remains free to travel along that circle.
+fn recorded_edge_circle_point(sk: &mut Sketch, index: &IndexMap<u32, usize>, curves: &mut Vec<Value>, grp: &[Handle]) -> Option<Vec<Map<String, Value>>> {
+    let [a, b] = grp else { return None };
+    let (point, arc) = if a.cls == "point" { (a, b) } else { (b, a) };
+    if point.cls != "point" || arc.cls != "arc" || sk.curve_of.contains_key(&curve_key("arc", arc.id)) { return None; }
+    let &(centre, rim, true) = sk.record_circles.get(arc.id as usize)?.as_ref()? else { return None };
+    let pid = sk.raw_point_ids.get(point.id as usize).copied().flatten()?;
+    if pid == centre || pid == rim { return None; }
+    let (&ci, &ri, &pi) = (index.get(&centre)?, index.get(&rim)?, index.get(&pid)?);
+    let (c, r, p) = (*sk.points.get(&centre)?, *sk.points.get(&rim)?, *sk.points.get(&pid)?);
+    let radius = dist(c, r);
+    if !radius.is_finite() || radius <= 1e-9 || (dist(c, p) - radius).abs() > 1e-9 { return None; }
+    let drawn = drawn_points(sk);
+    let existing = sk.circles.iter().enumerate().find(|(n, (ctr, rad))|
+        sk.construction_circles.contains(n) && *ctr == centre && (*rad - radius).abs() < 1e-9).map(|(n, _)| n);
+    let n = existing.unwrap_or_else(|| {
+        let n = sk.circles.len();
+        sk.circles.push((centre, radius));
+        sk.construction_circles.insert(n);
+        n
+    });
+    let cid = format!("c{}", n + 1);
+    let at = if let Some(at) = curves.iter().position(|c| c["id"] == cid.as_str()) { at } else {
+        curves.push(json!({"c": ci, "construction": true, "id": cid, "r": radius * 1000.0, "type": "circle"}));
+        curves.len() - 1
+    };
+    sk.outside_points.extend([centre, rim].into_iter().filter(|q| !drawn.contains(q)));
+    Some(vec![obj(json!({"type": "point_on_curve", "p": ri, "c": at})),
+              obj(json!({"type": "point_on_curve", "p": pi, "c": at}))])
+}
+
 fn relation_constraints(sk: &mut Sketch, index: &IndexMap<u32, usize>, curves: &mut Vec<Value>) -> Vec<Map<String, Value>> {
     // (constraints, the shift their curve handles were read at, whether they name a curve)
     let mut found: Vec<(Vec<Map<String, Value>>, i64, bool)> = Vec::new();
@@ -4344,6 +4412,13 @@ fn relation_constraints(sk: &mut Sketch, index: &IndexMap<u32, usize>, curves: &
             }
         });
         for grp in groups {
+            if kind == 9 {
+                if let Some(cons) = recorded_edge_circle_point(sk, index, curves, &grp) {
+                    found.push((cons, 0, true));
+                    sk.relations_written += 1;
+                    continue;
+                }
+            }
             let mut written: Option<Vec<Map<String, Value>>> = None;
             let mut shift = 0;
             let mut ambiguous = false;
