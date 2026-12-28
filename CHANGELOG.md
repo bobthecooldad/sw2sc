@@ -4,6 +4,72 @@ Versions follow [semantic versioning](https://semver.org). The version is in `VE
 Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
+
+## [0.19.2] - 2026-12-28
+
+A large update since 0.19.1. Far more parts should open with an editable feature tree, and
+assemblies and sheet metal are new areas. Please test it and tell us what fails.
+
+### What to test
+
+**Assemblies (new in the plugin)**
+- File › Open a `.sldasm`, with its parts in the same folder or below. Parts should sit where
+  SolidWorks placed them, with their part numbers and descriptions.
+- Mates should arrive as joints (coincident, distance, parallel, concentric, angle, perpendicular,
+  slot, cylinder to plane, lock). The import report lists any left out. Linear and circular
+  component patterns arrive as patterns.
+- For large assemblies, try `sw2sc-linked` or `python -m sw2sc linked`: one linked file per part and
+  subassembly. It rebuilds each part's feature tree within a time limit; `--solids` takes solids only.
+
+**Sheet metal (new)**
+- Base, edge and contour flanges, tabs, sketched bends, break and closed corners, the part's
+  thickness, bend radius and K-factor, and "convert to sheet metal".
+- Where the tree can't be rebuilt, the part may still arrive recognised as sheet metal, with a flat
+  pattern.
+- Unfold and fold are experimental.
+
+**Features that are new or much wider**
+- Lofts (with guide curves), boundary boss and cut, sweeps, ribs, gussets, drafts, combine, split,
+  scale, delete bodies, imported bodies with features built on them, multi-body parts.
+- Splines and ellipses in sketches, sketch patterns, 3D sketches, picked sketch regions.
+- Hole Wizard holes, slots and countersinks (English and German names).
+- Extrudes: start offsets and "From" faces, up to next or up to surface, draft angles, thin and
+  two-direction extrudes, cuts from an open line.
+- Fillets and chamfers: many more edge selections, variable and full round fillets, two-distance
+  chamfers, and much better reading of older files.
+- Material, custom properties, author and dates.
+
+**Faults fixed: please retest parts that failed before**
+- Parts that arrived as a plain solid under SolidCraft 0.69 and later, only because of a new note
+  SolidCraft adds to cuts.
+- Parts that opened as loose surfaces, or with faces missing.
+- Holes, slots and sketches placed mirrored, turned or in the wrong plane.
+- Sketch dimensions missing, showing an old value, or doing nothing or conflicting when changed.
+- Imports that stopped part way, gave nothing, or used very large amounts of memory.
+- Rebuilds accepted although something sat in the wrong place. The shape check is now stricter
+  (faces, edges and centre of mass), and large parts rebuild faster.
+
+**When testing, please check** that the shape looks like the original (not only that the volume
+matches), then change a few dimensions and see that the right things move.
+
+### Where it stands
+- In our last full run, on a build from shortly before this release, 119 of 200 test parts were fully
+  right. That run used SolidCraft 0.75.0 plus some of our SolidCraft fixes that are not in a release
+  yet. It is the set we develop against, so expect a lower rate on your own parts.
+- Many parts still arrive as plain imported solids, with a report saying why. Parts with sketch
+  lettering are a known case.
+- Large parts can take several minutes.
+- A few parts differ very slightly because the SolidWorks file itself only approximates a surface.
+- The plugin asks for more memory than 0.19.1 did (up to 4 GiB).
+
+Report problems as [an issue](https://github.com/bobthecooldad/sw2sc/issues) with the SolidCraft
+version, the import report, how long it took, and whether you got a tree or a solid. If you sent us
+parts before, please try them again with this release.
+
+<!-- end of release notes -->
+
+### All changes since 0.19.1
+
 - `python -m sw2sc linked` does in the Python converter what `sw2sc-linked` does: an assembly as a
   folder of linked `.scprt` and `.scasm` files, with the same options, report and exit codes.
 - `sw2sc-linked` rebuilds each part's feature tree by default, within a time limit per part
@@ -241,7 +307,7 @@ Each release has a survey log in `logs/survey-<version>.md`.
   before it. Both converters.
 - An open profile's last side recorded as construction is tried as a drawn line in the rebuild.
 
-### Added
+#### Added
 - The plugin's import dialog has a tick box, "Keep the feature tree when a round differs slightly" (off by default).
   SolidCraft trims a round that runs off a narrow face with the side face, where SolidWorks keeps the edge. Ticked,
   such a tree is kept when it is within 0.01% of the volume, and the report says by how much it differs.
@@ -369,7 +435,7 @@ Each release has a survey log in `logs/survey-<version>.md`.
   points. The missing curve was looked for among the free points before, and often left out without a
   note. The curves already read keep their numbers and dimensions. Both converters.
 
-### Changed
+#### Changed
 - The plugin rebuilds large parts in less time, so more of them arrive with their feature tree inside
   its 300 s. It no longer has SolidCraft build a design again only to ask something else about it, and
   it matches the edges of fillets about three times as fast. The checks and the limit are the same.
@@ -575,7 +641,7 @@ Each release has a survey log in `logs/survey-<version>.md`.
 - Replaced filename-dependent regression cases with synthetic records and geometry. Clean-room
   findings use independently examined files and public format specifications.
 
-### Added
+#### Added
 - **`sw2sc-linked`**: an assembly as a folder of linked SolidCraft files, one per part and one per
   (sub)assembly, with SolidWorks' tree and names. Parts placed in several configurations get a
   file, and the right solid, for each. The result is opened again and compared with
@@ -763,7 +829,7 @@ Each release has a survey log in `logs/survey-<version>.md`.
 - **Rebuild report:** where whole designs built but none matched, `rebuild.refused` names the
   feature SolidCraft refused most often as not supported yet, and how often.
 
-### Fixed
+#### Fixed
 - A torus whose tube crosses its axis (an apple or lemon shape, as a domed or barrelled face has) is
   now written as that shape alone, not the whole tube, on which SolidCraft left faces out and opened
   the stored solid as surfaces. Both converters.
@@ -1346,7 +1412,7 @@ Each release has a survey log in `logs/survey-<version>.md`.
 - `kw_feature_own`: a KeyWords element closed at once has no dimensions (`kw_feature` reads on
   into the next element's); used for the sheet metal features.
 
-### Changed
+#### Changed
 - **The command-line converter's search is much faster (Rust converter):** it keeps one SolidCraft
   running with the design open and swaps only the features that changed, instead of having the
   whole tree built for every design it tries (about 0.3 s instead of 2 to 4 s on a long tree; a

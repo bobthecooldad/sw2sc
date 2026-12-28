@@ -1,7 +1,7 @@
 {
   "id": "sw2sc",
   "name": "SolidWorks Parts and Assemblies (sw2sc)",
-  "version": "0.19.1",
+  "version": "0.19.2",
   "description": "Opens SolidWorks parts with their feature tree: sketches, dimensions, constraints and features, checked against the part's own solid; and assemblies with their parts placed as SolidWorks placed them and their mates as joints.",
   "capabilities": [
     "formats@0.2",
