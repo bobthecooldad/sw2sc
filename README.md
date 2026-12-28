@@ -122,6 +122,8 @@ Then open the `.scasm` named after the assembly. It takes the parts as their sol
 * The target folder must be new or empty, unless `--overwrite` is given.
 * At the end the program opens the top assembly and compares every part's place and bodies with
   SolidWorks'. What it couldn't carry over is listed in `import-report.json` in the folder.
+  Parts that are missing, couldn't be built, or may not be the configuration placed don't count
+  as matching, and the exit code is then 2.
 
 ## Project files
 

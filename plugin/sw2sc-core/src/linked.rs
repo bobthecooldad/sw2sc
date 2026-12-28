@@ -104,6 +104,8 @@ pub struct Child {
 pub struct Assembly {
     pub doc: Doc,
     pub children: Vec<Child>,
+    /// The placements that can't be linked at all (mirrored, or with no definition).
+    pub unplaced: usize,
 }
 
 #[derive(Debug, Default)]
@@ -282,23 +284,27 @@ impl Planner<'_> {
         }
         // (its name is taken before its children's, so the upper files keep the plain names)
         let doc = self.doc(id, "scasm");
-        let mut children = Vec::new();
+        let (mut children, mut unplaced) = (Vec::new(), 0);
         for i in &m.instances {
             let name = format!("{}:{}", i.name, i.number);
             let Some(transform) = placement(&i.transform) else {
                 self.plan.notes.push(note("Not placed", &format!("{name} in {}", doc.name), "its transform is not a placement (a mirror or a scale)"));
+                unplaced += 1;
                 continue;
             };
             match self.add(&i.model, depth + 1) {
                 Some(target) => children.push(Child { target, name: name.clone(), transform, hidden: i.hidden || i.suppressed }),
-                None => self.plan.notes.push(note("Not placed", &format!("{name} in {}", doc.name), "its definition is missing, or contains itself")),
+                None => {
+                    self.plan.notes.push(note("Not placed", &format!("{name} in {}", doc.name), "its definition is missing, or contains itself"));
+                    unplaced += 1;
+                }
             }
             if i.suppressed {
                 self.plan.notes.push(note("Hidden", &format!("{name} in {}", doc.name), "suppressed in SolidWorks"));
             }
         }
         self.open.remove(id);
-        self.plan.assemblies.push(Assembly { doc, children });
+        self.plan.assemblies.push(Assembly { doc, children, unplaced });
         let t = Target::Assembly(self.plan.assemblies.len() - 1);
         self.done.insert(id.into(), t);
         Some(t)
@@ -876,6 +882,8 @@ impl Writer<'_> {
         let have: Vec<(&str, &Value)> = inside.iter().map(|o| (part_of(o).and_then(|c| c["name"].as_str()).unwrap_or(""), &o["transform"])).collect();
         let want: Vec<(&str, &Value)> = children.iter().map(|c| (self.name(c.target), &c.transform)).collect();
         let at_place: Vec<Option<&Value>> = matched(&want, &have).into_iter().map(|m| m.map(|i| inside[i])).collect();
+        // (SolidWorks places these too: they stay in the count, as not matching)
+        out.placements += a.unplaced;
         let mut linked = children.iter().zip(at_place).peekable();
         // (every child SolidWorks places, linked or not: one left out must not leave the count)
         for c in &a.children {
@@ -919,7 +927,7 @@ impl Writer<'_> {
 fn placements(plan: &Plan) -> usize {
     let mut n: Vec<usize> = Vec::new();
     for a in &plan.assemblies {
-        n.push(a.children.iter().map(|c| 1 + match c.target { Target::Assembly(i) => n[i], _ => 0 }).fold(0, usize::saturating_add));
+        n.push(a.children.iter().map(|c| 1 + match c.target { Target::Assembly(i) => n[i], _ => 0 }).fold(a.unplaced, usize::saturating_add));
     }
     n.last().copied().unwrap_or(0)
 }
@@ -1166,6 +1174,29 @@ mod tests {
         assert_eq!((out.placements, out.matching), (placements(&plan) - 2, 0));
         assert!(out.notes.iter().any(|n| n.subject == "plate:1" && n.why == "left out: it has no body"));
         assert_eq!(refusal(&json!([{"error": null}, {"error": "STEP import: no bodies"}])).as_deref(), Some("STEP import: no bodies"));
+    }
+
+    #[test]
+    fn missing_and_unplaceable_parts_stay_in_the_count() {
+        let mut mirrored = at(0.0);
+        mirrored[0] = -1.0;
+        let t = tree_of(vec![
+            model("1", "top.sldasm", ("Default", 0), vec![inst("plate", 1, "2", at(0.0)), inst("plate", 2, "2", mirrored), inst("gone", 1, "9", at(0.0)), inst("lost", 1, "3", at(0.0))]),
+            model("2", "plate.sldprt", ("Default", 0), vec![]),
+            model("3", "lost.sldprt", ("Default", 0), vec![]),
+        ]);
+        let plan = plan(&t, &|f| (!f.contains("lost")).then(|| PathBuf::from(f)), &listed(&["Default"], &[0]));
+        let parts: Vec<PartDone> = plan.parts.iter().map(|d| PartDone { bodies: usize::from(d.source.is_some()), ..Default::default() }).collect();
+        let runner = Runner { cli: PathBuf::new(), dir: std::env::temp_dir().join("sw2sc-linked-test-none"), n: AtomicUsize::new(0) };
+        let options = Options { features: false, joints: false, jobs: 1, overwrite: false };
+        let w = Writer { plan: &plan, folder: Path::new("."), runner: &runner, parts: &parts, options: &options };
+        // the one plate that can be placed is where it belongs
+        let list = json!({"components": [
+            {"id": 0, "children": [{"component": 1, "transform": placement(&at(0.0)).unwrap()}]},
+            {"id": 1, "name": "plate", "bodies": ["a"]}]});
+        let mut out = Outcome::default();
+        w.compare(&list, &[true], &mut out);
+        assert_eq!((out.placements, out.matching), (4, 1));
     }
 
     #[test]
