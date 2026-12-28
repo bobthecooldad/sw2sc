@@ -1394,4 +1394,5 @@ changed: the rebuild tries the profile without the circle and checks it against 
   sizes, while the configuration names still matched. So the configuration is looked up by name in the part.
 - A `<swModel>` of the tree has `swBoundingBox`: two corners, in metres, in the part's own coordinates, for that
   configuration. It matched or enclosed the solid for most of about 930 placed part files. It is rough: it can be
-  larger than the solid (sketches, or an older state of the part), so it is used to check a solid, not to pick one.
+  larger than the solid (sketches), or from an older state of the part, so it is used to check a solid, not to pick one,
+  and only where the part file has several configurations.

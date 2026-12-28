@@ -76,7 +76,7 @@ pub struct Doc {
     /// Of a part: the part file doesn't tell which of its solids is the configuration placed.
     pub undetermined: bool,
     /// Of a part: the box SolidWorks saved for the configuration placed, and whether the file
-    /// has several configurations.
+    /// has several configurations to choose from.
     pub bounds: Option<[f64; 6]>,
     pub several: bool,
     /// The file to write, its name alone.
@@ -522,11 +522,13 @@ fn write_part(doc: &Doc, folder: &Path, features: bool, runner: &Runner) -> Part
                 done.notes.push(note("Part SolidCraft couldn't build", &doc.name, why));
             }
             // the solid against the box SolidWorks saved for the configuration: placements and
-            // body counts would be the same with another configuration's solid
-            if let (Some(want), Some(have)) = (doc.bounds, bounds_of(&r[0]["bodies"])) {
-                if !fits(&have, &want, doc.several) {
+            // body counts would be the same with another configuration's solid. Only where the
+            // file has several: with one there is nothing to mix up, and the box of an assembly
+            // saved before the part was last changed would be reported as a fault
+            if let (true, Some(want), Some(have)) = (doc.several, doc.bounds, bounds_of(&r[0]["bodies"])) {
+                if !fits(&have, &want) {
                     done.unsure = true;
-                    done.notes.push(note("Not the size SolidWorks saved", &doc.name, format!("its solid spans {}, SolidWorks' box for {} {}", spans(&have), doc.configuration, spans(&want))));
+                    done.notes.push(note("Not the size SolidWorks saved", &doc.name, format!("its solid runs {}, SolidWorks' box for {} {}", spans(&have), doc.configuration, spans(&want))));
                 }
             }
         }
@@ -551,20 +553,17 @@ fn bounds_of(bodies: &Value) -> Option<[f64; 6]> {
     all
 }
 
-/// Whether a solid's box agrees with the one SolidWorks saved. That one is rough and often
-/// larger, so a solid may only not stick out of it; `both` asks for every side to agree, where
-/// the file has other configurations whose smaller solid would also lie inside.
-fn fits(have: &[f64; 6], want: &[f64; 6], both: bool) -> bool {
+/// Whether a solid's box agrees with the one SolidWorks saved, side by side: a smaller solid of
+/// another configuration would lie inside it.
+fn fits(have: &[f64; 6], want: &[f64; 6]) -> bool {
     let size = (0..3).map(|k| want[k + 3] - want[k]).fold(0.0, f64::max);
     let tolerance = 0.3 + 0.02 * size;
-    (0..6).all(|k| {
-        let out = if k < 3 { want[k] - have[k] } else { have[k] - want[k] };
-        out <= tolerance && (!both || -out <= tolerance)
-    })
+    (0..6).all(|k| (have[k] - want[k]).abs() <= tolerance)
 }
 
+/// Both corners: a solid of the right size can still lie elsewhere.
 fn spans(b: &[f64; 6]) -> String {
-    format!("{:.1} x {:.1} x {:.1} mm", b[3] - b[0], b[4] - b[1], b[5] - b[2])
+    format!("from ({:.1}, {:.1}, {:.1}) to ({:.1}, {:.1}, {:.1}) mm", b[0], b[1], b[2], b[3], b[4], b[5])
 }
 
 /// The largest difference between two placements' numbers.
@@ -1081,11 +1080,10 @@ mod tests {
     #[test]
     fn a_solid_of_another_size_does_not_fit_the_saved_box() {
         let saved = [-2.0, -2.0, 0.0, 2.0, 2.0, 8.0];
-        assert!(fits(&saved, &saved, true));
-        // longer than the box: never right. Shorter: right only where the box is just rough
-        assert!(!fits(&[-2.0, -2.0, 0.0, 2.0, 2.0, 46.0], &saved, false));
-        let shorter = [-2.0, -2.0, 0.0, 2.0, 2.0, 6.0];
-        assert!(fits(&shorter, &saved, false) && !fits(&shorter, &saved, true));
+        assert!(fits(&saved, &saved) && fits(&[-2.1, -2.0, 0.0, 2.0, 2.0, 8.1], &saved));
+        // a longer screw, and a shorter one
+        assert!(!fits(&[-2.0, -2.0, 0.0, 2.0, 2.0, 46.0], &saved));
+        assert!(!fits(&[-2.0, -2.0, 0.0, 2.0, 2.0, 6.0], &saved));
         let bodies = json!([{"bbox": {"min": [0, 0, 0], "max": [1, 1, 1]}}, {"bbox": {"min": [-1, 0, 0], "max": [0, 2, 1]}}]);
         assert_eq!(bounds_of(&bodies), Some([-1.0, 0.0, 0.0, 1.0, 2.0, 1.0]));
     }
