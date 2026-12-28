@@ -2867,6 +2867,10 @@ def design(name: str, feats: list[Feature], choices: dict, planes: dict | None =
                 plan = line_regions(sk)
                 if plan:
                     apply_line_regions(g, sk, plan[0], bool(constraints))
+            tangent = (fillets or {}).get("tangent_region:" + f.name)
+            if tangent and not (at and body):
+                from .tangent_regions import apply_tangent_region
+                apply_tangent_region(g, sk, tangent)
             out.append(g)
             ids[f.name] = nid; sk_of[f.name] = sk
             f.sketch.params = sk.params   # (a copy with an arc turned holds them)
@@ -2906,6 +2910,14 @@ def design(name: str, feats: list[Feature], choices: dict, planes: dict | None =
                     profiles = [plan[1][region]]
             g = extrude_feature(f, nid, ids[f.profile], d, op, profiles,
                                 (fillets or {}).get("to:" + f.name))
+            tangent = (fillets or {}).get("tangent_region:" + f.profile)
+            if tangent == "annulus":
+                g["profiles"] = {"type": "drawn_material"}
+            elif tangent == "outer":
+                from .tangent_regions import tangent_regions
+                plan = tangent_regions(sk_of[f.profile])
+                if plan:
+                    g["profiles"] = {"type": "curves", "loops": [[*(f"l{i+1}" for i in plan[3]), "a1", "a2"]]}
             to_offset = (fillets or {}).get("tooffset:" + f.name)
             if to_offset is not None and "to" in g["extent"]:
                 g["extent"]["to_offset"] = repr(round(to_offset, 9))
@@ -3686,7 +3698,22 @@ def design_tail(name: str, feats: list[Feature], out: list, nid: int, fillets: d
     """The design from its features: the model parameters the sketches' dimensions, the
     extrudes' depths and the fillets' radii drive."""
     written = {g["name"] for g in out}
-    params = [p for f in feats if f.kind == "sketch" and f.name in written for p in f.sketch.params]
+    params = [dict(p) for f in feats if f.kind == "sketch" and f.name in written for p in f.sketch.params]
+    by_name = {p["name"]: p for p in params}
+    for f in feats:
+        if f.kind != "sketch" or f.name not in written or not f.sketch.planes:
+            continue
+        origin = f.sketch.planes[0][2]
+        if not origin.startswith("shared sketch: ") or "'s " not in origin:
+            continue
+        source = origin[len("shared sketch: "):].split("'s ", 1)[0]
+        prefix, base = param_name(f.name, "D1")[:-2], param_name(source, "D1")[:-2]
+        for p in params:
+            if not p["name"].startswith(prefix):
+                continue
+            other = by_name.get(base + p["name"][len(prefix):])
+            if other and p["expr"] == other["expr"] and p["unit"] == other["unit"]:
+                p["expr"] = other["name"]
     params += [{"name": param_name(f.name, "D1"), "expr": repr(round(f.radius_mm, 9)), "model": True, "unit": "mm"}
                for f in feats if f.kind in ("fillet", "chamfer") and f.name in written and not f.full_round]
     by_param = {g["name"] for g in out if g.get("angle") == param_name(g["name"], "D1")}

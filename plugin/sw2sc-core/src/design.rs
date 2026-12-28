@@ -5773,6 +5773,9 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                         crate::line_regions::apply_line_regions(&mut g, &sk, &splits, constraints);
                     }
                 }
+                if let Some(mode) = pick(&format!("tangent_region:{}", fm.name)).and_then(Value::as_str) {
+                    crate::tangent_regions::apply_tangent_region(&mut g, &sk, mode);
+                }
                 // moved in its plane (mm along its x and y), where the origin the file gives for a
                 // sketch on a face puts it off its place (the search reads where from the part)
                 if let Some(s) = shift.as_ref() {
@@ -5834,6 +5837,15 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                 let to = pick(&format!("to:{}", f.name));
                 let all = to.is_some_and(|t| t.as_str() == Some("all"));
                 let mut g = extrude_feature(f, nid, ids[&prof], &d, &op, &profiles, to.filter(|_| !all));
+                match pick(&format!("tangent_region:{prof}")).and_then(Value::as_str) {
+                    Some("annulus") => g["profiles"] = json!({"type":"drawn_material"}),
+                    Some("outer") => if let Some(plan) = crate::tangent_regions::tangent_regions(sk) {
+                        let mut curves: Vec<String> = plan.lines.iter().map(|i| format!("l{}", i+1)).collect();
+                        curves.extend(["a1".into(), "a2".into()]);
+                        g["profiles"] = json!({"type":"curves", "loops":[curves]});
+                    },
+                    _ => (),
+                }
                 if let Some(regions) = &f.regions {     // the record says which parts of the sketch
                     g["profiles"] = crate::features::regions::profiles(sk, regions, pick(&format!("curves:{}", f.name)).is_some());
                 }
@@ -7391,6 +7403,21 @@ pub fn design_tail(name: &str, feats: &[Feature], mut out: Vec<Value>, nid: i64)
     let mut params: Vec<Value> = Vec::new();
     for f in feats.iter().filter(|f| f.kind == "sketch" && written.contains(&f.name)) {
         params.extend(f.sketch.as_ref().unwrap().params.iter().cloned());
+    }
+    // A shared sketch copy has the same dimensions as the original sketch.
+    // Keep its named parameters and make them follow the original dimensions.
+    let by_name: HashMap<String, Value> = params.iter().filter_map(|p|
+        Some((p["name"].as_str()?.to_string(), p.clone()))).collect();
+    for f in feats.iter().filter(|f| f.kind == "sketch" && written.contains(&f.name)) {
+        let Some(how) = f.sketch.as_ref().and_then(|s| s.planes.first()).map(|p| p.1.as_str()) else { continue };
+        let Some((source, _)) = how.strip_prefix("shared sketch: ").and_then(|s| s.split_once("'s ")) else { continue };
+        let prefix = param_name(&f.name, "D1"); let prefix = &prefix[..prefix.len()-2];
+        let base = param_name(source, "D1"); let base = &base[..base.len()-2];
+        for p in &mut params {
+            let Some(suffix) = p["name"].as_str().and_then(|n| n.strip_prefix(prefix)) else { continue };
+            let Some(other) = by_name.get(&format!("{base}{suffix}")) else { continue };
+            if p["expr"] == other["expr"] && p["unit"] == other["unit"] { p["expr"] = other["name"].clone(); }
+        }
     }
     for f in feats.iter().filter(|f| (f.kind == "fillet" || f.kind == "chamfer") && !f.full_round && written.contains(&f.name)) {
         params.push(json!({"name": param_name(&f.name, "D1"), "expr": repr(round(f.radius_mm.unwrap_or(0.0), 9)), "model": true, "unit": "mm"}));

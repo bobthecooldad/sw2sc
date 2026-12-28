@@ -12,6 +12,7 @@ pub mod on_face;
 mod link_points;
 pub mod edge_regions;
 pub mod line_regions;
+pub mod tangent_regions;
 pub mod features;
 pub mod pyfmt;
 pub mod verify;

@@ -3006,6 +3006,18 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
             return
         f = order[i]
         if (f.kind in ("boss", "cut") and not f.from_face and f.thin_mm is None and f.profile
+                and "tangent_regions_tried:" + f.profile not in picked
+                and sum(k.startswith("tangent_region:") for k in picked) < 2
+                and f.selected_loops is None and not f.regions):
+            from .tangent_regions import tangent_regions
+            sk = next((g.sketch for g in feats if g.name == f.profile), None)
+            if sk and tangent_regions(sk):
+                base = dict(picked, **{"tangent_regions_tried:" + f.profile: True})
+                for mode in ("outer", "annulus"):
+                    yield from step(i, choices, dict(base, **{"tangent_region:" + f.profile: mode}), vol, planes)
+                yield from step(i, choices, base, vol, planes)
+                return
+        if (f.kind in ("boss", "cut") and not f.from_face and f.thin_mm is None and f.profile
                 and "line_regions_tried:" + f.profile not in picked
                 and not any(k.startswith("line_region:") for k in picked)
                 and sum(g.profile == f.profile for g in feats) == 1 and f.selected_loops is None and not f.regions):

@@ -5494,6 +5494,25 @@ fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Pick
     }
     let f = sh.order[i].clone();
     let rf = ctx.rf.clone();
+    // A sketch can bound a region with short pieces of its full circle, or
+    // with the concentric circles alone. Keep the recorded reading as a candidate.
+    if matches!(f.kind.as_str(), "boss" | "cut") && !f.from_face && f.thin_mm.is_none()
+        && f.selected_loops.is_none() && f.regions.is_none() {
+        if let Some(profile) = f.profile.as_deref() {
+            let tried = format!("tangent_regions_tried:{profile}");
+            if picks.get(&tried).is_none() && picks.v.keys().filter(|k| k.starts_with("tangent_region:")).count() < 2
+                && ctx.by_fname(profile).and_then(|g| g.sketch.as_ref())
+                    .and_then(crate::tangent_regions::tangent_regions).is_some() {
+                let base = picks.with(&tried, json!(true));
+                for mode in ["outer", "annulus"] {
+                    if ctx.late() { return false; }
+                    let p2 = base.with(&format!("tangent_region:{profile}"), json!(mode));
+                    if step(ctx, sh, i, choices, &p2, vol, sink) { return true; }
+                }
+                return step(ctx, sh, i, choices, &base, vol, sink);
+            }
+        }
+    }
     // Exhaust the existing search for this prefix first. A straight-line union
     // is only an additional, bounded alternative, and still needs the full gate.
     if matches!(f.kind.as_str(), "boss" | "cut") && !f.from_face && f.thin_mm.is_none() {
