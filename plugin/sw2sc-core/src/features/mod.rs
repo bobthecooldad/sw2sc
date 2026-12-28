@@ -285,6 +285,8 @@ pub struct Sketch {
     pub problems: Vec<String>,
     /// Lettering records and their saved contours.
     pub texts: Vec<sketch_text::Text>,
+    /// A unique frame corroborated by the saved solid's text vertices.
+    pub saved_text_plane: Option<Frame>,
     /// (line/arc, file curve id) -> SolidCraft curve id.
     pub curve_of: IndexMap<(String, u16), String>,
     /// (name, SolidWorks class, value m/rad, handles)

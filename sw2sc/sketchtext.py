@@ -187,14 +187,15 @@ def unique_saved_plane(texts, planes, vertices, tolerance=1e-8):
     planes that place the endpoints at the same world coordinates are one placement; zero or more
     than one distinct matching placement leaves the source frame unresolved.
     """
-    texts = [t for t in texts if t.mode == 1 and t.font and t.height and t.height > 0
-             and t.contours]
     if len(texts) != 1:
+        return None
+    text = texts[0]
+    if not (text.mode == 1 and text.font and text.height and math.isfinite(text.height)
+            and text.height > 0 and text.contours):
         return None
     vertices = [tuple(v) for v in vertices]
     if not vertices or not math.isfinite(tolerance) or tolerance <= 0:
         return None
-    text = texts[0]
     endpoints = []
     for loop in text.contours:
         for segment in loop:
@@ -216,3 +217,61 @@ def unique_saved_plane(texts, planes, vertices, tolerance=1e-8):
         else:
             placements[same][1].append(index)
     return placements[0][1][0] if len(placements) == 1 else None
+
+
+def prepare_saved_text(sw, feats):
+    """Resolve text-only sketches against the saved solid before checking the feature tree.
+
+    Returns the same vertices to the design writer. Other unread entities remain blockers.
+    """
+    if not any(f.sketch and f.sketch.texts for f in feats):
+        return None
+    from . import geometry, parasolid, xtgeom
+    vertices = []
+    try:
+        for _, data in geometry.parasolid_sources(sw):
+            conv = xtgeom.Converter(parasolid.read(data))
+            for body in conv.bodies():
+                for shell in body.outer + body.voids:
+                    for face in shell.faces:
+                        for loop in face.loops:
+                            if loop.vertex:
+                                vertices.append(loop.vertex.point)
+                            for edge, _ in loop.edges:
+                                vertices.extend(v.point for v in (edge.start, edge.end) if v)
+            if any(w.startswith("face ") for w in conv.warnings):
+                return None
+    except (ValueError, KeyError, IndexError, TypeError, ArithmeticError):
+        return None
+    if not vertices:
+        return None
+    promote_saved_text(feats, vertices)
+    return vertices
+
+
+def promote_saved_text(feats, vertices):
+    """Promote only a uniquely placed text sketch with no other unread entities."""
+    from . import features
+    placed = set()
+    for f in feats:
+        sk = f.sketch
+        if (f.cls != features.SKETCH or f.kind not in ("sketch", "tbd") or not sk
+                or f.reason not in ("", "sketch curves not read")
+                or len(sk.problems) != 1 or not sk.problems[0].startswith("sketch text: ")):
+            continue
+        plane = unique_saved_plane(sk.texts, sk.planes, vertices)
+        if plane is None:
+            continue
+        sk.choice = plane
+        sk.problems.clear()
+        f.kind, f.reason = "sketch", ""
+        placed.add(f.name)
+    for f in feats:
+        if f.profile not in placed:
+            continue
+        if f.kind in ("boss", "cut"):
+            f.from_face = False
+        if f.kind == "tbd" and f.reason == "its sketch's curves weren't read":
+            kind = {features.BOSS: "boss", features.CUT: "cut"}.get(f.cls)
+            if kind:
+                f.kind, f.reason, f.from_face = kind, "", False

@@ -17,6 +17,8 @@ use crate::verify::{fully_decoded, mismatch_signature, same, same_volume, same_v
 
 #[path = "standalone.rs"]
 mod standalone;
+#[path = "saved_text.rs"]
+mod saved_text;
 
 pub const FORMAT: &str = "solidcraft/28";
 pub const METADATA_KEY: &str = "io.sw2sc.solidworks";
@@ -332,7 +334,7 @@ fn convert_shape(sw: &SwFile, name: &str, file_name: &str, ev: &mut dyn Evaluato
         Ok(design) => design,
         Err(why) => return read(sw).and_then(|feats| sketches_without_solid(name, file_name, feats)).ok_or(why),
     };
-    let feats = match read(sw) {
+    let mut feats = match read(sw) {
         Some(f) => f,
         None => {
             rep.summary = format!("{name}: the solid only (this file's feature stream isn't numbered yet)");
@@ -340,6 +342,7 @@ fn convert_shape(sw: &SwFile, name: &str, file_name: &str, ev: &mut dyn Evaluato
             return Ok((base, rep));
         }
     };
+    saved_text::prepare(sw, &mut feats);
     let mut design = base;
     if standalone::applies(&feats) {
         let mut summary = tree_summary(&feats);

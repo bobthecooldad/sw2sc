@@ -109,3 +109,31 @@ def test_unique_saved_text_plane_writes_frozen_native_text_link():
     ambiguous = design.sketch_feature(sketch([frame, shifted]), 1, constraints=False,
                                       saved_vertices=vertices + [(0.5, 1., 0.), (1.5, 1., 0.)])
     assert "links" not in ambiguous["sketch"]
+
+
+def test_promote_saved_text_without_hiding_other_unread_entities():
+    frame = (features.FRONT, (0., 0., 0.), "source frame")
+    text = sketchtext.Text("R", (.5, 0., 0.), 1, "Example", .008, 0,
+                           [[sketchtext.Segment(1, [(0., 0., 0.), (1., 0., 0.)])]])
+
+    def source():
+        sk = features.Sketch("Sketch", 0)
+        sk.planes, sk.texts = [frame], [text]
+        sk.problems = ["sketch text: placement unverified"]
+        owner = features.Feature("tbd", "Sketch", 0, features.SKETCH, sketch=sk,
+                                 reason="sketch curves not read")
+        boss = features.Feature("boss", "Boss", 1, features.BOSS, profile="Sketch", from_face=True)
+        return [owner, boss]
+
+    vertices = [(.5, 0., 0.), (1.5, 0., 0.)]
+    fs = source()
+    sketchtext.promote_saved_text(fs, vertices)
+    assert fs[0].kind == "sketch" and not fs[0].sketch.problems
+    assert not fs[1].from_face
+    fs = source()
+    fs[0].sketch.problems.append("unread line")
+    sketchtext.promote_saved_text(fs, vertices)
+    assert fs[0].kind == "tbd" and fs[1].from_face
+    fs = source()
+    sketchtext.promote_saved_text(fs, vertices[:1])
+    assert fs[0].kind == "tbd" and fs[1].from_face

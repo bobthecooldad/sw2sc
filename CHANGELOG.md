@@ -12,6 +12,7 @@ Each release has a survey log in `logs/survey-<version>.md`.
   readers. Editable text delivery remains gated on verified placement and geometry.
 - Add an opt-in saved-solid placement gate and frozen native text links that retain the
   stored contour samples in both design writers.
+- Promote uniquely placed text sketches in the converter and keep unresolved text blocked.
 - Try small dimension edits before larger ones in the delivery audit, so topology-sensitive
   downstream features do not hide a dimension that still rebuilds at a smaller change.
 

@@ -1385,3 +1385,15 @@ record structure and behavior. Avoid file-specific tests, identifiers and expect
   code changed, and no new part gains beyond the three confirmed complete cases are claimed.
 - Verification after the audit change: the full Python suite passed 952 tests with 29 skipped, and the Rust release
   suite passed.
+
+## 2026-12-28: saved lettering placement in the converter
+
+- The readers retained text contours but left their sketches blocked, and the Rust writer did not receive
+  the saved solid's vertices. The converter now promotes a text sketch only when one source frame matches
+  every stored endpoint and no other sketch problem remains. The writer keeps the matching frame and
+  stores the sampled outline on a frozen text link.
+- A focused corpus check confirmed one previously blocked text sketch could be placed. Two other cases
+  remained unresolved because of placement or missing size data. Other feature blockers remain, so this
+  does not establish a complete part conversion. The full shape and dimension checks remain required.
+- Synthetic Python lettering tests passed 7 cases. The two focused Rust promotion tests passed before
+  the final frame-pinning regression was added. Recheck that regression in the integration suite.

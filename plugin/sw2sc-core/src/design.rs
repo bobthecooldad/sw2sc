@@ -836,6 +836,11 @@ fn retain_sketch_dimensions(feature: &mut Value) {
 }
 
 pub fn sketch_feature(sk: &mut Sketch, fid: i64, constraints: bool) -> Value {
+    if let Some(frame) = sk.saved_text_plane {
+        if let Some(i) = sk.planes.iter().position(|(p, _)| crate::features::same_frame(p, &frame)) {
+            sk.choice = i;
+        }
+    }
     sk.ensure_implicit_origin();
     settle_origin(sk);
     let ([x, y, _n], t) = sk.plane().expect("a sketch with a plane");
@@ -995,6 +1000,11 @@ pub fn sketch_feature(sk: &mut Sketch, fid: i64, constraints: bool) -> Value {
         result["sketch"]["counters"]["k"] = json!(k + held.len());
         result["sketch"]["wire_constraints"] = json!(held);
     }
+    if sk.saved_text_plane.is_some_and(|p| sk.plane().is_some_and(|q| crate::features::same_frame(&p, &q))) {
+        if let Some(text) = sk.texts.first() {
+            write_stored_text(&mut result, text);
+        }
+    }
     result
 }
 
@@ -1005,12 +1015,11 @@ pub fn sketch_feature_with_saved_text(sk: &mut Sketch, fid: i64, constraints: bo
         return sketch_feature(sk, fid, constraints);
     };
     sk.choice = plane;
-    let mut feature = sketch_feature(sk, fid, constraints);
-    write_stored_text(&mut feature, &sk.texts[0]);
-    feature
+    sk.saved_text_plane = sk.plane();
+    sketch_feature(sk, fid, constraints)
 }
 
-fn unique_saved_text_plane(sk: &Sketch, vertices: &[V3]) -> Option<usize> {
+pub(crate) fn unique_saved_text_plane(sk: &Sketch, vertices: &[V3]) -> Option<usize> {
     const TOL: f64 = 1e-8;
     if sk.texts.len() != 1 || vertices.is_empty() {
         return None;
@@ -1051,7 +1060,7 @@ fn unique_saved_text_plane(sk: &Sketch, vertices: &[V3]) -> Option<usize> {
         }
         placements.push((world, index));
     }
-    (placements.len() == 1).then_some(placements[0].1)
+    if placements.len() == 1 { Some(placements[0].1) } else { None }
 }
 
 fn write_stored_text(feature: &mut Value, text: &crate::features::sketch_text::Text) {
