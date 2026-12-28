@@ -1382,3 +1382,16 @@ A curve record's segment number is also the number of the face the curve made, 0
 circle of a cut's sketch has two whole-circle records, both numbered 0, and the saved solid has no hole there;
 the other circles of the sketch each have one numbered record and a hole. One case only, so the reading is not
 changed: the rebuild tries the profile without the circle and checks it against the solid.
+
+### Which solid is which configuration's
+
+- The `N` of a part's `Contents/Config-N-*` streams is the id the part's own configuration list gives:
+  `<Configuration id="N" Name="...">` in `swXmlContents/KeyWords`, and `swID` of `<swConfiguration swName="...">`
+  in `swXmlContents/Features`. The two agreed in every one of 4,276 local parts that have both or either.
+  Stream numbers that the list doesn't name appeared in 2.
+- The assembly tree's `swConfigurationId` is **not** reliably that number. It is what the configuration had when the
+  assembly was saved. In one assembly, five sizes of a library screw had ids that the part file now gives other
+  sizes, while the configuration names still matched. So the configuration is looked up by name in the part.
+- A `<swModel>` of the tree has `swBoundingBox`: two corners, in metres, in the part's own coordinates, for that
+  configuration. It matched or enclosed the solid for most of about 930 placed part files. It is rough: it can be
+  larger than the solid (sketches, or an older state of the part), so it is used to check a solid, not to pick one.

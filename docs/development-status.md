@@ -5,6 +5,16 @@ lists open work and [clean-room notes](clean-room.md) describe the format eviden
 Keep detailed local diagnostics in the ignored working log. Describe inputs by their
 record structure and behavior. Avoid file-specific tests, identifiers and expectations.
 
+## 2026-12-28: linked files that were wrong without saying so
+
+- A library screw got another size's solid: the id an assembly saves for a configuration can be out of date.
+  `sw2sc-linked` now finds the configuration by name in the part file, and checks each solid's box against the one
+  SolidWorks saved. See [clean-room notes](clean-room.md).
+- A part whose solid SolidCraft refused vanished from the assembly while the report said all matched. Such parts,
+  missing files and unplaceable placements are now noted, counted as not matching, and give exit code 2.
+- Where a part file doesn't tell which solid is the placed configuration's, its placements don't count as matching.
+  That includes configurations that share a solid and were never saved with one of their own.
+
 ## 2026-12-27: an assembly as linked files
 
 - An importer plugin hands SolidCraft one design, so a large assembly became one file with every part's geometry:
