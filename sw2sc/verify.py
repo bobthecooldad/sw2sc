@@ -962,7 +962,7 @@ def rebuild(feats: list, reference: dict, name: str, cli: str | None = None, pla
     _FACES.clear()
     _DEAD_ENDS.clear()
     import time
-    KEEP.update(at=-1, best=None, partial=None)
+    KEEP.update(at=-1, best=None, partial=None, not_compared=None)
     budget = TIME_BUDGET * (PARTIAL_SEARCH_SHARE if KEEP["on"] else 1.0)
     partial_until = time.time() + TIME_BUDGET
     _deadline[0] = time.time() + budget
@@ -983,6 +983,10 @@ def rebuild(feats: list, reference: dict, name: str, cli: str | None = None, pla
         why = _reference_has_no_volume(feats, reference, ref)
         if why:
             stop(name, why)
+            if KEEP["on"]:
+                _deadline[0] = partial_until
+                KEEP["not_compared"] = why
+                KEEP["partial"] = _partial_tree(name, feats, cli, tmp, ref_path)
             return None
         # A coil is a solid. An open reference cannot pass the solid/volume gate.
         sketches = {f.name: f.sketch for f in feats if f.kind == "sketch" and f.sketch}
@@ -990,6 +994,10 @@ def rebuild(feats: list, reference: dict, name: str, cli: str | None = None, pla
                 f.kind in ("sweep", "sweepcut") and getattr(f, "helix", None)
                 and f.path in sketches and sketches[f.path].circles
                 and f.profile in sketches and features.profile_loops(sketches[f.profile]) for f in feats):
+            if KEEP["on"]:
+                _deadline[0] = partial_until
+                KEEP["not_compared"] = "helical sweep: verification requires a closed reference solid"
+                KEEP["partial"] = _partial_tree(name, feats, cli, tmp, ref_path)
             return None
         extr = [f for f in feats if f.kind in ("boss", "cut")]
         revs = [f for f in feats if f.kind in ("revolve", "revcut")]
@@ -1096,6 +1104,14 @@ def _partial_tree(name: str, feats: list, cli: str, tmp: str, ref_path: str) -> 
     from . import fillets
     choices, picked, planes, constraints = KEEP["best"] or ({}, {}, {}, True)
     picked = dict(picked)
+    # a round the search had left out is tried again here, on each of its edge sets, so that it
+    # is named with its reason if it stays suppressed
+    for key in [k for k in picked if k.startswith("leave:")]:
+        picked.pop(key)
+        picked.pop(key[len("leave:"):], None)
+    # (the search's record of which face is which belongs to the last round it made: taken for an
+    # earlier round it can leave that one with no edges)
+    picked.pop("", None)
     feats = list(feats)
     path = os.path.join(tmp, "partial.solidcraft")
     suppressed, missing = [], []
@@ -1125,8 +1141,10 @@ def _partial_tree(name: str, feats: list, cli: str, tmp: str, ref_path: str) -> 
                 feats.remove(f)
                 continue
             # its edges: the first set that builds, else it stays suppressed on the first set
+            # (found on the body as built so far, without what already failed)
+            _suppress(d, suppressed)
             found = fillets.candidates(d, f, feats, cli, tmp, picked.get(""), _reference_edges(cli, ref_path))
-            why = "its edges weren't found"
+            why = "not tried: the time ran out" if past_deadline() else "its edges weren't found"
             for edges, amaps in found[:fillets.choice_limit(f)]:
                 trial = dict(picked, **{feature: edges, "": amaps})
                 d = features.design(name, feats, choices, planes, constraints, trial, feature)
@@ -2347,7 +2365,7 @@ def _prefix(name, feats, choices, planes, constraints, picked, upto, cli, tmp):
     if r:
         errors, built = _REFUSED["fails"].get(upto, ({}, 0))
         if r.get("errors"):
-            m = str(r["errors"][0]).split(". ")[0][:160]
+            m = str(r["errors"][0]).split(". ")[0][:700]
             errors[m] = errors.get(m, 0) + 1
         _REFUSED["fails"][upto] = (errors, built + (not r.get("errors")))
     return d, r

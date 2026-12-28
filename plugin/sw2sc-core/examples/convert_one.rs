@@ -1,5 +1,5 @@
 //! Converts one part as the plugin does (solidcraft-cli standing in for the host) and prints the
-//! import report: convert_one PART.SLDPRT [--design-out DESIGN.solidcraft | DESIGN.solidcraft]
+//! import report: convert_one PART.SLDPRT [--design-out DESIGN.solidcraft | DESIGN.solidcraft] [--keep-tree]
 use sw2sc_core::cli::CliEvaluator;
 use sw2sc_core::convert::convert_part;
 use sw2sc_core::swfile::SwFile;
@@ -14,8 +14,11 @@ fn run() {
     let mut args = std::env::args().skip(1);
     let p = args.next().expect("a part");
     let mut design_out = None;
+    let mut keep_tree = false;
     while let Some(arg) = args.next() {
-        if arg == "--design-out" {
+        if arg == "--keep-tree" {
+            keep_tree = true;
+        } else if arg == "--design-out" {
             design_out = args.next();
         } else if design_out.is_none() {
             // the design file given on its own
@@ -26,6 +29,7 @@ fn run() {
     let name = path.file_stem().unwrap().to_string_lossy().to_string();
     let file = path.file_name().unwrap().to_string_lossy().to_string();
     let mut ev = CliEvaluator::find().expect("solidcraft-cli");
+    ev.keep_partial = keep_tree;
     let sw = SwFile::open(path).unwrap();
     match convert_part(&sw, &name, &file, &mut ev) {
         Ok((d, rep)) => {

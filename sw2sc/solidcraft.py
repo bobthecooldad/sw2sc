@@ -672,6 +672,9 @@ def _partial_delivery(design: dict, partial: dict, unread: list, placed, everyth
     if not suppressed and not missing:
         said += " Every feature builds, but the result differs: check each against your part."
     rep.warn(f"{name}: {said}")
+    if verify.KEEP.get("not_compared"):
+        rep.warn(f"{name}: the shape could not be compared: {verify.KEEP['not_compared']}. "
+                 "Nothing checked the tree, so extrusion directions and sides are first guesses: check each one.")
     rep.stats["sketch_dimensions"] = verify.sketch_dimension_coverage(everything, out)
     rep.stats["feature_tree"] = (f"NOT the original shape: kept as far as it builds "
                                  f"({len(suppressed)} suppressed, {len(missing)} not in the tree)")

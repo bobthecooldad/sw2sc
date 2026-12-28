@@ -136,6 +136,8 @@ pub struct Outcome {
     pub left_out: Vec<(String, String)>,
     /// Where nothing matched and the user asked for it (`Evaluator::keep_partial`).
     pub partial: Option<Partial>,
+    /// Why the part's own solid can't be compared with any tree.
+    pub not_compared: Option<String>,
 }
 
 /// The tree as far as it builds. It is not the part's shape, and is never reported as a match.
@@ -146,6 +148,8 @@ pub struct Partial {
     pub suppressed: Vec<(String, String)>,
     /// Features that couldn't be written into the tree at all (name, why).
     pub missing: Vec<(String, String)>,
+    /// Rounds and chamfers that build only without one of the edges SolidWorks names.
+    pub short: Vec<String>,
 }
 
 /// The share of the time the search has where a partial tree is wanted: the rest builds it.
@@ -597,7 +601,11 @@ fn turn_to_faces(ctx: &mut Ctx, budget: f64) -> Option<Value> {
         })
         .collect();
     let to_next: HashSet<String> = ctx.feats.iter().filter(|f| f.kind == "cut" && f.end_type == Some(2)).map(|f| f.name.clone()).collect();
-    let until = ctx.ev.now() + budget;
+    // (a tree asked for is built in what is left: no time of its own past the search's)
+    let until = if ctx.keep_partial { ctx.last_deadline } else { ctx.ev.now() + budget };
+    if ctx.ev.now() > until {
+        return None;
+    }
     ctx.deadline.set(until);
     let reference = ctx.reference.clone();
     let part = surface_areas(&ctx.body_faces(&reference));
@@ -690,6 +698,17 @@ fn geometry_key(r: &Eval) -> GeoKey {
     GeoKey { volume: k6(r.volume), area: k6(r.area), bounds, com: r.com, tol: REL * size }
 }
 
+/// A refusal's first sentence, whole: the import report quotes it, so only a runaway one is cut
+/// (short of the report's 1024 characters).
+fn first_sentence(msg: &str) -> String {
+    const MOST: usize = 700;
+    let s = msg.split(". ").next().unwrap_or("");
+    match s.char_indices().nth(MOST) {
+        Some((end, _)) => format!("{}…", &s[..end]),
+        None => s.to_string(),
+    }
+}
+
 /// The furthest the search got, and how (`partial_tree`).
 struct Best {
     at: usize,
@@ -764,7 +783,7 @@ impl Ctx<'_> {
         if let Some(e) = &r {
             let f = self.fails.entry(upto.to_string()).or_default();
             match e.errors.first() {
-                Some(msg) => *f.0.entry(msg.split(". ").next().unwrap_or("").chars().take(160).collect()).or_default() += 1,
+                Some(msg) => *f.0.entry(first_sentence(msg)).or_default() += 1,
                 None => f.1 += 1,
             }
             let tally = self.unsupported.entry(upto.to_string()).or_insert((0, 0));
@@ -1370,13 +1389,17 @@ pub fn rebuild_placed(feats: &mut Vec<Feature>, reference: &Value, name: &str, e
     let Some(rf) = rf.filter(|r| r.volume.is_some_and(|v| v != 0.0) || r.area.is_some_and(|a| a != 0.0)) else {
         return (None, outcome);
     };
-    if let Some(why) = reference_has_no_volume(feats, reference, &rf) {
+    let keep_partial = ev.keep_partial();
+    // nothing can match such a reference: no search, but a tree asked for is still built
+    let blocked = reference_has_no_volume(feats, reference, &rf).or_else(|| {
+        helix_needs_solid_reference(feats, &rf).then_some("helical sweep: verification requires a closed reference solid")
+    });
+    if let Some(why) = blocked {
         outcome.stuck = Some(why.into());
-        return (None, outcome);
-    }
-    if helix_needs_solid_reference(feats, &rf) {
-        outcome.stuck = Some("helical sweep: verification requires a closed reference solid".into());
-        return (None, outcome);
+        outcome.not_compared = Some(why.into());
+        if !keep_partial {
+            return (None, outcome);
+        }
     }
     if std::env::var_os("SW2SC_TRACE").is_some() {
         eprintln!("trace: reference: volume {:?} area {:?} box {:?}..{:?} com {:?}", rf.volume, rf.area, rf.lo, rf.hi, rf.com);
@@ -1387,7 +1410,6 @@ pub fn rebuild_placed(feats: &mut Vec<Feature>, reference: &Value, name: &str, e
         .iter()
         .find_map(|k| std::env::var(k).ok().and_then(|s| s.parse::<f64>().ok()))
         .unwrap_or(TIME_BUDGET);
-    let keep_partial = ev.keep_partial();
     let budget = if keep_partial { PARTIAL_SEARCH_SHARE * whole } else { whole };
     let partial_until = ev.now() + whole;
     let deadline = ev.now() + budget;
@@ -1407,6 +1429,11 @@ pub fn rebuild_placed(feats: &mut Vec<Feature>, reference: &Value, name: &str, e
         left_out: vec![], left_out_sets: HashMap::new(), instead: None, turns: 2, turning: false, flips: MASS_FLIPS, refused: HashSet::new(), refused_until: deadline - 0.5 * budget,
         keep_partial, best: None,
     };
+    if blocked.is_some() {
+        ctx.deadline.set(partial_until);
+        ctx.out.partial = partial_tree(&mut ctx);
+        return (None, ctx.out);
+    }
     // a part with a surface cut discards pieces the box check can't foresee: the relaxed pass
     // (which admits them) goes first (a body delete alone keeps the usual order: `deletebody`)
     // (and so does a first extrusion wider than the part itself: only a later cut can bring it
@@ -1532,13 +1559,24 @@ fn partial_tree(ctx: &mut Ctx) -> Option<Partial> {
         }
         None => (Choices::new(), Picks::new()),
     };
+    // a round the search had left out is tried again here, on each of its edge sets, so that it
+    // is named with its reason if it stays suppressed
+    let left: Vec<String> = picks.v.keys().filter_map(|k| k.strip_prefix("leave:").map(String::from)).collect();
+    for name in &left {
+        picks.v.shift_remove(&format!("leave:{name}"));
+        picks.v.shift_remove(name);
+    }
     ctx.left_out.clear();
     ctx.out.gave_up = None;
     ctx.hopeless = None;
     ctx.solid_wanted = false;
     ctx.refused_until = f64::INFINITY;
+    // (the search's record of which face is which belongs to the last round it made: taken for
+    // an earlier round it can leave that one with no edges)
+    picks.known = None;
     let mut suppressed: Vec<(String, String)> = Vec::new();
     let mut missing: Vec<(String, String)> = Vec::new();
+    let mut short: Vec<String> = Vec::new();
     let order: Vec<String> = ctx.feats.iter().filter(|f| f.kind != "sketch" && f.kind != "absorbed").map(|f| f.name.clone()).collect();
     // whether anything makes a solid so far
     let mut solid = false;
@@ -1561,8 +1599,15 @@ fn partial_tree(ctx: &mut Ctx) -> Option<Partial> {
             // its edges: the first set that builds, else it stays suppressed on the first set
             let known = picks.known.clone();
             load_ref_edges(ctx);
-            let cands = fillets::candidates(&d, &f, ctx.feats, ctx.ev, known.as_deref().map(|v| v.as_slice()), ctx.ref_edges.as_deref().unwrap_or(&[]));
-            let mut why = "its edges weren't found".to_string();
+            // (found on the body as built so far, without what already failed)
+            suppress(&mut d, &suppressed);
+            let mut cands = fillets::candidates(&d, &f, ctx.feats, ctx.ev, known.as_deref().map(|v| v.as_slice()), ctx.ref_edges.as_deref().unwrap_or(&[]));
+            // (as the search does: an edge it names may be gone before it)
+            let less = cands.is_empty();
+            if less {
+                cands = fillets::candidates_less_one(&d, &f, ctx.feats, ctx.ev, known.as_deref().map(|v| v.as_slice()));
+            }
+            let mut why = if ctx.ev.now() > ctx.deadline.get() { "not tried: the time ran out" } else { "its edges weren't found" }.to_string();
             let mut chosen = None;
             for (edges, amaps) in cands.iter().take(fillets::choice_limit(&f)) {
                 let mut p2 = picks.with(name, edges_value(edges));
@@ -1583,7 +1628,12 @@ fn partial_tree(ctx: &mut Ctx) -> Option<Partial> {
                 }
             }
             match chosen {
-                Some(p2) => picks = p2,
+                Some(p2) => {
+                    picks = p2;
+                    if less {
+                        short.push(name.clone());
+                    }
+                }
                 None => {
                     let edges = cands.first().map_or_else(|| json!([]), |c| edges_value(&c.0));
                     picks = picks.with(name, edges);
@@ -1613,7 +1663,7 @@ fn partial_tree(ctx: &mut Ctx) -> Option<Partial> {
     };
     suppress(&mut design, &suppressed);
     suppressed.retain(|x| design["features"].as_array().into_iter().flatten().any(|g| g["name"] == x.0.as_str()));
-    solid.then_some(Partial { design, suppressed, missing })
+    solid.then_some(Partial { design, suppressed, missing, short })
 }
 
 /// The rebuild where nothing else matched, each step going on only from the few ways whose faces
@@ -1623,7 +1673,7 @@ fn partial_tree(ctx: &mut Ctx) -> Option<Partial> {
 /// takes much longer, that ran parts past the host's limit, and they came in as nothing rather
 /// than as their solid.
 fn by_surfaces(ctx: &mut Ctx, relax_first: bool, deadline: f64, budget: f64) -> Option<Value> {
-    let until = if ctx.ev.may_overrun() { ctx.ev.now() + 0.5 * budget } else { deadline };
+    let until = if ctx.ev.may_overrun() && !ctx.keep_partial { ctx.ev.now() + 0.5 * budget } else { deadline };
     if ctx.ev.now() > until {
         return None;
     }

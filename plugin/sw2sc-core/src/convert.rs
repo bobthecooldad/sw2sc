@@ -401,6 +401,9 @@ fn convert_shape(sw: &SwFile, name: &str, file_name: &str, ev: &mut dyn Evaluato
     });
     let Some(built) = built else {
         if let Some(partial) = &outcome.partial {
+            if let Some(why) = &outcome.not_compared {
+                rep.item("degraded", "Shape could not be compared", name, &format!("{why}. Nothing checked the tree, so extrusion directions and sides are first guesses: check each one."), "shape_not_compared");
+            }
             return Ok((partial_delivery(&design, partial, &unread, &feats, &all, name, &mut rep), rep));
         }
         if decoded {
@@ -440,7 +443,7 @@ fn convert_shape(sw: &SwFile, name: &str, file_name: &str, ev: &mut dyn Evaluato
         rep.item("degraded", "Feature tree read but not used", name, "the rebuilt design, placed in its component, didn't match the solid", "tree_mismatch");
         if ev.keep_partial() {
             let suppressed = outcome.left_out.iter().map(|x| (x.0.clone(), format!("SolidCraft can't build it: {}", x.1))).collect();
-            let partial = Partial { design: built.clone(), suppressed, missing: vec![] };
+            let partial = Partial { design: built.clone(), suppressed, missing: vec![], short: vec![] };
             return Ok((partial_delivery(&design, &partial, &unread, &feats, &all, name, &mut rep), rep));
         }
         return Ok((design, rep));
@@ -514,6 +517,9 @@ fn partial_delivery(design: &Value, partial: &Partial, unread: &[(String, String
     rep.items.retain(|i| i.4 != "tree_mismatch");
     for (feature, why) in &partial.suppressed {
         rep.item("degraded", "Suppressed: it didn't build", feature, why, "feature_suppressed");
+    }
+    for feature in &partial.short {
+        rep.item("degraded", "Built with an edge fewer", feature, "it was built only without one of the edges SolidWorks names: check which edge is missing", "feature_edge_left_out");
     }
     for (feature, why) in &missing {
         rep.item("dropped", "Not in the tree", feature, why, "feature_missing");
