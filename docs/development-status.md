@@ -1339,3 +1339,20 @@ record structure and behavior. Avoid file-specific tests, identifiers and expect
 - Changed: edge sets and chamfer directions are ranked and filtered by those faces, in both
   readers' searches. Ranking the recorded candidates alone did not help: the true edge was not
   among them.
+
+## 2026-12-28: sketch lettering and dimension gate
+
+- Rebased the lettering reader and dimension-check changes on the current 0.19.3 main commit.
+  The official SolidCraft 0.76.0 CLI archive and executable hashes match the downloaded release
+  manifest, and the local verification checkout is at the release tag.
+- The focused Python checks passed 75 tests. The Rust release suite passed 551 unit tests and
+  28 integration tests. On three public lettering controls, both readers returned the same
+  saved contours. Their two reader differences are unchanged from the parent revision and are
+  unrelated to lettering.
+- Stored lettering placement is still not established in the owning sketch on the public
+  controls. No part has gained a verified editable delivery; shape and dimensions remain the
+  acceptance gates. The next failure cause has not been investigated.
+- The dimension checker now accepts a distance to a loose sketch point only when the delivered
+  constraint links the same point pair and the point distance follows the parameter change.
+  `sketch_only` verifies that dimension's effect in the sketch; it does not establish solid
+  shape agreement.
