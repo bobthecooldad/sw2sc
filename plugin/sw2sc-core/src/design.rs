@@ -1012,6 +1012,7 @@ pub fn sketch_feature(sk: &mut Sketch, fid: i64, constraints: bool) -> Value {
 /// the saved solid. Otherwise leave the ordinary sketch writer's fallback intact.
 pub fn sketch_feature_with_saved_text(sk: &mut Sketch, fid: i64, constraints: bool, vertices: &[V3]) -> Value {
     let Some(plane) = unique_saved_text_plane(sk, vertices) else {
+        sk.saved_text_plane = None;
         return sketch_feature(sk, fid, constraints);
     };
     sk.choice = plane;
