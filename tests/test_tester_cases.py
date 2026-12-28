@@ -44,6 +44,23 @@ def test_every_source_dimension_is_expected_in_the_delivery():
     assert sorted(names) == sorted(params)
 
 
+def test_dimension_check_tries_a_small_edit_before_edge_sensitive_changes(monkeypatch):
+    before = check_dimensions.fingerprint({"bodies": [{"volume_mm3": 10.0, "area_mm2": 12.0,
+                                                         "center_of_mass": [0.0, 0.0, 0.0],
+                                                         "bbox": {"min": [0, 0, 0], "max": [1, 1, 1]}}]})
+
+    def evaluate(_cli, _path, changes):
+        if abs(float(changes["Angle"].split()[0]) - 30.001) < 1e-9:
+            return {"bodies": [{"volume_mm3": 10.1, "area_mm2": 12.1,
+                                "center_of_mass": [0.0, 0.0, 0.0],
+                                "bbox": {"min": [0, 0, 0], "max": [1, 1, 1]}}]}
+        raise check_dimensions.common.CheckError("a downstream edge reference was lost")
+
+    monkeypatch.setattr(check_dimensions.common, "evaluate", evaluate)
+    outcome, _note = check_dimensions.try_change("cli", "design", "Angle", 30.0, "deg", before)
+    assert outcome == "responds"
+
+
 def test_an_angle_under_a_distance_class_is_told_by_its_lines():
     sketch = CASES["good_angle_kept_as_distance"]["source"][0]["sketch"]
     d3 = next(d for d in sketch["dims"] if d[0] == "D3")

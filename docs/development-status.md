@@ -1376,9 +1376,10 @@ record structure and behavior. Avoid file-specific tests, identifiers and expect
   now pass every dimension that drives their delivered shape. Two earlier dimension failures were only dimensions
   with no solid effect; the other dimensions responded, or were references/hidden dimensions. The isolated loose-point
   distance now passes as `sketch_only` after confirming the delivered point pair moves with its parameter.
-- Two other shape-matching trees remain dimension-incomplete. One has five edit failures: downstream fillet edge
-  references disappear after some sketch edits, and other edits flip a sketch. The other has two: a picked edge
-  reference disappears, or the sketch solver reports conflicting constraints. These are reproduced dimension-edit
-  failures; no generic converter change is supported by the evidence yet.
+- Two other shape-matching trees remain dimension-incomplete. One still has five edit failures after the audit now
+  tries small changes: downstream fillet edge references disappear after some sketch edits, and other edits flip a
+  sketch. The other now has one failure: a second angle responds to a 0.001 degree change and moves the solid, while
+  another angle still conflicts with the sketch constraints. These are reproduced failures; no generic converter
+  change is supported by the evidence yet.
 - This was a targeted pass over the available partial random-set results, not a complete 200-part rerun. No converter
   code changed, and no new part gains beyond the three confirmed complete cases are claimed.

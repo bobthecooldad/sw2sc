@@ -348,7 +348,12 @@ def try_change(cli, path, name, value, unit, before, depth=False):
     errors, still = [], False
     # past a little: what already reaches beyond the material shows only once it is well inside it
     further = [value * 0.8, value * 0.65, value * 0.5] if unit != "count" else []
-    for new in [value + step, value - step] + further + ([value * 0.1] if depth else []):
+    fine = []
+    if unit != "count":
+        small = 1e-3 if unit == "deg" else 1e-4
+        medium = min(step, max(abs(value) * 1e-4, small * 10))
+        fine = [value + sign * delta for delta in (small, medium) for sign in (1, -1)]
+    for new in fine + [value + step, value - step] + further + ([value * 0.1] if depth else []):
         if value and new * value <= 0:
             continue
         try:
