@@ -1660,7 +1660,6 @@ fn write_patterns(sk: &mut Sketch, p: &IndexMap<u32, (f64, f64)>, index: &IndexM
     for (count, mut names) in counts {
         names.sort();
         let mine = patterns_of(sk, p, index, curves, &copies, count as usize, names.len(), cons, &found);
-        eprintln!("DBG {} count {} names {:?} mine {} copies {:?} curveof {:?}", sk.name, count, names, mine.len(), copies, sk.curve_of);
         if mine.len() != names.len() { continue; }
         let mut mine = mine;
         // a spacing's dimension is numbered right after its count
