@@ -2812,6 +2812,9 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
         P = sk.points
         area += sum(_m.pi * (_m.dist(P[a], P[c]) * 1000) ** 2 / 2 for a, _b, c in sk.arcs)
         area += sum(_m.pi * (r * 1000) ** 2 for _c, r in sk.circles)
+        # An unread or open profile supplies no upper bound on the extrusion.
+        if not math.isfinite(area) or area <= 0:
+            return None
         # (a wall may lie outside its profile, and a drafted side leans out of it)
         if f.thin_mm is not None or f.alt_thin_mm is not None or f.draft_deg is not None:
             return None

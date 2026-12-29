@@ -4143,6 +4143,8 @@ fn sequential(ctx: &mut Ctx, choices: &Choices, sink: &mut Sink) -> bool {
         area += sk.arcs.iter().map(|(a, _b, c)| PI * ((p[a].0 - p[c].0).hypot(p[a].1 - p[c].1) * 1000.0).powi(2) / 2.0).sum::<f64>();
         area += sk.circles.iter().map(|(_c, r)| PI * (r * 1000.0).powi(2)).sum::<f64>();
         area += sk.ellipses.iter().map(|(c, m, r)| PI * (p[c].0 - p[m].0).hypot(p[c].1 - p[m].1) * r * 1e6).sum::<f64>();
+        // An unread or open profile supplies no upper bound on the extrusion.
+        if !area.is_finite() || area <= 0.0 { return None; }
         // (a wall may lie outside its profile, and a drafted side leans out of it)
         if f.thin_mm.is_some() || f.alt_thin_mm.is_some() || f.draft_deg.is_some() {
             return None;

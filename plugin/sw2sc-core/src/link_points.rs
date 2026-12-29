@@ -139,27 +139,23 @@ fn hold_under_edits(design: &Value, mut linked: Value, ev: &mut dyn Evaluator) -
         if tied(&linked).is_empty() {
             break;
         }
-        // (an edit one way can lose a corner that the other keeps: what takes either is kept)
-        let mut lost = None;
-        let mut taken = false;
+        // A corner can survive an edit in one direction and disappear in the other.
         for by in NUDGES {
             let Some(with) = nudged(&linked, n, by).and_then(|d| ev.evaluate(&d)) else { continue };
             if with.errors.is_empty() {
-                taken = true;
-                break;
+                continue;
             }
-            if nudged(design, n, by).and_then(|d| ev.evaluate(&d)).is_some_and(|r| r.errors.is_empty()) {
-                lost.get_or_insert(with);
+            if !nudged(design, n, by).and_then(|d| ev.evaluate(&d)).is_some_and(|r| r.errors.is_empty()) {
+                continue;
             }
-        }
-        let Some(with) = lost.filter(|_| !taken) else { continue };
-        let all = tied(&linked);
-        let named: Vec<usize> = all.iter().copied().filter(|&i| {
-            let name = format!("{}:", linked["features"][i]["name"].as_str().unwrap_or(""));
-            with.errors.iter().any(|e| e.contains(&name))
-        }).collect();
-        for i in if named.is_empty() { all } else { named } {
-            linked["features"][i]["sketch"] = design["features"][i]["sketch"].clone();
+            let all = tied(&linked);
+            let named: Vec<usize> = all.iter().copied().filter(|&i| {
+                let name = format!("{}:", linked["features"][i]["name"].as_str().unwrap_or(""));
+                with.errors.iter().any(|e| e.contains(&name))
+            }).collect();
+            for i in if named.is_empty() { all } else { named } {
+                linked["features"][i]["sketch"] = design["features"][i]["sketch"].clone();
+            }
         }
     }
     (!tied(&linked).is_empty()).then_some(linked)
@@ -168,6 +164,29 @@ fn hold_under_edits(design: &Value, mut linked: Value, ev: &mut dyn Evaluator) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct EditEvaluator;
+
+    impl Evaluator for EditEvaluator {
+        fn evaluate(&mut self, d: &Value) -> Option<crate::verify::Eval> {
+            let loses_corner = d["params"][0]["expr"].as_str()?.parse::<f64>().ok()? < 1.0
+                && d["features"][0]["sketch"].get("links").is_some();
+            Some(crate::verify::Eval { errors: if loses_corner { vec!["Sketch1: projected vertex is lost".into()] } else { vec![] }, ..Default::default() })
+        }
+        fn edges(&mut self, _: &Value) -> Option<Value> { None }
+        fn faces(&mut self, _: &Value) -> Option<Value> { None }
+        fn difference_volume(&mut self, _: &Value, _: &Value) -> Option<f64> { None }
+        fn now(&self) -> f64 { 0.0 }
+    }
+
+    #[test]
+    fn a_corner_must_survive_edits_in_both_directions() {
+        let original = json!({"params": [{"expr": "1"}], "features": [{"name": "Sketch1", "sketch": {"points": []}}]});
+        let mut linked = original.clone();
+        linked["features"][0]["sketch"]["links"] = json!([{"id": "j1"}]);
+        let result = hold_under_edits(&original, linked, &mut EditEvaluator);
+        assert!(result.is_none());
+    }
 
     #[test]
     fn a_vertex_is_named_by_the_faces_of_its_edges() {
