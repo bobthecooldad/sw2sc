@@ -2245,8 +2245,11 @@ def _place_by_profile(after: list) -> None:
 
 
 def _own_later_sketches(feats: list, kw: str) -> None:
-    """A boss or cut whose record stands before its sketch's: it was given the sketch before it,
-    while KeyWords names the one sketch it consumes. That sketch is moved ahead of it."""
+    """Bind an extrude to its explicitly named sketch, moving a later sketch ahead of it.
+
+    An intervening sketch can be a picture or an unused sketch. A single child in
+    KeyWords identifies the consumed sketch independently of stream order.
+    """
     heads = {}
     for m in re.finditer(r"<[A-Za-z]+\b[^>]*\bDissectableChildren=\"[^\"]*\"[^>]*>", kw):
         name = re.search(r'\bName="([^"]*)"', m[0])
@@ -2255,11 +2258,14 @@ def _own_later_sketches(feats: list, kw: str) -> None:
             heads[html.unescape(name[1])] = int(kids[0])
     for f in [x for x in feats if x.kind in ("boss", "cut") and x.name in heads]:
         i = feats.index(f)
-        later = next((s for s in feats[i + 1:] if s.kind == "sketch" and s.fid == heads[f.name] and s.sketch.points), None)
-        if later:
-            feats.remove(later)
-            feats.insert(i, later)
-            f.profile = later.name
+        matches = [s for s in feats if s.kind == "sketch" and s.fid == heads[f.name] and s.sketch.points]
+        if len(matches) != 1:
+            continue
+        own = matches[0]
+        if feats.index(own) > i:
+            feats.remove(own)
+            feats.insert(i, own)
+        f.profile = own.name
 
 
 def _place_holes(feats: list) -> list:

@@ -2153,6 +2153,19 @@ def _recover_closed_record_profile(b: bytes, sk: Sketch, s: int, e: int) -> None
     if not degree and not circles:
         return
 
+    # Segment flags are read later. A handle can already have supplied a
+    # construction line that is absent from the closed normal record set.
+    # Preserve it only when a straight record explicitly marks the same
+    # endpoints as construction and no normal record contradicts that flag.
+    construction_pairs, normal_pairs = set(), set()
+    for ent in ents:
+        if ent[0] != "S" or ent[5][1] == 0xFFFE or ent[4] not in (0, 1):
+            continue
+        a, c = point(ent[2]), point(ent[3])
+        if a is not None and c is not None and a != c:
+            (normal_pairs if ent[4] == 1 else construction_pairs).add(frozenset((a, c)))
+    construction_pairs -= normal_pairs
+
     def token_index(token: str, prefix: str, count: int):
         if not token.startswith(prefix) or not token[len(prefix):].isdigit():
             return None
@@ -2174,7 +2187,7 @@ def _recover_closed_record_profile(b: bytes, sk: Sketch, s: int, e: int) -> None
             hit = next((n for n, (a, c) in enumerate(lines) if set(edge) == {a, c}), None)
             if hit is not None:
                 aliases[key] = f"l{hit + 1}"
-            elif i in sk.construction:
+            elif i in sk.construction or frozenset(edge) in construction_pairs:
                 keep_lines.append(edge)
                 keep_construction.add(len(lines) + len(keep_lines) - 1)
                 aliases[key] = f"l{len(lines) + len(keep_lines)}"

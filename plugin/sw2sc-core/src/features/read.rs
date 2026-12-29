@@ -3751,8 +3751,8 @@ mod scale_factor_tests {
     }
 }
 
-/// A boss or cut whose record stands before its sketch's: it was given the sketch before it, while
-/// KeyWords names the one sketch it consumes. That sketch is moved ahead of it.
+/// Bind a boss or cut to the one sketch its KeyWords record names. A later sketch is moved
+/// ahead of the feature. An intervening sketch can be a picture or an unused sketch.
 fn own_later_sketches(out: &mut Vec<Feature>, kw: &str) {
     let head = Regex::new(r#"<[A-Za-z]+\b[^>]*\bDissectableChildren="([^"]*)"[^>]*>"#).unwrap();
     let name = Regex::new(r#"\bName="([^"]*)""#).unwrap();
@@ -3766,15 +3766,15 @@ fn own_later_sketches(out: &mut Vec<Feature>, kw: &str) {
     let mut i = 0;
     while i < out.len() {
         let wanted = (out[i].kind == "boss" || out[i].kind == "cut").then(|| consumed.get(&out[i].name)).flatten();
-        let later = wanted.and_then(|&id| {
-            (i + 1..out.len()).find(|&j| out[j].kind == "sketch" && out[j].fid == id && out[j].sketch.as_ref().is_some_and(|s| !s.points.is_empty()))
-        });
-        if let Some(j) = later {
-            let sketch = out.remove(j);
-            let used = sketch.name.clone();
-            out.insert(i, sketch);
-            out[i + 1].profile = Some(used);
-            i += 1;
+        let matches: Vec<_> = wanted.map(|&id| (0..out.len()).filter(|&j| out[j].kind == "sketch" && out[j].fid == id && out[j].sketch.as_ref().is_some_and(|s| !s.points.is_empty())).collect()).unwrap_or_default();
+        if let [j] = matches[..] {
+            let used = out[j].name.clone();
+            if j > i {
+                let sketch = out.remove(j);
+                out.insert(i, sketch);
+                i += 1;
+            }
+            out[i].profile = Some(used);
         }
         i += 1;
     }
@@ -5583,6 +5583,27 @@ fn body_move(b: &[u8], s: usize, e: usize) -> Option<([f64; 9], [f64; 3])> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn extrude_binds_named_earlier_sketch_across_an_intervening_sketch() {
+        use super::*;
+        let sketch = |name: &str, fid| {
+            let mut f = Feature::new("sketch", name, 0, "");
+            let mut sk = Sketch::new(name, 0);
+            sk.points.insert(1, (0.0, 0.0));
+            f.fid = fid;
+            f.sketch = Some(sk);
+            f
+        };
+        let mut boss = Feature::new("boss", "Boss", 2, "");
+        boss.profile = Some("Intervening".into());
+        let mut feats = vec![sketch("Profile", 1), sketch("Intervening", 2), boss];
+        own_later_sketches(&mut feats, r#"<Extrusion id="3" Name="Boss" DissectableChildren="1">"#);
+        assert_eq!(feats[2].profile.as_deref(), Some("Profile"));
+        feats[2].profile = Some("Intervening".into());
+        own_later_sketches(&mut feats, r#"<Extrusion id="3" Name="Boss" DissectableChildren="1,2">"#);
+        assert_eq!(feats[2].profile.as_deref(), Some("Intervening"));
+    }
+
     #[test]
     fn a_chamfer_has_an_angle_or_a_second_distance() {
         use super::*;

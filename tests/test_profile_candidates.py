@@ -178,3 +178,26 @@ def test_a_cut_recorded_before_its_sketch_takes_the_sketch_keywords_names():
              Feature("sketch", "Own", 2, "", fid=3, sketch=own)]
     _own_later_sketches(feats, '<Cut id="2" Name="Cut" DissectableChildren="3">')
     assert [f.name for f in feats] == ["Old", "Own", "Cut"] and feats[2].profile == "Own"
+
+
+def test_an_extrude_uses_its_named_earlier_sketch_across_a_picture_sketch():
+    from sw2sc.features import _own_later_sketches
+    own, intervening = Sketch("Profile", 0), Sketch("Intervening", 0)
+    own.points = {1: (0, 0)}
+    intervening.points = {1: (1, 1)}
+    feats = [Feature("sketch", "Profile", 0, "", fid=1, sketch=own),
+             Feature("sketch", "Intervening", 1, "", fid=2, sketch=intervening),
+             Feature("boss", "Boss", 2, "", profile="Intervening", fid=3)]
+    _own_later_sketches(feats, '<Extrusion id="3" Name="Boss" DissectableChildren="1">')
+    assert [f.name for f in feats] == ["Profile", "Intervening", "Boss"]
+    assert feats[-1].profile == "Profile"
+
+
+def test_ambiguous_children_do_not_override_the_existing_profile():
+    from sw2sc.features import _own_later_sketches
+    own = Sketch("Profile", 0)
+    own.points = {1: (0, 0)}
+    feats = [Feature("sketch", "Profile", 0, "", fid=1, sketch=own),
+             Feature("boss", "Boss", 1, "", profile="Original", fid=2)]
+    _own_later_sketches(feats, '<Extrusion id="2" Name="Boss" DissectableChildren="1,3">')
+    assert feats[-1].profile == "Original"

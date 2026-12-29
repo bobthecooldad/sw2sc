@@ -4587,6 +4587,22 @@ fn recover_closed_record_profile(b: &[u8], sk: &mut Sketch, s: usize, e: usize) 
         return;
     }
 
+    // Segment flags are read later. Preserve a handle's construction line only
+    // when an explicit straight record marks its ends as construction and no
+    // normal record contradicts that flag.
+    let pair = |a: u32, c: u32| (a.min(c), a.max(c));
+    let mut construction_pairs = HashSet::new();
+    let mut normal_pairs = HashSet::new();
+    for ent in &ents {
+        let Ent::S(_, a, c, flag, tail) = ent else { continue };
+        if tail[1] == 0xFFFE || !matches!(*flag, 0 | 1) { continue; }
+        let (Some(a), Some(c)) = (point(*a), point(*c)) else { continue };
+        if a == c { continue; }
+        if *flag == 1 { normal_pairs.insert(pair(a, c)); }
+        else { construction_pairs.insert(pair(a, c)); }
+    }
+    construction_pairs.retain(|p| !normal_pairs.contains(p));
+
     let old_curve_of = sk.curve_of.clone();
     let mut aliases: IndexMap<(String, u16), String> = IndexMap::new();
     let mut keep_lines = Vec::new();
@@ -4606,14 +4622,14 @@ fn recover_closed_record_profile(b: &[u8], sk: &mut Sketch, s: usize, e: usize) 
             for (key, token) in &old_curve_of {
                 if index(token, 'l', sk.lines.len()) == Some(i) { aliases.insert(key.clone(), format!("l{}", n + 1)); }
             }
-        } else if sk.construction.contains(&i) {
+        } else if sk.construction.contains(&i) || construction_pairs.contains(&pair(edge.0, edge.1)) {
             keep_lines.push(edge);
             keep_construction.insert(lines.len() + keep_lines.len() - 1);
             for (key, token) in &old_curve_of {
                 if index(token, 'l', sk.lines.len()) == Some(i) { aliases.insert(key.clone(), format!("l{}", lines.len() + keep_lines.len())); }
             }
         } else { return; }
-        if !sk.curve_of.values().any(|token| index(token, 'l', sk.lines.len()) == Some(i)) && !sk.construction.contains(&i) { return; }
+        if !sk.curve_of.values().any(|token| index(token, 'l', sk.lines.len()) == Some(i)) && !sk.construction.contains(&i) && !construction_pairs.contains(&pair(edge.0, edge.1)) { return; }
     }
     for i in 0..sk.arcs.len() {
         let edge = sk.arcs[i];
@@ -5438,6 +5454,49 @@ mod segment_tests {
         v.extend_from_slice(&2.0f64.to_le_bytes());
         v.extend_from_slice(&3.0f64.to_le_bytes());
         v
+    }
+
+    #[test]
+    fn closed_profile_preserves_only_explicit_construction_handles() {
+        fn point_at(id: u32, x: f64, y: f64) -> Vec<u8> {
+            let mut p = point(id);
+            let n = p.len();
+            p[n - 16..n - 8].copy_from_slice(&x.to_le_bytes());
+            p[n - 8..].copy_from_slice(&y.to_le_bytes());
+            p
+        }
+        fn segment(cid: u32, a: u16, c: u16, flag: u16) -> Vec<u8> {
+            let mut p = point(cid);
+            p.truncate(p.len() - 18);
+            p.extend(a.to_le_bytes());
+            p.extend(c.to_le_bytes());
+            p.extend(flag.to_le_bytes());
+            p.extend([0; 26]);
+            p
+        }
+        for flag in [0, 1] {
+            let coords = [(1, 0.0, 0.0), (2, 1.0, 0.0), (3, 1.0, 1.0),
+                          (4, 0.0, 1.0), (5, 2.0, 0.0), (6, 3.0, 0.0)];
+            let mut b = Vec::new();
+            let mut sk = Sketch::new("S", 0);
+            for (id, x, y) in coords {
+                b.extend(point_at(id, x, y));
+                sk.points.insert(id, (x, y));
+            }
+            for (cid, a, c) in [(1, 0, 1), (2, 1, 2), (3, 2, 3), (4, 3, 0)] {
+                b.extend(segment(cid, a, c, 1));
+            }
+            b.extend(segment(5, 4, 5, flag));
+            sk.lines = vec![(1, 2), (2, 3), (3, 4), (5, 6)];
+            for i in 0..4 { sk.curve_of.insert(("line".into(), i), format!("l{}", i + 1)); }
+            recover_closed_record_profile(&b, &mut sk, 0, b.len());
+            assert_eq!(!sk.srec_of.is_empty(), flag == 0);
+            if flag == 0 {
+                assert_eq!(sk.lines.last(), Some(&(5, 6)));
+                assert!(sk.construction.contains(&4));
+                assert_eq!(sk.curve_of.get(&("line".into(), 3)).map(String::as_str), Some("l5"));
+            }
+        }
     }
 
     #[test]
