@@ -11,7 +11,7 @@ use std::sync::OnceLock;
 
 use regex::Regex;
 use indexmap::IndexMap;
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use crate::features::{Edge, FaceRef, Feature};
 use crate::verify::Evaluator;
@@ -28,6 +28,53 @@ pub type ScPair = (ScFace, ScFace);
 pub type ScEdge = (ScPair, Value, String);
 /// SolidWorks face -> SolidCraft face.
 pub type Amap = HashMap<FaceRef, ScFace>;
+
+/// Save the direction and body bounds of each named edge, as SolidCraft does when picking it.
+/// An incomplete or ambiguous list is left unchanged by this helper.
+pub fn saved_edge_refs(names: &[Value], edges: &[Value], bounds: [f64; 6]) -> Option<Vec<Value>> {
+    let point = |v: &Value| -> Option<[f64; 3]> {
+        let a = v.as_array()?;
+        Some([a.first()?.as_f64()?, a.get(1)?.as_f64()?, a.get(2)?.as_f64()?])
+    };
+    if names.is_empty() || bounds.iter().any(|x| !x.is_finite())
+        || (0..3).any(|i| bounds[i] > bounds[i + 3]) { return None; }
+    names.iter().map(|name| {
+        let name = name.as_str().filter(|s| !s.is_empty())?;
+        let mut matching = edges.iter().filter(|e| e["name"] == name);
+        let edge = matching.next()?;
+        if matching.next().is_some() { return None; }
+        let (a, b) = (point(&edge["start"])?, point(&edge["end"])?);
+        let v = [0, 1, 2].map(|i| b[i] - a[i]);
+        let chord = v.iter().map(|x| x * x).sum::<f64>().sqrt();
+        let length = edge["length"].as_f64()?;
+        if !chord.is_finite() || !length.is_finite() || length <= 0.0 { return None; }
+        // A curved edge has no single direction. SolidCraft stores zero for it.
+        let dir = if chord > 1e-9 && (length - chord).abs() <= 1e-8 * length.max(1.0) {
+            v.map(|x| x / chord)
+        } else { [0.0; 3] };
+        Some(json!({"dir": dir, "min": &bounds[..3], "max": &bounds[3..]}))
+    }).collect()
+}
+
+#[cfg(test)]
+mod saved_edge_refs_tests {
+    use super::*;
+
+    #[test]
+    fn references_keep_line_directions_and_leave_curves_directionless() {
+        let edges = vec![
+            json!({"name":"line", "start":[1,2,3], "end":[1,5,3], "length":3}),
+            json!({"name":"arc", "start":[0,0,0], "end":[1,0,0], "length":1.2}),
+        ];
+        let refs = saved_edge_refs(&[json!("line"), json!("arc")], &edges, [0., 0., 0., 5., 5., 5.]).unwrap();
+        assert_eq!(refs[0]["dir"], json!([0., 1., 0.]));
+        assert_eq!(refs[1]["dir"], json!([0., 0., 0.]));
+        assert_eq!(refs[0]["max"], json!([5., 5., 5.]));
+        assert!(saved_edge_refs(&[json!("missing")], &edges, [0.; 6]).is_none());
+        assert!(saved_edge_refs(&[json!("line")], &[edges[0].clone(), edges[0].clone()], [0.; 6]).is_none());
+        assert!(saved_edge_refs(&[json!("line")], &edges, [1., 0., 0., 0., 0., 0.]).is_none());
+    }
+}
 
 /// Offer inherited sides at the end of a cut when the ordinary face mapping
 /// collapses distinct selected edges. The prefix's vertices bound the choices.

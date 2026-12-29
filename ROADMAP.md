@@ -35,7 +35,9 @@ import topology remain open.
 | B-020, F-038 | Python and Rust now both recover uniquely exchanged circle centres and equal-radius circle pairs. Two previously disagreeing reader and writer comparisons agree after aligning the guarded recovery steps. Ambiguous alternatives retain their original readings. |
 | Delivered-tree audit | The audit checks the delivered timeline, source profile links and linked sketch dimensions. It requires two-way volume differences for verified results. Imported-only, incomplete and face-only results remain unverified. |
 | Sketch dimension retention | Both searches try preserving dimensional constraints when geometric relations prevent a matching rebuild. Import reports identify decoded dimensions missing from the delivered tree. |
-| Final placement check | Both converters check the placed design against the saved solid. The host reports when it can compare only face measurements. |
+| Final placement check | Both converters check the placed design against the saved solid. When a Boolean comparison cannot complete, the host can use exact named face measurements. A measured difference above tolerance still rejects the rebuild. |
+| Source relation checks | The dimension checker uses record numbering when every source relation supports it and the existing numbering contradicts a relation. Ambiguous readings retain the existing interpretation. |
+| Surface checks | When a reference face cannot be meshed, the checker can compare a STEP round trip after verifying matching surfaces and 3D boundary curves. Both the complete surface comparison and the original reference pictures must still pass. Unsupported STEP representations remain unverified. |
 | Embedded sketch images | Both readers retain the sketch's records across embedded bitmap annotations and preserve the next feature's association. |
 | Conflicting profile flags | Both searches try bounded closed straight profiles and nested contour selections. The final shape check remains required. |
 | Axis-closed revolutions | Both searches can close a unique open profile along a recorded construction axis. Ambiguous paths remain unresolved. |

@@ -170,6 +170,35 @@ class Equations:
         raise Unknown(f"{cls} measures something else")
 
 
+
+class RecordRelations(Equations):
+    """Read relation handles in record order when the sketch establishes that numbering."""
+    def names(self, kind, h):
+        return super().names({"line": LINES, "arc": ROUNDS}.get(kind, kind), h)
+
+
+def relation_equations(sketch):
+    """Choose record numbering only when every relation holds and the other reading contradicts it."""
+    def evidence(cls):
+        eq = cls(sketch)
+        bad = unknown = 0
+        for kind, groups in sketch["relations"]:
+            for group in groups:
+                eq.rows.clear()
+                try:
+                    eq.relation(kind, group)
+                    if any(abs(f(*(eq.at[p] for p in points))) > HOLDS for points, f, _ in eq.rows):
+                        bad += 1
+                except (Unknown, KeyError, IndexError, TypeError, ValueError, StopIteration):
+                    unknown += 1
+        return bad, unknown
+
+    bad, unknown = evidence(RecordRelations)
+    if bad == 0 and unknown == 0 and evidence(Equations)[0] > 0:
+        return RecordRelations(sketch)
+    return Equations(sketch)
+
+
 def level(p, q):
     return p[1] - q[1]
 
@@ -277,7 +306,7 @@ def auxiliary_distance(sketch, name, change=0.01):
                                    "spatial_points", "problems", "dropped", "texts")):
         return None
     try:
-        eq = Equations(sketch)
+        eq = relation_equations(sketch)
         dim, = (d for d in sketch["dims"] if d[0] == name)
         if dim[1] != "sgPntPntDist" or len(dim[3]) != 2 or any(k != POINTS for k, _h in dim[3]):
             return None
@@ -394,7 +423,7 @@ def shapes_nothing(sketch, name, change=0.01):
         held, circles = profile(sketch)
         if not held and not circles:
             return False        # the sketch only places points, and any of them may be a hole
-        eq = Equations(sketch)
+        eq = relation_equations(sketch)
         fixed = {p for p, at in eq.at.items() if math.hypot(*at) < 1e-12}
         for a, b, edge, _axis in (ln for ln in eq.lines if ln):
             fixed |= {a, b} if edge else set()

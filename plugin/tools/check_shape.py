@@ -22,8 +22,10 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 
 import delivery_common as common
+import step_geometry
 
 TOLERANCE_MM = 0.01
 WIDTH, HEIGHT = 640, 480
@@ -126,6 +128,49 @@ def named_alike(reference, theirs, ours):
                                      for f in reference["features"]])
 
 
+def same_roundtrip_measurements(a, b):
+    """The STEP export must also preserve the reference body's measured size."""
+    try:
+        return (a.get("closed") and b.get("closed")
+                and all(math.isclose(a[k], b[k], rel_tol=1e-5, abs_tol=1e-4)
+                        for k in ("volume_mm3", "area_mm2"))
+                and all(math.dist(a["bbox"][k], b["bbox"][k]) <= TOLERANCE_MM for k in ("min", "max")))
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
+def roundtrip_surfaces(cli, folder, design, reference, theirs, ours):
+    """Recheck an incompletely meshed reference after verifying its STEP boundary."""
+    features = reference.get("features", [])
+    if (len(theirs) != 1 or len(ours) != 1 or not theirs[0].get("closed") or not ours[0].get("closed")
+            or len(features) != 1 or features[0].get("type") != "import"
+            or not isinstance(features[0].get("step"), str)):
+        return None
+    try:
+        compared = json.loads((folder / "compared.json").read_text(encoding="utf-8"))
+        warnings = [w for row in compared for w in row.get("warnings", [])]
+        if not warnings or not all(re.search(r"\b\d+ of its faces do not mesh\b", w) for w in warnings):
+            return None
+        with tempfile.TemporaryDirectory(dir=folder) as tmp:
+            check_folder = Path(tmp)
+            normalized = check_folder / "roundtrip.step"
+            proc = subprocess.run([cli, "run", str(folder / "saved.solidcraft"), "--out", str(normalized), "--quiet"],
+                                  capture_output=True, timeout=600)
+            if proc.returncode or not normalized.exists():
+                return None
+            step = normalized.read_text(encoding="utf-8")
+            if not step_geometry.same_boundaries(features[0]["step"], step):
+                return None
+            details, largest, normalized_bodies, _ = surfaces(cli, check_folder, design, common.import_design(step))
+            checked = json.loads((check_folder / "compared.json").read_text(encoding="utf-8"))
+            if (details or len(normalized_bodies) != 1 or not same_roundtrip_measurements(theirs[0], normalized_bodies[0])
+                    or any(row.get("warnings") for row in checked) or largest is None or largest > TOLERANCE_MM):
+                return None
+            return largest
+    except (OSError, ValueError, common.CheckError, subprocess.SubprocessError):
+        return None
+
+
 def plain(design):
     """The design without colours, materials or drawn sketches, so only shape can make a picture
     differ: the saved solid has no sketches to show."""
@@ -224,10 +269,18 @@ def pictures(cli, folder, design, reference, bodies, jobs=3, keep=None):
 
 def check(cli, folder, design, reference, jobs=3, keep=None):
     details, largest, bodies, ours = surfaces(cli, folder, design, reference)
+    roundtrip = False
+    if details:
+        measured = roundtrip_surfaces(cli, folder, design, reference, bodies, ours)
+        if measured is not None:
+            details, largest, roundtrip = [], measured, True
     seen = pictures(cli, folder, design, named_alike(reference, bodies, ours), bodies, jobs, keep)
     details += [f"{view} picture: {share:.3%} differs" for view, share in seen.items()]
-    return {"status": "failed" if details else "verified", "details": details,
-            "largest_distance_mm": largest, "views": len(CAMERAS) + len(SECTIONS), "views_differing": sorted(seen)}
+    result = {"status": "failed" if details else "verified", "details": details,
+              "largest_distance_mm": largest, "views": len(CAMERAS) + len(SECTIONS), "views_differing": sorted(seen)}
+    if roundtrip:
+        result["surface_check"] = "STEP boundary and round-trip surfaces"
+    return result
 
 
 def check_part(part, cli, folder, args):

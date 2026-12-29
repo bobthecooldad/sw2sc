@@ -23,6 +23,38 @@ mod saved_text;
 pub const FORMAT: &str = "solidcraft/28";
 pub const METADATA_KEY: &str = "io.sw2sc.solidworks";
 
+/// Preserve the picked edges' directions and body bounds for SolidCraft's reference recovery
+/// after a dimension edit. Only a complete, unambiguous single-body pick is annotated.
+fn retain_edge_references(design: &mut Value, ev: &mut dyn Evaluator) {
+    let original = design.clone();
+    let Some(features) = original["features"].as_array() else { return };
+    let mut changed = false;
+    for (i, f) in features.iter().enumerate() {
+        if ev.out_of_time() { *design = original.clone(); return; }
+        if !matches!(f["type"].as_str(), Some("fillet" | "chamfer")) || f["suppressed"] == true
+            || f["edge_refs"].is_array() { continue; }
+        let Some(names) = f["edge_names"].as_array().filter(|n| !n.is_empty()) else { continue };
+        let mut prefix = design.clone();
+        prefix["features"] = json!(&design["features"].as_array().unwrap()[..i]);
+        let Some(measured) = ev.evaluate(&prefix) else { continue };
+        if !measured.errors.is_empty() || measured.bodies.len() != 1 { continue; }
+        let Some(bounds) = measured.boxes.first().copied().flatten() else { continue };
+        let Some(edges) = ev.edges(&prefix).and_then(|e| e.as_array().cloned()) else { continue };
+        if let Some(refs) = crate::fillets::saved_edge_refs(names, &edges, bounds) {
+            design["features"][i]["edge_refs"] = json!(refs);
+            changed = true;
+        }
+    }
+    if changed {
+        let before = ev.evaluate(&original);
+        let after = ev.evaluate(design);
+        if !same(before.as_ref(), after.as_ref()) || !same_volume(before.as_ref(), after.as_ref())
+            || !ev.shape_matches(&original, design) {
+            *design = original;
+        }
+    }
+}
+
 /// Count decoded dimensions actually linked to model parameters in the delivered sketches.
 fn sketch_dimension_coverage(feats: &[Feature], design: &Value) -> Value {
     let params: HashMap<&str, &Value> = design["params"].as_array().into_iter().flatten()
@@ -519,6 +551,7 @@ fn convert_shape(sw: &SwFile, name: &str, file_name: &str, ev: &mut dyn Evaluato
     if outcome.left_out.is_empty() {
         if let Some(attached) = crate::on_face::attach(&design, &final_design, &feats, ev) { final_design = attached; }
         if let Some(linked) = crate::link_points::link(&final_design, ev) { final_design = linked; }
+        retain_edge_references(&mut final_design, ev);
     }
     // the part's colours, which the imported solid carried in its STEP styles (F-014)
     let bodies: Vec<String> = final_design["features"].as_array().into_iter().flatten()
