@@ -612,6 +612,18 @@ pub fn renumbered_features(built: &Value, base_id: i64) -> Vec<Value> {
                 link["source"]["sketch"] = json!(remap.get(&s).copied().unwrap_or(s)); // a point projected from another sketch
             }
         }
+        // A sketch placed through a point also refers to the source sketch in
+        // its plane definition. Its base may itself be a through-point plane.
+        fn remap_plane(plane: &mut Value, remap: &HashMap<i64, i64>) {
+            if !plane.is_object() { return; }
+            if let Some(point) = plane.get_mut("point") {
+                if let Some(s) = point.get("sketch").and_then(Value::as_i64) {
+                    point["sketch"] = json!(remap.get(&s).copied().unwrap_or(s));
+                }
+            }
+            if let Some(base) = plane.get_mut("base") { remap_plane(base, remap); }
+        }
+        if let Some(plane) = g.get_mut("plane") { remap_plane(plane, &remap); }
         if let Some(s) = g.get("extent").and_then(|e| e.get("to_ref")).and_then(|r| r.get("sketch")).and_then(Value::as_i64) {
             g["extent"]["to_ref"]["sketch"] = json!(remap.get(&s).copied().unwrap_or(s)); // the point an extrude ends at
         }
@@ -648,6 +660,18 @@ fn renamed_edge(name: &str, remap: &HashMap<i64, i64>) -> String {
 #[cfg(test)]
 mod report_tests {
     use super::renamed_edge;
+
+    #[test]
+    fn a_through_point_plane_follows_its_renumbered_sketch() {
+        use serde_json::json;
+        let built = json!({"features":[{"id":1,"type":"sketch"},
+            {"id":2,"type":"sketch","plane":{"type":"through_point",
+                "point":{"type":"sketch_point","sketch":1,"point":"p1"},
+                "base":{"type":"through_point","point":{"type":"sketch_point","sketch":1,"point":"p2"}}}}]});
+        let out = super::renumbered_features(&built, 10);
+        assert_eq!(out[1]["plane"]["point"]["sketch"], 10);
+        assert_eq!(out[1]["plane"]["base"]["point"]["sketch"], 10);
+    }
 
     #[test]
     fn a_sweeps_path_is_renumbered_like_its_sketch() {
