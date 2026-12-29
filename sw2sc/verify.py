@@ -3667,6 +3667,19 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                 yield from advance(choices, p2, v)
             return
         if f.kind == "thread":
+            from . import thread_profiles
+            form = thread_profiles.profile(feats, f)
+            if form:
+                # The source profile fixes the start around the bore and the
+                # amount it extends below the floor. Test both hands separately.
+                origin, inward = form['origin'], form['inward']
+                face = [a + b * 0.1 for a, b in zip(origin, inward)]
+                start = [a + b * 0.001 for a, b in zip(origin, inward)]
+                for hand in ('right', 'left'):
+                    p2 = dict(picked, **{"thread:" + f.name: (face, start, hand)})
+                    _d, r = _prefix(name, feats, choices, planes, constraints, p2, f.name, cli, tmp)
+                    if ok(r, i, planes) and reachable(r, i):
+                        yield from advance(choices, p2, r["volume"])
             # on a cylinder of the body so far about its size (the major diameter outside, about
             # the tap drill inside), from either end
             from . import fillets as _fl

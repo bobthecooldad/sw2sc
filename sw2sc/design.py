@@ -3545,12 +3545,14 @@ def design(name: str, feats: list[Feature], choices: dict, planes: dict | None =
                 skip(f.name, "a thread: its face and start are picked in the rebuild")
                 d["pending"] = f.name
                 return d
-            face, start = got
+            face, start = got[:2]
             t = f.thread
             out.append({"id": nid, "name": f.name, "type": "thread", "suppressed": False, "face": list(face),
                         "from": list(start), "designation": f"M{t['diameter']:g}x{t['pitch']:g}",
                         **({"length": repr(t["length"])} if "length" in t else {}),
                         "modeled": True, "continuous_flanks": True})
+            if len(got) > 2:
+                out[-1]["_source_profile_hand"] = got[2]
         elif f.kind == "mirror":
             got = (fillets or {}).get("mirror:" + f.name)
             if got is None:        # its plane and what it mirrors are chosen in the design so far (verify)
@@ -3883,6 +3885,8 @@ def design_tail(name: str, feats: list[Feature], out: list, nid: int, fillets: d
         derived = p['name'] + '_radius'
         if derived in used and not any(q['name'] == derived for q in params):
             params.append({'name': derived, 'expr': p['name'] + ' / 2', 'model': True, 'unit': 'mm'})
+    from .thread_profiles import apply as apply_thread_profiles
+    nid = apply_thread_profiles(feats, out, nid)
     d = {"format": "solidcraft/55", "name": name, "units": "mm", "params": params, "features": out, "next_id": nid}
     f = next((f for f in feats if f.kind == "sheetrule"), None)
     if f:

@@ -7550,6 +7550,17 @@ fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Pick
             false
         }
         "thread" => {
+            if let Some(form) = crate::thread_profiles::profile(ctx.feats, &f) {
+                // Opposite hands can have equal mass properties.
+                let face = [0,1,2].map(|k| form.origin[k]+form.inward[k]*0.1);
+                let start = [0,1,2].map(|k| form.origin[k]+form.inward[k]*0.001);
+                for hand in ["right", "left"] {
+                    let p2 = picks.with(&format!("thread:{}", f.name), json!([face, start, hand]));
+                    if try_pick(ctx, sh, i, choices, p2, &mut Vec::new(), true, sink) {
+                        return true;
+                    }
+                }
+            }
             // on a cylinder of the body so far about its size, from either end
             let d0 = ctx.design(choices, picks, None);
             let faces = ctx.body_faces(&d0);

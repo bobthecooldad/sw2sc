@@ -6793,6 +6793,7 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                 }
                 g["modeled"] = json!(true);
                 g["continuous_flanks"] = json!(true);
+                if let Some(hand) = got.get(2) { g["_source_profile_hand"] = hand.clone(); }
                 out.push(g);
             }
             "mirror" => {
@@ -7693,6 +7694,7 @@ pub fn design_tail(name: &str, feats: &[Feature], mut out: Vec<Value>, nid: i64)
     share_sketch_params(&out, &mut params);
     imported_anchors::link(&mut out, feats);
     link_hole_points(&mut out);
+    let nid = crate::thread_profiles::apply(feats, &mut out, nid);
     let mut d = json!({"format": "solidcraft/55", "name": name, "units": "mm", "params": params, "features": out, "next_id": nid});
     if let Some(sheet) = sheet_rules(feats) {
         d["sheet"] = sheet;
