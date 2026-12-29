@@ -54,7 +54,12 @@ pub fn profile(feats: &[Feature], thread: &Feature) -> Option<Profile> {
     {
         return None;
     }
-    let (frame, origin) = sk.planes.first()?.0;
+    // A rotated profile on an offset plane can have a preliminary placement
+    // followed by the plane reference's own placement. Use the latter when
+    // the reader recovered it, just as for an ordinary rotated sketch.
+    let (frame, origin) = sk.planes.iter()
+        .find(|(_, how)| how == "rotation in its plane reference")
+        .or_else(|| sk.planes.first())?.0;
     let depth = 5.0 * 3.0_f64.sqrt() * pitch / 16.0;
     let width = 0.75 * pitch;
     let corners = [
@@ -323,6 +328,17 @@ mod tests {
         assert_eq!(out[3]["plane"]["distance"], "-(Cut_D1)");
         assert_eq!(out[4]["operation"], "join");
         assert!(out[2].get("_source_profile_hand").is_none());
+    }
+
+    #[test]
+    fn rotated_offset_profile_uses_the_recovered_reference_plane() {
+        let (mut feats, mut out) = example();
+        let sketch = feats[3].sketch.as_mut().unwrap();
+        let actual = sketch.planes[0].0;
+        sketch.planes[0] = ((actual.0, [0.0, 0.015, 0.0]), "rotation in its plane reference (on the offset plane)".into());
+        sketch.planes.push((actual, "rotation in its plane reference".into()));
+        assert_eq!(profile(&feats, &feats[1]).unwrap().origin, [-2.5, 0.0, 15.0]);
+        assert_eq!(apply(&feats, &mut out, 4), 6);
     }
 
     #[test]
