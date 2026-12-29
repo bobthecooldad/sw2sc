@@ -370,6 +370,8 @@ pub struct Converter<'a> {
     /// While points are moved onto an intersection: feet are looked for from more starts (see
     /// foot_uv).
     careful: bool,
+    /// Whether tolerant edges are moved onto both analytic support surfaces.
+    pub(crate) snap_tolerant_edges: bool,
 }
 
 fn sense_plus(n: &Node) -> bool {
@@ -390,6 +392,7 @@ impl<'a> Converter<'a> {
             spines: HashMap::new(),
             depth: Cell::new(0),
             careful: false,
+            snap_tolerant_edges: true,
             merged: None,
             rings: None,
             pieces: HashMap::new(),
@@ -1483,7 +1486,7 @@ impl<'a> Converter<'a> {
                 // and by no more than twice the edge's tolerance (where the faces meet at a small
                 // angle, the line they share lies far off the edge)
                 let tol = en.r("tolerance");
-                if s0 != s1 && analytic(s0) && analytic(s1) && tol > 0.0 {
+                if self.snap_tolerant_edges && s0 != s1 && analytic(s0) && analytic(s1) && tol > 0.0 {
                     let c = self.snap_to(On::Surfaces(s0, s1), c.clone(), start.as_ref().map(|v| v.point), end.as_ref().map(|v| v.point), Some(2.0 * tol));
                     spec = CurveSpec::BSpline(c);
                 }

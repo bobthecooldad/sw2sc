@@ -17,6 +17,8 @@ use crate::pyfmt::{g, repr, round};
 
 #[path = "rounded_boss.rs"]
 mod rounded_boss;
+#[path = "imported_anchors.rs"]
+pub(crate) mod imported_anchors;
 
 pub type Choices = HashMap<String, Value>;
 
@@ -7689,6 +7691,7 @@ pub fn design_tail(name: &str, feats: &[Feature], mut out: Vec<Value>, nid: i64)
     }
     crate::redundant::mark(&mut out, &mut params);
     share_sketch_params(&out, &mut params);
+    imported_anchors::link(&mut out, feats);
     link_hole_points(&mut out);
     let mut d = json!({"format": "solidcraft/55", "name": name, "units": "mm", "params": params, "features": out, "next_id": nid});
     if let Some(sheet) = sheet_rules(feats) {

@@ -3803,6 +3803,8 @@ def _end_at_sketch_point(g: dict, feats: list, out: list) -> dict | None:
 def design_tail(name: str, feats: list[Feature], out: list, nid: int, fillets: dict | None = None) -> dict:
     """The design from its features: the model parameters the sketches' dimensions, the
     extrudes' depths and the fillets' radii drive."""
+    from . import imported_anchors
+    imported_anchors.link(out, feats)
     written = {g["name"] for g in out}
     params = [dict(p) for f in feats if f.kind == "sketch" and f.name in written for p in f.sketch.params]
     by_name = {p["name"]: p for p in params}

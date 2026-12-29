@@ -393,9 +393,36 @@ fn convert_shape(sw: &SwFile, name: &str, file_name: &str, ev: &mut dyn Evaluato
     let decoded = fully_decoded(&feats);
     // (with the partial tree wanted, what can be written is tried even where not all is read)
     let (mut usable, unread) = if !decoded && ev.keep_partial() { readable(&feats) } else { (feats.clone(), vec![]) };
-    let (built, outcome): (Option<Value>, Outcome) = if decoded || (ev.keep_partial() && fully_decoded(&usable)) {
+    let import_choices = crate::design::imported_anchors::source_imports(&usable);
+    let alternate = (!import_choices.is_empty()).then(|| usable.clone());
+    let (mut built, mut outcome): (Option<Value>, Outcome) = if decoded || (ev.keep_partial() && fully_decoded(&usable)) {
         rebuild_placed(&mut usable, &design, name, ev, Some(&|built, feats| placed(&design, built, feats)))
     } else { (None, Outcome::default()) };
+    // A recorded tolerant edge can be usable as stored but fail a later Boolean after snapping.
+    // Try the unsnapped import only for source-confirmed external sketch references, and keep it
+    // only if the ordinary full rebuild and shape comparison succeed.
+    if built.is_none() && (decoded || (ev.keep_partial() && fully_decoded(&usable))) {
+        if let Some(mut alt) = alternate {
+            let mut changed = false;
+            for f in alt.iter_mut().filter(|f| f.kind == "import" && import_choices.contains(&f.name)) {
+                let Some(body) = &f.import_body else { continue };
+                let Some(step) = crate::step::body_step_with_snapping(body, &f.name, false) else { continue };
+                let old = usable.iter().find(|g| g.kind == "import" && g.name == f.name).and_then(|g| g.import_step.as_ref());
+                if old != Some(&step) {
+                    f.import_step = Some(step);
+                    changed = true;
+                }
+            }
+            if changed {
+                let (other, result) = rebuild_placed(&mut alt, &design, name, ev, Some(&|built, feats| placed(&design, built, feats)));
+                if other.is_some() {
+                    built = other;
+                    outcome = result;
+                    usable = alt;
+                }
+            }
+        }
+    }
     let all = std::mem::replace(&mut feats, usable);
     rep.details = json!({
         "feature_tree": summary,
