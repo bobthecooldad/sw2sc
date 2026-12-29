@@ -25,9 +25,22 @@ class Equations:
         self.at = {p[0]: (p[1], p[2]) for p in sketch["points"]}
         self.raw, self.lines, self.rounds = (sketch.get(k) or [] for k in ("raw_points", "record_lines", "record_rounds"))
         self.arcs = sketch["arcs"]
+        self.sketch = sketch
+        self.curves = {(kind, h): cid for kind, h, cid in sketch.get("curve_of", [])}
         self.rows = []
 
     def names(self, kind, h):
+        # Relation handles name sketch curves, while dimension handles use the
+        # record list. Their numbering can differ.
+        if kind == "line" and (cid := self.curves.get((kind, h))) is not None:
+            if not cid.startswith("l") or not cid[1:].isdigit():
+                raise Unknown(f"{kind} {h}")
+            i = int(cid[1:]) - 1
+            if not 0 <= i < len(self.sketch["lines"]):
+                raise Unknown(f"{kind} {h}")
+            a, b = self.sketch["lines"][i]
+            matching = [r for r in self.lines if r and set(r[:2]) == {a, b}]
+            return LINES, (a, b, any(r[2] for r in matching), i in self.sketch["construction"])
         rows = {POINTS: self.raw, LINES: self.lines, ROUNDS: self.rounds}.get(KIND.get(kind, kind))
         got = rows[h] if rows is not None and 0 <= h < len(rows) else None
         if got is None or KIND.get(kind, kind) == POINTS and got not in self.at:

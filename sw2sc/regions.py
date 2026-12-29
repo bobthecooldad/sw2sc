@@ -40,7 +40,7 @@ from .splines import is_record, outline as spline_outline
 
 _INTRO = rb"\xff\xff[\x00-\x40]\x00"
 _TAG = rb"[\x00-\xff][\x80-\xff]"
-_KIND = rb"[\x01-\x03]\0\0\0[\x00\x01]\0\0\0[\x04\x05]\0\0\0"
+_KIND = rb"(?:[\x01-\x03]\0\0\0[\x00\x01]|\x04\0\0\0[\x00-\x03])\0\0\0[\x04\x05]\0\0\0"
 _EDGE = re.compile(rb"(?:" + _INTRO + rb"\x0b\x00moEdgeRef_c|" + _TAG + rb")" + _KIND +
                    rb"[\x00-\xff][\x00-\x07]\0\0\0{4}.{16}", re.S)
 _CONTOUR = re.compile(rb"(?:" + _INTRO + rb"\x0e\x00moOneContour_c|" + _TAG + rb")(?=[\x00-\xff][\x00-\x07](?:"
@@ -101,12 +101,19 @@ def _contour(b: bytes, p: int, sketches: set, known):
     count = struct.unpack_from("<H", b, p)[0]
     p += 2
     edges = []
+    indexed = []
     for n in range(count):
         m = _EDGE.match(b, p) if n == 0 else _EDGE.search(b, p, p + 100)
         if not m:
             return None
+        _cls, header = _class(b, m.start())
+        kind, index = struct.unpack_from("<II", b, header)
         p = m.end()
-        if b[p:p + 2] == b"\0\0":
+        if kind == 4:
+            p = _indexed_vertex(b, p, sketches, known)
+            if p is None:
+                return None
+        elif b[p:p + 2] == b"\0\0":
             p += 2
         else:                   # a vertex goes with it, ended by 02 00*11
             m = _VERTEX_END.search(b, p, p + 2 * _WRITTEN_OUT)
@@ -121,8 +128,36 @@ def _contour(b: bytes, p: int, sketches: set, known):
             known, p = ref[1], ref[3]
             refs.append(ref)
         edges.append((refs[1][2], refs[2][2], refs[3][2], refs[3][0]))
+        if kind == 4:
+            if count != 4 or index != n or refs[0][2] is not None or not refs[1][2] or not refs[1][2] == refs[2][2] == refs[3][2]:
+                return None
+            indexed.append(refs[3][2])
+    if indexed and (len(indexed) != 4 or len(set(indexed)) != 1):
+        return None
     edges = _joined(edges)
     return (edges, known, p) if edges else None
+
+
+def _indexed_vertex(b: bytes, p: int, sketches: set, known):
+    """The references after a vertex of a circle written as four indexed edges."""
+    for start in range(p, min(len(b), p + 2 * _WRITTEN_OUT)):
+        try:
+            ref = _reference(b, start, sketches, known)
+            if ref is None or ref[2] is not None:
+                continue
+            at, key = ref[3], ref[1]
+            numbers = []
+            for _ in range(3):
+                ref = _reference(b, at, sketches, key)
+                if ref is None:
+                    break
+                numbers.append(ref[2])
+                at = ref[3]
+            if len(numbers) == 3 and numbers[0] and len(set(numbers)) == 1:
+                return start
+        except (ValueError, struct.error):
+            continue
+    return None
 
 
 def _model_edge(b: bytes, p: int, sketches: set, known):
@@ -164,7 +199,105 @@ def _joined(edges: list):
     return out
 
 
-def picked_contours(b: bytes, start: int, end: int, sketches: set):
+def _region_bound(b: bytes, p: int):
+    """The stored bounding sphere of a region, where present."""
+    if b[p:p + 6] != b"\0\0\0\0\x01\0":
+        return None
+    cls, q = _class(b, p + 6)
+    if cls is None or b[q:q + 4] != b"\x01\0\0\0" or q + 36 > len(b):
+        return None
+    values = struct.unpack_from("<dddd", b, q + 4)
+    return (cls, values) if all(math.isfinite(v) for v in values) and values[3] > 0 else None
+
+
+def _round_corner_regions(sk, regions, bounds):
+    """Resolve the straight supports of selected corner cells around an inscribed circle.
+
+    The records can name trimmed edges which have no separate sketch curve record.
+    Their bounding spheres, the circle and the four straight supports together
+    identify the cells. Reject any case where those records leave a choice.
+    """
+    if len(regions) != 4 or len(bounds) != 4:
+        return None
+    circle_regions = [i for i, r in enumerate(regions) if len(r) == 1 and r[0][0].startswith("c") and r[0][1] == "inside"]
+    if len(circle_regions) != 1:
+        return None
+    ci = circle_regions[0]
+    circle = regions[ci][0][0]
+    n = int(circle[1:]) - 1
+    if not 0 <= n < len(sk.circles):
+        return None
+    center, radius = sk.circles[n]
+    if center not in sk.points or radius <= 0:
+        return None
+    cx, cy = sk.points[center]
+    tol = max(1e-9, radius * 1e-6)
+    near = lambda a, b: abs(a - b) <= tol  # noqa: E731
+    results = []
+    for axes, origin, _how in sk.planes:
+        local = []
+        for x, y, z, r in bounds:
+            delta = (x - origin[0], y - origin[1], z - origin[2])
+            local.append((sum(a * b for a, b in zip(delta, axes[0])),
+                          sum(a * b for a, b in zip(delta, axes[1])),
+                          sum(a * b for a, b in zip(delta, axes[2])), r))
+        if not (near(local[ci][0], cx) and near(local[ci][1], cy) and near(local[ci][3], 2 * math.sqrt(2) * radius)):
+            continue
+        result, used, aliases = [], set(), {}
+        for i, region in enumerate(regions):
+            x, y, z, r = local[i]
+            if not near(z, local[ci][2]) or abs(z) > tol:
+                break
+            if i == ci:
+                result.append([(circle, "inside")])
+                continue
+            if len(region) != 3 or (circle, "outside") not in region or not near(r, math.sqrt(2) * radius):
+                break
+            if not (near(abs(x - cx), radius / 2) and near(abs(y - cy), radius / 2)):
+                break
+            sx, sy = (1 if x > cx else -1), (1 if y > cy else -1)
+            if (sx, sy) in used:
+                break
+            used.add((sx, sy))
+            supports = []
+            for axis, target, lo, hi in ((0, cx + sx * radius, cy, cy + sy * radius),
+                                         (1, cy + sy * radius, cx, cx + sx * radius)):
+                candidates = []
+                for j, (a, b) in enumerate(sk.lines):
+                    if j in sk.construction or a not in sk.points or b not in sk.points:
+                        continue
+                    pa, pb = sk.points[a], sk.points[b]
+                    if not near(pa[axis], target) or not near(pb[axis], target):
+                        continue
+                    if min(pa[1-axis], pb[1-axis]) > min(lo, hi) + tol or max(pa[1-axis], pb[1-axis]) < max(lo, hi) - tol:
+                        continue
+                    cross = (pb[0] - pa[0]) * (y - pa[1]) - (pb[1] - pa[1]) * (x - pa[0])
+                    candidates.append((f"l{j + 1}", "left" if cross > 0 else "right"))
+                if len(candidates) != 1:
+                    break
+                supports.append(candidates[0])
+            if len(supports) != 2:
+                break
+            remaining = list(supports)
+            for cid, side in region:
+                if cid == circle:
+                    continue
+                if cid.startswith("?"):
+                    continue
+                if (cid, side) not in remaining:
+                    break
+                remaining.remove((cid, side))
+            else:
+                result.append([(circle, "outside"), *supports])
+                continue
+            break
+        else:
+            if len(used) == 3 and result not in results:
+                results.append(result)
+    return results[0] if len(results) == 1 else None
+
+
+def picked_contours(b: bytes, start: int, end: int, sketches: set, bounds=None):
     """The last region choice in b[start:end], the one the extrude recorded at `end` reads:
     (sketch id, [edges of each region]), None where there is none, or a string saying why not."""
     last = None
@@ -176,7 +309,7 @@ def picked_contours(b: bytes, start: int, end: int, sketches: set):
             last = m
     if last is None:
         return None
-    p, known, out = last.end(), None, []
+    p, known, out, saved_bounds = last.end(), None, [], []
     for n in range(struct.unpack("<H", last[1])[0]):
         m = _CONTOUR.match(b, p) if n == 0 else _CONTOUR.search(b, p, p + 200)
         got = m and _contour(b, m.end(), sketches, known)
@@ -184,6 +317,9 @@ def picked_contours(b: bytes, start: int, end: int, sketches: set):
             return f"region {n + 1} of its record does not read"
         edges, known, p = got
         out.append(edges)
+        saved_bounds.append(_region_bound(b, p))
+    if bounds is not None and all(saved_bounds) and len({x[0] for x in saved_bounds}) == 1:
+        bounds.extend(x[1] for x in saved_bounds)
     return known[0], out
 
 
@@ -555,7 +691,8 @@ def _read_regions(b: bytes, feats: list) -> None:
             first = sketches.get(own.name.rsplit("<", 1)[0], own)
         else:
             first = own
-        got = picked_contours(b, start, end, set(by_id))
+        bounds = []
+        got = picked_contours(b, start, end, set(by_id), bounds)
         outlines = picked_outlines(b, start, end)
         if got is None:
             if not outlines:
@@ -567,6 +704,12 @@ def _read_regions(b: bytes, feats: list) -> None:
             mine = own.sketch if source is own else _with_construction_of(own.sketch, source.sketch)
             got = "its regions are of another sketch" if mine is None \
                 else picked_regions(b, source.sketch, source.offset, got[1], mine, outlines)
+            if not isinstance(got, str) and bounds:
+                sk, selected = got
+                if any(cid.startswith("?") for r in selected for cid, _side in r):
+                    resolved = _round_corner_regions(sk, selected, bounds)
+                    if resolved is not None:
+                        got = sk, resolved
             if not isinstance(got, str) and not alone and not _same_curves(mine, got[0]):
                 got = _NO_CURVE    # (another feature uses the sketch as it is)
         if got == "":

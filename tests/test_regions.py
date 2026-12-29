@@ -98,6 +98,49 @@ def crossed(sense=1):
 
 
 class RegionTests(unittest.TestCase):
+    def test_indexed_circle_edges_and_region_bounds(self):
+        def circle(bad=False):
+            r = Record()
+            out = struct.pack("<H", 4)
+            for index in range(4):
+                out += r.cls("moEdgeRef_c")
+                out += struct.pack("<III", 4, 2 if bad and index == 1 else index, 5)
+                out += b"\x03\0\0\0" + bytes(4) + b"\x11" * 16
+                out += r.cls("moVertexRef_c") + b"\x22" * 60
+                out += r.ref("moFaceRep_c", 0)
+                for _ in range(3):
+                    out += r.ref(LEFT, 15)
+            return r, out
+
+        r, data = circle()
+        p = len(data)
+        data += b"\0\0\0\0\x01\0" + r.cls("moRegionBound_c") + struct.pack("<Idddd", 1, 1, 2, 3, 4)
+        got = regions._contour(data, 0, {SKETCH}, None)
+        self.assertEqual([x[:3] for x in got[0]], [(15, 15, 15)] * 4)
+        self.assertEqual(regions._region_bound(data, p)[1], (1, 2, 3, 4))
+        self.assertIsNone(regions._contour(circle(True)[1], 0, {SKETCH}, None))
+
+    def test_corner_cells_use_their_recorded_bounds_and_straight_supports(self):
+        sk = Sketch("S", 0)
+        sk.points = {1: (0, 0), 2: (1, -1), 3: (1, 1), 4: (-1, 1), 5: (-1, -1)}
+        sk.lines = [(2, 3), (4, 3), (2, 5), (4, 5)]
+        sk.circles = [(1, 1)]
+        sk.planes = [(((1, 0, 0), (0, 1, 0), (0, 0, 1)), (0, 0, 2), "test")]
+        regions_read = [[("c1", "inside")], [("c1", "outside"), ("l1", "left"), ("?9", None)],
+                        [("c1", "outside"), ("l3", "right"), ("?10", None)],
+                        [("c1", "outside"), ("l4", "left"), ("l2", "right")]]
+        q = 2 ** 0.5
+        bounds = [(0, 0, 2, 2*q), (.5, .5, 2, q), (.5, -.5, 2, q), (-.5, .5, 2, q)]
+        resolved = regions._round_corner_regions(sk, regions_read, bounds)
+        self.assertEqual(resolved, [[("c1", "inside")], [("c1", "outside"), ("l1", "left"), ("l2", "right")],
+                                    [("c1", "outside"), ("l1", "left"), ("l3", "right")],
+                                    [("c1", "outside"), ("l4", "left"), ("l2", "right")]])
+        bad = list(bounds)
+        bad[2] = (.4, -.5, 2, q)
+        self.assertIsNone(regions._round_corner_regions(sk, regions_read, bad))
+        sk.construction.add(1)
+        self.assertIsNone(regions._round_corner_regions(sk, regions_read, bounds))
+
     def read(self, *args, **kw):
         b, feats = part(*args, **kw)
         regions.read(b, feats)

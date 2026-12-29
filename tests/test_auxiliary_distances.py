@@ -21,6 +21,16 @@ def test_a_construction_distance_can_change_with_the_profile_fixed():
     assert source_freedom.auxiliary_distance(sketch(), "D1") == (2, 3)
 
 
+def test_relation_line_handles_use_the_sketch_curve_mapping():
+    s = dict(sketch(), lines=[[2, 3], [3, 4]], construction=[0, 1],
+             record_lines=[[3, 4, False, True], [2, 3, False, True]],
+             curve_of=[["line", 1, "l1"], ["line", 2, "l2"]])
+    eq = source_freedom.Equations(s)
+    assert eq.names("line", 1) == (source_freedom.LINES, (2, 3, False, True))
+    assert eq.names("line", 2) == (source_freedom.LINES, (3, 4, False, True))
+    assert eq.names("sgLineHandle", 1) == (source_freedom.LINES, (2, 3, False, True))
+
+
 def test_profile_points_fixed_points_and_locked_distances_are_rejected():
     for changes in (
         {"record_lines": [[2, 3, True, True]]},

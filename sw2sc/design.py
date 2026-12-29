@@ -3903,4 +3903,6 @@ def design_tail(name: str, feats: list[Feature], out: list, nid: int, fillets: d
         if gap is not None:
             rule.update({"gap": repr(round(gap, 9)), "corner_relief_shape": "tear"})
         d["sheet"] = {"rules": [rule], "active": f.name}
+    from . import redundant
+    redundant.mark(d["features"], d["params"])
     return d

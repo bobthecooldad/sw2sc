@@ -989,7 +989,7 @@ def rebuild(feats: list, reference: dict, name: str, cli: str | None = None, pla
             if KEEP["on"]:
                 _deadline[0] = partial_until
                 KEEP["not_compared"] = why
-                KEEP["partial"] = _partial_tree(name, feats, cli, tmp, ref_path)
+                KEEP["partial"] = _partial_tree(name, feats, cli, tmp, ref_path, saved_vertices)
             return None
         # A coil is a solid. An open reference cannot pass the solid/volume gate.
         sketches = {f.name: f.sketch for f in feats if f.kind == "sketch" and f.sketch}
@@ -1000,7 +1000,7 @@ def rebuild(feats: list, reference: dict, name: str, cli: str | None = None, pla
             if KEEP["on"]:
                 _deadline[0] = partial_until
                 KEEP["not_compared"] = "helical sweep: verification requires a closed reference solid"
-                KEEP["partial"] = _partial_tree(name, feats, cli, tmp, ref_path)
+                KEEP["partial"] = _partial_tree(name, feats, cli, tmp, ref_path, saved_vertices)
             return None
         extr = [f for f in feats if f.kind in ("boss", "cut")]
         revs = [f for f in feats if f.kind in ("revolve", "revcut")]
@@ -1062,7 +1062,7 @@ def rebuild(feats: list, reference: dict, name: str, cli: str | None = None, pla
                         return found
         if KEEP["on"]:
             _deadline[0] = partial_until
-            KEEP["partial"] = _partial_tree(name, feats, cli, tmp, ref_path)
+            KEEP["partial"] = _partial_tree(name, feats, cli, tmp, ref_path, saved_vertices)
         return None
     finally:
         _REFUSED.update(fails={}, left=[], feats=[], until=float("inf"))
@@ -1101,7 +1101,7 @@ def _suppress(d: dict, names: list) -> None:
             g["suppressed"] = True
 
 
-def _partial_tree(name: str, feats: list, cli: str, tmp: str, ref_path: str) -> dict | None:
+def _partial_tree(name: str, feats: list, cli: str, tmp: str, ref_path: str, saved_vertices=None) -> dict | None:
     """The tree built a feature at a time, each feature that doesn't build left suppressed, from
     the choices the search got furthest with. It is not the part's shape."""
     from . import fillets

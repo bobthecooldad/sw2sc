@@ -50,7 +50,9 @@ fn zeros(b: &[u8], lo: usize, hi: usize) -> bool {
 /// The offset after an edge's class, where an edge reference starts at p.
 fn edge_start(b: &[u8], p: usize) -> Option<usize> {
     let q = after(b, p, EDGE)?;
-    (matches!(b.get(q), Some(1..=3)) && zeros(b, q + 1, q + 4) && matches!(b.get(q + 4), Some(0 | 1)) && zeros(b, q + 5, q + 8)
+    let kind = matches!(b.get(q), Some(1..=3)) && matches!(b.get(q + 4), Some(0 | 1))
+        || b.get(q) == Some(&4) && matches!(b.get(q + 4), Some(0..=3));
+    (kind && zeros(b, q + 1, q + 4) && zeros(b, q + 5, q + 8)
         && matches!(b.get(q + 8), Some(4 | 5)) && zeros(b, q + 9, q + 12)).then_some(q)
 }
 
@@ -144,9 +146,15 @@ fn contour(b: &[u8], p: usize, sketches: &BTreeSet<u32>, mut known: Option<(u32,
     let count = u16_at(b, p) as usize;
     let mut p = p + 2;
     let mut edges: Vec<Written> = Vec::new();
+    let mut indexed = Vec::new();
     for n in 0..count {
-        p = search(b, p, if n == 0 { 0 } else { 100 }, edge_at)?;
-        p = if zeros(b, p, p + 2) {
+        let at = search(b, p, if n == 0 { 0 } else { 100 }, |b, p| edge_at(b, p).map(|_| p))?;
+        let header = after(b, at, EDGE)?;
+        let (kind, index) = (b[header], b[header + 4] as usize);
+        p = edge_at(b, at)?;
+        p = if kind == 4 {
+            indexed_vertex(b, p, sketches, known)?
+        } else if zeros(b, p, p + 2) {
             p + 2
         } else {
             search(b, p, 2 * WRITTEN_OUT, vertex_end).or_else(|| model_edge(b, p, sketches, known))
@@ -159,10 +167,30 @@ fn contour(b: &[u8], p: usize, sketches: &BTreeSet<u32>, mut known: Option<(u32,
             p = got.3;
             refs.push((got.0, got.2));
         }
+        if kind == 4 {
+            if count != 4 || index != n || refs[0].1.is_some() || refs[1].1.is_none()
+                || refs[1].1 != refs[2].1 || refs[2].1 != refs[3].1 { return None; }
+            indexed.push(refs[3].1);
+        }
         let own = refs.pop()?;
         edges.push((refs[1].1, refs[2].1, own.1, own.0));
     }
+    if !indexed.is_empty() && (indexed.len() != 4 || indexed.iter().any(|x| *x != indexed[0])) { return None; }
     Some((joined(edges)?, known?, p))
+}
+
+/// References after a circle vertex written as one of four indexed edges.
+fn indexed_vertex(b: &[u8], p: usize, sketches: &BTreeSet<u32>, known: Option<(u32, u32)>) -> Option<usize> {
+    (p..(p + 2 * WRITTEN_OUT).min(b.len())).find(|&start| {
+        let Some((_, key, None, mut at)) = reference(b, start, sketches, known) else { return false };
+        let mut numbers = Vec::new();
+        for _ in 0..3 {
+            let Some((_, _, number, next)) = reference(b, at, sketches, Some(key)) else { return false };
+            numbers.push(number);
+            at = next;
+        }
+        numbers[0].is_some() && numbers.iter().all(|x| *x == numbers[0])
+    })
 }
 
 /// Where the references of a model edge start, after a vertex that does not end as the others do:
@@ -211,7 +239,86 @@ fn joined(edges: Vec<Written>) -> Option<Vec<Edge>> {
 
 /// The last region choice in b[start..end], the one the extrude recorded at `end` reads: (sketch
 /// id, the edges of each region), None where there is none, or why it could not be read.
-fn picked_contours(b: &[u8], start: usize, end: usize, sketches: &BTreeSet<u32>) -> Option<Result<(u32, Vec<Vec<Edge>>), String>> {
+fn region_bound(b: &[u8], p: usize) -> Option<(Class, [f64; 4])> {
+    if b.get(p..p + 6)? != [0, 0, 0, 0, 1, 0] { return None; }
+    let (class, q) = class_at(b, p + 6)?;
+    if b.get(q..q + 4)? != [1, 0, 0, 0] { return None; }
+    let mut values = [0.0; 4];
+    for (i, v) in values.iter_mut().enumerate() {
+        *v = f64::from_le_bytes(b.get(q + 4 + 8 * i..q + 12 + 8 * i)?.try_into().ok()?);
+    }
+    (values.iter().all(|v| v.is_finite()) && values[3] > 0.0).then_some((class, values))
+}
+
+/// Resolve the straight supports of corner cells around an inscribed circle.
+/// A trimmed edge may have no separate sketch curve record. The stored bounds
+/// and straight supports must uniquely identify every selected cell.
+fn round_corner_regions(sk: &Sketch, regions: &[Region], bounds: &[[f64; 4]]) -> Option<Vec<Region>> {
+    if regions.len() != 4 || bounds.len() != 4 { return None; }
+    let circle_regions: Vec<_> = regions.iter().enumerate().filter(|(_, r)|
+        r.len() == 1 && r[0].0.starts_with('c') && r[0].1 == Some("inside")).collect();
+    let [(ci, region)] = circle_regions[..] else { return None };
+    let circle = &region[0].0;
+    let n = circle.strip_prefix('c')?.parse::<usize>().ok()?.checked_sub(1)?;
+    let &(center, radius) = sk.circles.get(n)?;
+    let &(cx, cy) = sk.points.get(&center)?;
+    if radius <= 0.0 { return None; }
+    let tol = 1e-9_f64.max(radius * 1e-6);
+    let near = |a: f64, b: f64| (a - b).abs() <= tol;
+    let mut results = Vec::new();
+    for ((axes, origin), _) in &sk.planes {
+        let local: Vec<_> = bounds.iter().map(|b| {
+            let d = [b[0] - origin[0], b[1] - origin[1], b[2] - origin[2]];
+            let dot = |u: [f64; 3]| u.iter().zip(d).map(|(a, b)| a * b).sum::<f64>();
+            (dot(axes[0]), dot(axes[1]), dot(axes[2]), b[3])
+        }).collect();
+        if !near(local[ci].0, cx) || !near(local[ci].1, cy) || !near(local[ci].3, 2.0 * 2.0_f64.sqrt() * radius) { continue; }
+        let (mut result, mut used, mut valid) = (Vec::new(), BTreeSet::new(), true);
+        for (i, region) in regions.iter().enumerate() {
+            let (x, y, z, r) = local[i];
+            if !near(z, local[ci].2) || z.abs() > tol { valid = false; break; }
+            if i == ci { result.push(vec![(circle.clone(), Some("inside"))]); continue; }
+            if region.len() != 3 || !region.contains(&(circle.clone(), Some("outside")))
+                || !near(r, 2.0_f64.sqrt() * radius)
+                || !near((x - cx).abs(), radius / 2.0) || !near((y - cy).abs(), radius / 2.0) {
+                valid = false; break;
+            }
+            let (sx, sy) = (if x > cx { 1 } else { -1 }, if y > cy { 1 } else { -1 });
+            if !used.insert((sx, sy)) { valid = false; break; }
+            let mut supports = Vec::new();
+            for (axis, target, lo, hi) in [(0, cx + sx as f64 * radius, cy, cy + sy as f64 * radius),
+                                          (1, cy + sy as f64 * radius, cx, cx + sx as f64 * radius)] {
+                let mut candidates = Vec::new();
+                for (j, &(a, b)) in sk.lines.iter().enumerate() {
+                    if sk.construction.contains(&j) { continue; }
+                    let (Some(pa), Some(pb)) = (sk.points.get(&a), sk.points.get(&b)) else { continue };
+                    let pa = [pa.0, pa.1]; let pb = [pb.0, pb.1];
+                    if !near(pa[axis], target) || !near(pb[axis], target)
+                        || pa[1-axis].min(pb[1-axis]) > lo.min(hi) + tol || pa[1-axis].max(pb[1-axis]) < lo.max(hi) - tol { continue; }
+                    let cross = (pb[0] - pa[0]) * (y - pa[1]) - (pb[1] - pa[1]) * (x - pa[0]);
+                    candidates.push((format!("l{}", j + 1), Some(if cross > 0.0 { "left" } else { "right" })));
+                }
+                if candidates.len() != 1 { break; }
+                supports.push(candidates.remove(0));
+            }
+            if supports.len() != 2 { valid = false; break; }
+            let mut remaining = supports.clone();
+            for (cid, side) in region {
+                if cid == circle || cid.starts_with('?') { continue; }
+                if let Some(n) = remaining.iter().position(|s| s == &(cid.clone(), *side)) { remaining.remove(n); }
+                else { valid = false; break; }
+            }
+            if !valid { break; }
+            let mut selected = vec![(circle.clone(), Some("outside"))];
+            selected.extend(supports);
+            result.push(selected);
+        }
+        if valid && used.len() == 3 && !results.contains(&result) { results.push(result); }
+    }
+    (results.len() == 1).then(|| results.remove(0))
+}
+
+fn picked_contours(b: &[u8], start: usize, end: usize, sketches: &BTreeSet<u32>) -> Option<Result<(u32, Vec<Vec<Edge>>, Vec<[f64; 4]>), String>> {
     let within = &b[..end.min(b.len())];
     // (the sketch's own list of its regions reads alike, a u32 from 100000 where the choice has its
     // class and the count; it lies before the class is declared, or is told by that number)
@@ -227,15 +334,18 @@ fn picked_contours(b: &[u8], start: usize, end: usize, sketches: &BTreeSet<u32>)
         }
     }
     let (count, mut p) = last?;
-    let (mut known, mut out) = (None, Vec::new());
+    let (mut known, mut out, mut bounds) = (None, Vec::new(), Vec::new());
     for n in 0..count {
         let Some((edges, at, next)) = search(b, p, if n == 0 { 0 } else { 200 }, contour_at).and_then(|q| contour(b, q, sketches, known)) else {
             return Some(Err(format!("region {} of its record does not read", n + 1)));
         };
         (known, p) = (Some(at), next);
         out.push(edges);
+        bounds.push(region_bound(b, p));
     }
-    Some(Ok((known?.0, out)))
+    let bounds: Vec<_> = bounds.into_iter().collect::<Option<Vec<_>>>()
+        .filter(|xs| xs.iter().all(|x| x.0 == xs[0].0)).unwrap_or_default().into_iter().map(|x| x.1).collect();
+    Some(Ok((known?.0, out, bounds)))
 }
 
 /// Where the class that ends at p starts, as its number or as the declaration of `name`.
@@ -964,21 +1074,24 @@ fn read_regions(b: &[u8], feats: &mut [Feature]) {
             end = feats.iter().map(|g| g.offset).filter(|x| *x > start).min().unwrap_or(b.len());
         }
         let outlines = picked_outlines(b, start, end);
-        let none = || (!outlines.is_empty()).then(|| Ok((feats[first].fid, Vec::new())));
+        let none = || (!outlines.is_empty()).then(|| Ok((feats[first].fid, Vec::new(), Vec::new())));
         let Some(got) = picked_contours(b, start, end, &ids).or_else(none) else { continue };
-        let got = got.and_then(|(id, contours)| {
+        let got = got.and_then(|(id, contours, bounds)| {
             let source = sketches[&id];
             let (from, to) = (feats[source].sketch.as_ref().unwrap(), feats[own].sketch.as_ref().unwrap());
             let shared = if source == own { None } else {
                 Some(with_construction_of(to, from).ok_or("its regions are of another sketch")?)
             };
             let to = shared.as_ref().unwrap_or(to);
-            let got = picked_regions(b, from, feats[source].offset, &contours, to, &outlines)?;
+            let (sk, mut regions) = picked_regions(b, from, feats[source].offset, &contours, to, &outlines)?;
+            if regions.iter().flatten().any(|(id, _)| id.starts_with('?')) {
+                if let Some(resolved) = round_corner_regions(&sk, &regions, &bounds) { regions = resolved; }
+            }
             // (another feature uses the sketch as it is)
-            if feats.iter().filter(|g| g.profile == f.profile).count() > 1 && !same_curves(to, &got.0) {
+            if feats.iter().filter(|g| g.profile == f.profile).count() > 1 && !same_curves(to, &sk) {
                 return Err(NO_CURVE.into());
             }
-            Ok(got)
+            Ok((sk, regions))
         });
         match got {
             Ok((sk, regions)) if regions.iter().flatten().any(|(id, _)| id.starts_with('?')) => {
@@ -1154,6 +1267,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn corner_cells_use_recorded_bounds_and_straight_supports() {
+        let mut sk = Sketch::new("S", 0);
+        sk.points.extend([(1, (0.0, 0.0)), (2, (1.0, -1.0)), (3, (1.0, 1.0)), (4, (-1.0, 1.0)), (5, (-1.0, -1.0))]);
+        sk.lines = vec![(2, 3), (4, 3), (2, 5), (4, 5)];
+        sk.circles = vec![(1, 1.0)];
+        sk.planes.push((([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], [0.0, 0.0, 2.0]), "test".into()));
+        let r = |pairs: &[(&str, Option<&'static str>)]| pairs.iter().map(|(c, s)| (c.to_string(), *s)).collect::<Region>();
+        let regions = vec![r(&[("c1", Some("inside"))]), r(&[("c1", Some("outside")), ("l1", Some("left")), ("?9", None)]),
+            r(&[("c1", Some("outside")), ("l3", Some("right")), ("?10", None)]),
+            r(&[("c1", Some("outside")), ("l4", Some("left")), ("l2", Some("right"))])];
+        let q = 2.0_f64.sqrt();
+        let mut bounds = [[0.0, 0.0, 2.0, 2.0*q], [0.5, 0.5, 2.0, q], [0.5, -0.5, 2.0, q], [-0.5, 0.5, 2.0, q]];
+        let expected = vec![r(&[("c1", Some("inside"))]), r(&[("c1", Some("outside")), ("l1", Some("left")), ("l2", Some("right"))]),
+            r(&[("c1", Some("outside")), ("l1", Some("left")), ("l3", Some("right"))]),
+            r(&[("c1", Some("outside")), ("l4", Some("left")), ("l2", Some("right"))])];
+        assert_eq!(round_corner_regions(&sk, &regions, &bounds), Some(expected));
+        bounds[2][0] = 0.4;
+        assert!(round_corner_regions(&sk, &regions, &bounds).is_none());
+        bounds[2][0] = 0.5;
+        sk.construction.insert(1);
+        assert!(round_corner_regions(&sk, &regions, &bounds).is_none());
+    }
+
+    #[test]
     fn a_curve_no_region_names_is_set_aside_where_it_meets_one() {
         let mut sk = Sketch::default();
         for (n, p) in [(0.0, 0.0), (4.0, 0.0), (4.0, 2.0), (0.0, 2.0), (2.0, -1.0), (2.0, 3.0), (1.0, 1.0)].into_iter().enumerate() {
@@ -1229,6 +1366,37 @@ mod tests {
     const LEFT: &str = "moSegmRightTrimEdgeIdRep_c";
     const RIGHT: &str = "moSegmLeftTrimEdgeIdRep_c";
     const SKETCH: u32 = 7;
+
+    #[test]
+    fn indexed_circle_edges_require_a_complete_ordered_circle() {
+        let circle = |bad: bool| {
+            let mut r = Record::default();
+            r.b.extend(4u16.to_le_bytes());
+            for index in 0..4u32 {
+                r.cls("moEdgeRef_c");
+                for n in [4, if bad && index == 1 { 2 } else { index }, 5] { r.b.extend(n.to_le_bytes()); }
+                r.b.extend([3, 0, 0, 0]);
+                r.b.extend([0; 4]);
+                r.b.extend([0x11; 16]);
+                r.cls("moVertexRef_c");
+                r.b.extend([0x22; 60]);
+                r.reference("moFaceRep_c", 0);
+                for _ in 0..3 { r.reference(LEFT, 15); }
+            }
+            r
+        };
+        let mut r = circle(false);
+        let p = r.b.len();
+        r.b.extend([0, 0, 0, 0, 1, 0]);
+        r.cls("moRegionBound_c");
+        r.b.extend(1u32.to_le_bytes());
+        for x in [1.0_f64, 2.0, 3.0, 4.0] { r.b.extend(x.to_le_bytes()); }
+        let ids = BTreeSet::from([SKETCH]);
+        let got = contour(&r.b, 0, &ids, None).unwrap();
+        assert!(got.0.iter().all(|e| (e.0, e.1, e.2) == (Some(15), Some(15), 15)));
+        assert_eq!(region_bound(&r.b, p).unwrap().1, [1.0, 2.0, 3.0, 4.0]);
+        assert!(contour(&circle(true).b, 0, &ids, None).is_none());
+    }
 
     fn head(number: u32, own: u32, styled: bool) -> Vec<u8> {
         let mut b = [number.to_le_bytes(), own.to_le_bytes()].concat();

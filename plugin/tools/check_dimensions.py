@@ -460,6 +460,20 @@ def auxiliary_distance_responds(cli, path, design, name, sketch, dim, value):
 
     if any(uses(f) for f in design["features"] if f is not feature and not f.get("suppressed")):
         return False
+
+    def references_sketch(value):
+        if isinstance(value, dict):
+            return (any(value.get(k) == feature["id"] for k in ("sketch", "profile", "path", "path_sketch"))
+                    or any(references_sketch(v) for v in value.values()))
+        return isinstance(value, list) and any(references_sketch(v) for v in value)
+
+    # A standalone construction sketch has no solid to move. Its solver may
+    # move additional construction points to maintain horizontal or vertical
+    # relations while changing the measured distance.
+    standalone = (not any(source_freedom.profile(sketch))
+                  and all(c.get("construction") for c in target["curves"])
+                  and not any(references_sketch(f) for f in design["features"]
+                              if f is not feature and not f.get("suppressed")))
     recipe = json.dumps([{"command": "sketch.inspect", "params": {"sketch": feature["id"]}}])
 
     def positions(overrides):
@@ -482,7 +496,7 @@ def auxiliary_distance_responds(cli, path, design, name, sketch, dim, value):
         after = positions(["--param", f"{name}={new!r}"])
         if (after and before.keys() == after.keys()
                 and math.isclose(math.dist(*(after[p] for p in ids)), new, abs_tol=1e-6)
-                and all(math.dist(before[p], after[p]) <= 1e-6 for p in before if p not in ids)):
+                and (standalone or all(math.dist(before[p], after[p]) <= 1e-6 for p in before if p not in ids))):
             return True
     return False
 

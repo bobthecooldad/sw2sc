@@ -132,6 +132,7 @@ fn annotate_from(b: &[u8], feats: &mut [Feature]) {
         }
     }
     annotate_depths(b, feats, &offsets);
+    inherit_shared_planes(feats);
     annotate_merges(b, feats, &offsets);
 }
 
@@ -380,8 +381,37 @@ fn add_recorded_planes(f: &Feature, sketch: &mut Sketch) {
             kept.push((frame, "the base point of its extrusion's depth".into()));
         }
     }
+    if f.reverse_direction == Some(false) {
+        let (_, v) = f.depth_end.unwrap();
+        let neg = |v: V3| v.map(|x| -x + 0.0);
+        let opposite: Vec<_> = kept.iter().filter(|((axes, _), _)| dot(v, axes[2]) < 0.0)
+            .map(|((axes, o), how)| ((([neg(axes[0]), axes[1], neg(axes[2])]), *o), how.clone()))
+            .filter(|(frame, _)| !kept.iter().any(|(k, _)| k == frame)).collect();
+        kept.splice(0..0, opposite);
+    }
     kept.append(&mut sketch.planes);
     sketch.planes = kept;
+}
+
+/// A copy with no depth of its own uses the original sketch's plane candidates,
+/// including the placement learned from the original extrusion's depth.
+fn inherit_shared_planes(feats: &mut [Feature]) {
+    let explicit: std::collections::BTreeSet<_> = feats.iter().filter(|f| f.depth_end.is_some())
+        .filter_map(|f| f.profile.clone()).collect();
+    let planes: std::collections::BTreeMap<_, _> = feats.iter().filter_map(|f|
+        Some((f.name.clone(), f.sketch.as_ref()?.planes.clone()))).collect();
+    for f in feats.iter_mut().filter(|f| f.kind == "sketch") {
+        let Some((base, suffix)) = f.name.rsplit_once('<') else { continue };
+        if !suffix.strip_suffix('>').is_some_and(|s| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()))
+            || explicit.contains(&f.name) { continue; }
+        let Some(sk) = f.sketch.as_mut() else { continue };
+        if !sk.planes.first().is_some_and(|(_, how)| how.starts_with("shared sketch: ")) { continue; }
+        let Some(source) = planes.get(base) else { continue };
+        let mut inherited: Vec<_> = source.iter().map(|(frame, how)|
+            (*frame, format!("shared sketch: {base}'s {how}"))).collect();
+        inherited.extend(sk.planes.iter().filter(|(frame, _)| !source.iter().any(|(p, _)| p == frame)).cloned());
+        sk.planes = inherited;
+    }
 }
 
 /// The depth of a second side: parameter D2, measured from the same point the opposite way.
@@ -420,7 +450,8 @@ fn annotate_depths(b: &[u8], feats: &mut [Feature], offsets: &std::collections::
                 f.depth_sides_mm = vec![("D1".into(), 1, depth), ("D2".into(), -1, second)];
             }
         }
-        let f = Feature { depth_mm: f.depth_mm, depth_end: f.depth_end, profile: f.profile.clone(), ..Feature::default() };
+        let f = Feature { depth_mm: f.depth_mm, depth_end: f.depth_end, reverse_direction: f.reverse_direction,
+            profile: f.profile.clone(), ..Feature::default() };
         let sketch = feats.iter_mut().rev().filter(|s| s.kind == "sketch" && Some(&s.name) == f.profile.as_ref()).find_map(|s| s.sketch.as_mut());
         if let Some(sketch) = sketch.filter(|s| !s.planes.is_empty() && !s.planes.iter().any(|(frame, _)| fits(&f, frame))) {
             add_recorded_planes(&f, sketch);
