@@ -795,9 +795,25 @@ def _extrude_drafts(dims: dict, b: bytes, lo: int, hi: int) -> tuple:
     second's (None for a straight side); () where it has none. Which way the walls lean is not
     read: the rebuild check tries both."""
     out = []
+    records = None
     for k in ("D3", "D4"):
         t = html.unescape(dims.get(k) or "")
-        v = _kw_angle(t, b, lo, hi) if "\u00b0" in t else None
+        v = None
+        if "\u00b0" in t:
+            shown = re.search(r"-?\d+(?:\.(\d+))?", t)
+            if shown:
+                if records is None:
+                    records = _parameter_records(b, lo, hi)
+                value, decimals = float(shown.group()), len(shown.group(1) or "")
+                for pos, name in records:
+                    raw = _param_value(b, pos) if name == k else None
+                    if raw is not None and 0 < raw < math.pi:
+                        angle = math.degrees(raw)
+                        if abs(angle - value) <= 0.5 * 10 ** -decimals + 1e-9:
+                            v = angle
+                            break
+            if v is None:
+                v = _kw_angle(t, b, lo, hi)
         out.append(v if v is not None and 0 < v < 89 else None)
     return tuple(out) if any(out) else ()
 

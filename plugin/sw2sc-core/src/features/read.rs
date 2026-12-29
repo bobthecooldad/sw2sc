@@ -4474,7 +4474,14 @@ fn absorb_surface_inputs(feats: &mut [Feature]) {
 fn extrude_drafts(dim: impl Fn(&str) -> Option<String>, b: &[u8], lo: usize, hi: usize) -> Option<[Option<f64>; 2]> {
     let out = ["D3", "D4"].map(|k| {
         let t = dim(k)?.replace("&#176;", "\u{b0}").replace("&deg;", "\u{b0}");
-        t.contains('\u{b0}').then(|| kw_angle(&t, b, lo, hi)).flatten().filter(|v| *v > 0.0 && *v < 89.0)
+        if !t.contains('\u{b0}') { return None; }
+        let named = shown_number(&t).and_then(|(v, dec)| {
+            let half = 0.5 * 10f64.powi(-dec) + 1e-9;
+            parameter_records(b, lo, hi).iter().filter(|(_, n)| n == k).filter_map(|(pos, _)| param_value(b, *pos))
+                .filter(|raw| *raw > 0.0 && *raw < std::f64::consts::PI)
+                .map(f64::to_degrees).find(|angle| (*angle - v).abs() <= half)
+        });
+        named.or_else(|| kw_angle(&t, b, lo, hi)).filter(|v| *v > 0.0 && *v < 89.0)
     });
     out.iter().any(Option::is_some).then_some(out)
 }
@@ -7024,5 +7031,23 @@ mod tests {
         assert_eq!(read(&[("D3", "5\u{b0}"), ("D4", "7\u{b0}")]), Some([Some(5.0), Some(7.0)]));
         assert_eq!(read(&[("D1", "8"), ("D3", "12")]), None);
         assert_eq!(read(&[]), None);
+    }
+
+    #[test]
+    fn draft_uses_its_named_parameter_before_other_rounded_angles() {
+        fn record(name: &str, angle: f64) -> Vec<u8> {
+            let mut b = vec![0xff, 0xfe, 0xff, name.len() as u8];
+            b.extend(name.encode_utf16().flat_map(u16::to_le_bytes));
+            b.extend([0; 8]);
+            b.extend([0xff; 4]);
+            b.extend([0; 4]);
+            b.extend([0xff, 0xfe, 0xff, 0, 0, 0]);
+            b.extend(angle.to_radians().to_le_bytes());
+            b.extend([0; 8]);
+            b
+        }
+        let b = [record("D4", 2.277714933), record("D3", 2.0)].concat();
+        let got = extrude_drafts(|k| (k == "D3").then(|| "2°".to_string()), &b, 0, b.len()).unwrap();
+        assert!((got[0].unwrap() - 2.0).abs() < 1e-12);
     }
 }
