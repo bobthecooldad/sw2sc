@@ -913,7 +913,17 @@ def _record_rounds(sk: Sketch, P: dict) -> dict:
         if edge:
             continue                        # nothing here the sketch could move
         near = lambda c, radius: math.dist(P[c], P[centre]) < 1e-9 and abs(radius - r) < 1e-9  # noqa: E731
-        cid = next((f"a{n + 1}" for n, (a, c, ctr) in enumerate(sk.arcs) if q in (a, c) and near(ctr, math.dist(P[ctr], P[a]))), None)             or next((f"c{n + 1}" for n, (c, radius) in enumerate(sk.circles) if near(c, radius)), None)
+        arc = next((n for n, (a, c, ctr) in enumerate(sk.arcs) if q in (a, c) and near(ctr, math.dist(P[ctr], P[a]))), None)
+        circle = next((n for n, (c, radius) in enumerate(sk.circles) if near(c, radius)
+                       and n not in sk.construction_circles), None)
+        # A construction arc can share the same record geometry as a drawn circle.
+        # Drive the drawn curve so the dimension changes the feature profile.
+        if circle is not None and (arc is None or _construction_arc(sk, arc)):
+            cid = f"c{circle + 1}"
+        elif arc is not None:
+            cid = f"a{arc + 1}"
+        else:
+            cid = next((f"c{n + 1}" for n, (c, radius) in enumerate(sk.circles) if near(c, radius)), None)
         if cid:
             out[nm] = kind, cid
     return out

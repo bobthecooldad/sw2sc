@@ -1619,8 +1619,14 @@ fn record_rounds(sk: &Sketch, p: &IndexMap<u32, (f64, f64)>) -> HashMap<String, 
             else { return HashMap::new() };
         if edge { continue; }   // nothing here the sketch could move
         let near = |c: u32, radius: f64| dist(p[&c], p[&centre]) < 1e-9 && (radius - r).abs() < 1e-9;
-        let arc = sk.arcs.iter().position(|&(a, c, ctr)| (q == a || q == c) && near(ctr, dist(p[&ctr], p[&a]))).map(|n| format!("a{}", n + 1));
-        let cid = arc.or_else(|| sk.circles.iter().position(|&(c, radius)| near(c, radius)).map(|n| format!("c{}", n + 1)));
+        let arc = sk.arcs.iter().position(|&(a, c, ctr)| (q == a || q == c) && near(ctr, dist(p[&ctr], p[&a])));
+        let circle = sk.circles.iter().enumerate().find(|(n, (c, radius))| near(*c, *radius) && !sk.construction_circles.contains(n)).map(|(n, _)| n);
+        // A construction arc can coincide with a drawn circle. Drive the drawn profile.
+        let cid = if let Some(n) = circle.filter(|_| arc.is_none_or(|n| construction_arc(sk, n))) {
+            Some(format!("c{}", n + 1))
+        } else {
+            arc.map(|n| format!("a{}", n + 1)).or_else(|| sk.circles.iter().position(|&(c, radius)| near(c, radius)).map(|n| format!("c{}", n + 1)))
+        };
         if let Some(cid) = cid { out.insert(d.name.clone(), (kind, cid)); }
     }
     out
@@ -7891,6 +7897,20 @@ fn both_ways_depth2(f: &Feature) -> Option<f64> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_size_drives_the_drawn_circle_before_a_coincident_construction_arc() {
+        let mut sk = Sketch::new("S", 0);
+        sk.points.extend([(1, (0.0, 0.0)), (2, (0.01, 0.0)), (3, (0.0, 0.01))]);
+        sk.arcs = vec![(2, 3, 1)];
+        sk.construction_arcs.insert(0);
+        sk.circles = vec![(1, 0.01)];
+        sk.record_circles = vec![Some((1, 2, false))];
+        sk.dims = vec![crate::features::Dim { name: "D1".into(), cls: "sgCircleDim".into(), value: 0.02,
+            handles: vec![crate::features::Handle { cls: "sgArcHandle".into(), id: 0 }] }];
+        assert_eq!(record_rounds(&sk, &sk.points)["D1"], ("diameter", "c1".to_string()));
+        sk.construction_arcs.clear();
+        assert_eq!(record_rounds(&sk, &sk.points)["D1"], ("diameter", "a1".to_string()));
+    }
     #[test]
     fn rounds_that_meet_are_taken_into_their_own_fillet() {
         use serde_json::json;

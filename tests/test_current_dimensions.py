@@ -99,6 +99,21 @@ def test_construction_rounds_only_their_records_hold_take_sizes_and_edges_take_a
     assert design._record_rounds(sk, sk.points) == {}
 
 
+def test_a_size_shared_by_a_construction_arc_and_a_drawn_circle_drives_the_circle():
+    from sw2sc import design
+    sk = features.Sketch("S", 0)
+    sk.points = {1: (0., 0.), 2: (.01, 0.), 3: (0., .01)}
+    sk.arcs = [(2, 3, 1)]
+    sk.construction_arcs = {0}
+    sk.circles = [(1, .01)]
+    sk.construction_circles = set()
+    sk.record_circles = [(1, 2, False)]
+    sk.dims = [("D1", "sgCircleDim", .02, [("sgArcHandle", 0)])]
+    assert design._record_rounds(sk, sk.points) == {"D1": ("diameter", "c1")}
+    sk.construction_arcs.clear()
+    assert design._record_rounds(sk, sk.points) == {"D1": ("diameter", "a1")}
+
+
 def test_the_unit_lengths_are_shown_in():
     raw = state("D1", .0508, (P, 0), (P, 1)) + state("D2", .00635, (P, 0), (P, 1))
     unit = lambda *shown: sketchread._shown_unit(raw, [(0, len(raw), list(shown))])
