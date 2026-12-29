@@ -239,7 +239,8 @@ impl Session {
             return None;
         }
         let m = self.run("inspect.measure", json!({}))?;
-        Some(json!({"bodies": m["bodies"], "total": m["total"], "timeline": timeline}))
+        Some(json!({"bodies": m["bodies"], "total": m["total"], "timeline": timeline,
+            "sketches": doc["sketches"], "params": doc["params"]}))
     }
 }
 

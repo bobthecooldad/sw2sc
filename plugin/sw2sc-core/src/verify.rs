@@ -124,9 +124,28 @@ pub fn eval_from(d: &Value) -> Eval {
         }
         Some(out)
     };
-    let (failed, errors): (Vec<usize>, Vec<String>) = d["timeline"].as_array().map_or((vec![], vec![]), |tl| {
+    let (mut failed, mut errors): (Vec<usize>, Vec<String>) = d["timeline"].as_array().map_or((vec![], vec![]), |tl| {
         tl.iter().enumerate().filter_map(|(k, s)| s.get("error").filter(|e| !e.is_null() && e.as_str() != Some("")).map(|e| (k, e.as_str().map_or(e.to_string(), String::from)))).unzip()
     });
+    // A sketch can fail to solve without a timeline error. Such a design cannot
+    // be edited reliably, even when its last valid solid is still measurable.
+    if let Some(sketches) = d["sketches"].as_array() {
+        for sketch in sketches {
+            let Some(status) = sketch["status"].as_str().filter(|s| *s != "solved") else { continue };
+            let name = sketch["name"].as_str().unwrap_or("sketch");
+            let index = d["timeline"].as_array().and_then(|tl| tl.iter().position(|f| f["name"] == name));
+            if index.is_some_and(|i| failed.contains(&i)) { continue; }
+            if let Some(i) = index { failed.push(i); }
+            errors.push(format!("{name}: sketch {status}"));
+        }
+    }
+    if let Some(params) = d["params"].as_array() {
+        for param in params {
+            if let Some(error) = param["error"].as_str().filter(|s| !s.is_empty()) {
+                errors.push(format!("{}: {error}", param["name"].as_str().unwrap_or("parameter")));
+            }
+        }
+    }
     let com = boxes_com(d);
     let names = d["bodies"].as_array().map_or(vec![], |b| b.iter().filter_map(|x| x["name"].as_str().map(String::from)).collect());
     let coms = d["bodies"].as_array().map_or(vec![], |b| b.iter().filter(|x| x["name"].is_string()).map(|x| v3_of(&x["center_of_mass"])).collect());
@@ -702,6 +721,18 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::collections::VecDeque;
+
+    #[test]
+    fn evaluation_reports_sketch_and_parameter_failures_without_timeline_errors() {
+        let result = eval_from(&json!({
+            "timeline": [{"name": "Sketch1", "error": null}, {"name": "Sketch2", "error": "bad feature"}],
+            "sketches": [{"name": "Sketch1", "status": "failed"}, {"name": "Sketch2", "status": "failed"},
+                         {"name": "Sketch3", "status": "solved"}],
+            "params": [{"name": "d", "error": "invalid expression"}]
+        }));
+        assert_eq!(result.failed, vec![1, 0]);
+        assert_eq!(result.errors, vec!["bad feature", "Sketch1: sketch failed", "d: invalid expression"]);
+    }
 
     #[test]
     fn imported_source_without_later_solid_features_is_decoded() {

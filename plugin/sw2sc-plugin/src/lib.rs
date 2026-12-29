@@ -473,9 +473,9 @@ impl Evaluator for HostEvaluator {
         let design = serde_json::to_vec(d).ok()?;
         if let Some(m) = self.memory.find(&design) { return Some(m.eval.clone()); }
         let r = self.run(d, &[("document.inspect", json!({"timeline": "summary", "bodies": false}))])?;
-        let timeline = r[0]["timeline"].clone();
         let (bodies, total) = self.measure_all()?;
-        let eval = eval_from(&json!({"bodies": bodies, "total": total, "timeline": timeline}));
+        let eval = eval_from(&json!({"bodies": bodies, "total": total, "timeline": r[0]["timeline"],
+            "sketches": r[0]["sketches"], "params": r[0]["params"]}));
         self.memory.keep(design, eval.clone());
         // (which body it is, asked while the design is still there: a comparison needs it)
         if eval.names.len() == 1 { self.only_body(d, &eval); }
