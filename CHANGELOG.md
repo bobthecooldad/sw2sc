@@ -5,6 +5,11 @@ Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
 
+- Remap sketch references in through-point planes when placing features, and check projected
+  corners under dimension edits in both directions.
+- Try source-linked imported sketch anchors and cylindrical shells with a recorded rim radius
+  equal to their thickness. Continue the search when an empty profile has no volume bound.
+
 - Retain collinear angles as reference dimensions when the same lines have a recorded parallel relation.
 
 - Read circular sweep diameters and write their editable profiles in Python, matching the Rust converter.

@@ -17,6 +17,11 @@ required checks.
 
 ## Completed and verified scopes
 
+The current integration also checks projected corners in both edit directions, remaps references
+in through-point planes, and tries source-linked imported sketch anchors. Focused checks passed.
+The full delivery regression for these changes is pending. General shell offsets and unsupported
+import topology remain open.
+
 | Work | Result |
 |---|---|
 | Circular bosses with large terminal rounds | A bounded rebuild candidate uses source-linked radial sections when the final round is taller than the boss and names every circular end edge. Full-shape and dimension checks remain required. |

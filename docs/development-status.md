@@ -1,5 +1,18 @@
 # Development working log
 
+## 2026-12-29: projected points, shell construction and import edges
+
+- Feature placement now remaps sketch references in through-point planes. Projected corners are
+  checked with dimension edits in both directions, since a corner can disappear on one side only.
+- A cylindrical shell can be written from its decoded bore and thickness when the recorded rim
+  radius equals the thickness. The ordinary shell remains a separate candidate.
+- Recorded sketch relations can link detached construction points to distinct imported spline
+  edges. A source-confirmed import can also be retried without snapping tolerant edges when the
+  snapped version fails a later operation. Full shape verification remains required.
+- An empty profile supplies no usable extrusion volume bound. Search continues without that bound.
+- The preceding frozen delivery run verified 127 of 200 parts by shape and dimensions, with five
+  gains and no losses against its baseline. The subsequent changes require their own full run.
+
 ## 2026-12-28: circular bosses with terminal rounds
 
 When a final round is taller than a circular boss and its source edges identify all of the boss's
