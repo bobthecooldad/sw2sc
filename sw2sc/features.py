@@ -865,7 +865,7 @@ def _draft_faces(b: bytes, recs: list, k: int | None, end: int, tags: dict, fids
 
 
 def _chamfer_second(b: bytes, recs: list, start: int, end: int) -> tuple:
-    """A chamfer's size beside its distance D1: (its angle D2, None, "D3") or (None, its second
+    """A chamfer's size beside its distance D1: (its angle D2, None, "angle") or (None, its second
     distance, that one's dimension: D3, or D2). 45 degrees where it has neither."""
     def value(dim):
         j = b.find(b"\xff\xfe\xff\x02D\x00" + dim + b"\x00", start, end)
@@ -873,7 +873,7 @@ def _chamfer_second(b: bytes, recs: list, start: int, end: int) -> tuple:
     at, second = value(b"2")
     owner = [x for x in recs if x.offset <= at][-1:] if at >= 0 else []
     if second is not None and ((owner and owner[0].cls == "moAngleParameter_c") or 0.1 < second < math.pi):
-        return round(math.degrees(second), 6), None, "D3"
+        return round(math.degrees(second), 6), None, "angle"
     for distance, dim in ((second, "D2"), (value(b"3")[1], "D3")):
         if distance is not None and 1e-7 < distance < 10:
             return None, distance * 1000, dim
