@@ -6514,6 +6514,14 @@ fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Pick
         "shell" => {
             // open at each flat face of the body so far (those fitting the face SolidWorks names first)
             let d0 = ctx.design(choices, picks, None);
+            if d0["features"].as_array().is_some_and(|out|
+                crate::shell_cylinder::shell_cylinder(ctx.feats, out, &f, 1).is_some()) {
+                let p2 = picks.with(&format!("shell_cylinder:{}", f.name), json!(true));
+                let mut seen = Vec::new();
+                if try_pick(ctx, sh, i, choices, p2, &mut seen, true, sink) {
+                    return true;
+                }
+            }
             let want = want_face(ctx, &f, &d0).map(|(k, id)| (k, id));
             let faces = ctx.body_faces(&d0);
             let mut flat: Vec<&Value> = faces.iter().filter(|x| x.get("plane_normal").is_some_and(|n| !n.is_null())).collect();

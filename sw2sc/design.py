@@ -3118,6 +3118,16 @@ def design(name: str, feats: list[Feature], choices: dict, planes: dict | None =
                         g = turned
             out.append(g)
         elif f.kind == "shell":
+            if (fillets or {}).get("shell_cylinder:" + f.name):
+                from .shell_cylinder import shell_cylinder
+                converted = shell_cylinder(feats, out, f, nid, param_name)
+                if converted is not None:
+                    sketch, cavity, _params = converted
+                    out.extend((sketch, cavity))
+                    nid += 2
+                    if f.name == upto:
+                        break
+                    continue
             got = (fillets or {}).get("shell:" + f.name)
             if got is None:
                 d = pend_tail(out, nid)
@@ -3831,7 +3841,19 @@ def design_tail(name: str, feats: list[Feature], out: list, nid: int, fillets: d
                if k in ("diameter", "depth", "cs_diameter", "cb_diameter", "cb_depth")]
     params += [{"name": param_name(f.name, f.circle_dim or "D1"), "expr": repr(round(f.circle_mm, 9)),
                 "model": True, "unit": "mm"} for f in feats if f.circle_mm is not None and f.name in written]
+    converted_shells = set()
+    shells = {f.name: f for f in feats if f.kind == "shell"}
+    if shells:
+        from .shell_cylinder import shell_cylinder
+        for i, g in enumerate(out):
+            if g["name"] in shells and g.get("type") == "extrude":
+                converted = shell_cylinder(feats, out[:i], shells[g["name"]], 0, param_name)
+                if converted:
+                    params.extend(converted[2])
+                    converted_shells.add(g["name"])
     for g in out:  # each extrude's depth as a model parameter, named after SolidWorks' D1@<feature>
+        if g["name"] in converted_shells:
+            continue
         ext = g.get("extent") if g.get("type") == "extrude" else None
         held = _end_at_sketch_point(g, feats, out) if ext else None
         if held:        # it has no depth of its own

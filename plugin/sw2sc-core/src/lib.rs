@@ -14,6 +14,7 @@ pub mod edge_regions;
 pub mod line_regions;
 pub mod tangent_regions;
 pub mod round_profiles;
+pub mod shell_cylinder;
 pub mod features;
 pub mod pyfmt;
 pub mod verify;

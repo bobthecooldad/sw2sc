@@ -3416,6 +3416,13 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
             if f.mirror_face:
                 src = next((x.name for x in feats if x.fid == f.mirror_face[1]), None)
                 want = (f.mirror_face[0], by_name.get(src))
+            from .shell_cylinder import shell_cylinder
+            from .design import param_name
+            if shell_cylinder(feats, d0["features"], f, 1, param_name):
+                p2 = dict(picked, **{"shell_cylinder:" + f.name: True})
+                _d, res = _prefix(name, feats, choices, planes, constraints, p2, f.name, cli, tmp)
+                if ok(res, i, planes) and reachable(res, i):
+                    yield from advance(choices, p2, res["volume"])
             faces = [x for x in (_body_faces(cli, d0, tmp)) if x.get("plane_normal")]
             fits = lambda x: bool(want and (lambda fc: fc and fc[0][0] == want[0] and fc[0][1] == want[1])(  # noqa: E731
                 _fl._faces(x["name"] + "|" + x["name"]) if x.get("name") else None))

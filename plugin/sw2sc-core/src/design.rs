@@ -6414,6 +6414,14 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                 }
             }
             "shell" => {
+                if pick(&format!("shell_cylinder:{}", f.name)).and_then(Value::as_bool) == Some(true) {
+                    if let Some((sketch, cavity, _)) = crate::shell_cylinder::shell_cylinder(feats, &out, f, nid) {
+                        out.extend([sketch, cavity]);
+                        nid += 2;
+                        if Some(f.name.as_str()) == upto { break; }
+                        continue;
+                    }
+                }
                 let Some(got) = pick(&format!("shell:{}", f.name)) else {
                     return pending(name, feats, planes, choices, constraints, &selected, &face_of, loose_curves(out, &ids, &sk_of), nid, &feats[fi].name.clone());
                 };
@@ -7618,7 +7626,19 @@ pub fn design_tail(name: &str, feats: &[Feature], mut out: Vec<Value>, nid: i64)
             params.push(json!({"name": pname, "expr": repr(round(f.circle_mm.unwrap(), 9)), "model": true, "unit": "mm"}));
         }
     }
+    let shells: HashMap<&str, &Feature> = feats.iter().filter(|f| f.kind == "shell")
+        .map(|f| (f.name.as_str(), f)).collect();
     for n in 0..out.len() {
+        // A shell represented by a cylindrical cut has its own thickness parameter and
+        // a radius and depth linked to the original boss dimensions.
+        if out[n]["type"] == "extrude" {
+            if let Some(shell) = out[n]["name"].as_str().and_then(|name| shells.get(name)) {
+                if let Some((_, _, ps)) = crate::shell_cylinder::shell_cylinder(feats, &out[..n], shell, 0) {
+                    params.extend(ps);
+                    continue;
+                }
+            }
+        }
         // each extrude's depth as a model parameter, named after SolidWorks' D1@<feature>
         if out[n].get("type").and_then(Value::as_str) != Some("extrude") {
             continue;
