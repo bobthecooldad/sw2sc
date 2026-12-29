@@ -4414,10 +4414,19 @@ def _inside(pt, poly) -> bool:
 
 
 def revolve_axes(sk: Sketch) -> list[str]:
-    """Lines a revolve can turn about: the sketch's lines on no closed loop (a centreline)."""
+    """Lines a revolve can turn about, with origin-aligned lines considered first."""
     in_loops = {c for ids, _ in _loops(sk) for c in ids}
     free = [n for n in range(len(sk.lines)) if f"l{n + 1}" not in in_loops]
-    return [f"l{n + 1}" for n in sorted(free, key=lambda n: n not in sk.construction)]  # centrelines first
+    def origin_axis(n):
+        a, b = (sk.points.get(p) for p in sk.lines[n])
+        if a is None or b is None:
+            return False
+        length = math.dist(a, b)
+        return (length > 1e-12 and min(math.hypot(*a), math.hypot(*b)) <= 1e-9
+                and min(abs(b[0] - a[0]), abs(b[1] - a[1])) <= length * 1e-4)
+    # A recorded line can be the sketch axis even when it is not construction
+    # geometry. Keep the original order among otherwise equal candidates.
+    return [f"l{n + 1}" for n in sorted(free, key=lambda n: (not origin_axis(n), n not in sk.construction))]
 
 
 def revolve_axis_options(sk: Sketch) -> list[dict]:

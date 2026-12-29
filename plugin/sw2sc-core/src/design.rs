@@ -5055,11 +5055,18 @@ pub fn inside(pt: (f64, f64), poly: &[(f64, f64)]) -> bool {
     c
 }
 
-/// Lines a revolve can turn about: the sketch's lines on no closed loop, centrelines first.
+/// Lines a revolve can turn about, with origin-aligned lines considered first.
 pub fn revolve_axes(sk: &Sketch) -> Vec<String> {
     let in_loops: HashSet<String> = loops(sk).into_iter().flat_map(|(ids, _)| ids).collect();
     let mut free: Vec<usize> = (0..sk.lines.len()).filter(|n| !in_loops.contains(&format!("l{}", n + 1))).collect();
-    free.sort_by_key(|n| !sk.construction.contains(n)); // stable
+    let origin_axis = |n: usize| {
+        let (a, b) = sk.lines[n];
+        let (Some(&(ax, ay)), Some(&(bx, by))) = (sk.points.get(&a), sk.points.get(&b)) else { return false };
+        let length = (bx - ax).hypot(by - ay);
+        length > 1e-12 && ax.hypot(ay).min(bx.hypot(by)) <= 1e-9
+            && (bx - ax).abs().min((by - ay).abs()) <= length * 1e-4
+    };
+    free.sort_by_key(|n| (!origin_axis(*n), !sk.construction.contains(n))); // stable
     free.into_iter().map(|n| format!("l{}", n + 1)).collect()
 }
 
@@ -5312,6 +5319,17 @@ fn continued_chain(sk: &Sketch) -> Vec<usize> {
 #[cfg(test)]
 mod profile_line_tests {
     use super::*;
+
+    #[test]
+    fn revolve_considers_origin_aligned_lines_before_diagonals() {
+        let mut sk = Sketch::new("Profile", 0);
+        sk.points.extend([(1,(0.,0.)),(2,(3.,0.0001)),(3,(1.,2.)),(4,(4.,5.))]);
+        sk.lines = vec![(3,4),(1,2)];
+        sk.construction.insert(0);
+        assert_eq!(revolve_axes(&sk), vec!["l2", "l1"]);
+        sk.points.insert(2, (3., 1.));
+        assert_eq!(revolve_axes(&sk), vec!["l1", "l2"]);
+    }
 
     #[test]
     fn isolated_cycles_can_recover_conflicting_side_flags() {
