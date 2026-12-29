@@ -1204,8 +1204,34 @@ fn plane_source_rank(source: &str) -> usize {
     usize::from(source.starts_with("plane reference before it:"))
 }
 
-/// A candidate frame lies in a planar reference face. This only orders frames
-/// already read from the file; every other frame remains a search candidate.
+/// Whether the sketch's own transform puts its profile in the part where the
+/// face-derived frames put most of it outside. This only orders the search.
+fn kept_plane_worth_trying(sk: &Sketch, lo: [f64; 3], hi: [f64; 3]) -> bool {
+    let Some(kept) = sk.kept_plane.as_ref() else { return false };
+    let pts = drawn_points(sk);
+    if pts.is_empty() || sk.planes.is_empty() { return false; }
+    let tol = REL * (0..3).map(|i| hi[i] - lo[i]).fold(1.0_f64, f64::max) + 1e-6;
+    let outside = |([x, y, _], t): &crate::features::Frame| {
+        pts.iter().filter(|(u, v)| (0..3).any(|i| {
+            let w = (t[i] + u * x[i] + v * y[i]) * 1000.0;
+            !w.is_finite() || w < lo[i] - tol || w > hi[i] + tol
+        })).count()
+    };
+    outside(kept) == 0 && sk.planes.iter().all(|(p, _)| 2 * outside(p) > pts.len())
+}
+
+/// Offer a stored sketch transform early when every face-derived frame places
+/// most of the profile outside the part's box. Keep all the original choices.
+fn prefer_kept_planes(feats: &mut [Feature], lo: [f64; 3], hi: [f64; 3]) {
+    for sk in feats.iter_mut().filter_map(|f| f.sketch.as_mut()) {
+        if !kept_plane_worth_trying(sk, lo, hi) { continue; }
+        if let Some(frame) = sk.kept_plane {
+            sk.planes.retain(|(p, _)| !same_frame(p, &frame));
+            sk.planes.push((frame, SKETCH_TRANSFORM.to_string()));
+        }
+    }
+}
+
 /// Where a sketch's drawn curves run through: the ends of its lines and arcs, its splines' points,
 /// the centres of its circles and ellipses. An arc's own centre and the points kept for relations
 /// can lie far off the part on the right plane. A sketch without such curves (a hole's) gives all
@@ -1222,6 +1248,8 @@ fn drawn_points(sk: &Sketch) -> Vec<(f64, f64)> {
     if drawn.is_empty() { at(&|p| !sk.raw_only.contains(p)) } else { drawn }
 }
 
+/// A candidate frame lies in a planar reference face. This only orders frames
+/// already read from the file; every other frame remains a search candidate.
 fn plane_has_reference_support(frame: &crate::features::Frame, planes: &[([f64; 3], f64)]) -> bool {
     let ([_, _, n], origin) = frame;
     let length = dot(n, n).sqrt();
@@ -1415,6 +1443,7 @@ pub fn rebuild_placed(feats: &mut Vec<Feature>, reference: &Value, name: &str, e
     let deadline = ev.now() + budget;
     if let (Some(lo), Some(hi)) = (rf.lo, rf.hi) {
         half_turned_planes(feats, lo, hi);
+        prefer_kept_planes(feats, lo, hi);
     }
     let until = std::rc::Rc::new(std::cell::Cell::new(deadline));
     let mut timed = Timed { inner: ev, deadline: until.clone(), seen: HashMap::new(), evals: HashMap::new(), built: vec![], unlike: HashSet::new(), hits: 0, misses: 0 };
@@ -9468,5 +9497,31 @@ mod tests {
         }
         // far more combinations than could be held: only the first few are made
         assert_eq!(Product::new(vec![8; 20]).take(3).collect::<Vec<_>>().len(), 3);
+    }
+}
+
+#[cfg(test)]
+mod kept_plane_order_tests {
+    use super::*;
+
+    #[test]
+    fn stored_transform_is_preferred_only_when_existing_frames_miss_the_box() {
+        let mut sk = Sketch::default();
+        sk.points.insert(1, (0.0, 0.030));
+        sk.circles.push((1, 0.006));
+        let face = ([[0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [-1.0, 0.0, 0.0]], [-0.006, 0.0, 0.0]);
+        let kept = ([[0.0, -1.0, 0.0], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0]], [-0.006, 0.0, 0.0]);
+        sk.planes.push((face, "face".into()));
+        sk.kept_plane = Some(kept);
+        let lo = [-9.0, -14.0, -30.0];
+        let hi = [9.0, 14.0, 12.0];
+        assert!(kept_plane_worth_trying(&sk, lo, hi));
+        sk.planes.push((kept, "already fits".into()));
+        assert!(!kept_plane_worth_trying(&sk, lo, hi));
+        sk.planes.pop();
+        sk.kept_plane = Some(face);
+        assert!(!kept_plane_worth_trying(&sk, lo, hi));
+        sk.kept_plane = None;
+        assert!(!kept_plane_worth_trying(&sk, lo, hi));
     }
 }

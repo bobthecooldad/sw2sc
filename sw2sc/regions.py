@@ -190,20 +190,23 @@ def picked_contours(b: bytes, start: int, end: int, sketches: set):
 def picked_outlines(b: bytes, start: int, end: int) -> list:
     """The outlines picked in b[start:end], in order, each as the segment numbers it is named by; none
     where the list only names the sketch they belong to."""
-    out: list = []
+    # The records can be written in a different order from their list positions.
+    by_position: dict = {}
     for m in _OUTLINE_END.finditer(b, start, end):
-        if struct.unpack("<H", m[1])[0] != len(out):
-            continue
+        position = struct.unpack("<H", m[1])[0]
         # (the count is where a longer or shorter list would have the high half of a number: 0)
         for n in range(1, min(4096, (m.start() - start - 4) // 4 + 1)):
             at = m.start() - 4 * n
             if struct.unpack_from("<H", b, at - 2)[0] == n:
-                if not out and _WHOLE_SKETCH.search(b, max(start, at - 50), at - 2):
+                if position == 0 and _WHOLE_SKETCH.search(b, max(start, at - 50), at - 2):
                     return []
-                out.append(list(struct.unpack_from(f"<{n}I", b, at)))
+                by_position.setdefault(position, list(struct.unpack_from(f"<{n}I", b, at)))
                 break
             if b[at + 2:at + 4] != b"\0\0":
                 break
+    out = []
+    while len(out) in by_position:
+        out.append(by_position[len(out)])
     return out
 
 

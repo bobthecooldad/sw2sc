@@ -981,6 +981,8 @@ def rebuild(feats: list, reference: dict, name: str, cli: str | None = None, pla
         if not ref or not (ref["volume"] or ref["area"]):
             return None
         LAST["ref"] = ref
+        if ref.get("lo") and ref.get("hi"):
+            _prefer_kept_planes(feats, ref["lo"], ref["hi"])
         why = _reference_has_no_volume(feats, reference, ref)
         if why:
             stop(name, why)
@@ -1493,6 +1495,31 @@ def _reference_planes(cli, ref_path):
         return []
 
 
+def _kept_plane_worth_trying(sk, lo, hi):
+    """Whether the stored transform fits the box when most points of each other frame miss."""
+    if not sk.kept_plane or not sk.planes:
+        return False
+    pts = _drawn_points(sk)
+    if not pts:
+        return False
+    tol = REL * max(1.0, *(b - a for a, b in zip(lo, hi))) + 1e-6
+
+    def outside(frame, origin):
+        x, y, _ = frame
+        return sum(any(not math.isfinite(w := (origin[i] + u*x[i] + v*y[i])*1000)
+                       or w < lo[i] - tol or w > hi[i] + tol for i in range(3))
+                   for u, v in pts)
+
+    return outside(*sk.kept_plane) == 0 and all(2*outside(r, o) > len(pts) for r, o, _ in sk.planes)
+
+
+def _prefer_kept_planes(feats, lo, hi):
+    for f in feats:
+        sk = f.sketch
+        if sk and _kept_plane_worth_trying(sk, lo, hi):
+            sk.add_plane(sk.kept_plane, "the sketch's transform")
+
+
 def _drawn_points(sk):
     """Where a sketch's drawn curves run through: the ends of its lines and arcs, its splines'
     points, the centres of its circles and ellipses. An arc's own centre and the points kept for
@@ -1709,7 +1736,8 @@ def _search(name, feats, extr, revs, sk_list, options, rev_opts, path, cli, ref,
         # circles and arcs drawn where the part has a round face of that size about their axis
         extruded = any(g.kind in ("boss", "cut") for g in users)
         off_rounds = -_on_rounds(f.sketch, frame, faces) if extruded and faces else 0
-        return (unrecorded, unsupported, center_rank, _end_face_plane_rank(feats, f.name, f.sketch.planes[k][2]), off_rounds, on_edges, outside(f, k), aligned,
+        worked_out = f.sketch.planes[k][2] != "the sketch's transform"
+        return ((unrecorded, unsupported), worked_out, center_rank, _end_face_plane_rank(feats, f.name, f.sketch.planes[k][2]), off_rounds, on_edges, outside(f, k), aligned,
                 _plane_source_rank(f.sketch.planes[k][2]) if guided else 0)
     plane_orders = [sorted(range(len(f.sketch.planes)), key=lambda k, f=f: frame_rank(f, k)) for f in sk_list]
     shown = {"sweeps:" + f.name: frozenset(turned) for f, order in zip(sk_list, plane_orders) if order and edges

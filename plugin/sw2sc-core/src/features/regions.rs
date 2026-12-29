@@ -261,24 +261,24 @@ fn whole_sketch(b: &[u8], p: usize) -> bool {
 /// The outlines picked in b[start..end], in order, each as the segment numbers it is named by; none
 /// where the list only names the sketch they belong to.
 fn picked_outlines(b: &[u8], start: usize, end: usize) -> Vec<Vec<u32>> {
-    let (mut out, mut p, end) = (Vec::new(), start, end.min(b.len()));
+    // The records can be written in a different order from their list positions.
+    let (mut by_position, mut p, end) = (BTreeMap::new(), start, end.min(b.len()));
     while p + 22 <= end {
         let x = &b[p..p + 22];
         if x[..2] == [1, 0] && x[4..10] == [0, 0, 1, 0, 0, 0] && x[10..] == [0xff; 12] {
-            if u16_at(b, p + 2) as usize == out.len() {
-                // (the count is where a longer or shorter list would have the high half of a number: 0)
-                for n in 1..4096.min((p - start).saturating_sub(4) / 4 + 1) {
-                    let at = p - 4 * n;
-                    if u16_at(b, at - 2) as usize == n {
-                        if out.is_empty() && whole_sketch(b, at - 2) {
-                            return out;
-                        }
-                        out.push((0..n).map(|k| u32_at(b, at + 4 * k)).collect());
-                        break;
+            let position = u16_at(b, p + 2) as usize;
+            // (the count is where a longer or shorter list would have the high half of a number: 0)
+            for n in 1..4096.min((p - start).saturating_sub(4) / 4 + 1) {
+                let at = p - 4 * n;
+                if u16_at(b, at - 2) as usize == n {
+                    if position == 0 && whole_sketch(b, at - 2) {
+                        return Vec::new();
                     }
-                    if b[at + 2..at + 4] != [0, 0] {
-                        break;
-                    }
+                    by_position.entry(position).or_insert_with(|| (0..n).map(|k| u32_at(b, at + 4 * k)).collect());
+                    break;
+                }
+                if b[at + 2..at + 4] != [0, 0] {
+                    break;
                 }
             }
             p += 22;
@@ -286,7 +286,7 @@ fn picked_outlines(b: &[u8], start: usize, end: usize) -> Vec<Vec<u32>> {
             p += 1;
         }
     }
-    out
+    (0..).map_while(|position| by_position.remove(&position)).collect()
 }
 
 /// The edges of a region as closed runs, each edge naming the ones before and after it. An outline
@@ -1655,6 +1655,16 @@ mod tests {
             b.extend([5, 0, 0, 0, 5, 0, 0, 0]);
         }
         b
+    }
+
+    #[test]
+    fn outline_positions_can_be_written_out_of_order() {
+        let b = outlines(&[&[12], &[27]]);
+        let (first, second) = b.split_at(b.len() / 2);
+        let reversed = [second, first].concat();
+        assert_eq!(picked_outlines(&reversed, 0, reversed.len()), vec![vec![12], vec![27]]);
+        // A missing first position does not turn a later outline into the first one.
+        assert!(picked_outlines(second, 0, second.len()).is_empty());
     }
 
     #[test]

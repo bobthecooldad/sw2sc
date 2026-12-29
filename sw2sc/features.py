@@ -462,6 +462,8 @@ class Sketch:
                 self.point_order = list(self.points)
             self.points[0] = (0.0, 0.0)
 
+    kept_plane: tuple | None = None                    # the sketch's own stored transform
+
     def add_plane(self, plane, how: str, first: bool = False) -> None:
         if isinstance(plane, list):   # candidates (a face whose axes aren't stored)
             for one in (reversed(plane) if first else plane):
@@ -1683,6 +1685,22 @@ def read(sw) -> list[Feature] | None:
             if any(abs(c) > 1e-12 for c in offset):
                 origin = tuple(sum(offset[j] * axes[j][k] for j in range(3)) for k in range(3))
                 sk.add_plane((axes, origin), how + ", its offset in the plane's axes")
+    # The sketch's own transform supplies its in-plane axes and origin. Keep it
+    # at the height of the face-derived plane.
+    from .planes import sketch_transforms
+    for f in out:
+        if f.kind != "sketch" or not f.sketch.planes:
+            continue
+        sk = f.sketch
+        axes, origin, _ = sk.planes[0]
+        normal = axes[2]
+        dot = lambda a, c: sum(x * y for x, y in zip(a, c))
+        matches = [(r, o) for r, o in sketch_transforms(b, sk.offset, sk.end)
+                   if abs(dot(r[2], normal)) > 1 - 1e-9]
+        if matches:
+            r, o = matches[-1]
+            shift = dot(origin, normal) - dot(o, normal)
+            sk.kept_plane = (r, tuple(o[k] + shift * normal[k] for k in range(3)))
     # a sketch whose own origin is not where the model's falls on its plane keeps the model's as a
     # point of outside geometry: geometry drawn on that point also has its plane tried shifted so
     from .design import _displaced_origin
