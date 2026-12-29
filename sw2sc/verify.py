@@ -2364,6 +2364,8 @@ def _prefix_design(name, feats, choices, planes, constraints, picked, upto):
     # Pending designs normally retain later sketches for dimension reporting.
     # Those sketches can fail to solve and prevent evaluation of this prefix.
     end = next((i + 1 for i, f in enumerate(feats) if f.name == upto), len(feats))
+    from . import thread_profiles
+    end = thread_profiles.prefix_end(feats, end)
     prefix = feats[:end]
     # Sheet rules can be recorded after the feature they govern.
     if any(f.kind.startswith("sheet") or f.kind == "thicken" for f in prefix):

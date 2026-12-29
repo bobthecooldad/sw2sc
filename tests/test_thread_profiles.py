@@ -32,6 +32,14 @@ def example():
 
 
 class ThreadProfiles(unittest.TestCase):
+    def test_thread_prefix_keeps_the_source_profile(self):
+        feats, _ = example()
+        self.assertEqual(thread_profiles.prefix_end(feats, 1), 1)
+        self.assertEqual(thread_profiles.prefix_end(feats, 2), 4)
+        self.assertEqual(thread_profiles.prefix_end(feats, 3), 3)
+        feats[-1].sketch.lines.pop()
+        self.assertEqual(thread_profiles.prefix_end(feats, 2), 2)
+
     def test_source_profile_extends_bore_and_restores_its_core(self):
         feats, out = example()
         self.assertEqual(thread_profiles.apply(feats, out, 4), 6)

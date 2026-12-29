@@ -755,7 +755,7 @@ impl Ctx<'_> {
         // A pending design includes later sketches for dimension reporting.
         // Prefix evaluation must remain independent of their solver results.
         let end = upto.and_then(|name| self.feats.iter().position(|f| f.name == name))
-            .map_or(self.feats.len(), |i| i + 1);
+            .map_or(self.feats.len(), |i| crate::thread_profiles::prefix_end(self.feats, i + 1));
         let adjusted;
         let picks = if self.dimensions_only {
             adjusted = picks.with("dimensions_only", json!(true));

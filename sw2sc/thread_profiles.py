@@ -47,6 +47,11 @@ def profile(feats, thread):
     return {'x': x, 'inward': y, 'origin': [v * 1000 for v in origin], 'pitch': pitch, 'width': width, 'depth': depth}
 
 
+def prefix_end(feats, end):
+    """Keep a thread's following source profile when evaluating its prefix."""
+    return end + 2 if end and end <= len(feats) and profile(feats, feats[end - 1]) else end
+
+
 def apply(feats, out, nid):
     """Apply a selected candidate only when its source bore and profile agree."""
     for thread in (f for f in feats if f.kind == 'thread'):

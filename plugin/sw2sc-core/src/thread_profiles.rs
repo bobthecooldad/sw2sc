@@ -100,6 +100,16 @@ pub fn profile(feats: &[Feature], thread: &Feature) -> Option<Profile> {
     })
 }
 
+/// The thread's following plane and sketch describe the thread itself. Keep
+/// them available when evaluating a prefix that stops at the thread.
+pub(crate) fn prefix_end(feats: &[Feature], end: usize) -> usize {
+    if end > 0 && end <= feats.len() && profile(feats, &feats[end - 1]).is_some() {
+        end + 2
+    } else {
+        end
+    }
+}
+
 /// Apply a selected candidate after the normal parameter expressions have been written.
 pub fn apply(feats: &[Feature], out: &mut Vec<Value>, mut nid: i64) -> i64 {
     for thread in feats.iter().filter(|f| f.kind == "thread") {
@@ -339,6 +349,14 @@ mod tests {
         sketch.planes.push((actual, "rotation in its plane reference".into()));
         assert_eq!(profile(&feats, &feats[1]).unwrap().origin, [-2.5, 0.0, 15.0]);
         assert_eq!(apply(&feats, &mut out, 4), 6);
+    }
+
+    #[test]
+    fn a_thread_prefix_keeps_its_source_profile_available() {
+        let (feats, _) = example();
+        assert_eq!(prefix_end(&feats, 1), 1);
+        assert_eq!(prefix_end(&feats, 2), 4);
+        assert_eq!(prefix_end(&feats, 3), 3);
     }
 
     #[test]
