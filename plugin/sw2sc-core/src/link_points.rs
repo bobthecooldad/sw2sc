@@ -127,6 +127,16 @@ fn nudged(design: &Value, n: usize, by: f64) -> Option<Value> {
     Some(out)
 }
 
+/// Try a small local edit when a larger edit crosses a change in topology.
+fn nudged_near(design: &Value, n: usize, direction: f64) -> Option<Value> {
+    let value: f64 = design["params"][n]["expr"].as_str()?.parse().ok()?;
+    let delta = 1e-4_f64.min(value.abs() * 1e-4);
+    if delta == 0.0 { return None; }
+    let mut out = design.clone();
+    out["params"][n]["expr"] = json!(format!("{}", value + direction * delta));
+    Some(out)
+}
+
 /// `linked` without the projections of each sketch that fails when a dimension is edited either
 /// way, where `design`, without any, takes an edit: a corner can be named by faces that meet elsewhere,
 /// or not at all, at other sizes. None where no projection is left.
@@ -139,15 +149,29 @@ fn hold_under_edits(design: &Value, mut linked: Value, ev: &mut dyn Evaluator) -
         if tied(&linked).is_empty() {
             break;
         }
-        // A corner can survive an edit in one direction and disappear in the other.
+        // An edit may cross a topological boundary in one direction. A projection
+        // remains useful when the dimension can be edited in at least one direction.
+        let mut lost = None;
+        let mut survives = false;
         for by in NUDGES {
             let Some(with) = nudged(&linked, n, by).and_then(|d| ev.evaluate(&d)) else { continue };
             if with.errors.is_empty() {
-                continue;
+                survives = true;
+                break;
             }
             if !nudged(design, n, by).and_then(|d| ev.evaluate(&d)).is_some_and(|r| r.errors.is_empty()) {
                 continue;
             }
+            // A larger edit may cross a topological boundary while the projection
+            // remains valid locally. Keep it when the same direction works nearby.
+            if nudged_near(&linked, n, (by - 1.0).signum()).and_then(|d| ev.evaluate(&d)).is_some_and(|r| r.errors.is_empty()) {
+                survives = true;
+                break;
+            }
+            lost.get_or_insert(with);
+        }
+        if survives { continue; }
+        if let Some(with) = lost {
             let all = tied(&linked);
             let named: Vec<usize> = all.iter().copied().filter(|&i| {
                 let name = format!("{}:", linked["features"][i]["name"].as_str().unwrap_or(""));
@@ -165,11 +189,12 @@ fn hold_under_edits(design: &Value, mut linked: Value, ev: &mut dyn Evaluator) -
 mod tests {
     use super::*;
 
-    struct EditEvaluator;
+    struct EditEvaluator { low: f64, high: f64 }
 
     impl Evaluator for EditEvaluator {
         fn evaluate(&mut self, d: &Value) -> Option<crate::verify::Eval> {
-            let loses_corner = d["params"][0]["expr"].as_str()?.parse::<f64>().ok()? < 1.0
+            let value = d["params"][0]["expr"].as_str()?.parse::<f64>().ok()?;
+            let loses_corner = (value < self.low || value > self.high)
                 && d["features"][0]["sketch"].get("links").is_some();
             Some(crate::verify::Eval { errors: if loses_corner { vec!["Sketch1: projected vertex is lost".into()] } else { vec![] }, ..Default::default() })
         }
@@ -180,12 +205,30 @@ mod tests {
     }
 
     #[test]
-    fn a_corner_must_survive_edits_in_both_directions() {
+    fn a_corner_lost_in_both_directions_is_removed() {
         let original = json!({"params": [{"expr": "1"}], "features": [{"name": "Sketch1", "sketch": {"points": []}}]});
         let mut linked = original.clone();
         linked["features"][0]["sketch"]["links"] = json!([{"id": "j1"}]);
-        let result = hold_under_edits(&original, linked, &mut EditEvaluator);
+        let result = hold_under_edits(&original, linked, &mut EditEvaluator { low: 1.02, high: f64::INFINITY });
         assert!(result.is_none());
+    }
+
+    #[test]
+    fn a_corner_that_survives_one_direction_is_kept() {
+        let original = json!({"params": [{"expr": "1"}], "features": [{"name": "Sketch1", "sketch": {"points": []}}]});
+        let mut linked = original.clone();
+        linked["features"][0]["sketch"]["links"] = json!([{"id": "j1"}]);
+        let result = hold_under_edits(&original, linked, &mut EditEvaluator { low: 1.0, high: f64::INFINITY });
+        assert!(result.is_some());
+    }
+
+    #[test]
+    fn a_projection_that_survives_local_edits_is_kept() {
+        let original = json!({"params": [{"expr": "1"}], "features": [{"name": "Sketch1", "sketch": {"points": []}}]});
+        let mut linked = original.clone();
+        linked["features"][0]["sketch"]["links"] = json!([{"id": "j1"}]);
+        let result = hold_under_edits(&original, linked, &mut EditEvaluator { low: 0.995, high: 1.005 });
+        assert!(result.is_some());
     }
 
     #[test]
