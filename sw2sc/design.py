@@ -3063,8 +3063,15 @@ def design(name: str, feats: list[Feature], choices: dict, planes: dict | None =
             ai, sign = choices.get(f.name, (0, 1))
             op = "new_body" if first else ("cut" if f.kind == "revcut" else "join")
             closure = (fillets or {}).get("revolve_profile:" + f.name)
+            region = (fillets or {}).get("line_region:" + f.profile)
+            region_loops = None
+            if region is not None:
+                from .line_regions import line_regions
+                plan = line_regions(sk)
+                if plan and 0 <= region < len(plan[1]):
+                    region_loops = [plan[1][region]]
             out.append({"id": nid, "name": f.name, "type": "revolve", "sketch": ids[f.profile], "suppressed": False,
-                        "operation": op, "profiles": {"type": "curves", "loops": rounded_loops.get(f.name) or ([closure["loop"]] if closure else profile_loops(sk))},
+                        "operation": op, "profiles": {"type": "curves", "loops": rounded_loops.get(f.name) or region_loops or ([closure["loop"]] if closure else profile_loops(sk))},
                         "axis": ({"type": "sketch_axis", "axis": "y"} if f.name in rounded_loops else
                                  {"type": "sketch_axis", "axis": closure["axis"]} if closure else axes[ai % len(axes)]),
                         "angle": repr(round(sign * f.angle_deg, 9)), "convention": "sketch_normal",

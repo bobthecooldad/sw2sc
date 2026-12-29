@@ -3075,6 +3075,19 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                 edges = [e for r in _edge_answers(d, cli, tmp) or [] for e in r.get("edges", [])]
             for way in ways(sk, own, edges, sk.planes[min(planes.get(f.profile, 0), len(sk.planes) - 1)][:2]) if sk.planes else []:
                 yield from step(i, choices, dict(picked, **{"edges:" + f.profile: way}), vol, planes)
+        if (f.kind in ("revolve", "revcut") and f.profile and f.selected_loops is None
+                and "line_regions_tried:" + f.profile not in picked
+                and not any(k.startswith("line_region:") for k in picked)
+                and sum(g.profile == f.profile for g in feats) == 1 and not f.regions):
+            from .line_regions import line_regions
+            sk = next((g.sketch for g in feats if g.name == f.profile), None)
+            plan = line_regions(sk) if sk else None
+            if plan:
+                base = dict(picked, **{"line_regions_tried:" + f.profile: True})
+                for n in range(len(plan[1])):
+                    yield from step(i, choices, dict(base, **{"line_region:" + f.profile: n}), vol, planes)
+                yield from step(i, choices, base, vol, planes)
+                return
         if f.kind in ("revolve", "revcut") and f.profile and "revolve_profile:" + f.name not in picked:
             from .profile_candidates import revolve_closures
             sk = next((g.sketch for g in feats if g.name == f.profile), None)

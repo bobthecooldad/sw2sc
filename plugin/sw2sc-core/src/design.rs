@@ -6108,6 +6108,13 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                                    "operation": op, "profiles": {"type": "curves", "loops": profile_loops(sk)},
                                    "axis": axes[ai.rem_euclid(axes.len() as i64) as usize],
                                    "angle": repr(round(sign * f.angle_deg, 9)), "convention": "sketch_normal"});
+                if let Some(n) = pick(&format!("line_region:{prof}")).and_then(Value::as_u64) {
+                    if let Some((_, outlines)) = crate::line_regions::line_regions(sk) {
+                        if let Some(outline) = outlines.get(n as usize) {
+                            g["profiles"] = json!({"type": "curves", "loops": [outline]});
+                        }
+                    }
+                }
                 if let Some(loops) = rounded_loops.get(&f.name) {
                     g["profiles"] = json!({"type": "curves", "loops": loops});
                     g["axis"] = json!({"type": "sketch_axis", "axis": "y"});
