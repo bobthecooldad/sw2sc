@@ -46,6 +46,7 @@ class ThreadProfiles(unittest.TestCase):
         self.assertEqual(out[0]['plane']['plane']['x_dir'], [0, 1, 0])
         self.assertEqual(out[1]['extent']['distance'], '(Cut_D1) + 0.646188021535')
         self.assertEqual(out[2]['designation'], 'Custom 5.866025x0.800000x60')
+        self.assertEqual(out[2]['series'], 'custom')
         self.assertEqual(out[2]['length'], 'Cut_D1')
         self.assertEqual(out[2]['from'], [-2.5, 0, 14.999])
         self.assertEqual(out[3]['plane']['distance'], '-(Cut_D1)')

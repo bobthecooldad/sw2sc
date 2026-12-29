@@ -274,6 +274,7 @@ pub fn apply(feats: &[Feature], out: &mut Vec<Value>, mut nid: i64) -> i64 {
         g["face"] = json!([0, 1, 2].map(|k| form.origin[k] + inward[k] * cut_depth / 2.0));
         g["from"] = json!([0, 1, 2].map(|k| form.origin[k] + inward[k] * 0.001));
         g["designation"] = json!(format!("Custom {major:.6}x{:.6}x60", form.pitch));
+        g["series"] = json!("custom");
         g["hand"] = json!(hand);
         g["start_on_face"] = json!(true);
         g["offset"] = json!(format!("{:.12}", form.width / 2.0));
@@ -334,6 +335,7 @@ mod tests {
         assert_eq!(out[0]["plane"]["plane"]["x_dir"], json!([0.0, 1.0, 0.0]));
         assert_eq!(out[1]["extent"]["distance"], "(Cut_D1) + 0.646188021535");
         assert_eq!(out[2]["designation"], "Custom 5.866025x0.800000x60");
+        assert_eq!(out[2]["series"], "custom");
         assert_eq!(out[2]["length"], "Cut_D1");
         assert_eq!(out[3]["plane"]["distance"], "-(Cut_D1)");
         assert_eq!(out[4]["operation"], "join");

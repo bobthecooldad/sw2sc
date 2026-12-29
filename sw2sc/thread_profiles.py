@@ -113,7 +113,7 @@ def apply(feats, out, nid):
         g = out[ti]
         g['face'] = [a + b * source_cut.depth_mm / 2 for a, b in zip(form['origin'], inward)]
         g['from'] = [a + b * 0.001 for a, b in zip(form['origin'], inward)]
-        g.update(designation=f'Custom {major:.6f}x{pitch:.6f}x60', hand=hand, start_on_face=True,
+        g.update(designation=f'Custom {major:.6f}x{pitch:.6f}x60', series='custom', hand=hand, start_on_face=True,
                  offset=f'{width / 2:.12f}', extent='length', length=original, face_as_drawn=True)
         core_name = thread.name + ' Core'
         core_sketch = {'id': nid, 'name': core_name + ' Sketch', 'type': 'sketch', 'suppressed': False,
