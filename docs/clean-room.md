@@ -29,6 +29,9 @@ Another converter's code, whatever its licence, is read only once its authors sa
 ## How the formats were learned
 Record each new finding here.
 
+- A Toolbox part's configuration name is its designation (`ISO 4762 M8 x 45 - 28N`,
+  `Washer ISO 7089 - 10`), read in public GrabCAD parts; assemblies name the Toolbox files they
+  use by path.
 - Equal-circle relations can corroborate a unique alternative centre when only one
   of the two radii can be recovered from the sketch's recorded points. A complete
   permutation of centres can also be recovered from independently dimensioned
