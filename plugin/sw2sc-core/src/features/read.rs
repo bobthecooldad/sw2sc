@@ -1416,6 +1416,15 @@ fn depth(b: &[u8], recs: &[Record], k: usize, end: usize) -> Option<f64> {
     None
 }
 
+/// The exact value in a named extrusion length parameter, converted from metres to mm.
+fn length_parameter_mm(b: &[u8], recs: &[Record], feature: usize, end: usize, name: &str) -> Option<f64> {
+    recs.iter()
+        .filter(|r| r.offset > feature && r.offset < end && r.cls == "moLengthParameter_c")
+        .find(|r| planes::name(b, r).as_deref() == Some(name))
+        .and_then(|r| param_value(b, data_start(b, r)))
+        .map(|m| m * 1000.0)
+}
+
 /// The sides of a two-direction extrude, read from its length parameters: each record of
 /// feature-depth size keeps its depth twice - unsigned where `param_value` reads it, and signed
 /// in the band of bytes after it. Two distinct names whose signed echoes oppose are the both-ways signal:
@@ -1531,6 +1540,23 @@ mod raw_end_spec_tests {
         assert!(raw_end_specs(&b, 0, b.len()-1).is_empty());
         b[22] = 0;
         assert!(raw_end_specs(&b, 0, b.len()).is_empty());
+    }
+
+    #[test]
+    fn named_length_parameter_is_read_in_millimetres() {
+        let mut b = vec![0];
+        let raw_metres = 0.00037f64;
+        let offset = b.len();
+        b.extend([0xff, 0xff, 1, 0, 0, 0]);
+        b.extend([0x12, 0x80, 0xff, 0xfe, 0xff, 3, b'D', 0, b'1', 0, b'9', 0]);
+        b.extend([0; 8]);
+        b.extend([0xff; 4]);
+        b.extend([0; 6]);
+        b.extend(raw_metres.to_le_bytes());
+        let recs = [Record { offset, number: 1, cls: "moLengthParameter_c".into(), new_class: true }];
+        let value = length_parameter_mm(&b, &recs, 0, b.len(), "D19").unwrap();
+        assert!((value - raw_metres * 1000.0).abs() < 1e-12);
+        assert!(length_parameter_mm(&b, &recs, 0, b.len(), "D1").is_none());
     }
 }
 
@@ -2588,7 +2614,10 @@ fn read_stream(sw: &SwFile, stream: &str) -> Option<Vec<Feature>> {
             }
             // "From: Offset"'s distance, where the records say the feature has one (`extrudeends`)
             let offset = kw_element(&kw, nm).and_then(|i| kw_dims(&i).into_iter().find(|d| d.0 == "D19")).map(|d| d.1);
-            f.start_offset_mm = kw_length(offset.as_deref(), b, r.offset, end, &mut unit).filter(|&mm| mm > 0.0);
+            f.start_offset_mm = kw_length(offset.as_deref(), b, r.offset, end, &mut unit).filter(|&mm| mm > 0.0)
+                .or_else(|| offset.as_deref().and_then(shown_number).filter(|&(v, _)| v == 0.0)
+                    .and_then(|_| length_parameter_mm(b, &recs, r.offset, end, "D19"))
+                    .filter(|&mm| mm > 0.0));
             match dep {
                 None => f.through_all = true,
                 Some(d) => f.depth_mm = Some(d * 1000.0),

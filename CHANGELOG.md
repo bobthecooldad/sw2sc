@@ -5,19 +5,25 @@ Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
 
+- Read a From: Offset start on a through-all cut and keep the cut through all: one public part
+  (RJ45) now rebuilds from its features with its shape checked.
+- Recover coincident mates stored as two plain face references where the faces already meet: 36
+  more joints on two public assemblies, with no part moved.
 - Add a table from SolidWorks Toolbox fastener designations to SolidCraft 0.79.0's Insert
   Fastener sizes, with its gaps (`sw2sc/fasteners.py`, `docs/fasteners.md`).
 - Assembly import writes SolidCraft's own fastener for a Toolbox part whose file is missing, or
   whose size's solid the file doesn't hold, where it fills the box SolidWorks saved.
 - Read the feature tree of a Toolbox part from the configuration it was saved in: five public
   fasteners that had no feature list now list their features.
-
 - Recover concentric mates whose two sides are stored as plain face references: eight more
   joints on one public assembly, with every part staying where SolidWorks placed it.
 - Read end type 1 as through all on extruded bosses and cuts, instead of keeping a leftover
   blind distance from the records.
 - Read the path of a curve-driven pattern from its one sketch reference when the path is a spline
   or a sketch already used elsewhere.
+- Run a curve-driven pattern along a construction line of its path sketch, the copies spread
+  equally from end to end: the pattern copies on two public parts now move by exactly what the
+  saved solid shows. Neither part converts fully yet (rounds still fail to build).
 - Try each connected curve chain of a curve-driven pattern's path sketch, and keep the pattern
   pointing at its path sketch when the tree is kept over an imported body. Two parts gain a
   pattern in their tree; neither matches the original shape yet.
