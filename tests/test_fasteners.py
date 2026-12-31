@@ -47,5 +47,26 @@ class FastenerTableTests(unittest.TestCase):
         self.assertIsNone(f.inch_size("hex_cap_screw_inch", 0.19, 32))
 
 
+class PlacementTests(unittest.TestCase):
+    def moved(self, m, p):
+        return [sum(m[c][r] * p[c] for c in range(3)) + m[3][r] for r in range(3)]
+
+    def test_screw_head_goes_to_the_low_end(self):
+        # M3 x 12: SolidCraft's head is above z = 0, the saved box runs along x
+        m = f.placement("socket_head_cap_screw", [-2.75, -2.75, -12, 2.75, 2.75, 3], [0, -2.75, -2.75, 15, 2.75, 2.75])
+        self.assertEqual(self.moved(m, (0, 0, 3))[0], 0)    # top of the head
+        self.assertEqual(self.moved(m, (0, 0, -12))[0], 15)  # tip
+
+    def test_wrong_size_is_refused(self):
+        self.assertIsNone(f.placement("socket_head_cap_screw", [-2.75, -2.75, -12, 2.75, 2.75, 3], [0, -2.75, -2.75, 11, 2.75, 2.75]))
+
+    def test_washer_and_nut(self):
+        m = f.placement("washer", [-5, -5, 0, 5, 5, 1], [-1, -5, -5, 0, 5, 5])
+        ends = sorted(self.moved(m, (0, 0, z))[0] for z in (0, 1))
+        self.assertEqual(ends, [-1, 0])
+        m = f.placement("hex_nut", [-13.856, -12, 0, 13.856, 12, 14.8], [-12, -13.856, -15.9, 12, 13.856, 0])
+        self.assertIsNotNone(m)
+
+
 if __name__ == "__main__":
     unittest.main()

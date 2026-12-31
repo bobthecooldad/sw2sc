@@ -20,6 +20,7 @@ use crate::assembly::{add_joints_on_frames, add_patterns, local_patterns, attrs,
 use crate::cli::CliEvaluator;
 use crate::container::Container;
 use crate::convert::{convert_part, convert_solid, Report, METADATA_KEY};
+use crate::fasteners;
 use crate::step::{configurations_with_solid, keep_configuration, VERSION};
 use crate::swfile::SwFile;
 
@@ -80,6 +81,8 @@ pub struct Doc {
     /// has several configurations to choose from.
     pub bounds: Option<[f64; 6]>,
     pub several: bool,
+    /// Of a part: what SolidCraft's library has for the configuration placed.
+    pub fastener: Option<fasteners::Match>,
     /// The file to write, its name alone.
     pub out: String,
 }
@@ -184,7 +187,7 @@ struct Planner<'a> {
     /// Definitions planned already, by their id in the tree; parts also by their file and the
     /// configuration whose solid they take.
     done: HashMap<String, Target>,
-    part_of: HashMap<(String, Option<usize>), usize>,
+    part_of: HashMap<(String, Option<usize>, String), usize>,
     /// The part files placed in several configurations.
     several: HashSet<String>,
     /// What each part file says of its configurations, read once.
@@ -215,7 +218,7 @@ impl Planner<'_> {
         let name = if m.file.is_empty() { m.name.clone() } else { stem(&m.file) };
         let (file, configuration, source) = (basename(&m.file).to_string(), m.configuration.clone(), (self.find)(&m.file));
         let hint = if extension == "scasm" { configuration.clone() } else { String::new() };
-        Doc { out: self.out(&name, &hint, extension), name, source, file, configuration, solid_of: None, undetermined: false, bounds: m.bounds, several: false }
+        Doc { out: self.out(&name, &hint, extension), name, source, file, configuration, solid_of: None, undetermined: false, bounds: m.bounds, several: false, fastener: None }
     }
 
     /// What tells a part's file from others: where it was found, else its saved path.
@@ -242,14 +245,17 @@ impl Planner<'_> {
         // (a file of its own for each configuration whose solid is known; the others share the
         // file's first)
         let split = self.several.contains(&file);
-        let key = (file, solid.filter(|_| split));
+        let fastener = fasteners::convert(&m.configuration);
+        // a fastener whose solid can't be had gets a file per size, for the library's part
+        let own = split && solid.is_none() && fastener.is_some();
+        let key = (file, solid.filter(|_| split), if own { m.configuration.clone() } else { String::new() });
         let i = match self.part_of.get(&key) {
             Some(&i) => i,
             None => {
                 let mut doc = self.doc(id, "scprt");
-                (doc.solid_of, doc.several) = (solid, several);
+                (doc.solid_of, doc.several, doc.fastener) = (solid, several, fastener);
                 doc.undetermined = source.is_some() && solid.is_none();
-                if split && solid.is_some() {
+                if split && (solid.is_some() || own) {
                     // (`grommet M8` of grommet.sldprt tells enough; `Default` doesn't)
                     doc.name = if m.configuration.starts_with(&doc.name) { m.configuration.clone() } else { format!("{} [{}]", doc.name, m.configuration) };
                     self.names.remove(&doc.out.to_lowercase());
@@ -371,6 +377,8 @@ pub struct Outcome {
     pub top: PathBuf,
     pub parts: usize,
     pub parts_with_features: usize,
+    /// Parts written as SolidCraft's own fasteners.
+    pub library: usize,
     pub assemblies: usize,
     /// SolidWorks' component patterns in the assemblies written, and those carried over.
     pub patterns: usize,
@@ -386,7 +394,7 @@ pub struct Outcome {
 
 impl Outcome {
     pub fn to_json(&self) -> Value {
-        json!({"top": self.top.file_name().map(|n| n.to_string_lossy()), "parts": self.parts, "parts_with_features": self.parts_with_features,
+        json!({"top": self.top.file_name().map(|n| n.to_string_lossy()), "parts": self.parts, "parts_with_features": self.parts_with_features, "library_fasteners": self.library,
                "assemblies": self.assemblies, "joints": self.joints, "patterns": self.patterns, "patterns_taken": self.patterns_taken, "placements": self.placements, "matching": self.matching,
                "notes": self.notes.iter().map(|n| json!({"what": n.what, "subject": n.subject, "why": n.why})).collect::<Vec<_>>()})
     }
@@ -463,6 +471,9 @@ struct PartDone {
     /// Its solid may not be that of the configuration placed: its placements don't count as
     /// matching.
     unsure: bool,
+    /// Set when SolidCraft's own fastener was written: where it sits in the SolidWorks part's
+    /// frame, `m[column][row]`.
+    local: Option<[[f64; 4]; 4]>,
     tree: bool,
     colour: Option<String>,
     notes: Vec<Note>,
@@ -492,8 +503,62 @@ fn with_tree(sw: &SwFile, doc: &Doc, limit: Option<Duration>, cli: &Path, notes:
     convert_solid(sw, &doc.name, &doc.file, &mut CliEvaluator::new(cli))
 }
 
+/// Writes `doc` as SolidCraft's own fastener, sized by the Toolbox configuration's designation,
+/// when it fills the box SolidWorks saved. False when nothing was written.
+fn library_part(doc: &Doc, folder: &Path, runner: &Runner, done: &mut PartDone) -> bool {
+    let (Some(m), Some(want)) = (&doc.fastener, doc.bounds) else { return false };
+    let inspect = json!({"command": "document.inspect", "params": {"measure": true, "bodies": true, "sketch_counts": false, "history": false}});
+    let work = runner.dir.join(format!("part-{}.json", runner.n.fetch_add(1, Ordering::Relaxed)));
+    let written = (|| -> Result<Option<([[f64; 4]; 4], usize, bool)>, String> {
+        let r = runner.run(None, &[
+            json!({"command": "parts.insert", "params": m.params()}),
+            inspect.clone(),
+            json!({"command": "file.save_as", "params": {"path": work, "format": "json", "overwrite": true}}),
+        ])?;
+        let Some(local) = bounds_of(&r[1]["bodies"]).and_then(|have| fasteners::placement(m.family, &have, &want)) else { return Ok(None) };
+        let saved = std::fs::read(&work).map_err(|e| e.to_string())?;
+        let mut design = as_part_file(serde_json::from_slice(&saved).map_err(|e| e.to_string())?);
+        design["name"] = json!(doc.name);
+        design["metadata"][METADATA_KEY]["configuration"] = json!(doc.configuration);
+        std::fs::write(&work, design.to_string()).map_err(|e| e.to_string())?;
+        let r = runner.run(Some(&work), &[inspect.clone(), json!({"command": "file.save_as", "params": {"path": folder.join(&doc.out), "overwrite": true}})])?;
+        Ok(Some((local, r[0]["bodies"].as_array().map_or(0, Vec::len), refusal(&r[0]["timeline"]).is_some())))
+    })();
+    let _ = std::fs::remove_file(&work);
+    let (local, bodies) = match written {
+        Ok(Some((local, bodies, false))) if bodies > 0 => (local, bodies),
+        Ok(None) => {
+            done.notes.push(note("Library fastener not used", &doc.name, format!("SolidCraft's {} {} isn't the size SolidWorks saved for {}", m.family, m.size, doc.configuration)));
+            return false;
+        }
+        Ok(_) => return false,
+        Err(why) => {
+            done.notes.push(note("Library fastener not used", &doc.name, why));
+            return false;
+        }
+    };
+    (done.bodies, done.tree, done.unsure, done.colour, done.local) = (bodies, true, false, None, Some(local));
+    let differs = match (m.fit, m.note) {
+        (fasteners::SAME, _) => String::new(),
+        (fit, "") => format!(" ({fit})"),
+        (fit, why) => format!(" ({fit}: {why})"),
+    };
+    done.notes.push(note("SolidCraft fastener in place of the part", &doc.name, format!("{}: {} {}{differs}", doc.configuration, m.family, m.size)));
+    true
+}
+
+/// `a` after `b`, both `m[column][row]`.
+fn compose(a: &Value, b: &[[f64; 4]; 4]) -> Value {
+    let a = |c: usize, r: usize| a[c][r].as_f64().unwrap_or(0.0);
+    json!(std::array::from_fn::<[f64; 4], 4, _>(|c| std::array::from_fn(|r| (0..4).map(|k| a(k, r) * b[c][k]).sum())))
+}
+
 fn write_part(doc: &Doc, folder: &Path, options: &Options, runner: &Runner) -> PartDone {
     let mut done = PartDone::default();
+    // no file, or no telling which of its solids is this size: the library's fastener is nearer
+    if (doc.source.is_none() || doc.undetermined) && library_part(doc, folder, runner, &mut done) {
+        return done;
+    }
     let Some(source) = &doc.source else { return done };
     // whether the solid is the one of the configuration placed
     let mut own = false;
@@ -560,6 +625,9 @@ fn write_part(doc: &Doc, folder: &Path, options: &Options, runner: &Runner) -> P
             // saved before the part was last changed would be reported as a fault
             if let (true, Some(want), Some(have)) = (doc.several, doc.bounds, bounds_of(&r[0]["bodies"])) {
                 if !fits(&have, &want) {
+                    if library_part(doc, folder, runner, &mut done) {
+                        return done;
+                    }
                     done.unsure = true;
                     done.notes.push(note("Not the size SolidWorks saved", &doc.name, format!("its solid runs {}, SolidWorks' box for {} {}", spans(&have), doc.configuration, spans(&want))));
                 }
@@ -728,7 +796,7 @@ impl Writer<'_> {
     fn source_of(&self, a: &Assembly, saved: &str) -> Option<PathBuf> {
         let wanted = basename(saved).to_lowercase();
         let mut found: Vec<&PathBuf> = a.children.iter()
-            .filter_map(|c| match c.target { Target::Part(i) => Some(&self.plan.parts[i]), _ => None })
+            .filter_map(|c| match c.target { Target::Part(i) if self.parts[i].local.is_none() => Some(&self.plan.parts[i]), _ => None })
             .filter(|d| basename(&d.file).to_lowercase() == wanted)
             .filter_map(|d| d.source.as_ref())
             .collect();
@@ -1092,6 +1160,15 @@ pub fn import(source: &Path, parts_root: &Path, folder: &Path, options: &Options
     for p in &mut parts {
         out.notes.append(&mut p.notes);
     }
+    // a library fastener has its own frame: its placements turn and move it to the part's
+    for c in plan.assemblies.iter_mut().flat_map(|a| &mut a.children) {
+        if let Target::Part(i) = c.target {
+            if let Some(local) = &parts[i].local {
+                c.transform = compose(&c.transform, local);
+            }
+        }
+    }
+    out.library = parts.iter().filter(|p| p.local.is_some()).count();
     out.parts = parts.iter().filter(|p| p.bodies > 0).count();
     out.parts_with_features = parts.iter().filter(|p| p.tree).count();
 

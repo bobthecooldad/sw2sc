@@ -238,10 +238,18 @@ fn from_offset_at(b: &[u8], at: usize) -> bool {
     at >= 6 && b.get(at - 4..at) == Some(&[5, 0, 0, 0]) && b[at - 5] & 0x80 != 0 && b.get(at + 1).is_some_and(|x| x & 0x80 != 0)
 }
 
-/// Whether an object with the `usual` From tag in the range is set to "Offset".
-fn offset_start(b: &[u8], start: usize, end: usize, usual: u16) -> bool {
-    let x = usual.to_le_bytes();
-    (start..end.min(b.len()).saturating_sub(8)).any(|p| b[p..p + 2] == x && from_offset_at(b, p + 6))
+/// Whether a tagged or declared `moFromEndSpec_c` object in the range is set to "Offset".
+fn offset_start(b: &[u8], start: usize, end: usize, usual: Option<u16>) -> bool {
+    let tagged = usual.is_some_and(|tag| {
+        let x = tag.to_le_bytes();
+        let Some(last) = end.min(b.len()).checked_sub(8) else { return false };
+        (start..=last).any(|p| b[p..p + 2] == x && from_offset_at(b, p + 6))
+    });
+    let Some(last) = end.min(b.len()).checked_sub(FROM_END.len() + 4) else { return tagged };
+    tagged || (start..=last).any(|p| {
+        b.get(p..p + FROM_END.len()) == Some(FROM_END)
+            && b.get(p + FROM_END.len()..p + FROM_END.len() + 4) == Some(&[5, 0, 0, 0][..])
+    })
 }
 
 /// The "From" settings other than the sketch plane in the range: each `moFromEndSpec_c` object
@@ -287,7 +295,7 @@ fn annotate_merges(b: &[u8], feats: &mut [Feature], offsets: &BTreeSet<usize>) {
             said = Some(merged);
         }
         if feats[i].start_offset_mm.is_some() {
-            if usual.is_some_and(|t| offset_start(b, feats[i].offset, end, t)) {
+            if offset_start(b, feats[i].offset, end, usual) {
                 feats[i].start_from = Some(3);
             } else {
                 feats[i].start_offset_mm = None;
@@ -596,6 +604,23 @@ mod tests {
         assert!(starts(&later, 0, later.len(), Some(0x8586)).is_empty());
         let plane = of(Some(0x831f), 0);
         assert!(starts(&plane, 0, plane.len(), Some(0x831f)).is_empty());
+    }
+
+    #[test]
+    fn offset_start_reads_tagged_and_declared_conditions_but_not_plane_zero() {
+        let mut declared = FROM_END.to_vec();
+        declared.extend([5, 0, 0, 0]);
+        assert!(offset_start(&declared, 0, declared.len(), None));
+        assert!(offset_start(&declared, 0, declared.len(), Some(0x831f)));
+        declared[FROM_END.len()] = 0;
+        assert!(!offset_start(&declared, 0, declared.len(), None));
+
+        let mut tagged = vec![0; 28];
+        tagged[20..22].copy_from_slice(&0x831fu16.to_le_bytes());
+        tagged[22..26].copy_from_slice(&[5, 0, 0, 0]);
+        tagged[26..28].copy_from_slice(&0x8586u16.to_le_bytes());
+        assert!(offset_start(&tagged, 0, tagged.len(), Some(0x831f)));
+        assert!(!offset_start(&tagged, 0, tagged.len(), None));
     }
 
     #[test]

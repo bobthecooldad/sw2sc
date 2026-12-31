@@ -56,6 +56,9 @@ fn main() {
         eprintln!("{}: {e}", report.display());
     }
     println!("{} parts ({} with their features), {} assemblies, {} joints", out.parts, out.parts_with_features, out.assemblies, out.joints);
+    if out.library > 0 {
+        println!("{} of them SolidCraft fasteners in place of Toolbox parts", out.library);
+    }
     println!("{} of {} component patterns carried over", out.patterns_taken, out.patterns);
     println!("{} of {} placed parts are where SolidWorks has them", out.matching, out.placements);
     println!("{} notes in {}", out.notes.len(), report.display());

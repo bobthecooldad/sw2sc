@@ -4131,6 +4131,15 @@ fn source_kind_has_ends(kind: &str) -> bool {
     matches!(kind, "boss" | "cut" | "revolve" | "revcut")
 }
 
+/// A From: Offset on a through-all feature moves its start while leaving its extent unbounded.
+fn from_offset_span(f: &Feature, offset_mm: f64) -> Option<f64> {
+    if f.through_all {
+        None
+    } else {
+        f.depth_mm.filter(|d| *d != 0.0).is_none().then_some(offset_mm)
+    }
+}
+
 /// Complete designs, built feature by feature (see the Python's `_sequential`).
 fn sequential(ctx: &mut Ctx, choices: &Choices, sink: &mut Sink) -> bool {
     use std::f64::consts::PI;
@@ -5994,7 +6003,7 @@ fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Pick
                     sk.planes.get(ctx.planes.get(name).copied().unwrap_or(0).min(sk.planes.len().checked_sub(1)?)).map(|p| p.1.starts_with("the base point"))
                 }) == Some(true);
                 for start in if placed { vec![0.0] } else { vec![o, -o] } {
-                    let span = f.depth_mm.filter(|d| *d != 0.0).is_none().then_some(o);
+                    let span = from_offset_span(&f, o);
                     from_pairs.extend([("positive", span, start), ("negative", span, start)]);
                 }
             } else if f.start_from.is_some() && !first && i > 0 {
@@ -9115,6 +9124,17 @@ mod rebuild_tests {
 #[cfg(test)]
 mod both_ways_spans_tests {
     use super::*;
+
+    #[test]
+    fn from_offset_does_not_turn_through_all_into_a_finite_span() {
+        let offset_mm = 7.5;
+        let through_all = Feature { kind: "cut".into(), through_all: true, ..Default::default() };
+        let unknown_finite = Feature { kind: "cut".into(), through_all: false, ..Default::default() };
+        let known_finite = Feature { kind: "cut".into(), through_all: false, depth_mm: Some(12.0), ..Default::default() };
+        assert_eq!(from_offset_span(&through_all, offset_mm), None);
+        assert_eq!(from_offset_span(&unknown_finite, offset_mm), Some(offset_mm));
+        assert_eq!(from_offset_span(&known_finite, offset_mm), None);
+    }
 
     #[test]
     fn equal_opposing_depths_are_tried_before_one_sided_choices() {

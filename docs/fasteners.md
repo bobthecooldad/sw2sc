@@ -1,7 +1,7 @@
 # Fasteners: SolidWorks Toolbox to SolidCraft
 
 `sw2sc/fasteners.py` turns a Toolbox designation into the parameters of SolidCraft's Insert
-Fastener (`parts.insert`). Nothing in the converter calls it yet.
+Fastener (`parts.insert`). The plugin's `sw2sc/fasteners.rs` is its port; both read one table.
 
 ```python
 >>> from sw2sc import fasteners
@@ -10,6 +10,20 @@ Fastener (`parts.insert`). Nothing in the converter calls it yet.
 ```
 
 The sizes are from `parts.library` of SolidCraft 0.79.0 (`sw2sc/solidcraft_fasteners.json`).
+
+## In assembly import
+
+`sw2sc-linked` and `python -m sw2sc linked` write SolidCraft's own fastener for a part whose
+designation is in the table and whose own solid can't be had: its file is missing, the file doesn't
+tell which solid is the configuration placed, or that solid isn't the size saved. A part that has
+its own solid is kept. The fastener is used only when it fills the box SolidWorks saved for the
+configuration (a screw's length within 0.5 mm, a nut's or washer's height within 10 % + 0.3 mm), so
+nylon-insert nuts and low-head screws are refused and stay missing. Mates on a substituted part are
+not turned into joints.
+
+Checked on SolidCraft 0.79.0 with public assemblies. With the Toolbox files of one removed, the
+five fasteners used filled the same boxes as the files' own solids (within 0.01 mm), with centres
+of mass within 0.23 mm. Two other assemblies each gained a fastener whose file was never there.
 
 ## What matters for locked assemblies
 

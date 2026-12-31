@@ -5,11 +5,14 @@ Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
 
+- Read a From: Offset start on a through-all cut and keep the cut through all: one public part
+  (RJ45) now rebuilds from its features with its shape checked.
 - Recover coincident mates stored as two plain face references where the faces already meet: 36
   more joints on two public assemblies, with no part moved.
 - Add a table from SolidWorks Toolbox fastener designations to SolidCraft 0.79.0's Insert
-  Fastener sizes, with its gaps (`sw2sc/fasteners.py`, `docs/fasteners.md`). The converter does
-  not use it yet.
+  Fastener sizes, with its gaps (`sw2sc/fasteners.py`, `docs/fasteners.md`).
+- Assembly import writes SolidCraft's own fastener for a Toolbox part whose file is missing, or
+  whose size's solid the file doesn't hold, where it fills the box SolidWorks saved.
 - Read the feature tree of a Toolbox part from the configuration it was saved in: five public
   fasteners that had no feature list now list their features.
 - Recover concentric mates whose two sides are stored as plain face references: eight more
