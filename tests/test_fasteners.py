@@ -25,6 +25,25 @@ class FastenerTableTests(unittest.TestCase):
         self.check("HEX NUT - ANSI B 18.2.4.1 M - M20 X 2.5", "hex_nut", "M20", fit=f.NEAR)
         self.check("SCREW - ANSI B18.3.1M X M12 X 1.75 X 50", "socket_head_cap_screw", "M12", 50, f.NEAR)
 
+    def test_gb_and_years(self):
+        self.check("GB/T 70.1-2000 M8 x 45", "socket_head_cap_screw", "M8", 45)
+        self.check("GB_T 5783-2016 M10x30 --- N", "hex_bolt", "M10", 30)
+        self.check("GB/T 97.1-2002 - 10", "washer", "M10")
+        self.check("ISO 4762:2004 M5 x 12", "socket_head_cap_screw", "M5", 12)
+
+    def test_inch_parts_by_file(self):
+        m = f.convert("SHCS 0.25-20x0.75-HX-N", "socket head cap screw_ai.sldprt")
+        self.assertEqual((m.family, m.size, m.length), ("socket_head_cap_screw_inch", "1/4-20 UNC", 19.05))
+        m = f.convert("HNUT 0.3750-16-D-N", "hex nut_ai.sldprt")
+        self.assertEqual((m.family, m.size, m.length), ("hex_nut_inch", "3/8-16 UNC", None))
+        self.assertIsInstance(f.convert("HBOLT 0.5000-13x2-N", "heavy hex bolt_ai.sldprt"), f.Gap)
+
+    def test_din_flats(self):
+        iso = [-9.238, -8, 0, 9.238, 8, 8.4]
+        din = [-9.815, -8.5, -8, 9.815, 8.5, 0]
+        self.assertIsNone(f.placement("hex_nut", iso, din))
+        self.assertIsNotNone(f.placement("hex_nut", iso, din, f.NEAR))
+
     def test_fine_threads(self):
         self.check("ISO 4762 M10 x 1.25 x 30", "socket_head_cap_screw", "M10x1.25", 30)
         self.check("ISO 4032 - M8 x 1", "hex_nut", "M8x1")

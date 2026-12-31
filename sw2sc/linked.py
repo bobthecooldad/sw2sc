@@ -238,7 +238,7 @@ def plan(tree: model.Tree, find, configs) -> Plan:
         solid, several = read[key_file].solid_for(m.configuration), len(read[key_file].ids) > 1
         # a file of its own for each configuration whose solid is known; the others share one
         split = key_file in several_files
-        match = fasteners.convert(m.configuration)
+        match = fasteners.convert(m.configuration, basename(m.file_path))
         match = match if isinstance(match, fasteners.Match) else None
         # a fastener whose solid can't be had gets a file per size, for the library's part
         own = split and solid is None and match is not None
@@ -492,7 +492,7 @@ def library_part(d: Doc, folder: str, runner: Runner, done: PartDone) -> bool:
             {"command": "file.save_as", "params": {"path": work, "format": "json", "overwrite": True}},
         ])
         have = _bounds_of(r[1].get("bodies"))
-        local = fasteners.placement(m.family, have, d.bounds) if have else None
+        local = fasteners.placement(m.family, have, d.bounds, m.fit) if have else None
         if local is None:
             done.notes.append(("Library fastener not used", d.name,
                                f"SolidCraft's {m.family} {m.size} isn't the size SolidWorks saved for {d.configuration}"))

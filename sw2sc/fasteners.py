@@ -21,6 +21,7 @@ SAME, NEAR, SUBSTITUTE = "same", "near", "substitute"
 
 _FLATS = "across flats differ from ISO at M10, M12, M14 and M22"
 _HEAD = "head sizes differ"
+_CUP = "the original has a cup point, this one is flat"
 
 # standard -> (family, fit, note)
 STANDARDS = {
@@ -73,6 +74,68 @@ STANDARDS = {
     "ISO 2338": ("parallel_pin_unhardened", SAME, ""),
     "DIN 7": ("parallel_pin_unhardened", SAME, ""),
     "DIN 7997": ("wood_screw", SAME, ""),
+    "ISO 4016": ("hex_bolt", NEAR, "grade C bolt"),
+    "ISO 4018": ("hex_bolt", NEAR, "grade C screw"),
+    "ISO 8765": ("hex_bolt", SAME, ""),
+    "ISO 8676": ("hex_bolt", SAME, ""),
+    "ISO 8673": ("hex_nut", SAME, ""),
+    "ISO 4033": ("hex_nut", NEAR, "the original is taller"),
+    "ISO 8674": ("hex_nut", NEAR, "the original is taller"),
+    "ISO 8675": ("hex_nut_thin", SAME, ""),
+    "ISO 4036": ("hex_nut_thin", NEAR, "no chamfer on the original"),
+    "ISO 7090": ("washer", NEAR, "the original is chamfered"),
+    "ISO 7091": ("washer", NEAR, "product grade C"),
+    "ISO 10511": ("hex_nut", SUBSTITUTE, "the original is a nylon-insert lock nut"),
+    "DIN 960": ("hex_bolt", NEAR, _FLATS),
+    "DIN 961": ("hex_bolt", NEAR, _FLATS),
+    "DIN 601": ("hex_bolt", NEAR, _FLATS),
+    "DIN 558": ("hex_bolt", NEAR, _FLATS),
+    "DIN 555": ("hex_nut", NEAR, _FLATS),
+    "DIN 971-1": ("hex_nut", NEAR, "height may differ"),
+    "DIN 971-2": ("hex_nut", NEAR, "the original is taller"),
+    "DIN 7985": ("pan_head_screw", NEAR, "head sizes differ"),
+    "DIN 982": ("hex_nut", SUBSTITUTE, "the original is a nylon-insert lock nut"),
+    "GB 70.1": ("socket_head_cap_screw", SAME, ""),
+    "GB 70.2": ("button_head_cap_screw", SAME, ""),
+    "GB 70.3": ("countersunk_socket_screw", SAME, ""),
+    "GB 818": ("pan_head_screw", SAME, ""),
+    "GB 5782": ("hex_bolt", SAME, ""),
+    "GB 5783": ("hex_bolt", SAME, ""),
+    "GB 5785": ("hex_bolt", SAME, ""),
+    "GB 5786": ("hex_bolt", SAME, ""),
+    "GB 5780": ("hex_bolt", NEAR, "grade C bolt"),
+    "GB 5781": ("hex_bolt", NEAR, "grade C screw"),
+    "GB 6170": ("hex_nut", SAME, ""),
+    "GB 6171": ("hex_nut", SAME, ""),
+    "GB 6175": ("hex_nut", NEAR, "the original is taller"),
+    "GB 6176": ("hex_nut", NEAR, "the original is taller"),
+    "GB 41": ("hex_nut", NEAR, "grade C nut, height differs"),
+    "GB 6172.1": ("hex_nut_thin", SAME, ""),
+    "GB 6173": ("hex_nut_thin", SAME, ""),
+    "GB 6174": ("hex_nut_thin", NEAR, "no chamfer on the original"),
+    "GB 889.1": ("hex_nut", SUBSTITUTE, "the original is a nylon-insert lock nut"),
+    "GB 889.2": ("hex_nut", SUBSTITUTE, "the original is a nylon-insert lock nut"),
+    "GB 6072.2": ("hex_nut", SUBSTITUTE, "the original is a nylon-insert lock nut"),
+    "GB 6177": ("hex_nut_flange", NEAR, ""),
+    "GB 6177.1": ("hex_nut_flange", NEAR, ""),
+    "GB 97.1": ("washer", SAME, ""),
+    "GB 97.2": ("washer", NEAR, "the original is chamfered"),
+    "GB 95": ("washer", NEAR, "product grade C"),
+    "GB 97.5": ("washer", SUBSTITUTE, "the original is a washer for screw assemblies"),
+    "GB 848": ("washer_narrow", SAME, ""),
+    "GB 96": ("washer_large", SAME, ""),
+    "GB 96.1": ("washer_large", SAME, ""),
+    "GB 96.2": ("washer_large", NEAR, "product grade C"),
+    "GB 5287": ("washer_extra_large", SAME, ""),
+    "GB 93": ("spring_washer", NEAR, "section may differ"),
+    "GB 77": ("set_screw", SAME, ""),
+    "GB 78": ("set_screw_cone", SAME, ""),
+    "GB 79": ("set_screw_dog", SAME, ""),
+    "GB 80": ("set_screw", SUBSTITUTE, _CUP),
+    "GB 119.1": ("parallel_pin_unhardened", SAME, ""),
+    "GB 119.2": ("dowel_pin", SAME, ""),
+    "ANSI B18.2.1": ("hex_cap_screw_inch", SAME, ""),
+    "ANSI B18.2.2": ("hex_nut_inch", SAME, ""),
 }
 
 # standards SolidCraft has nothing for: the converted part's own solid has to stay
@@ -87,6 +150,43 @@ NO_FAMILY = {
     "ISO 7047": "cross recess raised countersunk screw",
     "ISO 1481": "slotted self-tapping screw",
     "ISO 7049": "cross recess self-tapping screw",
+    "ISO 2010": "slotted raised countersunk screw",
+    "ISO 7048": "cross recess cheese head screw",
+    "ISO 1234": "split pin",
+    "ISO 8733": "dowel pin with an internal thread",
+    "ISO 8735": "dowel pin with an internal thread",
+    "ISO 8752": "spring pin",
+    "ISO 7042": "all-metal lock nut",
+    "DIN 84": "slotted cheese head screw",
+    "DIN 85": "slotted pan head screw",
+    "DIN 963": "slotted countersunk screw",
+    "DIN 964": "slotted raised countersunk screw",
+    "DIN 965": "cross recess countersunk screw",
+    "DIN 966": "cross recess raised countersunk screw",
+    "DIN 94": "split pin",
+    "DIN 1481": "spring pin",
+    "DIN 580": "lifting eye bolt",
+    "DIN 1587": "domed nut",
+    "DIN 6799": "E-clip",
+    "DIN 6885": "parallel key",
+    "DIN 6921": "flange bolt",
+    "DIN 137": "wave washer",
+    "DIN 6797": "tooth lock washer",
+    "DIN 6798": "serrated lock washer",
+    "GB 65": "slotted cheese head screw",
+    "GB 67": "slotted pan head screw",
+    "GB 68": "slotted countersunk screw",
+    "GB 69": "slotted raised countersunk screw",
+    "GB 819.1": "cross recess countersunk screw",
+    "GB 819.2": "cross recess countersunk screw",
+    "GB 820": "cross recess raised countersunk screw",
+    "GB 91": "split pin",
+    "GB 879.1": "spring pin",
+    "GB 894": "external circlip",
+    "GB 894.1": "external circlip",
+    "GB 893": "internal circlip",
+    "GB 893.1": "internal circlip",
+    "GB 1096": "parallel key",
 }
 
 # the diameters each standard's usual range holds (general knowledge, not checked against the
@@ -107,6 +207,8 @@ STANDARD_SIZES = {
 _WITH_LENGTH = {
     "socket_head_cap_screw", "button_head_cap_screw", "countersunk_socket_screw", "pan_head_screw",
     "hex_bolt", "set_screw", "set_screw_cone", "set_screw_dog", "wood_screw",
+    "socket_head_cap_screw_inch", "button_head_cap_screw_inch", "countersunk_socket_screw_inch",
+    "set_screw_cup_inch", "hex_cap_screw_inch",
 }
 _PINS = {"dowel_pin", "parallel_pin_unhardened"}
 # DIN 125 names a washer by its hole, not by its thread
@@ -134,10 +236,28 @@ class Gap:
     reason: str
 
 
-_STD = re.compile(r"\bANSI\s*B\s*(18(?:\.\d+)+)(\s?M\b)?|\b(?:DIN\s+(?:EN\s+)?)?(ISO)\s*-?\s*(\d+(?:-\d\b)?)|\b(DIN)\s*-?\s*(\d+(?:-\d\b)?)", re.I)
+_STD = re.compile(
+    r"\bANSI[\s_]*B\s*(18(?:\.\d+)+)(\s?M\b)?"
+    r"|\bGB(?:\s*[/_]\s*T)?[\s_/-]*T?\s*(\d+(?:\.\d+)?)"
+    r"|\b(?:DIN\s+(?:EN\s+)?)?(ISO)\s*-?\s*(\d+(?:-\d\b)?)"
+    r"|\b(DIN)\s*-?\s*(\d+(?:-\d\b)?)", re.I)
+_YEAR = re.compile(r"^\s*[-:]\s*(?:19|20)\d\d\b")
 _NUM = r"\d+(?:\.\d+)?"
 _METRIC = re.compile(rf"\bM\s?({_NUM})((?:\s*x\s*{_NUM}){{0,2}})", re.I)
 _BARE = re.compile(rf"^\s*-?\s*(?:[A-Z]\s+)?({_NUM})((?:\s*x\s*{_NUM}){{0,2}})", re.I)
+_DIAMETER = r"#\d+|\d+-\d+/\d+|\d+/\d+|\d*\.\d+|\d+"
+# an inch thread and the length after it: `0.25-20x1`, `1/4-20 x 0.5`, `#10-32`
+_INCH = re.compile(rf"(?<![\w./])({_DIAMETER})\s*-\s*(\d{{1,2}})(?!\d)(?:\s*(?:UNC|UNF))?(?:\s*x\s*({_DIAMETER}))?", re.I)
+# the words of a Toolbox inch part's file name (or designation) that name one SolidCraft family
+_INCH_WORDS = (
+    (r"heavy|square|lock ?nut|prevailing|flange|shoulder|machine|self.?tap|wood", None),
+    (r"button head", "button_head_cap_screw_inch"),
+    (r"socket.*(?:countersunk|flat head)|(?:countersunk|flat head).*socket", "countersunk_socket_screw_inch"),
+    (r"socket head|socket (?:head )?cap|\bshcs", "socket_head_cap_screw_inch"),
+    (r"set screw.*cup|cup.*set screw", "set_screw_cup_inch"),
+    (r"hex (?:head )?(?:bolt|cap screw|screw)", "hex_cap_screw_inch"),
+    (r"hex (?:jam )?nut", "hex_nut_inch"),
+)
 
 
 def _standard(text: str) -> tuple[str, int] | None:
@@ -145,17 +265,67 @@ def _standard(text: str) -> tuple[str, int] | None:
     if not m:
         return None
     if m[1]:
-        return f"ANSI B{m[1]}{'M' if m[2] else ''}", m.end()
-    name = f"{(m[3] or m[5]).upper()} {m[4] or m[6]}"
-    if name not in STANDARDS and name not in NO_FAMILY:
-        name = name.split("-")[0]  # a part of the standard, as DIN 125-1
-    return name, m.end()
+        name = f"ANSI B{m[1]}{'M' if m[2] else ''}"
+    elif m[3]:
+        name = f"GB {m[3]}"
+    else:
+        name = f"{(m[4] or m[6]).upper()} {m[5] or m[7]}"
+        if name not in STANDARDS and name not in NO_FAMILY:
+            name = name.split("-")[0]  # a part of the standard, as DIN 125-1
+    end = m.end()
+    year = _YEAR.match(text[end:])
+    return name, end + (year.end() if year else 0)
 
 
-def convert(designation: str) -> Match | Gap | None:
-    """A Toolbox designation such as ``Washer ISO 7089 - 10``; None when it names no
-    fastener standard."""
+def _inches(text: str) -> float:
+    """``0.25``, ``1/4``, ``1-1/2`` or ``#10`` in inches."""
+    if text.startswith("#"):
+        return 0.060 + 0.013 * int(text[1:])
+    whole, _, rest = text.rpartition("-")
+    top, _, bottom = rest.partition("/")
+    return float(whole or 0) + float(top) / float(bottom or 1)
+
+
+def _inch(designation: str, file: str) -> Match | Gap | None:
+    """A Toolbox ANSI inch part: its file's name tells the kind, its configuration the thread and
+    length. Toolbox's own configuration names haven't been seen in a public inch file, so the
+    placement check is what keeps a misread size out."""
+    name = re.sub(r"[_\s]+", " ", basename_stem(file))
     found = _standard(designation)
+    standard = found[0] if found else ""
+    if standard in STANDARDS and STANDARDS[standard][0].endswith("_inch"):
+        family = STANDARDS[standard][0]
+    elif basename_stem(file).lower().endswith("_ai") or standard.startswith("ANSI B18") and not standard.endswith("M"):
+        text = f"{name} {designation}"
+        family = next((f for words, f in _INCH_WORDS if re.search(words, text, re.I)), None)
+        if family is None:
+            return Gap(f"no SolidCraft inch family for {name!r}")
+    else:
+        return None
+    m = _INCH.search(designation[found[1]:] if found else designation)
+    if not m:
+        return Gap(f"no inch thread read from {designation!r}")
+    size = inch_size(family, _inches(m[1]), int(m[2]))
+    if size is None:
+        return Gap(f"SolidCraft's {family} has no {m[1]}-{m[2]}")
+    length = None
+    if m[3] and not family.startswith("hex_nut"):
+        length = round(_inches(m[3]) * 25.4, 4)
+    return Match(family, size, length, SAME, "")
+
+
+def basename_stem(path: str) -> str:
+    name = re.split(r"[\\/]", path)[-1]
+    return name.rsplit(".", 1)[0] if "." in name else name
+
+
+def convert(designation: str, file: str = "") -> Match | Gap | None:
+    """A Toolbox designation such as ``Washer ISO 7089 - 10``; None when it names no fastener
+    standard. ``file`` is the part file's name, which tells what an inch part is."""
+    found = _standard(designation)
+    inch = _inch(designation, file)
+    if inch is not None:
+        return inch
     if found is None:
         return None
     standard, end = found
@@ -215,7 +385,8 @@ def size_gaps() -> dict[str, list[str]]:
 # axis (seen in a public socket head part and in the boxes assemblies save), SolidCraft at +z
 _HEADED = {
     "socket_head_cap_screw", "button_head_cap_screw", "countersunk_socket_screw", "pan_head_screw",
-    "hex_bolt",
+    "hex_bolt", "socket_head_cap_screw_inch", "button_head_cap_screw_inch",
+    "countersunk_socket_screw_inch", "hex_cap_screw_inch",
 }
 
 # the 24 proper turns that keep the axes on the axes, as (column x, column y, column z)
@@ -227,10 +398,12 @@ for _p in itertools.permutations(range(3)):
             _TURNS.append([[_s[c] if r == _p[c] else 0.0 for r in range(3)] for c in range(3)])
 
 
-def placement(family: str, have, want) -> list | None:
+def placement(family: str, have, want, fit: str = SAME) -> list | None:
     """Where to put SolidCraft's part (its box ``have``) so that it fills the box ``want``
     SolidWorks saved for the Toolbox configuration, both ``[lo x, y, z, hi x, y, z]`` in mm: a
-    4x4 ``m[column][row]`` in the Toolbox part's own frame, or None when the sizes don't agree."""
+    4x4 ``m[column][row]`` in the Toolbox part's own frame, or None when the sizes don't agree.
+    A ``near`` or ``substitute`` part is allowed to differ by what the standards do (a DIN nut's
+    flats, a low head's height); a screw's tip stays put, so its seat does."""
     size = [want[k + 3] - want[k] for k in range(3)]
     headed = family in _HEADED
     best = None
@@ -246,8 +419,12 @@ def placement(family: str, have, want) -> list | None:
         # the part's axis: a screw's length has to agree closely, a nut's or washer's height
         # differs between grades
         along = 0.5 if family in _WITH_LENGTH | _PINS else 0.3 + 0.1 * size[axis]
+        share = 0.03
+        if fit != SAME:
+            along = max(along, 0.4 * min(size[r] for r in range(3) if r != axis))
+            share = 0.2
         miss = [abs((hi[r] - lo[r]) - size[r]) for r in range(3)]
-        if any(miss[r] > (along if r == axis else 0.3 + 0.03 * size[r]) for r in range(3)):
+        if any(miss[r] > (along if r == axis else 0.3 + share * size[r]) for r in range(3)):
             continue
         # a screw's head is at the low end of the saved box
         if headed and turn[2][axis] > 0:

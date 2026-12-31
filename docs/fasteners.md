@@ -17,13 +17,16 @@ The sizes are from `parts.library` of SolidCraft 0.79.0 (`sw2sc/solidcraft_faste
 designation is in the table and whose own solid can't be had: its file is missing, the file doesn't
 tell which solid is the configuration placed, or that solid isn't the size saved. A part that has
 its own solid is kept. The fastener is used only when it fills the box SolidWorks saved for the
-configuration (a screw's length within 0.5 mm, a nut's or washer's height within 10 % + 0.3 mm), so
-nylon-insert nuts and low-head screws are refused and stay missing. Mates on a substituted part are
-not turned into joints.
+configuration (for a `same` part, a screw's length within 0.5 mm and a nut's or washer's height
+within 10 % + 0.3 mm; wider for `near` and `substitute`). A nylon-insert nut comes in as a plain
+nut centred in the saved box, so its face can sit about half the height difference off its seat.
+A low-head screw keeps its seat and its head stands proud. Mates on a substituted part are not
+turned into joints.
 
 Checked on SolidCraft 0.79.0 with public assemblies. With the Toolbox files of one removed, the
-five fasteners used filled the same boxes as the files' own solids (within 0.01 mm), with centres
-of mass within 0.23 mm. Two other assemblies each gained a fastener whose file was never there.
+eight fasteners used include five exact ones that filled the same boxes as the files' own solids
+(within 0.01 mm, centres of mass within 0.23 mm), and two nylon-insert nut sizes and one low-head
+screw about 1 mm off in height. Two other assemblies each gained a fastener whose file was never there.
 
 ## What matters for locked assemblies
 
@@ -37,74 +40,183 @@ of mass within 0.23 mm. Two other assemblies each gained a fastener whose file w
 
 `same`: the standard SolidCraft builds, or its equivalent. `near`: same thread and use, some
 outside sizes differ. `substitute`: a different part on the same thread; check clearances.
-The equivalences are from general knowledge of the standards, not checked against their texts.
+ISO, DIN, GB and ANSI are covered; `GB` rows are written without the `/T`, and a year
+(`GB/T 70.1-2000`) is skipped.
+
+The GB/ISO/DIN pairs for screws, nuts, washers and pins follow a public
+[cross-reference table](https://blog.csdn.net/weixin_42306055/article/details/112828131); GB set
+screws, spring and flange parts, and how far each differs, are from general knowledge. None is
+checked against a standard's own text.
+
+A DIN 931/933/934 hex part is wider or narrower across its flats than the ISO one SolidCraft
+builds, at M10, M12, M14 and M22. A `near` or `substitute` part may therefore differ from the saved
+box by that much: it is placed with its thread and length right and the difference noted.
 
 | Toolbox standard | SolidCraft family | Fit | Difference |
 | --- | --- | --- | --- |
-| ISO 4762 | `socket_head_cap_screw` | same |  |
-| DIN 912 | `socket_head_cap_screw` | same |  |
+| ANSI B18.2.3.5M | `hex_bolt` | near | head sizes differ |
+| ANSI B18.2.1 | `hex_cap_screw_inch` | same |  |
+| ANSI B18.2.4.1M | `hex_nut` | near | height may differ |
+| ANSI B18.2.2 | `hex_nut_inch` | same |  |
 | ANSI B18.3.1M | `socket_head_cap_screw` | near | head sizes differ |
+| DIN 7991 | `countersunk_socket_screw` | near | head sizes differ |
+| DIN 6334 | `coupling_nut` | same |  |
+| DIN 6325 | `dowel_pin` | same |  |
+| DIN 931 | `hex_bolt` | near | across flats differ from ISO at M10, M12, M14 and M22 |
+| DIN 933 | `hex_bolt` | near | across flats differ from ISO at M10, M12, M14 and M22 |
+| DIN 960 | `hex_bolt` | near | across flats differ from ISO at M10, M12, M14 and M22 |
+| DIN 961 | `hex_bolt` | near | across flats differ from ISO at M10, M12, M14 and M22 |
+| DIN 601 | `hex_bolt` | near | across flats differ from ISO at M10, M12, M14 and M22 |
+| DIN 558 | `hex_bolt` | near | across flats differ from ISO at M10, M12, M14 and M22 |
+| DIN 934 | `hex_nut` | near | across flats differ from ISO at M10, M12, M14 and M22 |
+| DIN 985 | `hex_nut` | substitute | the original is a nylon-insert lock nut |
+| DIN 555 | `hex_nut` | near | across flats differ from ISO at M10, M12, M14 and M22 |
+| DIN 971-1 | `hex_nut` | near | height may differ |
+| DIN 971-2 | `hex_nut` | near | the original is taller |
+| DIN 982 | `hex_nut` | substitute | the original is a nylon-insert lock nut |
+| DIN 6923 | `hex_nut_flange` | near |  |
+| DIN 439 | `hex_nut_thin` | near |  |
+| DIN 7985 | `pan_head_screw` | near | head sizes differ |
+| DIN 7 | `parallel_pin_unhardened` | same |  |
+| DIN 913 | `set_screw` | same |  |
+| DIN 916 | `set_screw` | substitute | the original has a cup point, this one is flat |
+| DIN 914 | `set_screw_cone` | same |  |
+| DIN 915 | `set_screw_dog` | same |  |
+| DIN 912 | `socket_head_cap_screw` | same |  |
 | DIN 7984 | `socket_head_cap_screw` | substitute | the original has a low head |
 | DIN 6912 | `socket_head_cap_screw` | substitute | the original has a low head |
+| DIN 127 | `spring_washer` | same |  |
+| DIN 1624 | `tee_nut` | same |  |
+| DIN 125 | `washer` | near |  |
+| DIN 9021 | `washer_large` | same |  |
+| DIN 433 | `washer_narrow` | same |  |
+| DIN 7997 | `wood_screw` | same |  |
+| GB 70.2 | `button_head_cap_screw` | same |  |
+| GB 70.3 | `countersunk_socket_screw` | same |  |
+| GB 119.2 | `dowel_pin` | same |  |
+| GB 5782 | `hex_bolt` | same |  |
+| GB 5783 | `hex_bolt` | same |  |
+| GB 5785 | `hex_bolt` | same |  |
+| GB 5786 | `hex_bolt` | same |  |
+| GB 5780 | `hex_bolt` | near | grade C bolt |
+| GB 5781 | `hex_bolt` | near | grade C screw |
+| GB 6170 | `hex_nut` | same |  |
+| GB 6171 | `hex_nut` | same |  |
+| GB 6175 | `hex_nut` | near | the original is taller |
+| GB 6176 | `hex_nut` | near | the original is taller |
+| GB 41 | `hex_nut` | near | grade C nut, height differs |
+| GB 889.1 | `hex_nut` | substitute | the original is a nylon-insert lock nut |
+| GB 889.2 | `hex_nut` | substitute | the original is a nylon-insert lock nut |
+| GB 6072.2 | `hex_nut` | substitute | the original is a nylon-insert lock nut |
+| GB 6177 | `hex_nut_flange` | near |  |
+| GB 6177.1 | `hex_nut_flange` | near |  |
+| GB 6172.1 | `hex_nut_thin` | same |  |
+| GB 6173 | `hex_nut_thin` | same |  |
+| GB 6174 | `hex_nut_thin` | near | no chamfer on the original |
+| GB 818 | `pan_head_screw` | same |  |
+| GB 119.1 | `parallel_pin_unhardened` | same |  |
+| GB 77 | `set_screw` | same |  |
+| GB 80 | `set_screw` | substitute | the original has a cup point, this one is flat |
+| GB 78 | `set_screw_cone` | same |  |
+| GB 79 | `set_screw_dog` | same |  |
+| GB 70.1 | `socket_head_cap_screw` | same |  |
+| GB 93 | `spring_washer` | near | section may differ |
+| GB 97.1 | `washer` | same |  |
+| GB 97.2 | `washer` | near | the original is chamfered |
+| GB 95 | `washer` | near | product grade C |
+| GB 97.5 | `washer` | substitute | the original is a washer for screw assemblies |
+| GB 5287 | `washer_extra_large` | same |  |
+| GB 96 | `washer_large` | same |  |
+| GB 96.1 | `washer_large` | same |  |
+| GB 96.2 | `washer_large` | near | product grade C |
+| GB 848 | `washer_narrow` | same |  |
 | ISO 7380 | `button_head_cap_screw` | same |  |
 | ISO 7380-1 | `button_head_cap_screw` | same |  |
 | ISO 10642 | `countersunk_socket_screw` | same |  |
-| DIN 7991 | `countersunk_socket_screw` | near | head sizes differ |
-| ISO 7045 | `pan_head_screw` | same |  |
+| ISO 8734 | `dowel_pin` | same |  |
 | ISO 4014 | `hex_bolt` | same |  |
 | ISO 4017 | `hex_bolt` | same |  |
-| DIN 931 | `hex_bolt` | near | across flats differ from ISO at M10, M12, M14 and M22 |
-| DIN 933 | `hex_bolt` | near | across flats differ from ISO at M10, M12, M14 and M22 |
-| ANSI B18.2.3.5M | `hex_bolt` | near | head sizes differ |
+| ISO 4016 | `hex_bolt` | near | grade C bolt |
+| ISO 4018 | `hex_bolt` | near | grade C screw |
+| ISO 8765 | `hex_bolt` | same |  |
+| ISO 8676 | `hex_bolt` | same |  |
 | ISO 4032 | `hex_nut` | same |  |
 | ISO 4034 | `hex_nut` | near | grade C nut, height differs |
-| DIN 934 | `hex_nut` | near | across flats differ from ISO at M10, M12, M14 and M22 |
-| ANSI B18.2.4.1M | `hex_nut` | near | height may differ |
 | ISO 7040 | `hex_nut` | substitute | the original is a taller nylon-insert lock nut |
-| DIN 985 | `hex_nut` | substitute | the original is a nylon-insert lock nut |
-| ISO 4035 | `hex_nut_thin` | same |  |
-| DIN 439 | `hex_nut_thin` | near |  |
+| ISO 8673 | `hex_nut` | same |  |
+| ISO 4033 | `hex_nut` | near | the original is taller |
+| ISO 8674 | `hex_nut` | near | the original is taller |
+| ISO 10511 | `hex_nut` | substitute | the original is a nylon-insert lock nut |
 | ISO 4161 | `hex_nut_flange` | same |  |
-| DIN 6923 | `hex_nut_flange` | near |  |
-| DIN 6334 | `coupling_nut` | same |  |
-| DIN 1624 | `tee_nut` | same |  |
-| ISO 7089 | `washer` | same |  |
-| DIN 125 | `washer` | near |  |
-| ISO 10669 | `washer` | substitute | the original is a washer for screw assemblies |
-| ISO 7092 | `washer_narrow` | same |  |
-| DIN 433 | `washer_narrow` | same |  |
-| ISO 7093 | `washer_large` | same |  |
-| DIN 9021 | `washer_large` | same |  |
-| ISO 7094 | `washer_extra_large` | same |  |
-| DIN 127 | `spring_washer` | same |  |
-| ISO 4026 | `set_screw` | same |  |
-| DIN 913 | `set_screw` | same |  |
-| ISO 4029 | `set_screw` | substitute | the original has a cup point, this one is flat |
-| DIN 916 | `set_screw` | substitute | the original has a cup point, this one is flat |
-| ISO 4027 | `set_screw_cone` | same |  |
-| DIN 914 | `set_screw_cone` | same |  |
-| ISO 4028 | `set_screw_dog` | same |  |
-| DIN 915 | `set_screw_dog` | same |  |
-| ISO 8734 | `dowel_pin` | same |  |
-| DIN 6325 | `dowel_pin` | same |  |
+| ISO 4035 | `hex_nut_thin` | same |  |
+| ISO 8675 | `hex_nut_thin` | same |  |
+| ISO 4036 | `hex_nut_thin` | near | no chamfer on the original |
+| ISO 7045 | `pan_head_screw` | same |  |
 | ISO 2338 | `parallel_pin_unhardened` | same |  |
-| DIN 7 | `parallel_pin_unhardened` | same |  |
-| DIN 7997 | `wood_screw` | same |  |
+| ISO 4026 | `set_screw` | same |  |
+| ISO 4029 | `set_screw` | substitute | the original has a cup point, this one is flat |
+| ISO 4027 | `set_screw_cone` | same |  |
+| ISO 4028 | `set_screw_dog` | same |  |
+| ISO 4762 | `socket_head_cap_screw` | same |  |
+| ISO 7089 | `washer` | same |  |
+| ISO 10669 | `washer` | substitute | the original is a washer for screw assemblies |
+| ISO 7090 | `washer` | near | the original is chamfered |
+| ISO 7091 | `washer` | near | product grade C |
+| ISO 7094 | `washer_extra_large` | same |  |
+| ISO 7093 | `washer_large` | same |  |
+| ISO 7092 | `washer_narrow` | same |  |
 
 ## Gaps: no SolidCraft family
 
 | Standard | Part |
 | --- | --- |
+| DIN 137 | wave washer |
+| DIN 1481 | spring pin |
+| DIN 1587 | domed nut |
 | DIN 471 | external circlip |
 | DIN 472 | internal circlip |
+| DIN 580 | lifting eye bolt |
+| DIN 6797 | tooth lock washer |
+| DIN 6798 | serrated lock washer |
+| DIN 6799 | E-clip |
+| DIN 6885 | parallel key |
+| DIN 6921 | flange bolt |
 | DIN 71412 | lubricating nipple |
+| DIN 84 | slotted cheese head screw |
+| DIN 85 | slotted pan head screw |
+| DIN 94 | split pin |
+| DIN 963 | slotted countersunk screw |
+| DIN 964 | slotted raised countersunk screw |
+| DIN 965 | cross recess countersunk screw |
+| DIN 966 | cross recess raised countersunk screw |
+| GB 1096 | parallel key |
+| GB 65 | slotted cheese head screw |
+| GB 67 | slotted pan head screw |
+| GB 68 | slotted countersunk screw |
+| GB 69 | slotted raised countersunk screw |
+| GB 819.1 | cross recess countersunk screw |
+| GB 819.2 | cross recess countersunk screw |
+| GB 820 | cross recess raised countersunk screw |
+| GB 879.1 | spring pin |
+| GB 893 | internal circlip |
+| GB 893.1 | internal circlip |
+| GB 894 | external circlip |
+| GB 894.1 | external circlip |
+| GB 91 | split pin |
 | ISO 1207 | slotted cheese head screw |
+| ISO 1234 | split pin |
+| ISO 1481 | slotted self-tapping screw |
 | ISO 1580 | slotted pan head screw |
 | ISO 2009 | slotted countersunk screw |
+| ISO 2010 | slotted raised countersunk screw |
+| ISO 7042 | all-metal lock nut |
 | ISO 7046 | cross recess countersunk screw |
 | ISO 7047 | cross recess raised countersunk screw |
-| ISO 1481 | slotted self-tapping screw |
+| ISO 7048 | cross recess cheese head screw |
 | ISO 7049 | cross recess self-tapping screw |
+| ISO 8733 | dowel pin with an internal thread |
+| ISO 8735 | dowel pin with an internal thread |
+| ISO 8752 | spring pin |
 
 Also none: inch heavy hex bolts, square bolts and heavy nuts; UNEF threads; metric and inch
 retaining rings; keys; rivets.
@@ -123,9 +235,10 @@ The usual ranges are also from general knowledge.
 ## Inch parts
 
 SolidCraft has #0 to 1 in UNC and UNF socket screws and nuts, and 1/4 to 1 in hex cap screws.
-`fasteners.inch_size(family, diameter, threads_per_inch)` gives its size name. How Toolbox
-names an inch size has not been read yet, so `convert` handles metric designations only.
-Bearings are not mapped either.
+A Toolbox ANSI inch part is known by its file name (`..._ai`), which gives the family, and its
+configuration's thread and length (`0.25-20x0.75`). No public inch file seen so far shows how
+Toolbox names its sizes, so this is untested on real parts; the box check keeps a misread size
+out. Inch washers and bearings are not mapped.
 
 ## Seen in the public test models
 
