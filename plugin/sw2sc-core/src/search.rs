@@ -4348,6 +4348,26 @@ impl Shared {
     }
 }
 
+/// The paths a curve-driven pattern may run along, each with the spacing (mm) to use on it: each
+/// construction line of the path sketch, its copies spread equally from end to end (SolidWorks'
+/// equal spacing, where the recorded spacing is not what was used), longest first, then the
+/// connected curve chains at the recorded spacing.
+fn curve_pattern_paths(sk: &crate::features::Sketch, count: f64, spacing: f64) -> Vec<(Vec<String>, f64)> {
+    let gaps = count.trunc() - 1.0;
+    let length = |n: usize| {
+        let (a, b) = sk.lines[n];
+        sk.points.get(&a).zip(sk.points.get(&b)).map(|(p, q)| (p.0 - q.0).hypot(p.1 - q.1) * 1000.0)
+    };
+    let mut even: Vec<(usize, f64)> = sk.construction.iter()
+        .filter_map(|&n| (n < sk.lines.len()).then(|| length(n)).flatten().map(|l| (n, l)))
+        .filter(|&(_, l)| gaps >= 1.0 && l > 0.0)
+        .collect();
+    even.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    even.into_iter().map(|(n, l)| (vec![format!("l{}", n + 1)], l / gaps))
+        .chain(design::connected_curve_chains(sk).into_iter().map(|c| (c, spacing)))
+        .collect()
+}
+
 /// Whether a feature after this one moves a body: until then the body lies elsewhere than in the
 /// part, and its box says nothing.
 fn moved_after(feats: &[Feature], name: &str) -> bool {
@@ -7448,11 +7468,11 @@ fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Pick
                 // Each disconnected component is a separate candidate chain. The pattern record
                 // names the sketch but SolidWorks' path feature selects only one component.
                 let chains = f.path.as_ref().and_then(|path| ctx.by_fname(path)).and_then(|x| x.sketch.as_ref())
-                    .map(design::connected_curve_chains).unwrap_or_default();
-                for chain in chains {
+                    .map(|sk| curve_pattern_paths(sk, num("count1").unwrap_or(0.0), num("spacing1").unwrap_or(0.0))).unwrap_or_default();
+                for (chain, spacing) in chains {
                     for (flip, orientation) in [(false, "path"), (true, "path"), (false, "identical"), (true, "identical")] {
                         let mut p = json!({"type": "path", "count": format!("{}", num("count1").unwrap_or(0.0).trunc() as i64),
-                                           "spacing": repr(num("spacing1").unwrap_or(0.0)), "from_seed": true, "follow_frame": true, "orientation": orientation,
+                                           "spacing": repr(spacing), "from_seed": true, "follow_frame": true, "orientation": orientation,
                                            "path_curves": chain});
                         if flip { p["flip"] = json!(true); }
                         pats.push(p);
@@ -7510,7 +7530,7 @@ fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Pick
                 let round = |w: &String| sh.order[..i].iter().any(|x| x.name == *w && (x.kind == "fillet" || x.kind == "chamfer"));
                 let rounds = what.iter().any(round) && !what.iter().all(round);
                 let own_rounds = format!("rounds:{}", f.name);
-                for p in pats.iter().take(40) {
+                for p in pats.iter().take(if pats.first().is_some_and(|p| p["type"] == "path") { 64 } else { 40 }) {
                     let p2 = picks.with(&format!("pattern:{}", f.name), json!([p, what]));
                     let p2 = if rounds { p2.with(&own_rounds, json!("none")) } else { p2 };
                     let (mut p2, mut r) = copies_that_add(ctx, choices, p2, &f.name);
@@ -7541,7 +7561,7 @@ fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Pick
                 built.sort_by_cached_key(|b| (b.3, reach_past(rf.as_ref(), b.2.as_ref()) > 50, std::cmp::Reverse((b.0.min(1e12) * 1e3) as i64)));
                 // of the ways a record leaves open (which way round), the one whose copies have
                 // the most edges the part itself has, first
-                if std::ptr::eq(pats, &recorded) && built.len() > 1 {
+                if (std::ptr::eq(pats, &recorded) || built.iter().any(|b| b.1.get(&format!("pattern:{}", f.name)).is_some_and(|p| p[0]["type"] == "path"))) && built.len() > 1 {
                     load_ref_edges(ctx);
                     let own = edge_places(ctx.ref_edges.as_deref().unwrap_or(&[]), &ctx.ref_edge_lengths);
                     built.sort_by_cached_key(|b| {
@@ -9545,5 +9565,22 @@ mod kept_plane_order_tests {
         assert!(!kept_plane_worth_trying(&sk, lo, hi));
         sk.kept_plane = None;
         assert!(!kept_plane_worth_trying(&sk, lo, hi));
+    }
+}
+
+#[cfg(test)]
+mod curve_pattern_path_tests {
+    use super::curve_pattern_paths;
+
+    #[test]
+    fn construction_lines_come_first_with_their_copies_spread_from_end_to_end() {
+        let mut sk = crate::features::Sketch::default();
+        sk.points = [(1, (0.0, 0.0)), (2, (0.001, 0.0)), (3, (0.0, 0.002)), (4, (0.007, 0.002)), (5, (0.0, 0.015))].into_iter().collect();
+        sk.lines = vec![(1, 2), (3, 4), (3, 5)];
+        sk.construction = [1, 2].into_iter().collect();
+        let paths = curve_pattern_paths(&sk, 3.0, 10.0);
+        assert_eq!(paths.iter().map(|p| p.0[0].as_str()).collect::<Vec<_>>(), ["l3", "l2", "l1"]);
+        assert!((paths[0].1 - 6.5).abs() < 1e-9 && (paths[1].1 - 3.5).abs() < 1e-9);
+        assert_eq!(paths[2].1, 10.0);
     }
 }
