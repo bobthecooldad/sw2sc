@@ -134,11 +134,57 @@ fn annotate_from(b: &[u8], feats: &mut [Feature]) {
     annotate_depths(b, feats, &offsets);
     inherit_shared_planes(feats);
     annotate_merges(b, feats, &offsets);
+    normalize_through_all(feats);
+}
+
+/// Some end-spec records arrive after the feature's depth has been read. For type 1,
+/// that stored distance is not the finite extent of the through-all feature.
+fn normalize_through_all(feats: &mut [Feature]) {
+    for f in feats {
+        if matches!(f.kind.as_str(), "boss" | "cut") && f.end_type == Some(1) {
+            f.through_all = true;
+            f.depth_mm = None;
+        }
+    }
 }
 
 const FROM_END: &[u8] = b"\xff\xff\x01\x00\x0f\x00moFromEndSpec_c";
 /// 1e-5, or eight zero bytes, near the object's end.
 const WEIGHT: [u8; 8] = [0xf1, 0x68, 0xe3, 0x88, 0xb5, 0xf8, 0xe4, 0x3e];
+
+#[cfg(test)]
+mod through_all_normalization_tests {
+    use super::{normalize_through_all, Feature};
+
+    #[test]
+    fn type_one_normalizes_and_other_end_types_remain_unchanged() {
+        let mut feats = vec![
+            Feature { kind: "cut".into(), end_type: Some(1), depth_mm: Some(5.0), ..Default::default() },
+            Feature { kind: "boss".into(), end_type: Some(1), depth_mm: Some(3.0), ..Default::default() },
+            Feature { kind: "cut".into(), end_type: Some(0), depth_mm: Some(53.0), ..Default::default() },
+            Feature { kind: "cut".into(), end_type: Some(2), depth_mm: Some(4.0), ..Default::default() },
+            Feature { kind: "cut".into(), end_type: Some(3), depth_mm: None, through_all: false, ..Default::default() },
+            Feature { kind: "boss".into(), end_type: Some(4), depth_mm: None, through_all: false, ..Default::default() },
+            Feature { kind: "boss".into(), end_type: Some(5), depth_mm: Some(2.0), through_all: false, ..Default::default() },
+            Feature { kind: "boss".into(), end_type: Some(6), depth_mm: Some(10.0), mid_plane: true, through_all: false, ..Default::default() },
+            Feature { kind: "boss".into(), end_type: Some(7), depth_mm: Some(8.0), through_all: false, ..Default::default() },
+            Feature { kind: "cut".into(), end_type: Some(9), depth_mm: None, mid_plane: true, through_all: true, ..Default::default() },
+            Feature { kind: "sweep".into(), end_type: Some(1), depth_mm: Some(6.0), through_all: false, ..Default::default() },
+        ];
+        normalize_through_all(&mut feats);
+        assert_eq!((feats[0].through_all, feats[0].depth_mm), (true, None));
+        assert_eq!((feats[1].through_all, feats[1].depth_mm), (true, None));
+        assert_eq!((feats[2].through_all, feats[2].depth_mm), (false, Some(53.0)));
+        assert_eq!((feats[3].through_all, feats[3].depth_mm), (false, Some(4.0)));
+        assert_eq!((feats[4].through_all, feats[4].depth_mm), (false, None));
+        assert_eq!((feats[5].through_all, feats[5].depth_mm), (false, None));
+        assert_eq!((feats[6].through_all, feats[6].depth_mm), (false, Some(2.0)));
+        assert_eq!((feats[7].through_all, feats[7].depth_mm), (false, Some(10.0)));
+        assert_eq!((feats[8].through_all, feats[8].depth_mm), (false, Some(8.0)));
+        assert_eq!((feats[9].through_all, feats[9].depth_mm), (true, None));
+        assert_eq!((feats[10].through_all, feats[10].depth_mm), (false, Some(6.0)));
+    }
+}
 
 /// Whether a class declaration, or the tags and the name of an object, start at `p`.
 fn named_object_at(b: &[u8], p: usize) -> bool {

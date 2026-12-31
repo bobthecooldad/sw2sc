@@ -3180,6 +3180,14 @@ fn read_stream(sw: &SwFile, stream: &str) -> Option<Vec<Feature>> {
                         f.pattern.insert("kind".into(), json!("path"));
                     }
                 }
+                // A curve pattern may name a spline or a sketch already used elsewhere.
+                // Its unique serialized sketch reference is still authoritative for the path.
+                if f.path.is_none() {
+                    f.path = referenced_sketch(b, r.offset, end, &out, |_| true);
+                    if f.path.is_some() {
+                        f.pattern.insert("kind".into(), json!("path"));
+                    }
+                }
             }
             let skip = skipped_copies(b, &recs, r.offset, end);
             if !skip.is_empty() {
