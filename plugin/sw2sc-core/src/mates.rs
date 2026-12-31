@@ -31,6 +31,16 @@ pub struct Entity {
     pub radius: Option<f64>,
 }
 
+/// A side whose saved face and component are explicit but whose geometric descriptor was not
+/// decoded. Keep these separate from `Entity`: they do not supply a point, direction, or radius.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SideRef {
+    pub face: String,
+    pub component: String,
+    pub face_offset: usize,
+    pub component_offset: usize,
+}
+
 /// One mate.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Mate {
@@ -38,6 +48,8 @@ pub struct Mate {
     pub kind: String,
     pub name: String,
     pub entities: Vec<Entity>,
+    /// Explicit ordered face/component side pairs when fewer than two geometric entities decode.
+    pub side_refs: Vec<SideRef>,
     /// The classes of the records it holds, in order (for reading what isn't read yet).
     pub classes: Vec<String>,
     /// Every instance it names (`part-1@assembly`), in order, each once.
@@ -293,6 +305,30 @@ fn texts(b: &[u8]) -> Vec<(usize, String)> {
         i += 1;
     }
     out
+}
+
+/// Recover two ordered side references when each saved surface key is immediately followed by
+/// its component occurrence. Reject missing, extra, or interleaved candidates instead of pairing
+/// by proximity across an ambiguous mate record.
+fn side_refs(ts: &[(usize, String)]) -> Vec<SideRef> {
+    let faces: Vec<_> = ts.iter().filter(|(_, t)| {
+        let t = t.trim().trim_end_matches(',').trim();
+        t.split_once(',').is_some_and(|(class, rest)| class.starts_with("mo") && class.contains("SurfIdRep") && !rest.trim().is_empty())
+    }).collect();
+    let components: Vec<_> = ts.iter().filter(|(_, t)| t.contains('@') && !t.contains('\\')).collect();
+    if faces.len() != 2 || components.len() != 2
+        || faces[0].0 >= components[0].0
+        || components[0].0 >= faces[1].0
+        || faces[1].0 >= components[1].0
+    {
+        return Vec::new();
+    }
+    faces.into_iter().zip(components).map(|((face_offset, face), (component_offset, component))| SideRef {
+        face: face.trim().trim_end_matches(',').trim().to_string(),
+        component: component.trim().to_string(),
+        face_offset: *face_offset,
+        component_offset: *component_offset,
+    }).collect()
 }
 
 /// Accept a saved old path only when both headers and the biography corroborate it.
@@ -586,10 +622,11 @@ pub fn read_stream(s: &[u8]) -> Vec<Mate> {
         let value = ts.iter().find(|(_, t)| t == "D1").and_then(|(i, _)| f64_at(span, i + 30)).filter(|v| v.abs() < 100.0).map(|v| if kind.contains("Angle") { v.to_degrees() } else { v * MM });
         let legacy_planes = if entities.is_empty() && kind == "Coincident" { legacy_planes(s, &recs, *start, span_end) } else { Vec::new() };
         let legacy_circle_cylinder = if entities.is_empty() && kind == "Coincident" { legacy_circle_cylinder(s, &recs, *start, span_end) } else { None };
+        let side_refs = if entities.len() < 2 { side_refs(&ts) } else { Vec::new() };
         let mut keys: HashSet<_> = legacy_planes.iter().copied().collect();
         if let Some((pair, cylinder)) = legacy_circle_cylinder { keys.extend([pair[0], pair[1], cylinder]); }
         let legacy_owners = if keys.is_empty() { HashMap::new() } else { legacy_owners(s, &recs, *start, span_end, &keys, legacy_circle_cylinder, &external) };
-        out.push(Mate { kind, name, entities, classes, instances, value, legacy_planes, legacy_circle_cylinder,
+        out.push(Mate { kind, name, entities, side_refs, classes, instances, value, legacy_planes, legacy_circle_cylinder,
             legacy_owners, legacy_owner_error: None });
     }
     out
@@ -607,7 +644,7 @@ pub fn aligned(a: &Entity, b: &Entity) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{aligned, kind_by_name, legacy_circle_cylinder, legacy_face, offset, tag_classes, texts, Entity, FaceKey};
+    use super::{aligned, kind_by_name, legacy_circle_cylinder, legacy_face, offset, side_refs, tag_classes, texts, Entity, FaceKey};
 
     #[test]
     fn external_objects_use_only_proven_archive_ids() {
@@ -778,5 +815,34 @@ mod tests {
         let mut b = vec![0u8, 1, 0xFF, 0xFE, 0xFF, 2];
         b.extend("D1".encode_utf16().flat_map(|u| u.to_le_bytes()));
         assert_eq!(texts(&b), vec![(2, "D1".to_string())]);
+    }
+
+    #[test]
+    fn two_explicit_side_references_require_ordered_unambiguous_pairs() {
+        let ts = vec![
+            (10, "moFromSktEntSurfIdRep_c,58,30,".to_string()),
+            (70, "PartA-1@Assembly".to_string()),
+            (120, "moSimpleSurfIdRep_c,17,36,".to_string()),
+            (180, "SubAssembly-1@Assembly/PartB-2@SubAssembly".to_string()),
+        ];
+        let got = side_refs(&ts);
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].face, "moFromSktEntSurfIdRep_c,58,30");
+        assert_eq!(got[0].component, "PartA-1@Assembly");
+        assert_eq!(got[1].face, "moSimpleSurfIdRep_c,17,36");
+        assert_eq!(got[1].component, "SubAssembly-1@Assembly/PartB-2@SubAssembly");
+        assert_eq!((got[0].face_offset, got[0].component_offset), (10, 70));
+
+        let extra_component = [ts.clone(), vec![(210, "PartC-1@Assembly".to_string())]].concat();
+        let missing_face = vec![ts[0].clone(), ts[1].clone(), ts[3].clone()];
+        let interleaved = vec![
+            (10, "moFromSktEntSurfIdRep_c,58,30,".to_string()),
+            (50, "moSimpleSurfIdRep_c,17,36,".to_string()),
+            (70, "PartA-1@Assembly".to_string()),
+            (180, "SubAssembly-1@Assembly/PartB-2@SubAssembly".to_string()),
+        ];
+        assert!(side_refs(&extra_component).is_empty());
+        assert!(side_refs(&missing_face).is_empty());
+        assert!(side_refs(&interleaved).is_empty());
     }
 }

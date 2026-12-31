@@ -725,6 +725,18 @@ fn round_surface(p: [f64; 3], d: [f64; 3], r: f64) -> Option<Round> {
         .then_some((p.map(|v| v * 1000.0), d, r * 1000.0))
 }
 
+fn explicit_face_identity(face: &str) -> Option<(u32, u32)> {
+    let mut fields = face.split(',');
+    if !matches!(fields.next()?, "moFromSktEntSurfIdRep_c" | "moSimpleSurfIdRep_c") { return None; }
+    let feature = fields.next()?.parse().ok()?;
+    let local = fields.next()?.parse().ok()?;
+    fields.next().is_none().then_some((feature, local))
+}
+
+fn unique_saved_round(stamps: &HashSet<i64>, matches: usize, rounds: &[Round]) -> Option<Round> {
+    (stamps.len() == 1 && matches == 1 && rounds.len() == 1).then(|| rounds[0])
+}
+
 /// Where SolidCraft puts a joint on a planar face (`face_center`): the centre of the area its
 /// outer boundary encloses, holes not taken off (`model.faces`' centroid takes them off). Found
 /// from the face's edges (`model.edges`: start, middle and end, a curved one taken as the arc of
@@ -1200,27 +1212,179 @@ fn recover_legacy_planes(sw: &SwFile, mates: &mut [crate::mates::Mate], occs: &[
     }
 }
 
+/// Recover a concentric side pair when both face refs are the simple `(feature FID, local face)`
+/// form and each selects exactly one saved cylinder in a unique direct occurrence. The ref omits
+/// the Parasolid stamp, so this refuses a part with multiple stamps or multiple cylinder matches.
+fn recover_explicit_concentric_sides(sw: &SwFile, mates: &mut [crate::mates::Mate], occs: &[Value], open: &mut dyn FnMut(&str) -> Option<SwFile>, expired: &dyn Fn() -> bool) {
+    use crate::parasolid::F;
+    let Some(tree) = tree(sw) else { return };
+    let Some(root) = tree.models.get(&tree.root) else { return };
+    let identity = |face: &str| -> Option<(u32, u32)> {
+        let mut fields = face.split(',');
+        if fields.next()? != "moFromSktEntSurfIdRep_c" { return None; }
+        let feature = fields.next()?.parse().ok()?;
+        let local = fields.next()?.parse().ok()?;
+        fields.next().is_none().then_some((feature, local))
+    };
+    let saved_cylinder = |part: &SwFile, face: &str| -> Option<Round> {
+        let (feature, local) = identity(face)?;
+        let mut stamps = HashSet::new();
+        let mut rounds = Vec::new();
+        for (_, bytes) in crate::step::parasolid_sources(part) {
+            let Ok(ps) = crate::parasolid::read(&bytes) else { continue };
+            let mut names = HashMap::new();
+            for f in ps.of_type("FACE") {
+                let (mut a, mut hops) = (f.p("attributes_groups"), 0);
+                while hops < 64 {
+                    let Some(attr) = ps.get(a).filter(|n| n.name == "ATTRIBUTE") else { break };
+                    hops += 1;
+                    let definition = attr.p("definition");
+                    let name = names.entry(definition).or_insert_with(|| {
+                        let Some(id) = ps.get(definition).and_then(|d| ps.get(d.p("identifier"))) else { return String::new() };
+                        match id.get("string") { Some(F::List(v)) => v.iter().map(F::ch).collect(), Some(F::Char(c)) => c.to_string(), _ => String::new() }
+                    });
+                    if name == "FACE_ID_2001" {
+                        let vals: Vec<i64> = attr.get("fields").map_or(&[][..], F::list).iter()
+                            .filter_map(|p| ps.get(p.ptr()).filter(|n| n.name == "INT_VALUES"))
+                            .flat_map(|n| n.get("values").map_or(&[][..], F::list).iter().map(F::int)).collect();
+                        if vals.len() >= 5 && vals[1] == feature as i64 && vals[4] == local as i64 && (0..=u32::MAX as i64).contains(&vals[2]) {
+                            stamps.insert(vals[2]);
+                            if let Some(surf) = ps.get(f.p("surface")).filter(|s| s.name == "CYLINDER") {
+                                if let Some(round) = round_surface(surf.v("pvec"), surf.v("axis"), surf.r("radius")) { rounds.push(round); }
+                            }
+                        }
+                    }
+                    a = attr.p("next");
+                }
+            }
+        }
+        (stamps.len() == 1 && rounds.len() == 1).then(|| rounds[0])
+    };
+    for mate in mates.iter_mut().filter(|m| m.kind == "Concentric" && m.side_refs.len() == 2 && m.entities.len() < 2) {
+        let before = mate.entities.len();
+        if expired() { return; }
+        let mut pair = Vec::new();
+        for side in &mate.side_refs {
+            let root_instances: Vec<_> = root.instances.iter().filter(|i| format!("{}-{}@{}", i.name, i.number, root.name) == side.component).collect();
+            if root_instances.len() != 1 || occurrence_for(occs, &side.component).is_none_or(|path| path.len() != 1) { pair.clear(); break; }
+            let inst = root_instances[0];
+            let Some(model) = tree.models.get(&inst.model).filter(|m| m.doc_type == "PART") else { pair.clear(); break };
+            let Some(part) = open(&model.file) else { pair.clear(); break };
+            let Some((p, d, r)) = saved_cylinder(&part, &side.face) else { pair.clear(); break };
+            let Some(t) = placement(&inst.transform) else { pair.clear(); break };
+            pair.push(Entity { kind: "cylinder", component: Some(side.component.clone()), face: Some(side.face.clone()),
+                point: to_world(&t, p, true), dir: to_world(&t, d, false), radius: Some(r) });
+        }
+        if pair.len() != 2 { continue; }
+        let (Some(ra), Some(rb)) = (pair[0].radius, pair[1].radius) else { continue };
+        if !coaxial((pair[0].point, pair[0].dir, ra), (pair[1].point, pair[1].dir, rb)) { continue; }
+        if mate.entities.is_empty() || mate.entities.len() == 1 && mate.entities.iter().all(|e| pair.iter().any(|p| e.component == p.component && e.face == p.face)) {
+            mate.entities = pair;
+        }
+        if std::env::var_os("SW2SC_TRACE_EXPLICIT_MATE").is_some() {
+            eprintln!("explicit-mate {} before={} after={}", mate.name, before, mate.entities.len());
+        }
+    }
+}
+
+/// Recover the additional two-field `moSimpleSurfIdRep_c` form. This stays separate from the
+/// existing FromSkt resolver so its previously measured recoveries remain unchanged. Because
+/// SimpleSurf omits the saved stamp, require exactly one matching saved FACE node, stamp and
+/// cylinder per direct occurrence before checking coaxial placement.
+fn recover_explicit_simple_concentric_sides(sw: &SwFile, mates: &mut [crate::mates::Mate], occs: &[Value], open: &mut dyn FnMut(&str) -> Option<SwFile>, expired: &dyn Fn() -> bool) {
+    use crate::parasolid::F;
+    let Some(tree) = tree(sw) else { return };
+    let Some(root) = tree.models.get(&tree.root) else { return };
+    let saved_cylinder = |part: &SwFile, face: &str| -> Option<Round> {
+        let (feature, local) = explicit_face_identity(face)?;
+        let (mut stamps, mut matches) = (HashSet::new(), 0usize);
+        let mut rounds = Vec::new();
+        for (_, bytes) in crate::step::parasolid_sources(part) {
+            if expired() { return None; }
+            let Ok(ps) = crate::parasolid::read(&bytes) else { continue };
+            let mut names = HashMap::new();
+            for f in ps.of_type("FACE") {
+                if expired() { return None; }
+                let (mut a, mut hops, mut face_stamps) = (f.p("attributes_groups"), 0, HashSet::new());
+                while hops < 64 {
+                    let Some(attr) = ps.get(a).filter(|n| n.name == "ATTRIBUTE") else { break };
+                    hops += 1;
+                    let definition = attr.p("definition");
+                    let name = names.entry(definition).or_insert_with(|| {
+                        let Some(id) = ps.get(definition).and_then(|d| ps.get(d.p("identifier"))) else { return String::new() };
+                        match id.get("string") { Some(F::List(v)) => v.iter().map(F::ch).collect(), Some(F::Char(c)) => c.to_string(), _ => String::new() }
+                    });
+                    if name == "FACE_ID_2001" {
+                        let vals: Vec<i64> = attr.get("fields").map_or(&[][..], F::list).iter()
+                            .filter_map(|p| ps.get(p.ptr()).filter(|n| n.name == "INT_VALUES"))
+                            .flat_map(|n| n.get("values").map_or(&[][..], F::list).iter().map(F::int)).collect();
+                        if vals.len() >= 5 && vals[1] == feature as i64 && vals[4] == local as i64
+                            && (0..=u32::MAX as i64).contains(&vals[2]) {
+                            face_stamps.insert(vals[2]);
+                        }
+                    }
+                    a = attr.p("next");
+                }
+                if !face_stamps.is_empty() {
+                    matches += 1;
+                    stamps.extend(face_stamps);
+                    if let Some(surf) = ps.get(f.p("surface")).filter(|s| s.name == "CYLINDER") {
+                        if let Some(round) = round_surface(surf.v("pvec"), surf.v("axis"), surf.r("radius")) { rounds.push(round); }
+                    }
+                }
+            }
+        }
+        unique_saved_round(&stamps, matches, &rounds)
+    };
+    for mate in mates.iter_mut().filter(|m| m.kind == "Concentric" && m.side_refs.len() == 2 && m.entities.len() < 2
+        && m.side_refs.iter().any(|s| s.face.starts_with("moSimpleSurfIdRep_c,"))) {
+        if expired() { return; }
+        let mut pair = Vec::new();
+        for side in &mate.side_refs {
+            let root_instances: Vec<_> = root.instances.iter().filter(|i| format!("{}-{}@{}", i.name, i.number, root.name) == side.component).collect();
+            if root_instances.len() != 1 || occurrence_for(occs, &side.component).is_none_or(|path| path.len() != 1) { pair.clear(); break; }
+            let inst = root_instances[0];
+            let Some(model) = tree.models.get(&inst.model).filter(|m| m.doc_type == "PART") else { pair.clear(); break };
+            let Some(part) = open(&model.file) else { pair.clear(); break };
+            let Some((p, d, r)) = saved_cylinder(&part, &side.face) else { pair.clear(); break };
+            let Some(t) = placement(&inst.transform) else { pair.clear(); break };
+            pair.push(Entity { kind: "cylinder", component: Some(side.component.clone()), face: Some(side.face.clone()),
+                point: to_world(&t, p, true), dir: to_world(&t, d, false), radius: Some(r) });
+        }
+        if pair.len() != 2 { continue; }
+        let (Some(ra), Some(rb)) = (pair[0].radius, pair[1].radius) else { continue };
+        if !coaxial((pair[0].point, pair[0].dir, ra), (pair[1].point, pair[1].dir, rb)) { continue; }
+        if mate.entities.is_empty() || mate.entities.len() == 1 && mate.entities.iter().all(|e| pair.iter().any(|p| e.component == p.component && e.face == p.face)) {
+            mate.entities = pair;
+        }
+    }
+}
+
 /// Adds the assembly's own mates as SolidCraft joints, each side on the face its geometry
 /// names (in the part's frame); the values a mate keeps (a distance, an angle) become
 /// parameters named after it (`Distance1_D1`). Returns how many were taken and the mates left
 /// out, with why.
 pub fn add_joints(sw: &SwFile, design: &mut Value, ev: &mut dyn crate::verify::Evaluator, open: &mut dyn FnMut(&str) -> Option<SwFile>) -> (usize, Vec<(String, String)>) {
-    joints(sw, design, ev, open, false)
+    joints(sw, design, ev, open, false, true)
 }
 
 /// As `add_joints`, with every side a frame on its placement and the check on the stand-in
 /// alone: for a design whose parts' solids aren't in it (they are in files of their own).
 pub fn add_joints_on_frames(sw: &SwFile, design: &mut Value, ev: &mut dyn crate::verify::Evaluator, open: &mut dyn FnMut(&str) -> Option<SwFile>) -> (usize, Vec<(String, String)>) {
-    joints(sw, design, ev, open, true)
+    joints(sw, design, ev, open, true, true)
 }
 
-fn joints(sw: &SwFile, design: &mut Value, ev: &mut dyn crate::verify::Evaluator, open: &mut dyn FnMut(&str) -> Option<SwFile>, frames: bool) -> (usize, Vec<(String, String)>) {
+fn joints(sw: &SwFile, design: &mut Value, ev: &mut dyn crate::verify::Evaluator, open: &mut dyn FnMut(&str) -> Option<SwFile>, frames: bool, simple_sides: bool) -> (usize, Vec<(String, String)>) {
     let mut mates = crate::mates::read(sw);
     // (the searches for joints that move parts stop here: what they haven't checked then is left
     // out, or kept on frames)
     let t_end = ev.now() + JOINT_CHECK_SECONDS;
     let occs = design["occurrences"].as_array().cloned().unwrap_or_default();
     recover_legacy_planes(sw, &mut mates, &occs, open, &|| ev.now() >= t_end);
+    recover_explicit_concentric_sides(sw, &mut mates, &occs, open, &|| ev.now() >= t_end);
+    if simple_sides {
+        recover_explicit_simple_concentric_sides(sw, &mut mates, &occs, open, &|| ev.now() >= t_end);
+    }
     let feats = design["features"].as_array().cloned().unwrap_or_default();
     let mut next = design["next_id"].as_i64().unwrap_or(1);
     let mut faces_of: HashMap<i64, Vec<Value>> = HashMap::new();
@@ -2219,7 +2383,173 @@ pub fn add_patterns(sw: &SwFile, design: &mut Value, ev: &mut dyn crate::verify:
 
 #[cfg(test)]
 mod tests {
-    use super::{coaxial, joint_for_check, legacy_owner_issue, lookup_paths, outer_centre, parse_tree, placement, saved_path_ends, split_missing, unique_legacy_pair};
+    use super::{coaxial, explicit_face_identity, joint_for_check, legacy_owner_issue, lookup_paths, outer_centre, parse_tree, placement, saved_path_ends, split_missing, unique_legacy_pair, unique_saved_round};
+
+    struct AlwaysEvaluates;
+    impl crate::verify::Evaluator for AlwaysEvaluates {
+        fn evaluate(&mut self, _design: &serde_json::Value) -> Option<crate::verify::Eval> {
+            Some(crate::verify::Eval {
+                volume: Some(1.0), area: Some(6.0), lo: Some([0.0; 3]), hi: Some([1.0; 3]),
+                errors: vec![], failed: vec![], com: Some([0.5; 3]), bodies: vec!["mock".into()],
+                names: vec!["mock".into()], coms: vec![Some([0.5; 3])], boxes: vec![Some([0.0, 0.0, 0.0, 1.0, 1.0, 1.0])], volumes: vec![Some(1.0)],
+            })
+        }
+        fn edges(&mut self, _design: &serde_json::Value) -> Option<serde_json::Value> { None }
+        fn faces(&mut self, _design: &serde_json::Value) -> Option<serde_json::Value> { None }
+        fn difference_volume(&mut self, _target: &serde_json::Value, _tool: &serde_json::Value) -> Option<f64> { None }
+        fn now(&self) -> f64 { 0.0 }
+    }
+
+    fn frame_design(tree: &super::Tree) -> serde_json::Value {
+        use std::collections::{HashMap, HashSet, VecDeque};
+        use serde_json::json;
+        let mut components = vec![json!({"id": 0, "name": "root", "parent": 0})];
+        let mut occurrences = Vec::new();
+        let mut comp_of = HashMap::from([(tree.root.clone(), 0i64)]);
+        let mut queue = VecDeque::from([(tree.root.clone(), 0i64, 0usize)]);
+        let mut expanded = HashSet::new();
+        let mut next = 1i64;
+        while let Some((mid, parent_component, depth)) = queue.pop_front() {
+            if !expanded.insert(mid.clone()) || depth > super::MAX_DEPTH { continue; }
+            let Some(model) = tree.models.get(&mid) else { continue };
+            for inst in &model.instances {
+                let Some(child) = tree.models.get(&inst.model) else { continue };
+                let Some(transform) = placement(&inst.transform) else { continue };
+                let component = *comp_of.entry(inst.model.clone()).or_insert_with(|| {
+                    let id = next;
+                    next += 1;
+                    components.push(json!({"id": id, "name": child.name, "parent": parent_component}));
+                    id
+                });
+                let id = next;
+                next += 1;
+                occurrences.push(json!({"id": id, "component": component, "parent": parent_component,
+                    "name": format!("{}:{}", inst.name, inst.number), "transform": transform, "grounded": parent_component == 0}));
+                queue.push_back((inst.model.clone(), component, depth + 1));
+            }
+        }
+        json!({"format": super::FORMAT, "name": "frame probe", "units": "mm", "params": [], "components": components,
+            "occurrences": occurrences, "features": [], "next_id": next})
+    }
+
+    #[test]
+    fn simple_surface_id_is_two_fields_and_ambiguous_saved_rounds_are_rejected() {
+        assert_eq!(explicit_face_identity("moSimpleSurfIdRep_c,39,31"), Some((39, 31)));
+        assert_eq!(explicit_face_identity("moFromSktEntSurfIdRep_c,58,30"), Some((58, 30)));
+        assert_eq!(explicit_face_identity("moFromSktEnt3IntSurfIdRep_c,404,7,-1,0"), None);
+        assert_eq!(explicit_face_identity("moSimpleSurfIdRep_c,39,31,extra"), None);
+        let one = ([0.0; 3], [0.0, 0.0, 1.0], 1.0);
+        assert_eq!(unique_saved_round(&std::collections::HashSet::from([1]), 1, &[one]), Some(one));
+        assert_eq!(unique_saved_round(&std::collections::HashSet::from([1]), 2, &[one]), None);
+        assert_eq!(unique_saved_round(&std::collections::HashSet::from([1]), 2, &[one, one]), None);
+        assert_eq!(unique_saved_round(&std::collections::HashSet::from([1, 2]), 2, &[one]), None);
+        assert_eq!(unique_saved_round(&std::collections::HashSet::new(), 0, &[]), None);
+    }
+
+    /// Optional research-only corpus sweep. It runs only when the caller explicitly supplies
+    /// both approved public roots; saved paths are resolved by basename inside those roots.
+    #[test]
+    fn public_mate_simple_surface_sweep() {
+        use std::collections::HashMap;
+        use std::path::{Path, PathBuf};
+        use serde_json::{json, Value};
+        use crate::mates::read;
+        use crate::swfile::SwFile;
+        let Some(roots) = std::env::var_os("SW2SC_MATE_PROBE_ROOTS") else { return };
+        let roots: Vec<PathBuf> = roots.to_string_lossy().split(';').map(PathBuf::from).collect();
+        if roots.len() != 2 || roots.iter().any(|r| !r.is_dir()) { return; }
+        fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+            let Ok(entries) = std::fs::read_dir(dir) else { return };
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() { walk(&p, out); }
+                else if !p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("~$")) { out.push(p); }
+            }
+        }
+        let mut files = Vec::new();
+        for root in &roots { walk(root, &mut files); }
+        let mut by_name: HashMap<String, Vec<PathBuf>> = HashMap::new();
+        for p in &files {
+            if !p.extension().is_some_and(|x| x.eq_ignore_ascii_case("sldprt") || x.eq_ignore_ascii_case("sldasm")) { continue; }
+            if let Some(name) = p.file_name() { by_name.entry(name.to_string_lossy().to_lowercase()).or_default().push(p.clone()); }
+        }
+        let assemblies: Vec<_> = files.iter().filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("sldasm"))).cloned().collect();
+        let (mut total_mates, mut total_pairs, mut before_entities, mut old_entities, mut combined_entities, mut eligible, mut old_pairs, mut combined_pairs, mut simple_delta, mut old_frame_emitted, mut combined_frame_emitted, mut same_owner_pairs, mut different_owner_pairs, mut recovered_top_gate_rejects) = (0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
+        let mut old_kinds = HashMap::<String, usize>::new();
+        let mut combined_kinds = HashMap::<String, usize>::new();
+        let mut delta_names = Vec::new();
+        for path in &assemblies {
+            let Ok(sw) = SwFile::open(path) else { continue };
+            let Some(tree) = super::tree(&sw) else { continue };
+            let Some(root) = tree.models.get(&tree.root) else { continue };
+            let occs: Vec<Value> = root.instances.iter().enumerate().filter_map(|(i, inst)| {
+                let transform = super::placement(&inst.transform)?;
+                Some(json!({"id": i as i64 + 1, "parent": 0, "component": i as i64 + 1,
+                    "name": format!("{}:{}", inst.name, inst.number), "transform": transform, "grounded": true}))
+            }).collect();
+            let base = read(&sw);
+            total_mates += base.len();
+            total_pairs += base.iter().filter(|m| m.side_refs.len() == 2).count();
+            before_entities += base.iter().map(|m| m.entities.len()).sum::<usize>();
+            eligible += base.iter().filter(|m| m.kind == "Concentric" && m.entities.len() < 2 && m.side_refs.len() == 2
+                && m.side_refs.iter().any(|s| s.face.starts_with("moSimpleSurfIdRep_c,"))).count();
+            let mut old = base.clone();
+            let mut combined = base.clone();
+            let assembly_dir = path.parent().unwrap_or(Path::new("."));
+            let mut open = |saved: &str| {
+                let name = Path::new(saved).file_name()?.to_string_lossy().to_lowercase();
+                let all = by_name.get(&name)?;
+                let local: Vec<_> = all.iter().filter(|p| p.starts_with(assembly_dir)).collect();
+                let found = if local.len() == 1 { Some(local[0]) } else if local.is_empty() && all.len() == 1 { Some(&all[0]) } else { None }?;
+                if !roots.iter().any(|r| found.starts_with(r)) { return None; }
+                SwFile::open(found).ok()
+            };
+            super::recover_explicit_concentric_sides(&sw, &mut old, &occs, &mut open, &|| false);
+            super::recover_explicit_concentric_sides(&sw, &mut combined, &occs, &mut open, &|| false);
+            super::recover_explicit_simple_concentric_sides(&sw, &mut combined, &occs, &mut open, &|| false);
+            old_entities += old.iter().map(|m| m.entities.len()).sum::<usize>();
+            combined_entities += combined.iter().map(|m| m.entities.len()).sum::<usize>();
+            for (i, ((before, old_mate), candidate)) in base.iter().zip(&old).zip(&combined).enumerate() {
+                let _ = i;
+                if before.entities.len() < 2 && old_mate.entities.len() == 2 {
+                    old_pairs += 1;
+                    *old_kinds.entry(old_mate.kind.clone()).or_default() += 1;
+                }
+                if before.entities.len() < 2 && candidate.entities.len() == 2 {
+                    combined_pairs += 1;
+                    *combined_kinds.entry(candidate.kind.clone()).or_default() += 1;
+                    if candidate.entities[0].component == candidate.entities[1].component {
+                        same_owner_pairs += 1;
+                    } else {
+                        different_owner_pairs += 1;
+                    }
+                }
+                if old_mate.entities.len() < 2 && candidate.entities.len() == 2
+                    && candidate.kind == "Concentric" && candidate.side_refs.len() == 2
+                    && candidate.side_refs.iter().any(|s| s.face.starts_with("moSimpleSurfIdRep_c,")) {
+                    simple_delta += 1;
+                    delta_names.push(format!("{}:{}", path.file_name().unwrap().to_string_lossy(), candidate.name));
+                }
+            }
+            let mut old_design = frame_design(&tree);
+            let mut combined_design = old_design.clone();
+            let mut old_eval = AlwaysEvaluates;
+            let mut combined_eval = AlwaysEvaluates;
+            old_frame_emitted += super::joints(&sw, &mut old_design, &mut old_eval, &mut open, true, false).0;
+            let (frame_count, frame_skipped) = super::add_joints_on_frames(&sw, &mut combined_design, &mut combined_eval, &mut open);
+            combined_frame_emitted += frame_count;
+            recovered_top_gate_rejects += combined.iter().filter(|m| m.entities.len() == 2)
+                .filter(|m| frame_skipped.iter().any(|(name, why)| name == &m.name && why == "both its sides are in one subassembly, which stays rigid")).count();
+        }
+        eprintln!("mate-simple-sweep assemblies={} mates={} side_ref_pairs={} before_entities={} old_entities={} combined_entities={} eligible_simple_concentric={} old_only_pairs={} combined_pairs={} incremental_simple_pairs={} no_resolver_ablation=0 old_kinds={:?} combined_kinds={:?} incremental_names={:?} same_owner_pairs={} different_owner_pairs={} recovered_top_gate_rejects={} mock_frame_source_emission_old={} mock_frame_source_emission_combined={} mock_frame_delta={}",
+            assemblies.len(), total_mates, total_pairs, before_entities, old_entities, combined_entities, eligible, old_pairs, combined_pairs, simple_delta, old_kinds, combined_kinds, delta_names, same_owner_pairs, different_owner_pairs, recovered_top_gate_rejects, old_frame_emitted, combined_frame_emitted, combined_frame_emitted.saturating_sub(old_frame_emitted));
+        assert_eq!(assemblies.len(), 54);
+        assert_eq!(total_mates, 1622);
+        assert_eq!(total_pairs, 672);
+        assert!(combined_pairs >= old_pairs);
+        assert_eq!(combined_pairs - old_pairs, simple_delta);
+        assert!(combined_frame_emitted >= old_frame_emitted);
+    }
 
     #[test]
     fn only_local_linear_and_circular_patterns_are_component_patterns() {

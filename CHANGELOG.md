@@ -5,6 +5,8 @@ Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
 
+- Recover concentric mates whose two sides are stored as plain face references: eight more
+  joints on one public assembly, with every part staying where SolidWorks placed it.
 - Read end type 1 as through all on extruded bosses and cuts, instead of keeping a leftover
   blind distance from the records.
 - Read the path of a curve-driven pattern from its one sketch reference when the path is a spline
