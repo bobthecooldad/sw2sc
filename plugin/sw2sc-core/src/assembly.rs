@@ -644,6 +644,25 @@ fn coaxial(a: Round, b: Round) -> bool {
         && (dot(w, w) - along * along).max(0.0).sqrt() < 1e-3
 }
 
+/// Explicit coincident faces must already meet within kernel precision: a looser tolerance can
+/// let SolidCraft solve an almost-coincident pair by moving a placed occurrence.
+fn explicit_coincident_holds(a: &Entity, b: &Entity, axis_on_plane: bool) -> bool {
+    const DISTANCE_MM: f64 = 1e-9;
+    const ANGLE_SIN: f64 = 1e-12;
+    let parallel = dot(cross(a.dir, b.dir), cross(a.dir, b.dir)).sqrt() < ANGLE_SIN;
+    let w = [0, 1, 2].map(|i| b.point[i] - a.point[i]);
+    if axis_on_plane {
+        dot(a.dir, b.dir).abs() < ANGLE_SIN && dot(w, a.dir).abs() < DISTANCE_MM
+    } else if a.kind == "cylinder" && b.kind == "cylinder" {
+        // SolidCraft 0.79 solved these as cylindrical joints; the explicit pairs below moved a
+        // placed component even when either one was added alone. Leave this form out until the
+        // solver can preserve its placement exactly.
+        false
+    } else {
+        parallel && crate::mates::offset(a, b).abs() < DISTANCE_MM
+    }
+}
+
 /// Read cylinders and full circular edges only where the saved face tags identify them.
 /// A circular curve must bound a planar face and a coaxial cylinder of the same radius.
 fn saved_rounds(sw: &SwFile, keys: &HashSet<FaceKey>, circles: &HashSet<[FaceKey; 2]>, expired: &dyn Fn() -> bool) -> SavedRounds {
@@ -735,6 +754,69 @@ fn explicit_face_identity(face: &str) -> Option<(u32, u32)> {
 
 fn unique_saved_round(stamps: &HashSet<i64>, matches: usize, rounds: &[Round]) -> Option<Round> {
     (stamps.len() == 1 && matches == 1 && rounds.len() == 1).then(|| rounds[0])
+}
+
+type SavedSurface = (&'static str, [f64; 3], [f64; 3], Option<f64>);
+
+fn unique_saved_surface(stamps: &HashSet<i64>, matches: usize, surfaces: &[SavedSurface]) -> Option<SavedSurface> {
+    (stamps.len() == 1 && matches == 1 && surfaces.len() == 1).then(|| surfaces[0])
+}
+
+/// Resolve a direct saved face identity to one unique plane or cylinder in the part's
+/// Parasolid records. Both reference forms omit the stamp, so it must be recovered uniquely.
+fn saved_explicit_surface(part: &SwFile, face: &str, expired: &dyn Fn() -> bool) -> Option<SavedSurface> {
+    use crate::parasolid::F;
+    let (feature, local) = explicit_face_identity(face)?;
+    let (mut stamps, mut matches, mut surfaces) = (HashSet::new(), 0usize, Vec::new());
+    for (_, bytes) in crate::step::parasolid_sources(part) {
+        if expired() { return None; }
+        let Ok(ps) = crate::parasolid::read(&bytes) else { continue };
+        let mut names = HashMap::new();
+        for f in ps.of_type("FACE") {
+            if expired() { return None; }
+            let (mut a, mut hops, mut face_stamps) = (f.p("attributes_groups"), 0, HashSet::new());
+            while hops < 64 {
+                let Some(attr) = ps.get(a).filter(|n| n.name == "ATTRIBUTE") else { break };
+                hops += 1;
+                let definition = attr.p("definition");
+                let name = names.entry(definition).or_insert_with(|| {
+                    let Some(id) = ps.get(definition).and_then(|d| ps.get(d.p("identifier"))) else { return String::new() };
+                    match id.get("string") { Some(F::List(v)) => v.iter().map(F::ch).collect(), Some(F::Char(c)) => c.to_string(), _ => String::new() }
+                });
+                if name == "FACE_ID_2001" {
+                    let vals: Vec<i64> = attr.get("fields").map_or(&[][..], F::list).iter()
+                        .filter_map(|p| ps.get(p.ptr()).filter(|n| n.name == "INT_VALUES"))
+                        .flat_map(|n| n.get("values").map_or(&[][..], F::list).iter().map(F::int)).collect();
+                    if vals.len() >= 5 && vals[1] == feature as i64 && vals[4] == local as i64
+                        && (0..=u32::MAX as i64).contains(&vals[2]) {
+                        face_stamps.insert(vals[2]);
+                    }
+                }
+                a = attr.p("next");
+            }
+            if face_stamps.is_empty() { continue; }
+            matches += 1;
+            stamps.extend(face_stamps);
+            let Some(surface) = ps.get(f.p("surface")) else { continue };
+            match surface.name.as_str() {
+                "PLANE" => {
+                    let p = surface.v("pvec");
+                    let n = surface.v("normal");
+                    let length = dot(n, n).sqrt();
+                    if length.is_finite() && length > 1e-12 {
+                        surfaces.push(("plane", p.map(|v| v * 1000.0), n.map(|v| v / length), None));
+                    }
+                }
+                "CYLINDER" => {
+                    if let Some((p, d, r)) = round_surface(surface.v("pvec"), surface.v("axis"), surface.r("radius")) {
+                        surfaces.push(("cylinder", p, d, Some(r)));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    unique_saved_surface(&stamps, matches, &surfaces)
 }
 
 /// Where SolidCraft puts a joint on a planar face (`face_center`): the centre of the area its
@@ -1360,6 +1442,42 @@ fn recover_explicit_simple_concentric_sides(sw: &SwFile, mates: &mut [crate::mat
     }
 }
 
+/// Recover a coincident pair from two direct explicit face references whose saved identity
+/// resolves to one planar or cylindrical face in each placed part.
+fn recover_explicit_coincident_sides(sw: &SwFile, mates: &mut [crate::mates::Mate], occs: &[Value], open: &mut dyn FnMut(&str) -> Option<SwFile>, expired: &dyn Fn() -> bool) {
+    let Some(tree) = tree(sw) else { return };
+    let Some(root) = tree.models.get(&tree.root) else { return };
+    let mut cache: HashMap<(String, String), Option<SavedSurface>> = HashMap::new();
+    for mate in mates.iter_mut().filter(|m| m.kind == "Coincident" && m.side_refs.len() == 2 && m.entities.len() < 2) {
+        if expired() { return; }
+        let mut pair = Vec::new();
+        for side in &mate.side_refs {
+            if explicit_face_identity(&side.face).is_none()
+                || occurrence_for(occs, &side.component).is_none_or(|path| path.len() != 1) { pair.clear(); break; }
+            let instances: Vec<_> = root.instances.iter().filter(|i| format!("{}-{}@{}", i.name, i.number, root.name) == side.component).collect();
+            if instances.len() != 1 { pair.clear(); break; }
+            let inst = instances[0];
+            let Some(model) = tree.models.get(&inst.model).filter(|m| m.doc_type == "PART") else { pair.clear(); break };
+            let key = (format!("{}", inst.model), side.face.clone());
+            let saved = if let Some(found) = cache.get(&key) {
+                *found
+            } else {
+                let found = open(&model.file).and_then(|part| saved_explicit_surface(&part, &side.face, expired));
+                cache.insert(key, found);
+                found
+            };
+            let Some((kind, point, dir, radius)) = saved else { pair.clear(); break };
+            let Some(t) = placement(&inst.transform) else { pair.clear(); break };
+            pair.push(Entity { kind, component: Some(side.component.clone()), face: Some(side.face.clone()),
+                point: to_world(&t, point, true), dir: to_world(&t, dir, false), radius });
+        }
+        if pair.len() != 2 { continue; }
+        let compatible = mate.entities.is_empty() || mate.entities.len() == 1
+            && mate.entities.iter().all(|e| pair.iter().any(|p| p.component == e.component && p.face == e.face));
+        if compatible { mate.entities = pair; }
+    }
+}
+
 /// Adds the assembly's own mates as SolidCraft joints, each side on the face its geometry
 /// names (in the part's frame); the values a mate keeps (a distance, an angle) become
 /// parameters named after it (`Distance1_D1`). Returns how many were taken and the mates left
@@ -1382,6 +1500,7 @@ fn joints(sw: &SwFile, design: &mut Value, ev: &mut dyn crate::verify::Evaluator
     let occs = design["occurrences"].as_array().cloned().unwrap_or_default();
     recover_legacy_planes(sw, &mut mates, &occs, open, &|| ev.now() >= t_end);
     recover_explicit_concentric_sides(sw, &mut mates, &occs, open, &|| ev.now() >= t_end);
+    recover_explicit_coincident_sides(sw, &mut mates, &occs, open, &|| ev.now() >= t_end);
     if simple_sides {
         recover_explicit_simple_concentric_sides(sw, &mut mates, &occs, open, &|| ev.now() >= t_end);
     }
@@ -1419,6 +1538,11 @@ fn joints(sw: &SwFile, design: &mut Value, ev: &mut dyn crate::verify::Evaluator
                 }
                 ents = kept;
             }
+        }
+        if kind == "Coincident" && m.side_refs.len() == 2
+            && m.side_refs.iter().all(|s| explicit_face_identity(&s.face).is_some()) && ents.len() < 2 {
+            skipped.push((m.name.clone(), "both explicit coincident sides must resolve uniquely".into()));
+            continue;
         }
         // (a distance's other side: the plane that far off, on whichever side meets a face of
         // the other part; the alternatives are tried where the side is placed)
@@ -1563,7 +1687,10 @@ fn joints(sw: &SwFile, design: &mut Value, ev: &mut dyn crate::verify::Evaluator
         // over from an earlier state, or not solved, would pull the parts elsewhere)
         let (a0, b0) = (&ents[0], &ents[1]);
         let par = dot(a0.dir, b0.dir).abs() > 1.0 - 1e-6;
+        let explicit_coincident = kind == "Coincident" && m.side_refs.len() == 2
+            && m.side_refs.iter().all(|s| explicit_face_identity(&s.face).is_some());
         let holds = match kind {
+            "Coincident" if explicit_coincident => explicit_coincident_holds(a0, b0, axis_on_plane),
             // (the axis along the plane, on it, its radius or the distance off)
             _ if axis_on_plane => {
                 let off = dot([0, 1, 2].map(|k| b0.point[k] - a0.point[k]), a0.dir).abs();
@@ -2383,7 +2510,7 @@ pub fn add_patterns(sw: &SwFile, design: &mut Value, ev: &mut dyn crate::verify:
 
 #[cfg(test)]
 mod tests {
-    use super::{coaxial, explicit_face_identity, joint_for_check, legacy_owner_issue, lookup_paths, outer_centre, parse_tree, placement, saved_path_ends, split_missing, unique_legacy_pair, unique_saved_round};
+    use super::{coaxial, explicit_face_identity, joint_for_check, legacy_owner_issue, lookup_paths, outer_centre, parse_tree, placement, saved_path_ends, split_missing, unique_legacy_pair, unique_saved_round, unique_saved_surface};
 
     struct AlwaysEvaluates;
     impl crate::verify::Evaluator for AlwaysEvaluates {
@@ -2433,7 +2560,7 @@ mod tests {
     }
 
     #[test]
-    fn simple_surface_id_is_two_fields_and_ambiguous_saved_rounds_are_rejected() {
+    fn explicit_surface_ids_and_ambiguous_saved_geometry_are_rejected() {
         assert_eq!(explicit_face_identity("moSimpleSurfIdRep_c,39,31"), Some((39, 31)));
         assert_eq!(explicit_face_identity("moFromSktEntSurfIdRep_c,58,30"), Some((58, 30)));
         assert_eq!(explicit_face_identity("moFromSktEnt3IntSurfIdRep_c,404,7,-1,0"), None);
@@ -2444,6 +2571,23 @@ mod tests {
         assert_eq!(unique_saved_round(&std::collections::HashSet::from([1]), 2, &[one, one]), None);
         assert_eq!(unique_saved_round(&std::collections::HashSet::from([1, 2]), 2, &[one]), None);
         assert_eq!(unique_saved_round(&std::collections::HashSet::new(), 0, &[]), None);
+        let plane = ("plane", [0.0; 3], [0.0, 0.0, 1.0], None);
+        assert_eq!(unique_saved_surface(&std::collections::HashSet::from([1]), 1, &[plane]), Some(plane));
+        assert_eq!(unique_saved_surface(&std::collections::HashSet::from([1]), 2, &[plane]), None);
+        assert_eq!(unique_saved_surface(&std::collections::HashSet::from([1, 2]), 2, &[plane]), None);
+        assert_eq!(unique_saved_surface(&std::collections::HashSet::from([1]), 1, &[plane, plane]), None);
+    }
+
+    #[test]
+    fn explicit_coincident_faces_must_already_meet_at_kernel_precision() {
+        let plane = |point, dir| crate::mates::Entity { kind: "plane", component: None, face: None, point, dir, radius: None };
+        let cylinder = |point, dir| crate::mates::Entity { kind: "cylinder", component: None, face: None, point, dir, radius: Some(5.0) };
+        assert!(super::explicit_coincident_holds(&plane([0.0; 3], [0.0, 0.0, 1.0]), &plane([10.0, 0.0, 0.0], [0.0, 0.0, -1.0]), false));
+        assert!(!super::explicit_coincident_holds(&plane([0.0; 3], [0.0, 0.0, 1.0]), &plane([10.0, 0.0, 5e-7], [0.0, 0.0, 1.0]), false));
+        assert!(!super::explicit_coincident_holds(&cylinder([0.0; 3], [0.0, 0.0, 1.0]), &cylinder([0.0, 0.0, 10.0], [0.0, 0.0, -1.0]), false));
+        assert!(!super::explicit_coincident_holds(&cylinder([0.0; 3], [0.0, 0.0, 1.0]), &cylinder([5e-7, 0.0, 10.0], [0.0, 0.0, 1.0]), false));
+        assert!(super::explicit_coincident_holds(&plane([0.0; 3], [0.0, 0.0, 1.0]), &cylinder([1.0, 0.0, 0.0], [1.0, 0.0, 0.0]), true));
+        assert!(!super::explicit_coincident_holds(&plane([0.0; 3], [0.0, 0.0, 1.0]), &cylinder([1.0, 0.0, 5e-7], [1.0, 0.0, 0.0]), true));
     }
 
     /// Optional research-only corpus sweep. It runs only when the caller explicitly supplies
