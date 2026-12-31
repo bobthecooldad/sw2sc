@@ -18,6 +18,8 @@ Each release has a survey log in `logs/survey-<version>.md`.
   blind distance from the records.
 - Read the path of a curve-driven pattern from its one sketch reference when the path is a spline
   or a sketch already used elsewhere.
+- Try a cut's sketch on its other recorded plane first when that takes the same volume and leaves
+  clearly more of the part's edges: lettering on one public part no longer comes out mirrored.
 - Run a curve-driven pattern along a construction line of its path sketch, the copies spread
   equally from end to end: the pattern copies on two public parts now move by exactly what the
   saved solid shows. Neither part converts fully yet (rounds still fail to build).

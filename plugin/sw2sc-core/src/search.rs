@@ -5509,6 +5509,47 @@ fn retry_planes(ctx: &mut Ctx, sh: &Shared, i: usize, f: &Feature, choices: &Cho
     false
 }
 
+/// Another of the sketch's recorded planes on which a cut, run the other way from the other end,
+/// takes as much as on this one and leaves at least a fifth fewer edges off the part: a sketch
+/// mirrored on its face takes the same volume, and only the part's edges tell it apart.
+fn mirrored_plane(ctx: &mut Ctx, f: &Feature, choices: &Choices, picks: &Picks, vol: Option<f64>, ranked: &[(i64, Attempt, GeoKey)]) -> Option<usize> {
+    let others = profile_plane_alternatives(ctx.feats, f, &ctx.planes);
+    let before = vol?;
+    let mut order: Vec<&(i64, Attempt, GeoKey)> = ranked.iter().collect();
+    order.sort_by_key(|x| x.0);
+    // (the best of this plane's ways that takes material)
+    let (off, a, volume) = order.into_iter().find_map(|(off, a, _)| {
+        let mut c2 = choices.clone();
+        c2.insert(f.name.clone(), json!([a.5, a.4]));
+        let mut p = picks.clone();
+        if let Some(st) = a.7 { p = p.with(&format!("start:{}", f.name), json!(st)); }
+        if let Some(sp) = a.6 { p = p.with(&format!("span:{}", f.name), json!(sp)); }
+        let volume = ctx.prefix(&c2, &p, &f.name).1.filter(|e| e.errors.is_empty())?.volume?;
+        (!extrude_unchanged(before, volume, "cut", None)).then_some((*off, a, volume))
+    })?;
+    let other_way = match a.5 { "positive" => "negative", "negative" => "positive", _ => return None };
+    let profile = f.profile.clone()?;
+    let mut best: Option<(i64, usize)> = None;
+    for k in others {
+        if ctx.late() { break; }
+        let previous = ctx.planes.insert(profile.clone(), k);
+        let mut c2 = choices.clone();
+        c2.insert(f.name.clone(), json!([other_way, a.4]));
+        let mut p = picks.with(&format!("start:{}", f.name), json!(a.7.map_or(0.0, |s| -s)));
+        if let Some(sp) = a.6 { p = p.with(&format!("span:{}", f.name), json!(sp)); }
+        let (d, r) = ctx.prefix(&c2, &p, &f.name);
+        let same = r.is_some_and(|e| e.errors.is_empty() && e.volume.is_some_and(|v| (v - volume).abs() <= 1e-7 * volume.abs().max(1.0)));
+        if same {
+            let there = edges_off(ctx, &d);
+            if there.saturating_mul(5) <= off.saturating_mul(4) && best.is_none_or(|b| there < b.0) {
+                best = Some((there, k));
+            }
+        }
+        match previous { Some(old) => ctx.planes.insert(profile.clone(), old), None => ctx.planes.remove(&profile) };
+    }
+    best.map(|b| b.1)
+}
+
 /// The design up to the feature before step `i`'s: the body its end is looked for on. (With no last
 /// feature given, a design has the features still to come in it too, made in a default way: faces
 /// that aren't there yet, and a large part built once more for them.)
@@ -6248,6 +6289,18 @@ fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Pick
                             let key = geometry_key(r.as_ref().unwrap());
                             ranked.push((edges_off(ctx, &d), a, key));
                         }
+                    }
+                }
+                // the sketch mirrored on another of its recorded planes, where that takes as much
+                // and leaves clearly more of the part's edges: that plane first
+                if f.kind == "cut" && picks.get(&format!("plane_retry:{}", f.name)).is_none() {
+                    if let Some(k) = mirrored_plane(ctx, &f, choices, picks, vol, &ranked) {
+                        let Some(profile) = f.profile.clone() else { return false };
+                        let previous = ctx.planes.insert(profile.clone(), k);
+                        let p2 = picks.with(&format!("plane_retry:{}", f.name), json!("mirrored"));
+                        let found = step(ctx, sh, i, choices, &p2, vol, sink);
+                        match previous { Some(old) => ctx.planes.insert(profile, old), None => ctx.planes.remove(&profile) };
+                        if found { return true; }
                     }
                 }
                 ranked.sort_by_key(|x| x.0);
