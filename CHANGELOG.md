@@ -5,6 +5,8 @@ Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
 
+- Recover distance mates stored as two plain face references whose faces are the saved distance
+  apart: 18 more joints on three public assemblies, with no part moved.
 - Map GB fastener standards, more ISO and DIN ones and Toolbox ANSI inch parts to SolidCraft's
   fasteners, and place a DIN or substitute part whose outside sizes differ instead of leaving it
   out.

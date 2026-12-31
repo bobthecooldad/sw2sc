@@ -1478,6 +1478,74 @@ fn recover_explicit_coincident_sides(sw: &SwFile, mates: &mut [crate::mates::Mat
     }
 }
 
+/// The source distance between two placed planes, in millimetres, must match the saved mate.
+fn distance_planes_match(a: &Entity, b: &Entity, value: f64, tolerance_mm: f64) -> bool {
+    let parallel = dot(a.dir, b.dir).abs() > 1.0 - 1e-6;
+    let separation = dot([0, 1, 2].map(|k| b.point[k] - a.point[k]), a.dir).abs();
+    parallel && (separation - value.abs()).abs() <= tolerance_mm
+}
+
+/// Recover Distance sides only from the two ordered saved face/component references. Each face
+/// identity must resolve uniquely through the shared saved-surface reader and its full placed
+/// occurrence path must be unique. The saved dimension also has to match the placed planes.
+fn recover_explicit_distance_sides(sw: &SwFile, mates: &mut [crate::mates::Mate], open: &mut dyn FnMut(&str) -> Option<SwFile>, expired: &dyn Fn() -> bool) {
+    let Some(tree) = tree(sw) else { return };
+    let mut cache: HashMap<(String, Option<usize>, String), Option<SavedSurface>> = HashMap::new();
+    let mut resolve_side = |component: &str, face: &str| -> Option<Entity> {
+        if explicit_face_identity(face).is_none() { return None; }
+        let mut model = tree.models.get(&tree.root)?;
+        let mut transforms = Vec::new();
+        for segment in component.split('/') {
+            if expired() { return None; }
+            let (occurrence, owner) = segment.rsplit_once('@')?;
+            let (name, number) = occurrence.rsplit_once('-')?;
+            let number = number.parse::<i64>().ok()?;
+            if !owner.eq_ignore_ascii_case(&model.name) { return None; }
+            let mut instances = model.instances.iter().filter(|i| i.name == name && i.number == number);
+            let instance = instances.next()?;
+            if instances.next().is_some() || instance.suppressed { return None; }
+            transforms.push(placement(&instance.transform)?);
+            model = tree.models.get(&instance.model)?;
+        }
+        if model.doc_type != "PART" { return None; }
+        let key = (model.id.clone(), model.configuration_id, face.to_string());
+        let saved = if let Some(found) = cache.get(&key) {
+            *found
+        } else {
+            let found = open(&model.file).and_then(|mut part| {
+                if let Some(id) = model.configuration_id {
+                    if !crate::step::keep_configuration(&mut part, id) { return None; }
+                }
+                saved_explicit_surface(&part, face, expired)
+            });
+            cache.insert(key, found);
+            found
+        }?;
+        let (kind, mut point, mut dir, radius) = saved;
+        if kind != "plane" || radius.is_some() { return None; }
+        for transform in transforms.iter().rev() {
+            point = to_world(transform, point, true);
+            dir = to_world(transform, dir, false);
+        }
+        let length = dot(dir, dir).sqrt();
+        if !length.is_finite() || length < 1e-12 { return None; }
+        dir = dir.map(|v| v / length);
+        Some(Entity { kind: "plane", component: Some(component.to_string()), face: Some(face.to_string()), point, dir, radius: None })
+    };
+    for mate in mates.iter_mut().filter(|m| m.kind == "Distance" && m.side_refs.len() == 2 && m.entities.len() < 2) {
+        if expired() { return; }
+        let Some(value) = mate.value.filter(|v| v.is_finite()) else { continue };
+        let a = &mate.side_refs[0];
+        let Some(a_entity) = resolve_side(&a.component, &a.face) else { continue };
+        let b = &mate.side_refs[1];
+        let Some(b_entity) = resolve_side(&b.component, &b.face) else { continue };
+        if !mate.entities.iter().all(|e| mate.side_refs.iter().any(|s| e.component.as_deref() == Some(s.component.as_str()) && e.face.as_deref() == Some(s.face.as_str()))) { continue; }
+        if distance_planes_match(&a_entity, &b_entity, value, 0.001) {
+            mate.entities = vec![a_entity, b_entity];
+        }
+    }
+}
+
 /// Adds the assembly's own mates as SolidCraft joints, each side on the face its geometry
 /// names (in the part's frame); the values a mate keeps (a distance, an angle) become
 /// parameters named after it (`Distance1_D1`). Returns how many were taken and the mates left
@@ -1504,6 +1572,7 @@ fn joints(sw: &SwFile, design: &mut Value, ev: &mut dyn crate::verify::Evaluator
     if simple_sides {
         recover_explicit_simple_concentric_sides(sw, &mut mates, &occs, open, &|| ev.now() >= t_end);
     }
+    recover_explicit_distance_sides(sw, &mut mates, open, &|| ev.now() >= t_end);
     let feats = design["features"].as_array().cloned().unwrap_or_default();
     let mut next = design["next_id"].as_i64().unwrap_or(1);
     let mut faces_of: HashMap<i64, Vec<Value>> = HashMap::new();
@@ -2823,6 +2892,16 @@ mod tests {
         );
         assert_eq!(out, vec![r"a.sldprt (saved in C:\data\bought\maker)".to_string(), r"d.SLDPRT (saved in C:\data)".to_string()]);
         assert_eq!(gone, vec!["b.SLDPRT".to_string(), "c.SLDPRT".to_string()]);
+    }
+
+    #[test]
+    fn distance_recovery_requires_parallel_planes_at_the_saved_value() {
+        let a = crate::mates::Entity { kind: "plane", component: None, face: None, point: [0.0, 0.0, 0.0], dir: [0.0, 0.0, 1.0], radius: None };
+        let b = crate::mates::Entity { kind: "plane", component: None, face: None, point: [2.0, 3.0, 10.0], dir: [0.0, 0.0, -1.0], radius: None };
+        assert!(super::distance_planes_match(&a, &b, 10.0, 0.001));
+        assert!(!super::distance_planes_match(&a, &b, 10.002, 0.001));
+        let skew = crate::mates::Entity { dir: [1.0, 0.0, 0.0], ..b.clone() };
+        assert!(!super::distance_planes_match(&a, &skew, 10.0, 0.001));
     }
 
     #[test]
