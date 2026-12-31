@@ -25,6 +25,8 @@ pub mod search;
 pub mod cli;
 pub mod container;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod fasteners;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod linked;
 pub mod nurbs;
 pub mod parasolid;

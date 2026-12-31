@@ -6,6 +6,7 @@ The sizes SolidCraft offers are in ``solidcraft_fasteners.json``, taken from its
 """
 from __future__ import annotations
 
+import itertools
 import json
 import os
 import re
@@ -208,3 +209,53 @@ def size_gaps() -> dict[str, list[str]]:
         sizes = LIBRARY[STANDARDS[standard][0]]["sizes"]
         out[standard] = [f"M{d:g}" for d in diameters if f"M{d:g}" not in sizes]
     return out
+
+
+# the families whose part has a head end: Toolbox files put the head at the low end of the screw's
+# axis (seen in a public socket head part and in the boxes assemblies save), SolidCraft at +z
+_HEADED = {
+    "socket_head_cap_screw", "button_head_cap_screw", "countersunk_socket_screw", "pan_head_screw",
+    "hex_bolt",
+}
+
+# the 24 proper turns that keep the axes on the axes, as (column x, column y, column z)
+_TURNS = []
+for _p in itertools.permutations(range(3)):
+    for _s in itertools.product((1.0, -1.0), repeat=3):
+        _odd = sum(_p[i] > _p[j] for i, j in ((0, 1), (0, 2), (1, 2))) % 2
+        if _s[0] * _s[1] * _s[2] * (-1 if _odd else 1) > 0:
+            _TURNS.append([[_s[c] if r == _p[c] else 0.0 for r in range(3)] for c in range(3)])
+
+
+def placement(family: str, have, want) -> list | None:
+    """Where to put SolidCraft's part (its box ``have``) so that it fills the box ``want``
+    SolidWorks saved for the Toolbox configuration, both ``[lo x, y, z, hi x, y, z]`` in mm: a
+    4x4 ``m[column][row]`` in the Toolbox part's own frame, or None when the sizes don't agree."""
+    size = [want[k + 3] - want[k] for k in range(3)]
+    headed = family in _HEADED
+    best = None
+    for n, turn in enumerate(_TURNS):
+        lo, hi = [0.0] * 3, [0.0] * 3
+        axis = 0
+        for r in range(3):
+            c = next(c for c in range(3) if turn[c][r])
+            a, b = have[c] * turn[c][r], have[c + 3] * turn[c][r]
+            lo[r], hi[r] = min(a, b), max(a, b)
+            if c == 2:
+                axis = r
+        # the part's axis: a screw's length has to agree closely, a nut's or washer's height
+        # differs between grades
+        along = 0.5 if family in _WITH_LENGTH | _PINS else 0.3 + 0.1 * size[axis]
+        miss = [abs((hi[r] - lo[r]) - size[r]) for r in range(3)]
+        if any(miss[r] > (along if r == axis else 0.3 + 0.03 * size[r]) for r in range(3)):
+            continue
+        # a screw's head is at the low end of the saved box
+        if headed and turn[2][axis] > 0:
+            continue
+        move = [(want[r] + want[r + 3] - lo[r] - hi[r]) / 2.0 for r in range(3)]
+        if headed:   # the tip end, so the seat under the head stays where the length puts it
+            move[axis] = want[axis + 3] - hi[axis]
+        score = (round(sum(miss), 6), n)
+        if best is None or score < best[0]:
+            best = (score, [turn[0] + [0.0], turn[1] + [0.0], turn[2] + [0.0], move + [1.0]])
+    return best[1] if best else None

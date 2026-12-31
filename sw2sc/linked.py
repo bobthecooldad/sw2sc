@@ -28,7 +28,7 @@ import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
-from . import __version__, assembly_mates, assembly_patterns, geometry, mates, model, solidcraft, swfile, verify
+from . import __version__, assembly_mates, assembly_patterns, fasteners, geometry, mates, model, solidcraft, swfile, verify
 from .assembly_eval import Evaluator
 from .solidcraft import METADATA_KEY
 
@@ -111,6 +111,9 @@ class Doc:
     solid_of: int | None = None   # of a part: the configuration whose solid the file is to hold
     undetermined: bool = False    # the part file doesn't tell which solid is the configuration's
     several: bool = False         # the part file has several configurations
+    fastener: fasteners.Match | None = None   # what SolidCraft's library has for it
+    local: list | None = None     # set when the library's part is written: where it sits in the
+                                  # SolidWorks part's own frame, m[column][row]
 
 
 @dataclass
@@ -235,13 +238,17 @@ def plan(tree: model.Tree, find, configs) -> Plan:
         solid, several = read[key_file].solid_for(m.configuration), len(read[key_file].ids) > 1
         # a file of its own for each configuration whose solid is known; the others share one
         split = key_file in several_files
-        key = (key_file, solid if split else None)
+        match = fasteners.convert(m.configuration)
+        match = match if isinstance(match, fasteners.Match) else None
+        # a fastener whose solid can't be had gets a file per size, for the library's part
+        own = split and solid is None and match is not None
+        key = (key_file, solid if split and not own else m.configuration if own else None)
         i = part_of.get(key)
         if i is None:
             d = doc(mid, "scprt")
-            d.solid_of, d.several = solid, several
+            d.solid_of, d.several, d.fastener = solid, several, match
             d.undetermined = source is not None and solid is None
-            if split and solid is not None:
+            if split and (solid is not None or own):
                 d.name = m.configuration if m.configuration.startswith(d.name) else f"{d.name} [{m.configuration}]"
                 names.discard(d.out.lower())
                 d.out = out_name(d.name, "", "scprt")
@@ -471,8 +478,56 @@ def _child(job: dict, runner: Runner, limit: int) -> dict:
         return json.load(fh)
 
 
+def library_part(d: Doc, folder: str, runner: Runner, done: PartDone) -> bool:
+    """Writes `d` as SolidCraft's own fastener, sized by the Toolbox configuration's designation,
+    when it fills the box SolidWorks saved. Sets `d.local`; False when nothing was written."""
+    m = d.fastener
+    if m is None or d.bounds is None:
+        return False
+    work = os.path.join(runner.dir, f"part-{runner.number()}.json")
+    try:
+        r = runner.run(None, [
+            {"command": "parts.insert", "params": m.params()},
+            {"command": "document.inspect", "params": {"measure": True, "bodies": True, "sketch_counts": False, "history": False}},
+            {"command": "file.save_as", "params": {"path": work, "format": "json", "overwrite": True}},
+        ])
+        have = _bounds_of(r[1].get("bodies"))
+        local = fasteners.placement(m.family, have, d.bounds) if have else None
+        if local is None:
+            done.notes.append(("Library fastener not used", d.name,
+                               f"SolidCraft's {m.family} {m.size} isn't the size SolidWorks saved for {d.configuration}"))
+            return False
+        with open(work, encoding="utf-8") as fh:
+            design = as_part_file(json.load(fh))
+        design["name"] = d.name
+        design["metadata"].setdefault(METADATA_KEY, {})["configuration"] = d.configuration
+        with open(work, "w", encoding="utf-8") as fh:
+            json.dump(design, fh, ensure_ascii=False, allow_nan=False)
+        r = runner.run(work, [
+            {"command": "document.inspect", "params": {"measure": True, "bodies": True, "sketch_counts": False, "history": False}},
+            {"command": "file.save_as", "params": {"path": os.path.join(folder, d.out), "overwrite": True}},
+        ])
+        bodies = len(r[0].get("bodies") or [])
+    except (OSError, ValueError, KeyError) as e:
+        done.notes.append(("Library fastener not used", d.name, str(e)))
+        return False
+    finally:
+        if os.path.exists(work):
+            os.remove(work)
+    if not bodies or _refusal(r[0].get("timeline")):
+        return False
+    d.local = local
+    done.bodies, done.tree, done.unsure, done.colour = bodies, True, False, None
+    differs = f" ({m.fit}: {m.note})" if m.fit != fasteners.SAME and m.note else f" ({m.fit})" if m.fit != fasteners.SAME else ""
+    done.notes.append(("SolidCraft fastener in place of the part", d.name, f"{d.configuration}: {m.family} {m.size}{differs}"))
+    return True
+
+
 def write_part(d: Doc, folder: str, options: Options, runner: Runner) -> PartDone:
     done = PartDone()
+    # no file, or no telling which of its solids is this size: the library's fastener is nearer
+    if (d.source is None or d.undetermined) and library_part(d, folder, runner, done):
+        return done
     if d.source is None:
         return done
     if d.undetermined:
@@ -526,6 +581,8 @@ def write_part(d: Doc, folder: str, options: Options, runner: Runner) -> PartDon
     # the solid against the box SolidWorks saved for the configuration, where there is one to mix up
     have = _bounds_of(r[0].get("bodies"))
     if d.several and d.bounds and have and not _fits(have, d.bounds):
+        if library_part(d, folder, runner, done):
+            return done
         done.unsure = True
         done.notes.append(("Not the size SolidWorks saved", d.name,
                            f"its solid runs {_spans(have)}, SolidWorks' box for {d.configuration} {_spans(d.bounds)}"))
@@ -566,6 +623,11 @@ def _apart(a, b) -> float:
     return max(abs(p - q) for p, q in zip(x, y))
 
 
+def compose(a, b) -> list:
+    """`a` after `b`, both `m[column][row]`."""
+    return [[sum(a[k][r] * b[c][k] for k in range(4)) for r in range(4)] for c in range(4)]
+
+
 def row_major(m) -> list:
     """`m[column][row]` as the twelve numbers `component.insert_design` takes, row by row."""
     return [m[c][r] for r in range(3) for c in range(4)]
@@ -600,6 +662,7 @@ class Outcome:
     top: str = ""
     parts: int = 0
     parts_with_features: int = 0
+    library: int = 0             # parts written as SolidCraft's own fasteners
     assemblies: int = 0
     joints: int = 0
     patterns: int = 0            # SolidWorks' component patterns, and those carried over
@@ -610,6 +673,7 @@ class Outcome:
 
     def to_json(self) -> dict:
         return {"top": os.path.basename(self.top), "parts": self.parts, "parts_with_features": self.parts_with_features,
+                "library_fasteners": self.library,
                 "assemblies": self.assemblies, "joints": self.joints, "patterns": self.patterns,
                 "patterns_taken": self.patterns_taken, "placements": self.placements, "matching": self.matching,
                 "notes": [{"what": w, "subject": s, "why": y} for w, s, y in self.notes]}
@@ -657,7 +721,7 @@ class Writer:
         parts of that name come from different files."""
         wanted = basename(saved).lower()
         found = {d.source for c in a.children if c.target[0] == "part"
-                 for d in [self.doc(c.target)] if d.source and d.file.lower() == wanted}
+                 for d in [self.doc(c.target)] if d.source and d.local is None and d.file.lower() == wanted}
         return found.pop() if len(found) == 1 else None
 
     def write(self, index: int, full: list) -> AssemblyDone:
@@ -1003,6 +1067,12 @@ def import_assembly(source: str, parts_root: str, folder: str, options: Options,
             parts = list(pool.map(one, p.parts))
             for r in parts:
                 out.notes.extend(r.notes)
+            # a library fastener has its own frame: its placements turn and move it to the part's
+            for a in p.assemblies:
+                for c in a.children:
+                    if c.target[0] == "part" and p.parts[c.target[1]].local is not None:
+                        c.transform = compose(c.transform, p.parts[c.target[1]].local)
+            out.library = sum(d.local is not None for d in p.parts)
             out.parts = sum(r.bodies > 0 for r in parts)
             out.parts_with_features = sum(r.tree for r in parts)
             # the assemblies, level by level: one only links files that are there already
@@ -1058,6 +1128,8 @@ def command(a) -> int:
     except OSError as e:
         print(f"{report}: {e}", file=sys.stderr)
     print(f"{out.parts} parts ({out.parts_with_features} with their features), {out.assemblies} assemblies, {out.joints} joints")
+    if out.library:
+        print(f"{out.library} of them SolidCraft fasteners in place of Toolbox parts")
     print(f"{out.patterns_taken} of {out.patterns} component patterns carried over")
     print(f"{out.matching} of {out.placements} placed parts are where SolidWorks has them")
     print(f"{len(out.notes)} notes in {report}")
