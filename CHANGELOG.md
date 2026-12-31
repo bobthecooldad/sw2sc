@@ -5,6 +5,9 @@ Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
 
+- Add a table from SolidWorks Toolbox fastener designations to SolidCraft 0.79.0's Insert
+  Fastener sizes, with its gaps (`sw2sc/fasteners.py`, `docs/fasteners.md`). The converter does
+  not use it yet.
 - Read the feature tree of a Toolbox part from the configuration it was saved in: five public
   fasteners that had no feature list now list their features.
 
