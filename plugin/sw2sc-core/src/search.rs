@@ -7445,14 +7445,18 @@ fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Pick
                     None => true,
                 });
             } else if pt.get("kind").and_then(Value::as_str) == Some("path") {
-                // along its sketch's chain: from either end, the copies turned with it or not
-                for (flip, orientation) in [(false, "path"), (true, "path"), (false, "identical"), (true, "identical")] {
-                    let mut p = json!({"type": "path", "count": format!("{}", num("count1").unwrap_or(0.0).trunc() as i64),
-                                       "spacing": repr(num("spacing1").unwrap_or(0.0)), "from_seed": true, "follow_frame": true, "orientation": orientation});
-                    if flip {
-                        p["flip"] = json!(true);
+                // Each disconnected component is a separate candidate chain. The pattern record
+                // names the sketch but SolidWorks' path feature selects only one component.
+                let chains = f.path.as_ref().and_then(|path| ctx.by_fname(path)).and_then(|x| x.sketch.as_ref())
+                    .map(design::connected_curve_chains).unwrap_or_default();
+                for chain in chains {
+                    for (flip, orientation) in [(false, "path"), (true, "path"), (false, "identical"), (true, "identical")] {
+                        let mut p = json!({"type": "path", "count": format!("{}", num("count1").unwrap_or(0.0).trunc() as i64),
+                                           "spacing": repr(num("spacing1").unwrap_or(0.0)), "from_seed": true, "follow_frame": true, "orientation": orientation,
+                                           "path_curves": chain});
+                        if flip { p["flip"] = json!(true); }
+                        pats.push(p);
                     }
-                    pats.push(p);
                 }
             } else {
                 let d0 = ctx.design(choices, picks, None);

@@ -5485,6 +5485,86 @@ fn sweep_path_curves(sk: &Sketch) -> Vec<String> {
     curves
 }
 
+/// Disconnected curve components from a 2D path sketch, each in connected order. Branches and
+/// incomplete components are omitted because SolidCraft accepts one unambiguous chain per path.
+pub fn connected_curve_chains(sk: &Sketch) -> Vec<Vec<String>> {
+    #[derive(Clone)]
+    struct Curve { id: String, ends: [u32; 2] }
+    let mut curves = Vec::new();
+    for (i, &(a, b)) in sk.lines.iter().enumerate() {
+        if !sk.construction.contains(&i) { curves.push(Curve { id: format!("l{}", i + 1), ends: [a, b] }); }
+    }
+    for (i, &(a, b, _)) in sk.arcs.iter().enumerate() {
+        if !sk.construction_arcs.contains(&i) && !sk.arc_construction.contains(&i) { curves.push(Curve { id: format!("a{}", i + 1), ends: [a, b] }); }
+    }
+    for (i, points) in sk.splines.iter().enumerate() {
+        if !sk.construction_splines.contains(&i) && points.len() >= 2 { curves.push(Curve { id: format!("s{}", i + 1), ends: [points[0], *points.last().unwrap()] }); }
+    }
+    if curves.is_empty() { return Vec::new(); }
+
+    // SolidWorks may store coincident endpoints as different point records. Cluster them at a
+    // tenth of a micron so both those and shared handles form the same graph vertex.
+    let mut nodes: Vec<(u32, (f64, f64))> = Vec::new();
+    let mut ends = Vec::with_capacity(curves.len());
+    let mut valid_curves = Vec::new();
+    for curve in curves {
+        let Some(a) = sk.points.get(&curve.ends[0]).copied() else { continue };
+        let Some(b) = sk.points.get(&curve.ends[1]).copied() else { continue };
+        if ![a.0, a.1, b.0, b.1].iter().all(|v| v.is_finite()) { continue; }
+        let node = |p: (f64, f64), nodes: &mut Vec<(u32, (f64, f64))>, point: u32| {
+            if let Some(i) = nodes.iter().position(|(_, q)| (q.0 - p.0).hypot(q.1 - p.1) <= 1e-7) {
+                nodes[i].0 = nodes[i].0.min(point);
+                i
+            } else {
+                nodes.push((point, p));
+                nodes.len() - 1
+            }
+        };
+        ends.push([node(a, &mut nodes, curve.ends[0]), node(b, &mut nodes, curve.ends[1])]);
+        valid_curves.push(curve);
+    }
+    if ends.is_empty() { return Vec::new(); }
+    let curves = valid_curves;
+    let mut adjacency = vec![Vec::<usize>::new(); nodes.len()];
+    for (i, edge) in ends.iter().enumerate() { adjacency[edge[0]].push(i); adjacency[edge[1]].push(i); }
+
+    let mut components = Vec::new();
+    let mut seen = vec![false; curves.len()];
+    for seed in 0..curves.len() {
+        if seen[seed] { continue; }
+        let mut stack = vec![seed];
+        let mut edge_ids = Vec::new();
+        while let Some(e) = stack.pop() {
+            if seen[e] { continue; }
+            seen[e] = true;
+            edge_ids.push(e);
+            for n in ends[e] { for &next in &adjacency[n] { if !seen[next] { stack.push(next); } } }
+        }
+        let in_component = |e: usize| edge_ids.contains(&e);
+        let component_nodes: Vec<usize> = edge_ids.iter().flat_map(|&e| ends[e]).collect();
+        if component_nodes.iter().any(|&n| adjacency[n].iter().filter(|&&e| in_component(e)).count() > 2) { continue; }
+        let open: Vec<usize> = component_nodes.iter().copied().filter(|&n| adjacency[n].iter().filter(|&&e| in_component(e)).count() == 1).collect();
+        if !open.is_empty() && open.len() != 2 { continue; }
+        let start = if open.len() == 2 {
+            *open.iter().min_by_key(|&&n| nodes[n].0).unwrap()
+        } else {
+            ends[*edge_ids.iter().min().unwrap()][0]
+        };
+        let mut ordered = Vec::new();
+        let mut used = Vec::new();
+        let mut at = start;
+        while ordered.len() < edge_ids.len() {
+            let Some(edge) = adjacency[at].iter().copied().filter(|e| in_component(*e) && !used.contains(e)).min() else { break };
+            used.push(edge);
+            ordered.push(curves[edge].id.clone());
+            at = if ends[edge][0] == at { ends[edge][1] } else { ends[edge][0] };
+        }
+        if ordered.len() == edge_ids.len() { components.push((nodes[start].0, ordered)); }
+    }
+    components.sort_by_key(|(point, _)| *point);
+    components.into_iter().map(|(_, curves)| curves).collect()
+}
+
 /// A sweep cut of one round profile along a path that lies in the profile's own plane, which
 /// SolidCraft's sweep refuses ("the profile lies along the path"). The fix: sweep a synthetic
 /// profile on a plane SQUARE to the path at its start instead — the native sweep then computes
@@ -5760,6 +5840,7 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
     let mut embedded: BTreeSet<String> = BTreeSet::new();
     let mut nid: i64 = 1;
     let mut first = true;
+    let mut path_sketches_emitted: HashSet<String> = HashSet::new();
     let mut selected: HashMap<String, Vec<Vec<String>>> = HashMap::new();
     for f in feats.iter() {
         if let (Some(profile), Some(loops)) = (f.profile.as_ref(), f.selected_loops.as_ref()) {
@@ -5836,6 +5917,7 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
         }
         match kind.as_str() {
             "sketch" => {
+                if path_sketches_emitted.contains(&f.name) { continue; }
                 let choice = planes.get(&f.name).copied().unwrap_or(0);
                 let flips: Vec<usize> = choices.get(&format!("arcs:{}", f.name)).and_then(Value::as_array).map_or(vec![], |a| a.iter().filter_map(|x| x.as_u64().map(|v| v as usize)).collect());
                 // an open chain a cut uses, closed on the side the search picks
@@ -6763,12 +6845,29 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                     return pending(name, feats, planes, choices, constraints, &selected, &face_of, loose_curves(out, &ids, &sk_of), nid, &feats[fi].name.clone());
                 };
                 let moves = row_moves(&got[0]);
-                let mut g = json!({"id": nid, "name": f.name, "type": "pattern", "suppressed": false, "features": [], "pattern": got[0]});
+                let mut pattern = got[0].clone();
+                let path_curves = pattern.get("path_curves").and_then(Value::as_array).cloned();
+                if let Some(obj) = pattern.as_object_mut() { obj.remove("path_curves"); }
+                let mut g = json!({"id": nid, "name": f.name, "type": "pattern", "suppressed": false, "features": [], "pattern": pattern});
                 if got[0]["type"] == "path" {
-                    // (the sketch its record names, and that sketch's chain)
-                    if let Some(path) = f.path.as_ref().filter(|p| ids.contains_key(*p)) {
-                        g["pattern"]["path_sketch"] = json!(ids[path]);
-                        g["pattern"]["path"] = json!(sweep_path_curves(&sk_of[path]));
+                    // (the sketch its record names, and the tested connected component)
+                    if let Some(path) = f.path.as_ref() {
+                        if !out.iter().any(|x| x["name"] == json!(path) && x["type"] == "sketch") {
+                            if let Some(mut psk) = sk_of.get(path).cloned().or_else(|| feats.iter().find(|x| x.name == *path).and_then(|x| x.sketch.clone())) {
+                                psk.choice = planes.get(path).copied().unwrap_or(psk.choice);
+                                let path_feature = sketch_feature(&mut psk, nid, constraints);
+                                out.push(path_feature);
+                                ids.insert(path.clone(), nid);
+                                sk_of.insert(path.clone(), psk);
+                                path_sketches_emitted.insert(path.clone());
+                                nid += 1;
+                            }
+                        }
+                        if let Some(path_id) = out.iter().find(|x| x["name"] == json!(path) && x["type"] == "sketch").and_then(|x| x["id"].as_i64()) {
+                            g["pattern"]["path_sketch"] = json!(path_id);
+                            let curves = path_curves.unwrap_or_else(|| connected_curve_chains(&sk_of[path]).into_iter().next().unwrap_or_default().into_iter().map(Value::String).collect());
+                            g["pattern"]["path"] = json!(curves);
+                        }
                     }
                 }
                 let put = repeat_sheet(&mut out, &mut ids, &mut sk_of, &mut copies, &mut repeats, &mut nid, &g, &got[1], &moves, &idle(&f.name));
@@ -7897,6 +7996,35 @@ fn both_ways_depth2(f: &Feature) -> Option<f64> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn connected_path_components_are_ordered_and_disconnected() {
+        let mut sk = Sketch::new("Path", 0);
+        sk.points.extend([
+            (1, (0.0, 0.0)), (2, (1.0, 0.0)), (3, (1.0, 1.0)), (4, (0.0, 1.0)),
+            (5, (2.0, 0.0)), (6, (3.0, 0.0)), (7, (2.0, 1.0)), (8, (3.0, 1.0)),
+        ]);
+        sk.lines = vec![(1, 2), (2, 3), (3, 4), (4, 1), (5, 6), (6, 8), (8, 7), (7, 5)];
+        assert_eq!(super::connected_curve_chains(&sk), vec![
+            vec!["l1", "l2", "l3", "l4"].into_iter().map(String::from).collect::<Vec<_>>(),
+            vec!["l5", "l6", "l7", "l8"].into_iter().map(String::from).collect::<Vec<_>>(),
+        ]);
+    }
+
+    #[test]
+    fn connected_path_uses_spline_ends_and_drops_branches_and_construction() {
+        let mut sk = Sketch::new("Path", 0);
+        sk.points.extend([(1, (0.0, 0.0)), (2, (1.0, 0.0)), (3, (2.0, 0.0)), (4, (2.0, 1.0)), (5, (1.0, 1.0))]);
+        sk.lines = vec![(1, 3), (3, 4), (3, 5)];
+        sk.splines = vec![vec![1, 2]];
+        // l1's branch makes the full component ambiguous even though the spline meets it.
+        assert_eq!(super::connected_curve_chains(&sk), Vec::<Vec<String>>::new());
+        sk.lines = vec![(1, 3)];
+        sk.splines = vec![vec![1, 2]];
+        assert_eq!(super::connected_curve_chains(&sk), vec![vec![String::from("s1"), String::from("l1")]]);
+        sk.construction.insert(0);
+        assert_eq!(super::connected_curve_chains(&sk), vec![vec![String::from("s1")]]);
+    }
+
     #[test]
     fn a_size_drives_the_drawn_circle_before_a_coincident_construction_arc() {
         let mut sk = Sketch::new("S", 0);

@@ -8,7 +8,10 @@ Each release has a survey log in `logs/survey-<version>.md`.
 - Read end type 1 as through all on extruded bosses and cuts, instead of keeping a leftover
   blind distance from the records.
 - Read the path of a curve-driven pattern from its one sketch reference when the path is a spline
-  or a sketch already used elsewhere. The patterns this unblocks are read but do not build yet.
+  or a sketch already used elsewhere.
+- Try each connected curve chain of a curve-driven pattern's path sketch, and keep the pattern
+  pointing at its path sketch when the tree is kept over an imported body. Two parts gain a
+  pattern in their tree; neither matches the original shape yet.
 - Remap sketch references in through-point planes when placing features, and check projected
   corners under dimension edits in both directions.
 - Try source-linked imported sketch anchors and cylindrical shells with a recorded rim radius

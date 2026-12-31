@@ -647,6 +647,10 @@ pub fn renumbered_features(built: &Value, base_id: i64) -> Vec<Value> {
     for f in &bf {
         let mut g = f.clone();
         g["id"] = json!(remap[&f["id"].as_i64().unwrap_or(0)]);
+        // (a path pattern names its sketch inside its own "pattern")
+        if let Some(s) = f["pattern"]["path_sketch"].as_i64() {
+            g["pattern"]["path_sketch"] = serde_json::json!(remap.get(&s).copied().unwrap_or(s));
+        }
         for key in ["sketch", "path_sketch"] {
             if let Some(s) = g.get(key).and_then(Value::as_i64) {
                 g[key] = json!(remap.get(&s).copied().unwrap_or(s));
@@ -732,9 +736,11 @@ mod report_tests {
     #[test]
     fn a_sweeps_path_is_renumbered_like_its_sketch() {
         let built = serde_json::json!({"features": [{"id": 1, "type": "sketch"}, {"id": 2, "type": "sketch"},
-            {"id": 3, "type": "sweep", "sketch": 1, "path_sketch": 2}]});
+            {"id": 3, "type": "sweep", "sketch": 1, "path_sketch": 2},
+            {"id": 4, "type": "pattern", "pattern": {"type": "path", "path_sketch": 2}}]});
         let out = super::renumbered_features(&built, 4);
         assert_eq!((&out[2]["id"], &out[2]["sketch"], &out[2]["path_sketch"]), (&serde_json::json!(6), &serde_json::json!(4), &serde_json::json!(5)));
+        assert_eq!(out[3]["pattern"]["path_sketch"], 5);
     }
 
     #[test]
