@@ -1,8 +1,8 @@
 //! The feature tree of a SolidWorks part, read from its feature stream (port of
 //! `sw2sc/features.py`).
 //!
-//! Reads `Contents/Config-0-ResolvedFeatures` with the object numbering of `archive` and returns
-//! the features in order: sketches (points, lines, arcs, circles and the plane they are on),
+//! Reads the saved configuration's `*-ResolvedFeatures` stream with the object numbering of
+//! `archive` and returns the features in order: sketches (points, lines, arcs, circles and the plane they are on),
 //! extrudes, revolves, fillets, chamfers, holes, mirrors, patterns, threads, domes, sweeps,
 //! shells, and every other feature as a TBD entry with its name, so it keeps its place in the
 //! tree. Only what has been checked is decoded. Lengths come out in millimetres, positions in the
@@ -38,12 +38,16 @@ pub fn read(sw: &crate::swfile::SwFile) -> Option<Vec<Feature>> {
 pub const STREAM: &str = "Contents/Config-0-ResolvedFeatures";
 
 /// The name of the feature-tree stream: `Contents/Config-0-ResolvedFeatures`, or else the part's
-/// only `Contents/Config-N-ResolvedFeatures` (a part whose one configuration carries another
-/// number: `Config-228` in a user's part from an issue). With several and no Config-0, which one
-/// is the tree isn't known here: None. Python `feature_stream`.
+/// saved Toolbox configuration when its information property names one, or the part's only
+/// `Contents/Config-N-ResolvedFeatures` (a part whose one configuration carries another number:
+/// `Config-228` in a user's part from an issue). With several and no saved configuration name,
+/// which one is the tree isn't known here: None. Python `feature_stream`.
 pub fn feature_stream(sw: &crate::swfile::SwFile) -> Option<String> {
     if sw.streams.contains_key(STREAM) {
         return Some(STREAM.to_string());
+    }
+    if let Some(name) = toolbox_feature_stream(sw) {
+        return Some(name);
     }
     let names: Vec<&String> = sw
         .streams
@@ -55,6 +59,46 @@ pub fn feature_stream(sw: &crate::swfile::SwFile) -> Option<String> {
         })
         .collect();
     if names.len() == 1 { Some(names[0].clone()) } else { None }
+}
+
+fn toolbox_feature_stream(sw: &crate::swfile::SwFile) -> Option<String> {
+    let info = sw.xml("docProps/ISolidWorksInformation.xml")?;
+    if property_text(&info, "IsToolboxPart")?.trim() != "1" {
+        return None;
+    }
+    let active_name = property_text(&info, "SW-Configuration Name")?;
+    let keywords = sw.xml("swXmlContents/KeyWords")?;
+    let configuration = regex::Regex::new(r"(?is)<Configuration\b[^>]*>").ok()?;
+    let mut ids = Vec::new();
+    for tag in configuration.find_iter(&keywords) {
+        let tag = tag.as_str();
+        let id = xml_attribute(tag, "id")?;
+        let name = xml_attribute(tag, "Name")?;
+        if name == active_name {
+            ids.push(id);
+        }
+    }
+    if ids.len() != 1 {
+        return None;
+    }
+    let stream = format!("Contents/Config-{}-ResolvedFeatures", ids[0]);
+    sw.streams.contains_key(&stream).then_some(stream)
+}
+
+fn property_text(xml: &str, name: &str) -> Option<String> {
+    let property = regex::Regex::new(r"(?is)<property\b(?P<attrs>[^>]*)>(?P<body>.*?)</property>").ok()?;
+    let value = regex::Regex::new(r"(?is)<vt:(?:i4|lpstr)>(.*?)</vt:(?:i4|lpstr)>").ok()?;
+    for item in property.captures_iter(xml) {
+        if xml_attribute(item.name("attrs")?.as_str(), "name").as_deref() == Some(name) {
+            return Some(read::unescape(value.captures(item.name("body")?.as_str())?.get(1)?.as_str()).trim().to_owned());
+        }
+    }
+    None
+}
+
+fn xml_attribute(tag: &str, name: &str) -> Option<String> {
+    let attribute = regex::Regex::new(&format!(r#"(?i)(?:^|\s){}\s*=\s*"([^"]*)""#, regex::escape(name))).ok()?;
+    Some(read::unescape(attribute.captures(tag)?.get(1)?.as_str()))
 }
 pub const SKETCH: &str = "moProfileFeature_c";
 pub const BOSS: &str = "moExtrusion_c";
@@ -853,5 +897,56 @@ mod split_chain_tests {
         s.region.clear();
         s.dropped.push("missing".into());
         assert!(split_curve_chain(&s).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod feature_stream_tests {
+    use super::{feature_stream, STREAM};
+    use crate::swfile::SwFile;
+    use std::collections::BTreeMap;
+
+    fn toolbox_file(keywords: &str, resolved: &[&str]) -> SwFile {
+        let mut streams: BTreeMap<String, Vec<u8>> = resolved
+            .iter()
+            .map(|name| ((*name).to_owned(), Vec::new()))
+            .collect();
+        streams.insert(
+            "docProps/ISolidWorksInformation.xml".into(),
+            br#"<properties><property name="IsToolboxPart"><vt:i4>1</vt:i4></property><property name="SW-Configuration Name"><vt:lpstr>M8 &amp; 45</vt:lpstr></property></properties>"#.to_vec(),
+        );
+        streams.insert("swXmlContents/KeyWords".into(), keywords.as_bytes().to_vec());
+        SwFile { name: "test.SLDPRT".into(), container: "v2015", streams, warnings: vec![] }
+    }
+
+    #[test]
+    fn toolbox_active_configuration_selects_matching_tree() {
+        let sw = toolbox_file(
+            r#"<Keywords><Configuration id="2" Name="Preview"/><Configuration id="4" Name="M8 &amp; 45"/></Keywords>"#,
+            &[
+                "Contents/Config-2-ResolvedFeatures",
+                "Contents/Config-4-ResolvedFeatures",
+            ],
+        );
+        assert_eq!(feature_stream(&sw).as_deref(), Some("Contents/Config-4-ResolvedFeatures"));
+    }
+
+    #[test]
+    fn toolbox_selection_stays_unresolved_without_one_exact_match_and_keeps_config_zero() {
+        let ambiguous = toolbox_file(
+            r#"<Keywords><Configuration id="4" Name="M8 &amp; 45"/><Configuration id="5" Name="M8 &amp; 45"/></Keywords>"#,
+            &[
+                "Contents/Config-4-ResolvedFeatures",
+                "Contents/Config-5-ResolvedFeatures",
+            ],
+        );
+        assert_eq!(feature_stream(&ambiguous), None);
+
+        let mut default = toolbox_file(
+            r#"<Keywords><Configuration id="4" Name="M8 &amp; 45"/></Keywords>"#,
+            &["Contents/Config-4-ResolvedFeatures"],
+        );
+        default.streams.insert(STREAM.into(), Vec::new());
+        assert_eq!(feature_stream(&default).as_deref(), Some(STREAM));
     }
 }
