@@ -198,19 +198,18 @@ def read(b, tags, start, end):
     handles = [(a, p) for a, p in _payloads(b, tags, "sgTextHandle", start, end)
                # the first two bytes are a small number of the handle's own
                if p + 6 <= end and b[p + 1:p + 6] == b"\x00\xff\xff\xff\xff"]
-    if not handles:
-        return False, []
     # Each lettering is a counted string followed by its place and outlines. Only the first is
     # sure to carry a class number the reader knows, and the whole layout is checked, so every
-    # string after the first handle is tried.
+    # string after the first handle is tried. A later sketch's handle may carry only a class
+    # number the reader doesn't know; then every string of the sketch is tried.
     texts = []
-    p = b.find(b"\xff\xfe\xff", handles[0][0], end)
+    p = b.find(b"\xff\xfe\xff", handles[0][0] if handles else start, end)
     while p >= 0:
         value = _text(b, p, end, tags)
         if value is not None:
             texts.append(value)
         p = b.find(b"\xff\xfe\xff", p + 3, end)
-    return True, texts
+    return bool(handles or texts), texts
 
 
 def unique_saved_plane(texts, planes, vertices, tolerance=1e-8):

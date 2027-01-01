@@ -151,6 +151,20 @@ pub(super) fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, p
             }
         }
     }
+    // Lettering is taken as a list of its outer loops, which can fill a letter's hole: else as
+    // every region of the sketch.
+    if matches!(f.kind.as_str(), "boss" | "cut") && f.selected_loops.is_none() && f.regions.is_none() {
+        if let Some(profile) = f.profile.as_deref() {
+            let tried = format!("letters_tried:{profile}");
+            if picks.get(&tried).is_none()
+                && ctx.by_fname(profile).and_then(|g| g.sketch.as_ref()).is_some_and(|sk| sk.saved_text_plane.is_some()) {
+                let base = picks.with(&tried, json!(true));
+                if step(ctx, sh, i, choices, &base, vol, sink) { return true; }
+                if ctx.late() { return false; }
+                return step(ctx, sh, i, choices, &base.with(&format!("letters:{profile}"), json!("all")), vol, sink);
+            }
+        }
+    }
     // A sketch can bound a region with short pieces of its full circle, or
     // with the concentric circles alone. Keep the recorded reading as a candidate.
     if matches!(f.kind.as_str(), "boss" | "cut") && !f.from_face && f.thin_mm.is_none()

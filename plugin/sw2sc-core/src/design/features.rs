@@ -261,10 +261,23 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                     _ => (),
                 }
                 // lettering placed from its record is what the extrude takes of such a sketch
+                // Where the search asks for "all", everything else in the sketch is construction.
                 if sk.saved_text_plane.is_some() {
-                    let letters = out.iter().find(|x| x["id"] == json!(ids[&prof])).map(|x| profile_loops_from(text_loops(&x["sketch"]), &skip));
-                    if let Some(loops) = letters.filter(|l| !l.is_empty()) {
-                        g["profiles"] = json!({"type": "curves", "loops": loops});
+                    if let Some(x) = out.iter_mut().find(|x| x["id"] == json!(ids[&prof])) {
+                        let letters = text_loops(&x["sketch"]);
+                        if !letters.is_empty() {
+                            if pick(&format!("letters:{prof}")).is_some() {
+                                let ids: HashSet<String> = letters.into_iter().flat_map(|(ids, _)| ids).collect();
+                                for c in x["sketch"]["curves"].as_array_mut().into_iter().flatten() {
+                                    if !c["id"].as_str().is_some_and(|id| ids.contains(id)) {
+                                        c["construction"] = json!(true);
+                                    }
+                                }
+                                g["profiles"] = json!({"type": "all"});
+                            } else {
+                                g["profiles"] = json!({"type": "curves", "loops": profile_loops_from(letters, &skip)});
+                            }
+                        }
                     }
                 }
                 if let Some(regions) = &f.regions {     // the record says which parts of the sketch
