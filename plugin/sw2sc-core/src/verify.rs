@@ -453,6 +453,12 @@ pub fn edges_total_alike(reference_faces: &Value, candidate_faces: &Value, refer
 
 /// Which body each entry of a list of faces or edges is of: each body's entries are numbered from
 /// zero, one body after another.
+/// `records` (a body's edges or faces), each saying which body's it is.
+pub fn of_body(mut records: Vec<Value>, body: &Value) -> Vec<Value> {
+    records.iter_mut().filter_map(Value::as_object_mut).for_each(|r| { r.insert("body".into(), body.clone()); });
+    records
+}
+
 fn body_numbers(list: &Value) -> Vec<usize> {
     let mut body = 0;
     list.as_array().map_or(vec![], |l| l.iter().enumerate().map(|(k, x)| {

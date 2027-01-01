@@ -761,7 +761,9 @@ impl Ctx<'_> {
             adjusted = picks.with("dimensions_only", json!(true));
             &adjusted
         } else { picks };
-        design(&self.name, &mut self.feats[..end], choices, &self.planes, self.constraints, picks, upto)
+        let mut d = design(&self.name, &mut self.feats[..end], choices, &self.planes, self.constraints, picks, upto);
+        fillets::name_bodies(&mut d);
+        d
     }
 
     fn design(&mut self, choices: &Choices, picks: &Picks, upto: Option<&str>) -> Value {
@@ -8075,7 +8077,7 @@ fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Pick
                 let sets = cands.iter().take(fillets::choice_limit(&f)).map(|c| {
                     let mut once: IndexMap<String, Value> = IndexMap::new();
                     c.0.iter().for_each(|(mid, name)| { once.insert(name.clone(), mid.clone()); });
-                    json!({"edges": once.values().collect::<Vec<_>>(), "edge_names": once.keys().collect::<Vec<_>>()})
+                    json!({"edges": once.values().collect::<Vec<_>>(), "edge_names": once.keys().map(|n| fillets::unmarked_name(n)).collect::<Vec<_>>()})
                 }).collect();
                 ctx.left_out_sets.insert(f.name.clone(), sets);
                 for (edges, amaps) in cands.into_iter().take(1) {
