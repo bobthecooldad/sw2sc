@@ -6187,14 +6187,21 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                 let prof = f.profile.clone().unwrap_or_default();
                 let sk = &sk_of[&prof];
                 let axes = revolve_axis_options(sk);
-                let (ai, sign) = match choices.get(&f.name).and_then(Value::as_array) {
+                let chosen = choices.get(&f.name).and_then(Value::as_array);
+                let (ai, sign) = match chosen {
                     Some(a) => (a[0].as_i64().unwrap_or(0), a[1].as_f64().unwrap_or(1.0)),
                     None => (0, 1.0),
                 };
+                let recorded_axis = if chosen.is_none() { f.revolve_axis.and_then(|(fid, handle)| {
+                    let owner = feats.iter().find(|g| g.kind == "sketch" && g.fid == fid)?;
+                    let sketch_id = ids.get(&owner.name)?;
+                    let curve = owner.sketch.as_ref()?.curve_of.get(&("line".into(), handle))?;
+                    Some(json!({"type": "sketch_line", "sketch": sketch_id, "curve": curve}))
+                }) } else { None };
                 let op = if first { "new_body" } else if f.kind == "revcut" { "cut" } else { "join" };
                 let mut g = json!({"id": nid, "name": f.name, "type": "revolve", "sketch": ids[&prof], "suppressed": false,
                                    "operation": op, "profiles": {"type": "curves", "loops": profile_loops(sk)},
-                                   "axis": axes[ai.rem_euclid(axes.len() as i64) as usize],
+                                   "axis": recorded_axis.unwrap_or_else(|| axes[ai.rem_euclid(axes.len() as i64) as usize].clone()),
                                    "angle": repr(round(sign * f.angle_deg, 9)), "convention": "sketch_normal"});
                 if let Some(n) = pick(&format!("line_region:{prof}")).and_then(Value::as_u64) {
                     if let Some((_, outlines)) = crate::line_regions::line_regions(sk) {
@@ -9444,5 +9451,34 @@ mod tests {
         assert_eq!(sk.offsets[0]["sources"], json!(["a1", "l1"]));
         assert!(written["sketch"]["constraints"].as_array().unwrap().iter().any(|c| c["type"] == "tangent"));
 
+    }
+
+    #[test]
+    fn revolve_uses_a_recorded_line_in_its_owning_sketch() {
+        let mut axis_sketch = Sketch::new("Axis", 1);
+        axis_sketch.points.extend([(1, (0.0, -1.0)), (2, (0.0, 1.0))]);
+        axis_sketch.lines.push((1, 2));
+        axis_sketch.curve_of.insert(("line".into(), 0), "l1".into());
+        axis_sketch.add_plane(&(crate::features::FRONT, [0.0; 3]), "test", false);
+        let mut axis = Feature::new("sketch", "Axis", 1, "moProfileFeature_c");
+        axis.fid = 2076;
+        axis.sketch = Some(axis_sketch);
+
+        let mut profile_sketch = Sketch::new("Profile", 2);
+        profile_sketch.points.extend([(1, (2.0, 1.0)), (2, (3.0, 1.0)), (3, (3.0, 2.0)), (4, (2.0, 2.0))]);
+        profile_sketch.lines.extend([(1, 2), (2, 3), (3, 4), (4, 1)]);
+        for (i, curve) in (0..4u16).zip(1..=4) { profile_sketch.curve_of.insert(("line".into(), i), format!("l{curve}")); }
+        profile_sketch.add_plane(&(crate::features::FRONT, [0.0; 3]), "test", false);
+        let mut profile = Feature::new("sketch", "Profile", 2, "moProfileFeature_c");
+        profile.fid = 2077;
+        profile.sketch = Some(profile_sketch);
+
+        let mut revolve = Feature::new("revolve", "Revolution2", 3, "moRevolution_c");
+        revolve.profile = Some("Profile".into());
+        revolve.revolve_axis = Some((2076, 0));
+        let mut features = vec![axis, profile, revolve];
+        let built = super::design("part", &mut features, &Choices::new(), &HashMap::new(), true, &Picks::new(), None);
+        let op = built["features"].as_array().unwrap().iter().find(|f| f["name"] == "Revolution2").unwrap();
+        assert_eq!(op["axis"], json!({"type":"sketch_line", "sketch":1, "curve":"l1"}));
     }
 }

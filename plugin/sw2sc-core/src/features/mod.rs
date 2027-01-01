@@ -504,6 +504,9 @@ pub struct Feature {
     pub depth_mm: Option<f64>,
     /// Name of the sketch an extrude uses.
     pub profile: Option<String>,
+    /// A revolve's stored axis, as (the owning sketch feature id, its `sgLineHandle` id).
+    /// The reference may name a line in the profile sketch or in another sketch.
+    pub revolve_axis: Option<(u32, u16)>,
     /// Contours this feature uses, confirmed by its saved faces.
     pub selected_loops: Option<Vec<Vec<String>>>,
     /// The parts of its sketch the record says it takes (see `regions`).
