@@ -13,7 +13,7 @@ use crate::features::{read, Feature};
 use crate::search::{readable, rebuild_placed, Outcome, Partial};
 use crate::step::{part_to_step, VERSION};
 use crate::swfile::SwFile;
-use crate::verify::{fully_decoded, mismatch_signature, same, same_volume, same_volume_within, shape_rel, Evaluator};
+use crate::verify::{fully_decoded, mismatch_signature, same, same_volume, same_volume_within, shape_rel, Eval, Evaluator};
 
 #[path = "standalone.rs"]
 mod standalone;
@@ -331,7 +331,7 @@ fn recognise_sheet(design: &mut Value, bodies: &[String], rules: &[Value], ev: &
 /// read, so it takes seconds where a rebuild can take minutes.
 pub fn convert_solid(sw: &SwFile, name: &str, file_name: &str, ev: &mut dyn Evaluator) -> Result<(Value, Report), String> {
     let mut rep = Report::default();
-    let mut design = solid_design(sw, name, file_name, &mut rep)?;
+    let mut design = solid_design(sw, name, file_name, &mut rep, ev)?;
     let bodies = ev.evaluate(&design).map(|e| e.names).unwrap_or_default();
     crate::props::apply(sw, &mut design, &bodies, METADATA_KEY);
     rep.summary = format!("{name}: its solid");
@@ -339,8 +339,8 @@ pub fn convert_solid(sw: &SwFile, name: &str, file_name: &str, ev: &mut dyn Eval
 }
 
 /// The design that holds the part's saved solid as an import feature.
-fn solid_design(sw: &SwFile, name: &str, file_name: &str, rep: &mut Report) -> Result<Value, String> {
-    let (step, warnings, left_out) = part_to_step(sw, name);
+fn solid_design(sw: &SwFile, name: &str, file_name: &str, rep: &mut Report, ev: &mut dyn Evaluator) -> Result<Value, String> {
+    let ((step, warnings, left_out), bands) = crate::bands::noting(|| part_to_step(sw, name));
     for w in warnings.iter().filter(|w| !w.starts_with("face ")) {
         rep.item("info", "Notes from reading the geometry", name, w, "geometry");
     }
@@ -350,19 +350,33 @@ fn solid_design(sw: &SwFile, name: &str, file_name: &str, rep: &mut Report) -> R
     let Some(step) = step else {
         return Err(warnings.first().cloned().unwrap_or_else(|| "no geometry in the part".into()));
     };
-    Ok(json!({
+    let design = json!({
         "format": FORMAT, "name": name, "units": "mm", "params": [],
         "metadata": {METADATA_KEY: {"converter": format!("sw2sc {} (plugin)", VERSION.trim())}},
         "components": [{"id": 1, "name": name, "parent": 0, "metadata": {METADATA_KEY: {"file": file_name}}}],
         "occurrences": [{"id": 2, "component": 1, "parent": 0, "name": format!("{name}:1"), "transform": identity(), "grounded": true}],
         "features": [{"id": 3, "name": name, "suppressed": false, "component": 1, "type": "import", "file": file_name, "step": step}],
         "next_id": 4,
-    }))
+    });
+    if bands {
+        // (see `bands`: the part written again with its folded bands parted, where that opens
+        // with more of it solid)
+        let mut other = design.clone();
+        if let (Some(step), _, _) = crate::bands::parted(|| part_to_step(sw, name)) {
+            other["features"][0]["step"] = json!(step);
+            let volume = |e: Option<Eval>| e.and_then(|e| e.volume).map_or(0.0, f64::abs);
+            let (was, now) = (volume(ev.evaluate(&design)), volume(ev.evaluate(&other)));
+            if now > was * (1.0 + 1e-3) {
+                return Ok(other);
+            }
+        }
+    }
+    Ok(design)
 }
 
 fn convert_shape(sw: &SwFile, name: &str, file_name: &str, ev: &mut dyn Evaluator) -> Result<(Value, Report), String> {
     let mut rep = Report::default();
-    let base = match solid_design(sw, name, file_name, &mut rep) {
+    let base = match solid_design(sw, name, file_name, &mut rep, ev) {
         Ok(design) => design,
         Err(why) => return read(sw).and_then(|feats| sketches_without_solid(name, file_name, feats)).ok_or(why),
     };

@@ -781,6 +781,27 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                 }
             }
             "sweep" | "sweepcut" => {
+                // a path or profile kept as no sketch of its own (taken up by another feature)
+                // is written for the sweep; one there is nothing to write for leaves it out
+                let mut lacking = false;
+                for name in [&f.profile, &f.path].into_iter().flatten() {
+                    if sk_of.contains_key(name) { continue; }
+                    let held = feats.iter().find(|x| x.name == *name).and_then(|x| x.sketch.clone());
+                    match held.filter(|s| !s.planes.is_empty()) {
+                        Some(mut sk) => {
+                            sk.choice = planes.get(name).copied().unwrap_or(sk.choice);
+                            out.push(sketch_feature(&mut sk, nid, constraints));
+                            ids.insert(name.clone(), nid);
+                            sk_of.insert(name.clone(), sk);
+                            path_sketches_emitted.insert(name.clone());
+                            nid += 1;
+                        }
+                        None => lacking = true,
+                    }
+                }
+                if lacking {
+                    continue;
+                }
                 if let Some((pitch, turns)) = f.helix {
                     let Some(chosen) = pick(&format!("helix:{}", f.name)).and_then(Value::as_array) else {
                         return pending(name, feats, planes, choices, constraints, &selected, &face_of, loose_curves(out, &ids, &sk_of), nid, &f.name.clone());

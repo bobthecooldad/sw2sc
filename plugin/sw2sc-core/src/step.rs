@@ -346,7 +346,13 @@ impl Writer {
     }
 
     fn shell(&mut self, sh: &Shell, closed: bool) -> String {
-        let faces: Vec<String> = sh.faces.iter().map(|f| self.face(f)).collect();
+        let mut faces = Vec::new();
+        for f in &sh.faces {
+            match crate::bands::written(f) {
+                Some(parts) => faces.extend(parts.iter().map(|f| self.face(f))),
+                None => faces.push(self.face(f)),
+            }
+        }
         self.add(format!("{}('',({}))", if closed { "CLOSED_SHELL" } else { "OPEN_SHELL" }, faces.join(",")))
     }
 }

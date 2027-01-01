@@ -7,6 +7,11 @@ Each release has a survey log in `logs/survey-<version>.md`.
 
 - Take a region curve number with no record, between two parts of one line, as that line, and tell
   apart two regions of the same curves by their sides (34 parts have such sketches; none newly passes).
+- A cylinder face between two edges, one doubling back round it (a thread run out into its
+  shank), is written as parted bands where SolidCraft opens the part as loose surfaces otherwise.
+- A sweep's profile takes a plane that crosses its path, where the first one read lies along it.
+- A helix drawn after both of a cut sweep's sketches is read as going round the later circle.
+- A sweep whose path sketch another feature took up no longer stops the whole conversion.
 - Read a loft from the edge of an extrusion's cap to a sketch, where its records name only faces
   beside that edge: the rebuild tries either cap. One local motor now rebuilds from its features.
 - Read a sketch-driven pattern whose points form a grid with the seed at a corner, as a rectangular pattern (neither test part passes yet).

@@ -28,6 +28,7 @@ pub mod container;
 pub mod fasteners;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod linked;
+mod bands;
 pub mod nurbs;
 pub mod parasolid;
 pub mod xtgeom;

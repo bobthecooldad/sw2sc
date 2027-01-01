@@ -2042,6 +2042,67 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
     Some(out)
 }
 
+/// Where a sweep's profile, on the first plane read for it, lies along its path at the end it
+/// is drawn at, it would sweep no volume: a plane read for it that crosses the path there goes
+/// first.
+fn sweep_profiles_across(out: &mut [Feature]) {
+    let pairs: Vec<(String, String)> = out.iter()
+        .filter(|f| matches!(f.kind.as_str(), "sweep" | "sweepcut") && f.helix.is_none() && f.circle_mm.is_none())
+        .filter_map(|f| Some((f.profile.clone()?, f.path.clone()?)))
+        .collect();
+    for (profile, path) in pairs {
+        let Some(ends) = out.iter().find(|f| f.name == path).and_then(|f| f.sketch.as_ref()).map(path_ends) else { continue };
+        let Some(sk) = out.iter_mut().find(|f| f.name == profile).and_then(|f| f.sketch.as_mut()) else { continue };
+        let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        // (an end on the plane, and how squarely the path crosses the plane there)
+        let across = |&((axes, origin), _): &(Frame, String)| {
+            ends.iter()
+                .filter(|(p, _)| dot([0, 1, 2].map(|k| p[k] - origin[k]), axes[2]).abs() < 1e-6)
+                .map(|(_, t)| dot(*t, axes[2]).abs())
+                .reduce(f64::max)
+        };
+        if sk.planes.first().and_then(across).is_some_and(|c| c < 1e-6) {
+            if let Some(n) = sk.planes.iter().position(|p| across(p).is_some_and(|c| c > 0.999)) {
+                sk.planes[..=n].rotate_right(1);
+            }
+        }
+    }
+}
+
+/// The two ends of an open path's chain of lines and arcs, each with the path's direction there,
+/// in model space. Empty for a path that isn't one.
+fn path_ends(sk: &Sketch) -> Vec<([f64; 3], [f64; 3])> {
+    let Some(&(([x, y, _], origin), _)) = sk.planes.first() else { return Vec::new() };
+    let mut ends: Vec<(u32, (f64, f64))> = Vec::new();
+    for (n, &(a, c)) in sk.lines.iter().enumerate() {
+        let (Some(p), Some(q)) = (sk.points.get(&a), sk.points.get(&c)) else { continue };
+        if !sk.construction.contains(&n) {
+            ends.extend([(a, (q.0 - p.0, q.1 - p.1)), (c, (q.0 - p.0, q.1 - p.1))]);
+        }
+    }
+    for (n, &(a, c, centre)) in sk.arcs.iter().enumerate() {
+        if sk.arc_construction.contains(&n) || sk.construction_arcs.contains(&n) {
+            continue;
+        }
+        let Some(o) = sk.points.get(&centre) else { continue };
+        for i in [a, c] {
+            if let Some(p) = sk.points.get(&i) {
+                ends.push((i, (o.1 - p.1, p.0 - o.0)));
+            }
+        }
+    }
+    ends.iter()
+        .filter(|(i, _)| ends.iter().filter(|e| e.0 == *i).count() == 1)
+        .filter_map(|&(i, (u, v))| {
+            let (p, long) = (sk.points.get(&i)?, u.hypot(v));
+            (long > 0.0).then(|| {
+                let at = [0, 1, 2].map(|k| origin[k] + p.0 * x[k] + p.1 * y[k]);
+                (at, [0, 1, 2].map(|k| (u * x[k] + v * y[k]) / long))
+            })
+        })
+        .collect()
+}
+
 /// A regular polygon about the origin of a face (a socket's hexagon) takes its turn from the
 /// face's own x axis, which can be a quarter turn from the ones read: those frames too, tried last
 /// (the rebuild's shape check picks).
@@ -3187,11 +3248,16 @@ fn read_stream(sw: &SwFile, stream: &str) -> Option<Vec<Feature>> {
             } else if two.len() >= 2 {
                 let (a, c) = (two[two.len() - 2], two[two.len() - 1]);
                 let closed = |i: usize| !crate::design::profile_loops(out[i].sketch.as_ref().unwrap()).is_empty();
-                let (prof, path) = if closed(a) && !closed(c) { (a, c) } else { (c, a) };
+                // a helix drawn after both sketches goes round the later one, a circle: that is
+                // the path, and the sketch before it the profile
+                let late = out[c].sketch.as_ref().is_some_and(helix_circle)
+                    && helix_dimensions(b, out[c].offset, r.offset, &kw).is_some();
+                let (prof, path) = if late || closed(a) && !closed(c) { (a, c) } else { (c, a) };
                 f.profile = Some(out[prof].name.clone());
                 f.path = Some(out[path].name.clone());
-                if out[path].offset < out[prof].offset {
-                    if let Some(helix) = helix_dimensions(b, out[path].offset, out[prof].offset, &kw) {
+                if late || out[path].offset < out[prof].offset {
+                    let upto = if late { r.offset } else { out[prof].offset };
+                    if let Some(helix) = helix_dimensions(b, out[path].offset, upto, &kw) {
                         if helix.is_some() && helix_circle(out[path].sketch.as_ref().unwrap()) {
                             f.helix = helix;
                         } else {
@@ -3701,6 +3767,7 @@ fn read_stream(sw: &SwFile, stream: &str) -> Option<Vec<Feature>> {
             sk.add_plane(&p, &how, false);
         }
     }
+    sweep_profiles_across(&mut out);
     // a sketch keeps its transform too, which says how it is turned in its plane and where its
     // origin is on it: the last one facing as the first plane does, at that plane's height, is
     // kept for a part nothing else rebuilds
@@ -5878,6 +5945,35 @@ fn body_move(b: &[u8], s: usize, e: usize) -> Option<([f64; 9], [f64; 3])> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_sweeps_profile_crosses_its_path() {
+        let front: Frame = ([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], [0.0; 3]);
+        let right: Frame = ([[0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [-1.0, 0.0, 0.0]], [0.0; 3]);
+        let top: Frame = ([[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, -1.0, 0.0]], [0.0; 3]);
+        // a path up the y axis from the origin, on the front plane
+        let mut path = Sketch::new("Path", 0);
+        path.points.insert(1, (0.0, 0.0));
+        path.points.insert(2, (0.0, 0.05));
+        path.lines.push((1, 2));
+        path.planes.push((front, String::new()));
+        let mut profile = Sketch::new("Profile", 1);
+        profile.planes = vec![(right, "first".into()), (top, "second".into())];
+        let feature = |name: &str, sk: &Sketch| {
+            let mut f = Feature::new("sketch", name, sk.offset, SKETCH);
+            f.sketch = Some(sk.clone());
+            f
+        };
+        let mut sweep = Feature::new("sweep", "Sweep1", 2, "moSweep_c");
+        (sweep.profile, sweep.path) = (Some("Profile".into()), Some("Path".into()));
+        let mut out = vec![feature("Path", &path), feature("Profile", &profile), sweep];
+        sweep_profiles_across(&mut out);
+        let planes = |out: &[Feature]| out[1].sketch.as_ref().unwrap().planes.iter().map(|p| p.1.clone()).collect::<Vec<_>>();
+        assert_eq!(planes(&out), ["second", "first"]);
+        // one that crosses the path already stays first
+        sweep_profiles_across(&mut out);
+        assert_eq!(planes(&out), ["second", "first"]);
+    }
+
     #[test]
     fn extrude_binds_named_earlier_sketch_across_an_intervening_sketch() {
         use super::*;
