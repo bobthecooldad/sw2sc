@@ -58,7 +58,7 @@ pub fn unescape(s: &str) -> String {
 
 /// Python's `html.escape(s)` (quote=True).
 pub fn escape(s: &str) -> String {
-    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&#x27;")
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
 /// The inside of KeyWords' `<Feature ... Name="nm" ...>...</Feature>` (lazy, as the Python's
@@ -1425,6 +1425,13 @@ fn length_parameter_mm(b: &[u8], recs: &[Record], feature: usize, end: usize, na
         .map(|m| m * 1000.0)
 }
 
+/// KeyWords lists a D1 and a D2 of one value for the extrusion: two directions as deep.
+fn equal_sides(kw: &str, nm: &str) -> bool {
+    let Some(dims) = kw_element(kw, nm).map(|i| kw_dims(&i)) else { return false };
+    let value = |tag: &str| dims.iter().find(|d| d.0 == tag).map(|d| d.1.as_str());
+    value("D1").is_some_and(|d| value("D2") == Some(d) && shown_number(d).is_some_and(|(v, _)| v > 0.0))
+}
+
 /// The sides of a two-direction extrude, read from its length parameters: each record of
 /// feature-depth size keeps its depth twice - unsigned where `param_value` reads it, and signed
 /// in the band of bytes after it. Two distinct names whose signed echoes oppose are the both-ways signal:
@@ -2640,6 +2647,10 @@ fn read_stream(sw: &SwFile, stream: &str) -> Option<Vec<Feature>> {
                 if !sides.is_empty() {
                     f.both_ways = true;
                     f.depth_sides_mm = sides;
+                } else if let Some(d) = f.depth_mm.filter(|_| equal_sides(&kw, nm)) {
+                    // the records don't say which side each is, but equal sides need no saying
+                    f.both_ways = true;
+                    f.depth_sides_mm = vec![("D1".into(), 1, d), ("D2".into(), -1, d)];
                 }
             }
             // a thin extrude kept under the plain class (older files): KeyWords gives its wall as D5
@@ -7086,5 +7097,17 @@ mod tests {
         let b = [record("D4", 2.277714933), record("D3", 2.0)].concat();
         let got = extrude_drafts(|k| (k == "D3").then(|| "2°".to_string()), &b, 0, b.len()).unwrap();
         assert!((got[0].unwrap() - 2.0).abs() < 1e-12);
+    }
+}
+
+#[cfg(test)]
+mod equal_sides_tests {
+    use super::*;
+
+    #[test]
+    fn a_name_with_an_apostrophe_keeps_equal_sides() {
+        let kw = r#"<Cut Name="Bob's Cut"><Dimension Name="D1">5.00</Dimension><Dimension Name="D2">5.00</Dimension></Cut>"#;
+        assert!(equal_sides(kw, "Bob's Cut"));
+        assert!(!equal_sides(&kw.replace("\"D2\">5.00", "\"D2\">6.00"), "Bob's Cut"));
     }
 }

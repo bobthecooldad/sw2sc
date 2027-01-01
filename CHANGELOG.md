@@ -5,6 +5,9 @@ Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
 
+- Read an extrusion in two equal directions as two-sided when its records don't say which side
+  each depth is, and find the KeyWords entry of a feature with an apostrophe in its name (such a
+  cut was read as through all).
 - Re-check recorded circle centres after construction circles are read: one public bracket now
   keeps all 25 sketch dimensions (its shape still differs).
 - Try the direction the file records first for a cut or boss that starts at an offset: one
