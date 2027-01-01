@@ -7,6 +7,8 @@ Each release has a survey log in `logs/survey-<version>.md`.
 
 - Compare faces without their body's name, which made matching multi-body parts read as different.
 - Take either side of a circle cut by a line through its centre, where the file names only the line and the circle.
+- When every edge of a fillet lies between the same two faces, pick them by position: a
+  generated edge name changed with a sketch edit, and one public part now keeps its fillet.
 - Read an extrusion in two equal directions as two-sided when its records don't say which side
   each depth is, and find the KeyWords entry of a feature with an apostrophe in its name (such a
   cut was read as through all).

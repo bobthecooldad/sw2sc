@@ -5832,6 +5832,19 @@ fn turned_chamfer(g: &Value, turned: &[Value]) -> Option<(Option<Value>, Value)>
 /// mm: half the side of the square a flipped cut takes from (past any part).
 pub const FLIP_SQUARE: f64 = 10000.0;
 
+/// Whether every selected fillet edge has the same source face pair.
+/// SolidCraft adds a split-number suffix to distinguish multiple edges with that pair, and that
+/// generated suffix can change when an upstream sketch dimension moves a boundary. Keep the picked
+/// points for positional selection instead of freezing the suffix.
+fn repeated_face_pair_edges(f: &Feature) -> bool {
+    if f.kind != "fillet" || f.full_round || !f.variable_radii_mm.is_empty() || f.edges.len() < 2 {
+        return false;
+    }
+    let ordered = |(a, b): &crate::features::Edge| if a <= b { (*a, *b) } else { (*b, *a) };
+    let main = ordered(&f.edges[0]);
+    f.edges.iter().all(|edge| ordered(edge) == main)
+}
+
 pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &HashMap<String, usize>, constraints: bool, picks: &Picks, upto: Option<&str>) -> Value {
     let mut out: Vec<Value> = Vec::new();
     let mut ids: HashMap<String, i64> = HashMap::new();
@@ -6248,10 +6261,18 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                 // nothing in SolidWorks either)
                 // (or one SolidCraft can't build: `left_out`)
                 let left_out = pick(&format!("leave:{}", f.name)).and_then(Value::as_bool).unwrap_or(false);
+                let positional_picks = repeated_face_pair_edges(f)
+                    && once.len() == picked.len()
+                    && picked.len() == f.edges.len();
+                let edge_names = if positional_picks {
+                    vec![String::new(); once.len()]
+                } else {
+                    once.keys().cloned().collect()
+                };
                 let mut g = json!({"id": nid, "name": f.name, "type": f.kind, "suppressed": picked.is_empty() || left_out,
-                                   "edges": once.values().cloned().collect::<Vec<_>>(), "edge_names": once.keys().cloned().collect::<Vec<_>>()});
+                                   "edges": once.values().cloned().collect::<Vec<_>>(), "edge_names": edge_names});
                 if f.kind == "fillet" {
-                    g["tangent_chain"] = json!(false);
+                    g["tangent_chain"] = json!(positional_picks);
                     // (a full round has no dimension: half the distance between its edges, as built)
                     g["radius"] = if f.full_round {
                         json!(repr(pick(&format!("round:{}", f.name)).and_then(Value::as_f64).unwrap_or(0.0)))
@@ -8411,6 +8432,33 @@ mod tests {
         let picks = Picks::new().with("Fillet1", json!([[[0, 0, 0], "edge"]]));
         let d = design("Part", &mut feats, &Choices::new(), &HashMap::new(), true, &picks, None);
         assert_eq!(d["features"].as_array().unwrap().last().unwrap()["tangent_chain"], json!(false));
+    }
+
+    #[test]
+    fn repeated_source_face_pair_uses_position_picks_for_split_edges() {
+        use crate::features::FaceRef;
+
+        let side_a = FaceRef { side: true, fid: 58, v: 6 };
+        let side_b = FaceRef { side: true, fid: 68, v: 4 };
+        let bottom = FaceRef { side: false, fid: 68, v: 0 };
+        let top = FaceRef { side: false, fid: 68, v: 1 };
+        let mut f = Feature::new("fillet", "Fillet1", 0, crate::features::FILLET);
+        f.radius_mm = Some(0.5);
+        f.edges = vec![(side_a, side_b), (side_b, side_a), (side_a, side_b), (side_b, side_a)];
+        f.edge_ends = vec![(bottom, side_b), (side_b, top), (side_b, bottom), (top, side_b)];
+        let points = json!([[28.1, 1.5, 0.5], [28.1, 1.5, -0.5], [28.1, -1.5, -0.5], [28.1, -1.5, 0.5]]);
+        let picks = Picks::new().with("Fillet1", json!([
+            [[28.1, 1.5, 0.5], "F5:side:l4|F7:side:a1~4"],
+            [[28.1, 1.5, -0.5], "F5:side:l4|F7:side:a1~3"],
+            [[28.1, -1.5, -0.5], "F5:side:l4|F7:side:a1~1"],
+            [[28.1, -1.5, 0.5], "F5:side:l4|F7:side:a1~2"]
+        ]));
+        let mut feats = vec![f];
+        let d = design("Part", &mut feats, &Choices::new(), &HashMap::new(), true, &picks, None);
+        let written = &d["features"][0];
+        assert_eq!(written["edges"], points);
+        assert_eq!(written["edge_names"], json!(["", "", "", ""]));
+        assert_eq!(written["tangent_chain"], json!(true));
     }
 
     #[test]
