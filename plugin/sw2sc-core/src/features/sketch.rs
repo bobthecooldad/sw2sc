@@ -558,6 +558,9 @@ fn read_sketch_once(
     recover_pattern_circles(sk, &curves);
     recorded_arc_centres(sk);
     construction_rounds(sk, &on_edges);
+    // Construction curves can add a second claim on a centre, resolving a circle
+    // whose record already names a different centre.
+    recorded_arc_centres(sk);
     let used: HashSet<u32> = sk
         .lines
         .iter()
@@ -1531,6 +1534,31 @@ mod recorded_arc_tests {
         sk.srec_geom.insert(("arc".into(), 2), (4, 4, Some(1)));
         recorded_arc_centres(&mut sk);
         assert_eq!(sk.circles, [(2, 1.0), (1, 1.0)]);
+    }
+
+    #[test]
+    fn late_construction_circle_releases_the_recorded_centre() {
+        let mut sk = Sketch::new("synthetic", 0);
+        sk.points.extend([
+            (2, (0.0, 0.133)),
+            (4, (-0.007784019086240263, 0.05511946597354502)),
+            (5, (-0.014, 0.05321904989284723)),
+            (6, (-0.00013358103853597716, 0.05745843961132692)),
+        ]);
+        sk.centre_of = [(2, 1), (4, 0), (5, 2), (6, 0)].into_iter().collect();
+        sk.circle_markers.extend([4, 6]);
+        sk.circles = vec![(5, 0.0065), (2, 0.07554167849504934)];
+        sk.srec_geom.insert(("arc".into(), 2), (4, 4, Some(5)));
+        sk.srec_geom.insert(("arc".into(), 3), (6, 6, Some(5)));
+
+        recorded_arc_centres(&mut sk);
+        assert_eq!(sk.circles[1], (2, 0.07554167849504934));
+
+        sk.circles.push((2, 0.081));
+        sk.construction_circles.insert(2);
+        recorded_arc_centres(&mut sk);
+        assert_eq!(sk.circles[1].0, 5);
+        assert!((sk.circles[1].1 - 0.0145).abs() < 1e-12);
     }
 
     fn sketch() -> Sketch {
