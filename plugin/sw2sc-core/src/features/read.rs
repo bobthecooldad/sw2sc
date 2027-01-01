@@ -2215,6 +2215,8 @@ fn read_stream(sw: &SwFile, stream: &str) -> Option<Vec<Feature>> {
     let mut roles_3d = super::spatial::Learned::default();
     let mut local: Option<std::collections::HashMap<String, Vec<u8>>> = None;
     let mut out: Vec<Feature> = Vec::new();
+    // the sketch block records read into their profile
+    let mut in_profile: HashSet<usize> = HashSet::new();
     let mut edge_tags: Vec<EdgeTags> = Vec::new();
     let mut last_sketch: Option<usize> = None; // index into out
     let fids: HashSet<u32> = named.iter().map(|x| fid(b, &x.1)).collect();
@@ -2267,6 +2269,16 @@ fn read_stream(sw: &SwFile, stream: &str) -> Option<Vec<Feature>> {
             if let Some((c, ctags, at)) = c0.as_ref().filter(|_| no_curves(&sk)) {
                 if let Some(alt) = config_sketch(c, ctags, at, &sk, kw_sk_dims.get(nm), &mut c0_used, old_file) {
                     sk = alt;
+                }
+            }
+            let blocks: Vec<(usize, bool)> = named[n + 1..].iter()
+                .take_while(|x| matches!(x.1.cls.as_str(), "moSketchBlockInst_c" | "moSketchBlockDef_c"))
+                .map(|x| (x.1.offset, x.1.cls == "moSketchBlockDef_c"))
+                .collect();
+            if !blocks.is_empty() {
+                let stop = named.get(n + 1 + blocks.len()).map_or(b.len(), |x| x.1.offset);
+                if super::blocks::merge(b, &tags, &mut sk, &blocks, stop, old_file) {
+                    in_profile.extend(blocks.iter().map(|x| x.0));
                 }
             }
             if kw_sketches.contains(nm) {
@@ -3828,6 +3840,7 @@ fn read_stream(sw: &SwFile, stream: &str) -> Option<Vec<Feature>> {
         }).collect();
     for (i, axis) in axis_refs { out[i].revolve_axis = axis; }
     super::sketch::settle_axes(b, out.iter_mut().filter_map(|f| f.sketch.as_mut()).collect());
+    out.retain(|f| !in_profile.contains(&f.offset));
     Some(out)
 }
 

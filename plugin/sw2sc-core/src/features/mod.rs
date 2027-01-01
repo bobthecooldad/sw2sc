@@ -15,6 +15,7 @@ pub mod extrudeends;
 pub mod planes;
 pub mod read;
 pub mod regions;
+mod blocks;
 mod lofts;
 pub mod ribs;
 pub mod sketch;
