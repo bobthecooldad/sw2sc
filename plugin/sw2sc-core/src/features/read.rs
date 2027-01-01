@@ -2098,7 +2098,31 @@ pub fn read(sw: &SwFile) -> Option<Vec<Feature>> {
         f.kind = "absorbed".into();
         f.reason = "suppressed in this configuration (the Toolbox part's settings)".into();
     }
+    let off = sw.streams.get(&stream).map_or_else(HashSet::new, |b| record_suppressed(b));
+    for f in out.iter_mut().filter(|f| off.contains(&(f.fid, f.name.clone()))) {
+        f.kind = "absorbed".into();
+        f.reason = "suppressed in this configuration".into();
+    }
     Some(out)
+}
+
+/// The features a configuration's records mark as suppressed, by id and name: after a feature's
+/// name come a `u32`, a class tag ending `C0`, the id, and at 30 bytes from the name a byte that
+/// is 1 (with seven 0s) where the feature is switched off.
+fn record_suppressed(b: &[u8]) -> HashSet<(u32, String)> {
+    let mut off = HashSet::new();
+    let mut i = 0;
+    while let Some(at) = find_in(b, &[0xff, 0xfe, 0xff], i, b.len()) {
+        i = at + 3;
+        let Some(&len) = b.get(at + 3) else { break };
+        let end = at + 4 + 2 * len as usize;
+        let Some(rest) = b.get(end..end + 38) else { continue };
+        if len > 0 && rest[7] == 0xc0 && rest[30] == 1 && rest[31..38] == [0; 7] {
+            let id = u32::from_le_bytes([rest[8], rest[9], rest[10], rest[11]]);
+            off.insert((id, super::planes::utf16(&b[at + 4..end])));
+        }
+    }
+    off
 }
 
 /// Where a sweep's profile, on the first plane read for it, lies along its path at the end it
@@ -8397,5 +8421,26 @@ mod surface_offset_selector_tests {
         sketch.lines[3] = (8, 9);
         let source = features.iter().find(|f| f.name == "Revolve1").unwrap();
         assert_eq!(surface_offset_curves(&b, &recs, 0, b.len(), source, &features), None);
+    }
+}
+
+#[cfg(test)]
+mod suppressed_tests {
+    use super::*;
+
+    fn record(name: &str, id: u32, off: u8) -> Vec<u8> {
+        let mut b = stored_string(name);
+        let mut rest = [0u8; 38];
+        rest[7] = 0xc0;
+        rest[8..12].copy_from_slice(&id.to_le_bytes());
+        rest[30] = off;
+        b.extend(rest);
+        b
+    }
+
+    #[test]
+    fn a_record_marked_off_is_suppressed() {
+        let b = [record("Cut-Extrude1", 95, 0), record("Cut-Extrude2", 116, 1)].concat();
+        assert_eq!(record_suppressed(&b), HashSet::from([(116, "Cut-Extrude2".to_string())]));
     }
 }
