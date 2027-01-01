@@ -2240,11 +2240,13 @@ fn stored_string(s: &str) -> Vec<u8> {
 /// The single sketch line a revolve names in its component sketch entity handle. The owning
 /// sketch feature id is stored in that handle's base record; the following `sgLineHandle` stores
 /// the line id. Only accept a unique reference to a sketch this stream actually decoded.
-fn revolve_axis_ref(b: &[u8], recs: &[Record], start: usize, end: usize, sketch_fids: &[u32]) -> Option<(u32, u16)> {
+fn revolve_axis_ref_from(
+    b: &[u8], recs: &[Record], start: usize, end: usize, sketch_fids: &[u32], entity_class: &str,
+) -> Option<(u32, u16)> {
     let mut found = Vec::new();
-    for (i, entity) in recs.iter().enumerate().filter(|(_, r)| r.offset >= start && r.offset < end && r.cls == "moCompSketchEntHandle_c") {
+    for (i, entity) in recs.iter().enumerate().filter(|(_, r)| r.offset >= start && r.offset < end && r.cls == entity_class) {
         let Some(line) = recs.iter().skip(i + 1)
-            .take_while(|r| r.offset < end && r.cls != "moCompSketchEntHandle_c" && r.cls != "moAngleParameter_c")
+            .take_while(|r| r.offset < end && r.cls != entity_class && r.cls != "moAngleParameter_c")
             .find(|r| r.cls == "sgLineHandle") else { continue };
         let lo = data_start(b, entity).min(b.len());
         let hi = line.offset.min(b.len());
@@ -2259,6 +2261,135 @@ fn revolve_axis_ref(b: &[u8], recs: &[Record], start: usize, end: usize, sketch_
         found.push((refs[0], u16::from_le_bytes([raw[0], raw[1]])));
     }
     if found.len() == 1 { found.first().copied() } else { None }
+}
+
+fn revolve_axis_ref(b: &[u8], recs: &[Record], start: usize, end: usize, sketch_fids: &[u32]) -> Option<(u32, u16)> {
+    revolve_axis_ref_from(b, recs, start, end, sketch_fids, "moCompSketchEntHandle_c")
+}
+
+fn surface_revolve_axis_ref(b: &[u8], recs: &[Record], start: usize, end: usize, sketch_fids: &[u32]) -> Option<(u32, u16)> {
+    // Surface-Revolve saves its sketch line as a sketch external reference rather than the
+    // component-sketch handle used by solid revolutions. Its owning sketch FID and line handle
+    // otherwise have the same explicit references.
+    revolve_axis_ref_from(b, recs, start, end, sketch_fids, "moSketchExtRef_w")
+}
+
+fn surface_revolve_body_id(b: &[u8], recs: &[Record], start: usize, end: usize) -> Option<u32> {
+    let ids: Vec<u32> = recs.iter()
+        .filter(|r| r.offset >= start && r.offset < end && r.cls == "moRevolvRefSurfIdKeeper_c")
+        .filter_map(|r| {
+            let at = data_start(b, r).checked_add(18)?;
+            (at + 4 <= b.len()).then(|| u32_at(b, at))
+        })
+        .filter(|id| *id != 0)
+        .collect();
+    (ids.len() == 1).then(|| ids[0])
+}
+
+fn thicken_surface_body_id(b: &[u8], recs: &[Record], start: usize, end: usize) -> Option<u32> {
+    let ids: Vec<u32> = recs.iter()
+        .filter(|r| r.offset >= start && r.offset < end && r.cls == "moCompSurfaceBody_c")
+        .filter_map(|r| {
+            let at = data_start(b, r).checked_add(9)?;
+            (at + 8 <= b.len()).then(|| (u32_at(b, at), u32_at(b, at + 4)))
+        })
+        .filter_map(|(first, second)| (first != 0 && first == second).then_some(first))
+        .collect();
+    (ids.len() == 1).then(|| ids[0])
+}
+
+fn surface_source(features: &[Feature], body_id: u32) -> Option<String> {
+    let owners: Vec<&str> = features.iter()
+        .filter(|f| f.kind == "surface_revolve" && f.surface_body_id == Some(body_id))
+        .map(|f| f.name.as_str())
+        .collect();
+    (owners.len() == 1).then(|| owners[0].to_owned())
+}
+
+/// References serialized inside one typed record, kept inside that record's byte boundary.
+fn typed_record_refs(b: &[u8], recs: &[Record], at: usize) -> Vec<RawRef> {
+    let Some(record) = recs.get(at) else { return Vec::new() };
+    let start = record.offset;
+    let end = recs.get(at + 1).map_or(b.len(), |next| next.offset).min(b.len());
+    let mut found = Vec::new();
+    let mut pos = start;
+    while let Some(reference) = face_ref_at(b, end, pos) {
+        if reference.4 >= start && reference.4 < end { found.push(reference); }
+        pos = reference.4.saturating_add(1);
+    }
+    found
+}
+
+/// Resolve a curve's unique start and end point records from the decoded sketch geometry.
+fn numbered_curve_ends(sketch: &Sketch, name: &str) -> Option<(u32, u32)> {
+    let mut chars = name.chars();
+    let kind = chars.next()?;
+    let index = chars.as_str().parse::<usize>().ok()?.checked_sub(1)?;
+    let (first, last) = match kind {
+        'l' => *sketch.lines.get(index)?,
+        'a' => {
+            let (first, last, _) = *sketch.arcs.get(index)?;
+            (first, last)
+        }
+        's' => {
+            let points = sketch.splines.get(index)?;
+            (*points.first()?, *points.last()?)
+        }
+        _ => return None,
+    };
+    (first != last).then_some((first, last))
+}
+
+/// The two stored boundary selectors must touch opposite ends of the selected profile curve.
+fn surface_offset_edges_bound_face(sketch: &Sketch, face: &str, edges: &[String]) -> bool {
+    if edges.len() != 2 { return false; }
+    let Some((face_first, face_last)) = numbered_curve_ends(sketch, face) else { return false; };
+    let mut shared = Vec::with_capacity(2);
+    for edge in edges {
+        let Some((edge_first, edge_last)) = numbered_curve_ends(sketch, edge) else { return false; };
+        let common: Vec<u32> = [edge_first, edge_last].into_iter()
+            .filter(|point| *point == face_first || *point == face_last)
+            .collect();
+        if common.len() != 1 { return false; }
+        shared.push(common[0]);
+    }
+    shared[0] != shared[1]
+}
+
+/// Resolve an offset's one face selector and two boundary-edge selectors against the referenced
+/// revolve's explicitly numbered profile curves. The typed records separate face and edge refs.
+fn surface_offset_curves(
+    b: &[u8], recs: &[Record], start: usize, end: usize, source: &Feature, features: &[Feature],
+) -> Option<(String, Vec<String>)> {
+    if !["revolve", "surface_revolve"].contains(&source.kind.as_str()) || source.fid == 0 { return None; }
+    let record_indices = |class: &str| -> Vec<usize> {
+        recs.iter().enumerate().filter(|(_, r)| start <= r.offset && r.offset < end && r.cls == class).map(|(i, _)| i).collect()
+    };
+    let face_records = record_indices("moDerivedSurfIdRep_c");
+    let edge_records = record_indices("moDerivedEdgeIdRep_c");
+    if face_records.len() != 1 || edge_records.len() != 1 { return None; }
+    let faces = typed_record_refs(b, recs, face_records[0]);
+    let edges = typed_record_refs(b, recs, edge_records[0]);
+    if faces.len() != 1 || edges.len() != 2 || faces[0].1 != source.fid || faces[0].2 == 0
+        || edges.iter().any(|r| r.1 != source.fid || r.2 == 0) || edges[0].2 == edges[1].2 { return None; }
+    let profile = source.profile.as_deref()?;
+    let sketches: Vec<&Sketch> = features.iter().filter(|f| f.kind == "sketch" && f.name == profile)
+        .filter_map(|f| f.sketch.as_ref()).collect();
+    if sketches.len() != 1 { return None; }
+    let sketch = sketches[0];
+    let face_curve = sketch.numbered.get(&faces[0].2)?;
+    let edge_curves: Vec<String> = edges.iter().map(|r| sketch.numbered.get(&r.2).cloned()).collect::<Option<Vec<_>>>()?;
+    if face_curve.is_empty() || edge_curves.iter().any(String::is_empty) || edge_curves.iter().any(|c| c == face_curve)
+        || edge_curves[0] == edge_curves[1] || !surface_offset_edges_bound_face(sketch, face_curve, &edge_curves) { return None; }
+    Some((face_curve.clone(), edge_curves))
+}
+
+/// One exact length parameter, cross-checked against the uniquely named D1 in KeyWords.
+fn surface_offset_distance_mm(b: &[u8], recs: &[Record], start: usize, end: usize, shown: &str) -> Option<f64> {
+    let params: Vec<&Record> = recs.iter().filter(|r| start <= r.offset && r.offset < end && r.cls == "moLengthParameter_c").collect();
+    if params.len() != 1 { return None; }
+    let mm = param_value(b, data_start(b, params[0]))? * 1000.0;
+    (mm.is_finite() && shown_as(Some(shown), mm)).then_some(mm)
 }
 
 /// Put the solid features only the configuration's stream holds (`held`, with the sketches they
@@ -3297,6 +3428,30 @@ fn read_stream(sw: &SwFile, stream: &str) -> Option<Vec<Feature>> {
                     f.angle_deg = a;
                 }
             }
+        } else if cls == "moRevolvRefSurf_c" {
+            f = Feature::new("surface_revolve", nm, r.offset, cls);
+            f.profile = last_name.clone();
+            let mut angles = Vec::new();
+            for x in &recs[k.unwrap() + 1..] {
+                if x.offset >= end { break; }
+                if x.cls == "moAngleParameter_c" {
+                    if let Some(a) = param_value(b, data_start(b, x))
+                        .filter(|a| a.is_finite() && *a > 1e-6 && *a <= 2.0 * std::f64::consts::PI + 1e-9)
+                    {
+                        angles.push(a.to_degrees());
+                    }
+                }
+            }
+            if angles.len() == 1 {
+                f.angle_deg = angles[0];
+            }
+            let sketch_fids: Vec<u32> = out.iter().filter(|g| g.kind == "sketch").map(|g| g.fid).collect();
+            f.revolve_axis = surface_revolve_axis_ref(b, &recs, r.offset, end, &sketch_fids);
+            f.surface_body_id = surface_revolve_body_id(b, &recs, r.offset, end);
+            if f.profile.is_none() || f.revolve_axis.is_none() || angles.len() != 1 || f.surface_body_id.is_none() {
+                f.kind = "tbd".into();
+                f.reason = "surface revolve's sketch, axis, body reference or single angle not read".into();
+            }
         } else if cls == "VarFillet_c" {
             // Keep the named radii and selected faces until their endpoint associations are read.
             f = Feature::new("tbd", nm, r.offset, cls);
@@ -3729,14 +3884,44 @@ fn read_stream(sw: &SwFile, stream: &str) -> Option<Vec<Feature>> {
                 f.kind = "tbd".into();
                 f.reason = "loft's profiles not read".into();
             }
+        } else if cls == "moOffsetRefSurface_c" {
+            f = Feature::new("tbd", nm, r.offset, cls);
+            let d1: Vec<(String, String)> = kw_feature_own(&kw, nm)
+                .map(|inner| kw_dims(&inner).into_iter().filter(|d| d.0 == "D1").collect())
+                .unwrap_or_default();
+            if d1.len() == 1 {
+                f.surface_offset_mm = surface_offset_distance_mm(b, &recs, r.offset, end, &d1[0].1);
+            }
+            f.reason = if d1.len() != 1 || f.surface_offset_mm.is_none() {
+                "surface offset's unique D1 length parameter not read".into()
+            } else {
+                "surface offset's face and two edge selectors not resolved".into()
+            };
         } else if cls == "moThicken_c" {
             // thicken: with no thickness in KeyWords, the volume a closed surface bounds taken out
             // of the solid or added to it (which, and which body is the surface, the rebuild
             // finds); a surface made thick by a thickness isn't converted yet
             f = Feature::new("thicken", nm, r.offset, cls);
-            if kw_feature_own(&kw, nm).is_some_and(|i| !kw_dims(&i).is_empty()) {
+            let d1 = kw_feature_own(&kw, nm).and_then(|i| kw_dims(&i).into_iter().find(|d| d.0 == "D1"));
+            if let Some((_, shown)) = d1 {
+                let mut thickness_unit = unit;
+                f.surface_thickness_mm = thickness_unit.is_some().then(|| kw_length(Some(&shown), b, r.offset, end, &mut thickness_unit)).flatten()
+                    .filter(|v| v.is_finite() && *v != 0.0);
+                let source_id = thicken_surface_body_id(b, &recs, r.offset, end);
+                f.surface_source = source_id.and_then(|id| surface_source(&out, id));
+                if f.surface_thickness_mm.is_some() && f.surface_source.is_some() {
+                    f.kind = "surface_thicken".into();
+                } else {
+                    f.kind = "tbd".into();
+                    f.reason = if f.surface_thickness_mm.is_none() {
+                        "surface thicken's D1 thickness or display unit not read".into()
+                    } else {
+                        "surface thicken's referenced surface feature not read uniquely".into()
+                    };
+                }
+            } else if kw_feature_own(&kw, nm).is_some_and(|i| !kw_dims(&i).is_empty()) {
                 f.kind = "tbd".into();
-                f.reason = "surface thickened by a thickness: not converted yet".into();
+                f.reason = "surface thicken's D1 thickness not read".into();
             }
         } else if cls == "moDeleteBody_c" {
             // delete or keep bodies: which bodies go is chosen in the rebuild (each body so far, or
@@ -4321,6 +4506,30 @@ fn read_stream(sw: &SwFile, stream: &str) -> Option<Vec<Feature>> {
     super::ribs::finish(&mut out, b);
     planes_offset_along_themselves(&mut out);
     super::regions::read(b, &mut out);
+    for i in 0..out.len() {
+        if out[i].cls != "moOffsetRefSurface_c" || out[i].surface_offset_mm.is_none() {
+            continue;
+        }
+        let start = out[i].offset;
+        let end = out.iter().filter(|f| f.offset > start).map(|f| f.offset).min().unwrap_or(b.len());
+        let mapped: Vec<(String, String, Vec<String>)> = out[..i].iter()
+            .filter_map(|source| surface_offset_curves(b, &recs, start, end, source, &out)
+                .map(|(face, edges)| (source.name.clone(), face, edges)))
+            .collect();
+        if mapped.len() == 1 {
+            out[i].kind = "surface_offset".into();
+            out[i].reason.clear();
+            out[i].surface_source = Some(mapped[0].0.clone());
+            out[i].surface_face_curve = Some(mapped[0].1.clone());
+            out[i].surface_edge_curves = mapped[0].2.clone();
+        } else {
+            out[i].reason = if mapped.is_empty() {
+                "surface offset's face and two edge selectors did not resolve to one earlier profile".into()
+            } else {
+                "surface offset's selectors resolve to more than one earlier profile".into()
+            };
+        }
+    }
     turn_loose_polygons(&mut out);
     chamfer_faces(sw, &mut out);
     // NOTE: the saved solid is used ONLY by the rebuild check, never to source feature geometry
@@ -4488,6 +4697,50 @@ mod revolve_axis_ref_tests {
         ];
         assert_eq!(revolve_axis_ref(&b, &recs, 0, b.len(), &[2076]), Some((2076, 0)));
         assert_eq!(revolve_axis_ref(&b, &recs, 0, b.len(), &[2077]), None);
+    }
+}
+
+#[cfg(test)]
+mod surface_revolve_axis_ref_tests {
+    use super::*;
+
+    #[test]
+    fn reads_the_surface_revolve_external_sketch_reference_and_line_handle() {
+        let mut b = vec![0u8; 16];
+        b[6..10].copy_from_slice(&26u32.to_le_bytes());
+        b[14..16].copy_from_slice(&5u16.to_le_bytes());
+        let recs = vec![
+            Record { offset: 0, number: 1, cls: "moSketchExtRef_w".into(), new_class: false },
+            Record { offset: 2, number: 2, cls: "pre43".into(), new_class: false },
+            Record { offset: 12, number: 3, cls: "sgLineHandle".into(), new_class: false },
+        ];
+        assert_eq!(surface_revolve_axis_ref(&b, &recs, 0, b.len(), &[26]), Some((26, 5)));
+        assert_eq!(surface_revolve_axis_ref(&b, &recs, 0, b.len(), &[27]), None);
+    }
+}
+
+#[cfg(test)]
+mod surface_body_reference_tests {
+    use super::*;
+
+    #[test]
+    fn surface_revolve_keeper_and_thicken_component_name_the_same_body() {
+        let mut b = vec![0u8; 64];
+        b[20..24].copy_from_slice(&101u32.to_le_bytes());
+        b[43..47].copy_from_slice(&101u32.to_le_bytes());
+        b[47..51].copy_from_slice(&101u32.to_le_bytes());
+        let recs = vec![
+            Record { offset: 0, number: 1, cls: "moRevolvRefSurfIdKeeper_c".into(), new_class: false },
+            Record { offset: 32, number: 2, cls: "moCompSurfaceBody_c".into(), new_class: false },
+        ];
+        assert_eq!(surface_revolve_body_id(&b, &recs, 0, 32), Some(101));
+        assert_eq!(thicken_surface_body_id(&b, &recs, 32, 64), Some(101));
+
+        let mut source = Feature::new("surface_revolve", "Surface-Revolve1", 0, "test");
+        source.surface_body_id = Some(101);
+        assert_eq!(surface_source(&[source.clone()], 101).as_deref(), Some("Surface-Revolve1"));
+        assert_eq!(surface_source(&[source.clone()], 102), None);
+        assert_eq!(surface_source(&[source.clone(), source], 101), None);
     }
 }
 
@@ -8081,5 +8334,68 @@ mod equal_sides_tests {
         let kw = r#"<Cut Name="Bob's Cut"><Dimension Name="D1">5.00</Dimension><Dimension Name="D2">5.00</Dimension></Cut>"#;
         assert!(equal_sides(kw, "Bob's Cut"));
         assert!(!equal_sides(&kw.replace("\"D2\">5.00", "\"D2\">6.00"), "Bob's Cut"));
+    }
+}
+
+#[cfg(test)]
+mod surface_offset_selector_tests {
+    use super::*;
+
+    fn reference(fid: u32, value: u32) -> Vec<u8> {
+        let mut b = Vec::new();
+        for w in [0x8001u16, 0, 0x8002, 0] { b.extend(w.to_le_bytes()); }
+        for w in [fid, 0, value, 0] { b.extend(w.to_le_bytes()); }
+        b
+    }
+
+    fn fixture(edge_fid: u32) -> (Vec<u8>, Vec<Record>, Vec<Feature>) {
+        let mut bytes = reference(56, 10);
+        let edge_record = bytes.len();
+        bytes.extend(reference(edge_fid, 7));
+        bytes.extend(reference(56, 1));
+        let records = vec![
+            Record { offset: 0, number: 1, cls: "moDerivedSurfIdRep_c".into(), new_class: false },
+            Record { offset: edge_record, number: 2, cls: "moDerivedEdgeIdRep_c".into(), new_class: false },
+        ];
+        let mut profile = Feature::new("sketch", "Sketch1", 0, "moProfileFeature_c");
+        let mut sketch = Sketch::new("Sketch1", 0);
+        sketch.numbered = std::collections::BTreeMap::from([
+            (1, "l4".into()), (7, "l2".into()), (10, "l3".into()),
+        ]);
+        sketch.curve_of = IndexMap::from([
+            (("line".into(), 2), "l2".into()),
+            (("line".into(), 3), "l3".into()),
+            (("line".into(), 4), "l4".into()),
+        ]);
+        sketch.lines = vec![(2, 4), (1, 5), (1, 6), (7, 6)];
+        profile.sketch = Some(sketch);
+        let mut source = Feature::new("revolve", "Revolve1", 100, "moRevolution_c");
+        source.fid = 56;
+        source.profile = Some("Sketch1".into());
+        (bytes, records, vec![profile, source])
+    }
+
+    #[test]
+    fn offset_face_and_boundary_selectors_resolve_through_source_profile_numbers() {
+        let (b, recs, features) = fixture(56);
+        let source = features.iter().find(|f| f.name == "Revolve1").unwrap();
+        assert_eq!(surface_offset_curves(&b, &recs, 0, b.len(), source, &features),
+            Some(("l3".into(), vec!["l2".into(), "l4".into()])));
+    }
+
+    #[test]
+    fn an_edge_reference_to_another_feature_is_left_unread() {
+        let (b, recs, features) = fixture(57);
+        let source = features.iter().find(|f| f.name == "Revolve1").unwrap();
+        assert_eq!(surface_offset_curves(&b, &recs, 0, b.len(), source, &features), None);
+    }
+
+    #[test]
+    fn offset_edges_must_bound_opposite_ends_of_the_selected_face_curve() {
+        let (b, recs, mut features) = fixture(56);
+        let sketch = features.iter_mut().find(|f| f.name == "Sketch1").unwrap().sketch.as_mut().unwrap();
+        sketch.lines[3] = (8, 9);
+        let source = features.iter().find(|f| f.name == "Revolve1").unwrap();
+        assert_eq!(surface_offset_curves(&b, &recs, 0, b.len(), source, &features), None);
     }
 }

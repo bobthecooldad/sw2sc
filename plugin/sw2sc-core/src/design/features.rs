@@ -1,5 +1,54 @@
 use super::*;
 
+fn surface_revolve_command(
+    id: i64,
+    name: &str,
+    sketch: i64,
+    curves: Option<&[String]>,
+    profiles: &[Vec<String>],
+    axis_sketch: i64,
+    axis_curve: &str,
+    angle_deg: f64,
+    faced: bool,
+) -> Value {
+    let mut command = json!({
+        "id": id, "name": name, "type": "surface_revolve", "sketch": sketch,
+        "axis": {"type": "sketch_line", "sketch": axis_sketch, "curve": axis_curve},
+        "angle": repr(round(angle_deg, 9)), "stays_surface": true, "faced": faced,
+        "body_names": [name], "suppressed": false
+    });
+    if let Some(curves) = curves {
+        command["curves"] = json!(curves);
+    } else {
+        command["profiles"] = json!({"type": "curves", "loops": profiles});
+    }
+    command
+}
+
+fn surface_thicken_command(
+    id: i64,
+    name: &str,
+    source: &str,
+    source_feature_id: i64,
+    thickness_mm: f64,
+    sign: f64,
+    symmetric: bool,
+) -> Value {
+    json!({
+        "id": id, "name": name, "type": "thicken", "suppressed": false,
+        "bodies": [source], "body_features": [source_feature_id], "thickness": repr(round(sign * thickness_mm, 9)),
+        "symmetric": symmetric, "operation": "new_body", "body_names": [name]
+    })
+}
+
+fn surface_offset_command(id: i64, name: &str, source: &str, distance_mm: f64, face_point: Value) -> Value {
+    json!({
+        "id": id, "name": name, "type": "surface_offset", "body": source,
+        "distance": repr(round(distance_mm, 9)), "faces": [face_point],
+        "stays_surface": true, "body_names": [name], "suppressed": false
+    })
+}
+
 pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &HashMap<String, usize>, constraints: bool, picks: &Picks, upto: Option<&str>) -> Value {
     let mut out: Vec<Value> = Vec::new();
     let mut ids: HashMap<String, i64> = HashMap::new();
@@ -382,6 +431,74 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                     g["profiles"] = json!({"type": "all"});
                 }
                 out.push(g);
+                first = false;
+            }
+            "surface_revolve" => {
+                let prof = f.profile.clone().unwrap_or_default();
+                let Some(sk) = sk_of.get(&prof) else {
+                    nid += 1;
+                    continue;
+                };
+                let Some((fid, handle)) = f.revolve_axis else {
+                    nid += 1;
+                    continue;
+                };
+                let Some(owner) = feats.iter().find(|g| g.kind == "sketch" && g.fid == fid) else {
+                    nid += 1;
+                    continue;
+                };
+                let Some(curve) = owner.sketch.as_ref().and_then(|s| s.curve_of.get(&("line".into(), handle))) else {
+                    nid += 1;
+                    continue;
+                };
+                let curves = (!sk.chain_curves.is_empty()).then_some(sk.chain_curves.as_slice());
+                let profiles = if curves.is_some() { Vec::new() } else { profile_loops(sk) };
+                if curves.is_none() && profiles.len() != 1 {
+                    nid += 1;
+                    continue;
+                }
+                let faced = pick(&format!("surface_revolve:{}", f.name)).and_then(Value::as_bool).unwrap_or(true);
+                out.push(surface_revolve_command(nid, &f.name, ids[&prof], curves, &profiles,
+                    ids[&owner.name], curve, f.angle_deg, faced));
+                first = false;
+            }
+            "surface_offset" => {
+                let Some(source) = f.surface_source.as_deref() else {
+                    nid += 1;
+                    continue;
+                };
+                let Some(distance) = f.surface_offset_mm else {
+                    nid += 1;
+                    continue;
+                };
+                let Some(point) = pick(&format!("surface_offset:{}", f.name)).cloned() else {
+                    nid += 1;
+                    continue;
+                };
+                if !point.is_array() || point.as_array().is_none_or(|a| a.len() != 3 || a.iter().any(|v| !v.is_number())) {
+                    nid += 1;
+                    continue;
+                }
+                out.push(surface_offset_command(nid, &f.name, source, distance, point));
+                first = false;
+            }
+            "surface_thicken" => {
+                let Some(source) = f.surface_source.as_deref() else {
+                    nid += 1;
+                    continue;
+                };
+                let Some(thickness) = f.surface_thickness_mm else {
+                    nid += 1;
+                    continue;
+                };
+                let Some(source_feature_id) = ids.get(source).copied() else {
+                    nid += 1;
+                    continue;
+                };
+                let choice = pick(&format!("surface_thicken:{}", f.name));
+                let sign = choice.and_then(|v| v["sign"].as_f64()).unwrap_or(1.0);
+                let symmetric = choice.and_then(|v| v["symmetric"].as_bool()).unwrap_or(false);
+                out.push(surface_thicken_command(nid, &f.name, source, source_feature_id, thickness, sign, symmetric));
                 first = false;
             }
             "revolve" | "revcut" => {
@@ -1575,5 +1692,45 @@ mod loft_tests {
         let names = vec!["a".to_string(), "b".to_string()];
         assert_eq!(one_circle_each(&names, &sk_of, 0), Some(vec!["c1".to_string(), "c2".to_string()]));
         assert_eq!(one_circle_each(&names, &sk_of, 2), None);
+    }
+}
+
+#[cfg(test)]
+mod surface_command_tests {
+    use super::*;
+
+    #[test]
+    fn surface_commands_follow_the_cli_schema() {
+        let open_chain = vec!["l1".into(), "s1".into()];
+        let revolve = super::surface_revolve_command(
+            4, "Surface-Revolve1", 1, Some(&open_chain), &[], 1, "l2", 360.0, false,
+        );
+        assert_eq!(revolve["type"], "surface_revolve");
+        assert_eq!(revolve["curves"], json!(["l1", "s1"]));
+        assert!(revolve.get("profiles").is_none());
+        assert_eq!(revolve["axis"], json!({"type":"sketch_line", "sketch":1, "curve":"l2"}));
+        assert_eq!(revolve["stays_surface"], true);
+        assert_eq!(revolve["faced"], false);
+        let closed = super::surface_revolve_command(
+            4, "Surface-Revolve1", 1, None, &[vec!["l1".into(), "a1".into(), "l2".into()]], 1, "l3", 360.0, true,
+        );
+        assert_eq!(closed["profiles"], json!({"type":"curves", "loops":[["l1", "a1", "l2"]]}));
+        assert!(closed.get("curves").is_none());
+
+        let thicken = super::surface_thicken_command(5, "Thicken1", "Surface-Revolve1", 4, 3.81, -1.0, true);
+        assert_eq!(thicken["type"], "thicken");
+        assert_eq!(thicken["bodies"], json!(["Surface-Revolve1"]));
+        assert_eq!(thicken["body_features"], json!([4]));
+        assert_eq!(thicken["thickness"], "-3.81");
+        assert_eq!(thicken["symmetric"], true);
+        assert_eq!(thicken["operation"], "new_body");
+
+        let offset = super::surface_offset_command(6, "Surface-Offset1", "Revolve1", 0.0, json!([1.0, 2.0, 3.0]));
+        assert_eq!(offset["type"], "surface_offset");
+        assert_eq!(offset["body"], "Revolve1");
+        assert_eq!(offset["distance"], "0.0");
+        assert_eq!(offset["faces"], json!([[1.0, 2.0, 3.0]]));
+        assert_eq!(offset["stays_surface"], true);
+        assert_eq!(offset["body_names"], json!(["Surface-Offset1"]));
     }
 }
