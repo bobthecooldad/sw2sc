@@ -739,6 +739,14 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                     let profiles = if loops.is_empty() { json!({"type": "all"}) } else { json!({"type": "curves", "loops": loops}) };
                     json!({"sketch": ids[s], "profiles": profiles})
                 }).collect();
+                // a loft takes one contour of each section: of sections that hold several circles,
+                // one circle and in the others the nearest to it (a pattern makes the rest)
+                let picked = pick(&format!("loftloop:{}", f.name)).and_then(Value::as_u64).unwrap_or(0) as usize;
+                if let Some(ids_of) = one_circle_each(&f.sections, &sk_of, picked) {
+                    for (section, curve) in sections.iter_mut().zip(ids_of) {
+                        section["profiles"] = json!({"type": "curves", "loops": [[curve]]});
+                    }
+                }
                 if f.section_face.is_some() {
                     // (which face of the design that is: chosen in the rebuild)
                     let face = pick(&format!("loftface:{}", f.name))
@@ -1439,4 +1447,56 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
 /// A JSON array of three numbers.
 fn v3_opt(v: &Value) -> Option<[f64; 3]> {
     Some([v.get(0)?.as_f64()?, v.get(1)?.as_f64()?, v.get(2)?.as_f64()?])
+}
+
+/// Where every section of a loft is a sketch of several separate circles: the circle number
+/// `picked` of the first, and of each other the circle nearest to it.
+fn one_circle_each(sections: &[String], sk_of: &HashMap<String, Sketch>, picked: usize) -> Option<Vec<String>> {
+    let circles = |name: &String| -> Option<Vec<(String, [f64; 3])>> {
+        let sk = sk_of.get(name)?;
+        let loops = profile_loops(sk);
+        if loops.len() < 2 {
+            return None;
+        }
+        let (axes, origin) = sk.plane()?;
+        loops.iter().map(|l| {
+            let [id] = l.as_slice() else { return None };
+            let n: usize = id.strip_prefix('c')?.parse().ok()?;
+            let c = sk.points.get(&sk.circles.get(n.checked_sub(1)?)?.0)?;
+            Some((id.clone(), [0, 1, 2].map(|k| origin[k] + c.0 * axes[0][k] + c.1 * axes[1][k])))
+        }).collect()
+    };
+    let all: Vec<Vec<(String, [f64; 3])>> = sections.iter().map(circles).collect::<Option<_>>()?;
+    let (first, at) = all.first()?.get(picked)?.clone();
+    let far = |p: &[f64; 3]| (0..3).map(|k| (p[k] - at[k]).powi(2)).sum::<f64>();
+    let mut out = vec![first];
+    for other in &all[1..] {
+        out.push(other.iter().min_by(|a, b| far(&a.1).total_cmp(&far(&b.1)))?.0.clone());
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod loft_tests {
+    use super::*;
+
+    #[test]
+    fn a_section_of_several_circles_gives_one_and_the_nearest_to_it() {
+        let sketch = |centres: [(f64, f64); 2], z: f64| {
+            let mut sk = Sketch::default();
+            for (i, c) in centres.into_iter().enumerate() {
+                sk.points.insert(i as u32, c);
+                sk.circles.push((i as u32, 0.001));
+            }
+            sk.planes.push((([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], [0.0, 0.0, z]), String::new()));
+            sk
+        };
+        let sk_of = HashMap::from([
+            ("a".to_string(), sketch([(0.01, 0.0), (-0.01, 0.0)], 0.0)),
+            ("b".to_string(), sketch([(-0.01, 0.0), (0.01, 0.0)], 0.005)),
+        ]);
+        let names = vec!["a".to_string(), "b".to_string()];
+        assert_eq!(one_circle_each(&names, &sk_of, 0), Some(vec!["c1".to_string(), "c2".to_string()]));
+        assert_eq!(one_circle_each(&names, &sk_of, 2), None);
+    }
 }
