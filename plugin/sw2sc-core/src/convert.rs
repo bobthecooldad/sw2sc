@@ -709,7 +709,8 @@ pub fn renumbered_features(built: &Value, base_id: i64) -> Vec<Value> {
 /// made a face (`F26:bottom`), the mirror or pattern that copied it (`@F64.1`), a face recognised
 /// as sheet metal (`F50/face83`).
 fn renamed_edge(name: &str, remap: &HashMap<i64, i64>) -> String {
-    let fref = regex::Regex::new(r"\bF(\d+)\b").unwrap();
+    static FREF: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let fref = FREF.get_or_init(|| regex::Regex::new(r"\bF(\d+)\b").unwrap());
     fref.replace_all(name, |c: &regex::Captures| {
         let id: i64 = c[1].parse().unwrap_or(0);
         format!("F{}", remap.get(&id).copied().unwrap_or(id))

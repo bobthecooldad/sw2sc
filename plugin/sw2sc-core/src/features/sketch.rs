@@ -1922,7 +1922,7 @@ pub fn py_list(v: &[u32]) -> String {
 /// the point it was read through, the one point at a dimensioned radius is its centre (see the Python).
 fn dimensioned_circles(sk: &mut Sketch) {
     let mut radii: Vec<f64> = sk.dims.iter().filter(|d| d.cls == "sgCircleDim" && d.value != 0.0).map(|d| d.value.abs() / 2.0).collect();
-    radii.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    radii.sort_by(f64::total_cmp);
     radii.dedup();
     if radii.is_empty() {
         return;

@@ -120,7 +120,7 @@ pub struct Outcome {
     /// and what became of it (`feature (kind): why`).
     pub stuck: Option<String>,
     /// The feature SolidCraft refused most often as not supported yet, where the search built
-    /// whole designs but none matched (`feature (kind): refused nÃ— (message)`): a way it may
+    /// whole designs but none matched (`feature (kind): refused n× (message)`): a way it may
     /// have built that the part needs.
     pub refused: Option<String>,
     /// The design, as it is delivered (`Placing`), that passed the whole check against the
@@ -486,8 +486,9 @@ fn surface_of(f: &Value) -> String {
 }
 
 /// The area on each surface of a solid.
-fn surface_areas(faces: &[Value]) -> HashMap<String, f64> {
-    let mut areas = HashMap::new();
+/// (in a fixed order, so two runs add the areas up the same)
+fn surface_areas(faces: &[Value]) -> std::collections::BTreeMap<String, f64> {
+    let mut areas = std::collections::BTreeMap::new();
     for f in faces {
         *areas.entry(surface_of(f)).or_insert(0.0) += f["area"].as_f64().unwrap_or(0.0);
     }
@@ -495,7 +496,7 @@ fn surface_areas(faces: &[Value]) -> HashMap<String, f64> {
 }
 
 /// The share of the part's area that lies on other surfaces in a design, or on none of its.
-fn surfaces_apart(part: &HashMap<String, f64>, got: &HashMap<String, f64>) -> f64 {
+fn surfaces_apart(part: &std::collections::BTreeMap<String, f64>, got: &std::collections::BTreeMap<String, f64>) -> f64 {
     let total: f64 = part.values().sum();
     let missing: f64 = part.iter().map(|(k, a)| (a - got.get(k).copied().unwrap_or(0.0)).abs()).sum();
     let extra: f64 = got.iter().filter(|(k, _)| !part.contains_key(*k)).map(|(_, a)| a.abs()).sum();
@@ -2215,7 +2216,7 @@ fn refused_most(ctx: &Ctx) -> Option<String> {
         .filter_map(|f| {
             let (errs, _) = ctx.fails.get(&f.name)?;
             let (m, n) = errs.iter().filter(|(m, _)| m.contains("not supported yet")).max_by_key(|(m, n)| (**n, std::cmp::Reverse((*m).clone())))?;
-            Some((*n, format!("{} ({}): refused {n}Ã— ({m})", f.name, f.kind)))
+            Some((*n, format!("{} ({}): refused {n}× ({m})", f.name, f.kind)))
         })
         .max_by_key(|(n, _)| *n)
         .map(|(_, s)| s)
@@ -2244,9 +2245,9 @@ fn stuck_at(ctx: &Ctx) -> Option<String> {
     let (errs, built) = ctx.fails.get(&f.name).cloned().unwrap_or_default();
     let top = errs.iter().max_by_key(|(m, n)| (**n, std::cmp::Reverse((*m).clone()))).map(|(m, n)| (m.clone(), *n));
     let why = match top {
-        Some((m, n)) if built == 0 => format!("never builds ({n}Ã—: {m})"),
-        Some((m, n)) => format!("builds {built}Ã—, but never as the part (refused {n}Ã—: {m})"),
-        None if built > 0 => format!("builds {built}Ã—, but never as the part (outside its box, or too much or too little material for what follows)"),
+        Some((m, n)) if built == 0 => format!("never builds ({n}×: {m})"),
+        Some((m, n)) => format!("builds {built}×, but never as the part (refused {n}×: {m})"),
+        None if built > 0 => format!("builds {built}×, but never as the part (outside its box, or too much or too little material for what follows)"),
         None => "never tried".to_string(),
     };
     Some(format!("{} ({}): {}", f.name, f.kind, why))
@@ -8265,7 +8266,8 @@ fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Pick
                 // a fillet with several sizes: each way of giving its edges one, after the one size
                 let count = edges.iter().map(|e| &e.1).collect::<HashSet<_>>().len();
                 let sizes = f.variable_radii_mm.len() + 1;
-                if f.kind == "fillet" && sizes > 1 && (2..=4).contains(&count) {
+                // (only while the ways stay few enough to build: a file may name any number of sizes)
+                if f.kind == "fillet" && sizes > 1 && (2..=4).contains(&count) && sizes.checked_pow(count as u32).is_some_and(|n| n <= 1024) {
                     let mixed: Vec<Picks> = tries.iter().flat_map(|p| (1..sizes.pow(count as u32)).map(|mut n| {
                         let which: Vec<usize> = (0..count).map(|_| { let k = n % sizes; n /= sizes; k }).collect();
                         p.with(&format!("radii:{}", f.name), json!(which))

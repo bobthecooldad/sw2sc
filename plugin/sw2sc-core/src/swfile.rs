@@ -40,13 +40,14 @@ fn nibble_swap(b: &[u8]) -> Vec<u8> {
 /// Inflate up to `raw_size + 1` bytes (all of it, capped, when the size is unknown). A stream cut
 /// short gives what it holds, as Python's `decompressobj` does; corrupt data is an error.
 fn inflate_raw(data: &[u8], raw_size: usize, zlib: bool) -> Result<Vec<u8>, SwFormatError> {
-    let limit = if raw_size > 0 { raw_size + 1 } else { MAX_STREAM };
+    let limit = if raw_size > 0 { raw_size.min(MAX_STREAM) + 1 } else { MAX_STREAM };
     let got = if zlib {
         inflate::decompress_to_vec_zlib_with_limit(data, limit)
     } else {
         inflate::decompress_to_vec_with_limit(data, limit)
     };
     match got {
+        Ok(v) if v.len() > MAX_STREAM => Err(SwFormatError("stream too large".into())),
         Ok(v) => Ok(v),
         Err(e) => match e.status {
             TINFLStatus::HasMoreOutput | TINFLStatus::FailedCannotMakeProgress | TINFLStatus::NeedsMoreInput => {
@@ -73,7 +74,7 @@ pub fn unzlb(blob: &[u8]) -> Result<Vec<u8>, SwFormatError> {
     while p + 8 <= blob.len() {
         let raw = u32_at(blob, p) as usize;
         let packed = u32_at(blob, p + 4) as usize;
-        if packed == 0 || p + 8 + packed > blob.len() || blob[p + 8] != 0x78 {
+        if packed == 0 || packed > blob.len() - (p + 8) || blob.get(p + 8) != Some(&0x78) {
             break;
         }
         out.extend(inflate_raw(&blob[p + 8..p + 8 + packed], raw, true)?);
@@ -99,7 +100,7 @@ pub fn zlb_sections(blob: &[u8]) -> Result<Vec<Vec<u8>>, SwFormatError> {
     let mut p = 0;
     while p + 4 <= blob.len() {
         let n = u32_at(blob, p) as usize;
-        if n < 24 || p + 4 + n > blob.len() || blob[p + 4..p + 20] != ZLB_GUID {
+        if n < 24 || n > blob.len() - (p + 4) || blob[p + 4..p + 20] != ZLB_GUID {
             break;
         }
         out.push(unzlb(&blob[p + 4..p + 4 + n])?);
@@ -218,7 +219,7 @@ impl SwFile {
             let raw = u32_at(data, at + 22) as usize;
             let nlen = u32_at(data, at + 26) as usize;
             let start = at + 30 + nlen;
-            if nlen > 1024 || start + packed > data.len() {
+            if nlen > 1024 || start > data.len() || packed > data.len() - start {
                 self.warnings.push(format!("bad record at {at:#x}"));
                 i = find(data, &tag, at + 1);
                 continue;

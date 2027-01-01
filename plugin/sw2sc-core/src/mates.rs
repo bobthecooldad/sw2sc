@@ -508,6 +508,10 @@ fn tag_classes(classes: &[(usize, i64, String)], tagged: &[(usize, i64, String)]
     };
     // best[j][k]: the most the first j tags score on the first k classes
     let (nt, nc) = (tags.len(), cls.len());
+    // (the table below grows as their product: a damaged list must not fill memory)
+    if nt.saturating_mul(nc) > 4_000_000 {
+        return Vec::new();
+    }
     let mut best = vec![vec![0.0f64; nc + 1]; nt + 1];
     let mut how = vec![vec![0u8; nc + 1]; nt + 1];
     for j in 1..=nt {

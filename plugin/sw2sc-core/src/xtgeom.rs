@@ -222,6 +222,9 @@ fn bcurve(part: &Partition, node: &Node) -> Result<Curve, GeomError> {
     let knots = reals(part.get(nc.p("knots")), "knots")?;
     let mults = ints(part.get(nc.p("knot_mult")), "mult")?;
     let rational = nc.get("rational").is_some_and(F::truthy);
+    if dim < if rational { 3 } else { 2 } {
+        return gerr("B-curve with too few coordinates");
+    }
     let (mut pts, mut w) = (Vec::new(), Vec::new());
     for i in 0..nc.i("n_vertices").max(0) as usize {
         let v = raw.get(i * dim..(i + 1) * dim).ok_or(GeomError("short vertex list".into()))?;
@@ -245,6 +248,9 @@ fn bsurface(part: &Partition, node: &Node) -> Result<Surface, GeomError> {
     let rational = ns.get("rational").is_some_and(F::truthy);
     let u = nurbs::expand_knots(&reals(part.get(ns.p("u_knots")), "knots")?, &ints(part.get(ns.p("u_knot_mult")), "mult")?);
     let v = nurbs::expand_knots(&reals(part.get(ns.p("v_knots")), "knots")?, &ints(part.get(ns.p("v_knot_mult")), "mult")?);
+    if dim < if rational { 4 } else { 3 } {
+        return gerr("B-surface with too few coordinates");
+    }
     let (mut grid, mut wgrid) = (Vec::new(), Vec::new());
     // vertices are stored with v varying fastest
     for i in 0..nu {
@@ -1059,6 +1065,9 @@ impl<'a> Converter<'a> {
             }
         }
         let pts = self.spine_polyline(idx)?;
+        if pts.len() < 2 {
+            return gerr("blend spine with under two points");
+        }
         let (s, _) = project_param(&pts, p);
         let mut q = at(&pts, s);
         if self.depth.get() < 3 && self.blend_radius(n) > 0.0 {
@@ -2938,6 +2947,9 @@ fn at(pts: &[V], s: f64) -> V {
 
 /// B-spline through the part of a polyline (in curve direction) from start to end.
 fn fit_between(pts: &[V], start: Option<V>, end: Option<V>) -> Result<Curve, GeomError> {
+    if pts.len() < 2 {
+        return gerr("curve chart with under two points");
+    }
     let mut q: Vec<V> = match (start, end) {
         (Some(start), Some(end)) => {
             // A chart round a whole loop may end a little short of where it began (where two

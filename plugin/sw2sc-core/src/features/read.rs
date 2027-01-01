@@ -4024,7 +4024,8 @@ fn hole_params(b: &[u8], s: usize, e: usize) -> IndexMap<String, Value> {
         let name = planes::utf16(&b[(j + 4).min(b.len())..(j + 4 + 2 * n as usize).min(b.len())]);
         // names in some languages carry a number and the side (top or bottom, e.g. the near side's
         // countersink): the near side's is read as the countersink; the far side's isn't built
-        let plain = Regex::new(r"^(\D+?)\d*(?: \((Oben|Unten)\))?$").unwrap();
+        static PLAIN: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+        let plain = PLAIN.get_or_init(|| Regex::new(r"^(\D+?)\d*(?: \((Oben|Unten)\))?$").unwrap());
         let norm = match plain.captures(&name) {
             Some(c) if c.get(2).is_some_and(|s| s.as_str() == "Unten") => continue,
             Some(c) => c[1].trim().to_string(),

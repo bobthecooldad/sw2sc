@@ -87,7 +87,9 @@ impl<'a> CompoundFile<'a> {
         let mut difat: Vec<u32> = (0..109).map(|i| u32_at(data, 0x4C + 4 * i)).collect();
         let (mut sec, mut guard) = (first_difat, 0u32);
         let per = cf.sector_size / 4 - 1;
-        while sec != ENDOFCHAIN && sec != FREESECT && guard < n_difat.max(1) + 1 {
+        // (no file has more DIFAT sectors than it has sectors: a looped chain stops there)
+        let most = (data.len() / cf.sector_size) as u32;
+        while sec != ENDOFCHAIN && sec != FREESECT && guard < n_difat.max(1).saturating_add(1).min(most) {
             let buf = cf.sector(sec)?;
             for i in 0..per {
                 difat.push(u32_at(&buf, 4 * i));
@@ -142,10 +144,12 @@ impl<'a> CompoundFile<'a> {
     fn chain(&self, start: u32, size: Option<u64>, mini: bool) -> Result<Vec<u8>, CfbError> {
         let table = if mini { &self.minifat } else { &self.fat };
         let unit = if mini { self.mini_size } else { self.sector_size };
+        // (a chain longer than the data it is cut from goes round in a loop)
+        let most = if mini { self.ministream.len() } else { self.data.len() } / unit + 1;
         let mut out = Vec::new();
         let (mut sec, mut n) = (start, 0usize);
         while sec != ENDOFCHAIN && sec != FREESECT {
-            if sec as usize >= table.len() || n > MAX_CHAIN {
+            if sec as usize >= table.len() || n > MAX_CHAIN.min(most) {
                 return err("broken sector chain");
             }
             out.extend(if mini { self.mini(sec)? } else { self.sector(sec)? });

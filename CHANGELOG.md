@@ -5,6 +5,7 @@ Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
 
+- Refuse damaged or crafted files instead of crashing, looping or running out of memory (stream and chain lengths, curve and surface sizes, saved paths that climb out of the parts folder), and stop a fillet naming many sizes from building millions of combinations.
 - Read a draft whose neutral plane is stored on its own (one public part; it does not pass yet).
 - Keep a centred rectangle's sides straight where the file's curve records draw them so; they were
   read as arcs about the centre.

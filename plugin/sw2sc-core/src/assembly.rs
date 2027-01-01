@@ -4,7 +4,7 @@
 //!
 //! `swXmlContents/COMPINSTANCETREE` holds the whole nested tree: the files referenced, every part
 //! and subassembly definition (`swModel`) and each instance placed in a definition
-//! (`swReference`, with its 4Ã—4 transform in metres and its suppressed and hidden flags). The
+//! (`swReference`, with its 4×4 transform in metres and its suppressed and hidden flags). The
 //! transform is four groups of four: the images of X, Y and Z, then the translation; SolidCraft's
 //! occurrence transform has the same layout (`m[column][row]`) in millimetres.
 
@@ -164,10 +164,14 @@ pub fn lookup_paths(root_file: &str, file: &str) -> Vec<String> {
     let lower = file.to_lowercase().replace('/', "\\");
     let mut out = Vec::new();
     if !root_dir.is_empty() && lower.starts_with(&format!("{root_dir}\\")) {
-        out.push(file[root_dir.len() + 1..].replace('\\', "/"));
+        // (cut by folders, not bytes: lowercasing can change a name's length)
+        let below: Vec<&str> = file.split(['\\', '/']).skip(root_dir.matches('\\').count() + 1).collect();
+        out.push(below.join("/"));
     }
     out.extend(saved_path_ends(file));
     out.push(basename(file).to_string());
+    // (a saved path never leads out of the folder searched)
+    out.retain(|p| !p.split('/').any(|s| s == ".."));
     out
 }
 
@@ -2498,7 +2502,7 @@ pub fn add_patterns(sw: &SwFile, design: &mut Value, ev: &mut dyn crate::verify:
             continue;
         }
         let total = n1 * n2;
-        // a component placed n1 Ã— n2 times at the top level, on a grid s1 and s2 apart from the
+        // a component placed n1 × n2 times at the top level, on a grid s1 and s2 apart from the
         // placement SolidWorks numbered first (the seed), its placements turned alike
         let mut by_comp: HashMap<i64, Vec<&Value>> = HashMap::new();
         for o in occs.iter().filter(|o| o["parent"] == 0 && !used.contains(&o["id"].as_i64().unwrap_or(0))) {
