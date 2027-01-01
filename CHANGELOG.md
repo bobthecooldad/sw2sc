@@ -8,9 +8,14 @@ Each release has a survey log in `logs/survey-<version>.md`.
 - A chamfer's edge choices are checked against its own cones in the part's solid too, not only its
   flat faces, so a chamfer on round edges is no longer put on the wrong rim (two private parts now
   rebuild from their features).
+- Read weldment members and absorb weldment containers; write `frame_member` where the path and
+  profile orientation are established.
+- A shell opens several faces where the part keeps little of them, not only one.
 - Edges of long threads and coils follow every turn: a curve taken from a surface was sampled at
   too few points, and a point of an intersection sent to another turn is no longer kept. Three
   parts that opened as loose surfaces now open as solids.
+- Read weldment members and absorb weldment containers; write `frame_member` where the path and
+  profile orientation are established.
 - Take a region curve number with no record, between two parts of one line, as that line, and tell
   apart two regions of the same curves by their sides (34 parts have such sketches; none newly passes).
 - A cylinder face between two edges, one doubling back round it (a thread run out into its

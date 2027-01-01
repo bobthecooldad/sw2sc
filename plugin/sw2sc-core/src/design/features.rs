@@ -214,6 +214,19 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                 ids.insert(fm.name.clone(), nid);
                 sk_of.insert(fm.name.clone(), sk);
             }
+            "framemember" => {
+                let member_name = f.name.clone();
+                let member = f.frame_member.clone();
+                let path_name = f.path.as_ref();
+                let path = path_name.and_then(|path| ids.get(path)).copied();
+                let orientation = path_name.and_then(|path| sk_of.get(path)).and_then(|sk| {
+                    member.as_ref().and_then(|member| member.orientations.get(&sk.choice)).copied()
+                });
+                let (Some(member), Some(path), Some(orientation)) = (member, path, orientation) else {
+                    return pending(name, feats, planes, choices, constraints, &selected, &face_of, loose_curves(out, &ids, &sk_of), nid, &member_name);
+                };
+                out.push(frame_member_command(nid, &member_name, path, &member, orientation));
+            }
             "boss" | "cut" => {
                 // A direct conversion has no search picks. Preserve the decoded two-sided
                 // span here too, without overriding an explicit search candidate.

@@ -12,7 +12,7 @@ use indexmap::IndexMap;
 use serde_json::{json, Map, Value};
 
 use crate::features::sketch::{select_sketch_loops, with_centres};
-use crate::features::{ribs, Feature, Handle, Sketch, V3};
+use crate::features::{ribs, Feature, FrameMemberData, FrameMemberOrientation, Handle, Sketch, V3};
 use crate::pyfmt::{g, repr, round};
 
 #[path = "rounded_boss.rs"]
@@ -66,6 +66,34 @@ pub fn param_name(sketch: &str, dim: &str) -> String {
     } else {
         name
     }
+}
+
+fn frame_member_command(id: i64, name: &str, sketch: i64, member: &FrameMemberData, orientation: FrameMemberOrientation) -> Value {
+    let mut profile = json!({"kind": member.profile_kind});
+    let mut dimensions = member.dimensions.clone();
+    if orientation.swap_dimensions {
+        let width = dimensions.get("width").cloned();
+        let height = dimensions.get("height").cloned();
+        if let (Some(width), Some(height)) = (width, height) {
+            dimensions.insert("width".into(), height);
+            dimensions.insert("height".into(), width);
+        }
+    }
+    for (field, (dimension, _)) in &dimensions {
+        profile[field] = json!(param_name(name, dimension));
+    }
+    json!({"id": id, "name": name, "type": "frame_member", "suppressed": false,
+        "sketch": sketch, "lines": [member.line], "profile": profile, "corner": "none",
+        "anchor": "bottom_left", "angle": orientation.angle_deg, "mirror": orientation.mirror,
+        "up": "Z", "body_name": name})
+}
+
+fn frame_member_parameters(feature: &Feature) -> Vec<Value> {
+    feature.frame_member.as_ref().map_or_else(Vec::new, |member| {
+        member.dimensions.values().map(|(dimension, value)| {
+            json!({"name": param_name(&feature.name, dimension), "expr": repr(round(*value, 9)), "model": true, "unit": "mm"})
+        }).collect()
+    })
 }
 
 #[cfg(test)]
@@ -698,6 +726,67 @@ mod param_name_tests {
     fn a_name_starting_with_a_digit_is_still_a_name() {
         assert_eq!(super::param_name("30x45°", "D1"), "_30x45__D1");
         assert_eq!(super::param_name("Sketch1", "D2"), "Sketch1_D2");
+    }
+}
+
+#[cfg(test)]
+mod frame_member_tests {
+    use super::*;
+
+    #[test]
+    fn frame_member_writes_profile_dimensions_as_editable_parameters() {
+        let mut member = FrameMemberData { line: "l3".into(), profile_kind: "angle".into(), ..Default::default() };
+        member.dimensions.extend([
+            ("width".into(), ("b".into(), 50.0)), ("height".into(), ("a".into(), 50.0)),
+            ("thickness".into(), ("t".into(), 3.0)), ("root_radius".into(), ("r1".into(), 6.0)),
+            ("toe_radius".into(), ("r2".into(), 3.0)),
+        ]);
+        let feature = Feature { frame_member: Some(member.clone()), ..Feature::new("framemember", "Member", 0, "moWeldMemberFeat_c") };
+        let orientation = FrameMemberOrientation { angle_deg: -90.0, swap_dimensions: false, mirror: false };
+        let command = frame_member_command(7, "Member", 3, &member, orientation);
+        assert_eq!(command["type"], "frame_member");
+        assert_eq!(command["sketch"], 3);
+        assert_eq!(command["lines"], json!(["l3"]));
+        assert_eq!(command["profile"]["width"], "Member_b");
+        assert_eq!(command["profile"]["height"], "Member_a");
+        assert_eq!(frame_member_parameters(&feature).len(), 5);
+    }
+
+    #[test]
+    fn frame_member_swaps_only_width_and_height_parameter_links() {
+        let mut member = FrameMemberData { line: "l1".into(), profile_kind: "angle".into(), ..Default::default() };
+        member.dimensions.extend([("width".into(), ("a".into(), 60.0)), ("height".into(), ("b".into(), 30.0))]);
+        let orientation = FrameMemberOrientation { angle_deg: 90.0, swap_dimensions: true, mirror: false };
+        let command = frame_member_command(9, "Member", 2, &member, orientation);
+        assert_eq!(command["profile"]["width"], "Member_b");
+        assert_eq!(command["profile"]["height"], "Member_a");
+    }
+
+    #[test]
+    fn frame_member_uses_the_orientation_for_the_selected_path_plane() {
+        let mut sketch = Sketch::new("Path", 0);
+        sketch.points.extend([(1, (0.0, 0.0)), (2, (0.0, 1.0))]);
+        sketch.lines.push((1, 2));
+        sketch.add_plane(&(crate::features::FRONT, [0.0; 3]), "first", false);
+        sketch.add_plane(&(crate::features::STANDARD_PLANES[2], [0.0; 3]), "second", false);
+        let mut path = Feature::new("sketch", "Path", 0, "moProfileFeature_c");
+        path.sketch = Some(sketch);
+        let mut member = FrameMemberData { line: "l1".into(), profile_kind: "angle".into(), ..Default::default() };
+        member.dimensions.insert("width".into(), ("a".into(), 50.0));
+        member.dimensions.insert("height".into(), ("b".into(), 50.0));
+        member.orientations.extend([
+            (0, FrameMemberOrientation { angle_deg: 90.0, swap_dimensions: false, mirror: true }),
+            (1, FrameMemberOrientation { angle_deg: 90.0, swap_dimensions: false, mirror: false }),
+        ]);
+        let mut feature = Feature::new("framemember", "Member", 2, "moWeldMemberFeat_c");
+        feature.path = Some("Path".into());
+        feature.frame_member = Some(member);
+        let selected = [("Path".to_string(), 1usize)].into_iter().collect();
+        let mut features = vec![path, feature];
+        let written = design("Part", &mut features, &Choices::new(), &selected, true, &Picks::new(), None);
+        let command = written["features"].as_array().unwrap().iter().find(|f| f["type"] == "frame_member").unwrap();
+        assert_eq!(command["angle"], 90.0);
+        assert_eq!(command["mirror"], false);
     }
 }
 

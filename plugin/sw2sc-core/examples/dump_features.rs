@@ -54,7 +54,7 @@ fn feature(f: &Feature) -> Value {
         "own_faces": f.own_faces.iter().map(|(p, n, c)| json!([p, n, c])).collect::<Vec<_>>(),
         "own_cones": f.own_cones.iter().map(|(p, a, r, s)| json!([p, a, r, s])).collect::<Vec<_>>(),
         "mirror_face": f.mirror_face.as_ref().map(face), "mirror_planes": f.mirror_planes.iter().map(frame).collect::<Vec<_>>(),
-        "thread": f.thread, "pattern": f.pattern, "thin_mm": f.thin_mm, "alt_thin_mm": f.alt_thin_mm, "dome_mm": f.dome_mm, "path": f.path, "translate": f.translate, "rib": f.rib, "scale": f.scale,
+        "thread": f.thread, "pattern": f.pattern, "thin_mm": f.thin_mm, "alt_thin_mm": f.alt_thin_mm, "dome_mm": f.dome_mm, "path": f.path, "frame_member": f.frame_member.as_ref().map(|m| json!({"line": m.line, "point_handle": m.point_handle, "profile_kind": m.profile_kind, "angle_deg": m.angle_deg, "mirror": m.mirror, "dimensions": m.dimensions, "section_sketch": m.section_sketch, "orientations": m.orientations.iter().map(|(choice, o)| json!([choice, o.angle_deg, o.swap_dimensions, o.mirror])).collect::<Vec<_>>()})), "translate": f.translate, "rib": f.rib, "scale": f.scale,
         "draft_deg": f.draft_deg, "draft_selection": f.draft_selection, "move_selection": f.move_selection, "move_mm": f.move_mm, "move_translation": f.move_translation, "variable_radii_mm": f.variable_radii_mm, "variable_edge_ids": f.variable_edge_ids, "variable_radius_points": f.variable_radius_points, "variable_edge_controls": f.variable_edge_controls,
 
         "edges": f.edges.iter().map(edge).collect::<Vec<_>>(), "edge_ends": f.edge_ends.iter().map(edge).collect::<Vec<_>>(),

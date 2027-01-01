@@ -2253,6 +2253,257 @@ fn add_config_features(out: &mut Vec<Feature>, mut held: Vec<Feature>, kw: &str)
 const NO_SKETCH: &str = "the sketch it uses wasn't found";
 
 /// The features one stream's records hold, in order.
+fn pf_handles(b: &[u8], start: usize, end: usize) -> Vec<(u32, u16)> {
+    let Some(span) = b.get(start..end) else { return Vec::new() };
+    if span.len() < 16 { return Vec::new(); }
+    let mut out = Vec::new();
+    for i in 0..=span.len() - 16 {
+        if &span[i..i + 4] != b"PF\0\0" { continue; }
+        let fid = u32::from_le_bytes(span[i + 4..i + 8].try_into().unwrap());
+        let handle = u16::from_le_bytes(span[i + 14..i + 16].try_into().unwrap());
+        if fid != 0 { out.push((fid, handle)); }
+    }
+    out
+}
+
+fn member_reference(b: &[u8], records: &[Record], start: usize, end: usize, cls: &str) -> Result<(u32, u16), String> {
+    let wrappers: Vec<usize> = records.iter().enumerate()
+        .filter(|(_, r)| r.offset >= start && r.offset < end && r.cls == cls)
+        .map(|(i, _)| i).collect();
+    let &[i] = wrappers.as_slice() else { return Err(format!("{cls}: found {} wrapper records", wrappers.len())) };
+    let at = records[i].offset;
+    let limit = records.iter().skip(i + 1).take_while(|r| r.offset < end)
+        .find(|r| r.cls == "moPointRef_w" || r.cls == "moLineRef_w")
+        .map_or(end, |r| r.offset);
+    let refs = pf_handles(b, at, limit);
+    let &[reference] = refs.as_slice() else { return Err(format!("{cls}: found {} non-null PF references", refs.len())) };
+    Ok(reference)
+}
+
+fn angle_member_data(inner: &str, b: &[u8], start: usize, end: usize, unit: &mut Option<f64>) -> Option<FrameMemberData> {
+    let mut shown = HashMap::new();
+    for (name, value) in kw_dims_any(inner) {
+        if shown.insert(name, value).is_some() { return None; }
+    }
+    let mut source = IndexMap::new();
+    for name in ["a", "b", "t", "r1", "r2"] {
+        let mm = kw_length(shown.get(name).map(String::as_str), b, start, end, unit)?;
+        if !mm.is_finite() || mm <= 0.0 { return None; }
+        source.insert(name.to_string(), mm);
+    }
+    let (a, b, t, r1, r2) = (source["a"], source["b"], source["t"], source["r1"], source["r2"]);
+    if a <= t || b <= t || r1 < t || r2 > t { return None; }
+    let mut dimensions = IndexMap::new();
+    dimensions.insert("width".into(), ("a".into(), a));
+    dimensions.insert("height".into(), ("b".into(), b));
+    dimensions.insert("thickness".into(), ("t".into(), t));
+    dimensions.insert("root_radius".into(), ("r1".into(), r1));
+    dimensions.insert("toe_radius".into(), ("r2".into(), r2));
+    Some(FrameMemberData { profile_kind: "angle".into(), dimensions, ..Default::default() })
+}
+
+fn rectangular_tube_member_data(inner: &str, b: &[u8], start: usize, end: usize, unit: &mut Option<f64>) -> Option<FrameMemberData> {
+    let mut shown = HashMap::new();
+    for (name, value) in kw_dims_any(inner) {
+        if shown.insert(name, value).is_some() { return None; }
+    }
+    let mut source = IndexMap::new();
+    for name in ["d", "b", "t", "r-inner", "r-outer"] {
+        let mm = kw_length(shown.get(name).map(String::as_str), b, start, end, unit)?;
+        if !mm.is_finite() || mm <= 0.0 { return None; }
+        source.insert(name.to_string(), mm);
+    }
+    let (height, width, wall, inner, outer) = (source["d"], source["b"], source["t"], source["r-inner"], source["r-outer"]);
+    if width <= 2.0 * outer || height <= 2.0 * outer || inner <= 0.0 || outer < inner
+        || !near(outer - inner, wall, 0.02) { return None; }
+    let mut dimensions = IndexMap::new();
+    dimensions.insert("width".into(), ("b".into(), width));
+    dimensions.insert("height".into(), ("d".into(), height));
+    dimensions.insert("wall".into(), ("t".into(), wall));
+    dimensions.insert("inner_radius".into(), ("r-inner".into(), inner));
+    dimensions.insert("outer_radius".into(), ("r-outer".into(), outer));
+    Some(FrameMemberData { profile_kind: "rect_tube".into(), dimensions, ..Default::default() })
+}
+
+fn member_profile_data(inner: &str, b: &[u8], start: usize, end: usize, unit: &mut Option<f64>) -> Option<FrameMemberData> {
+    angle_member_data(inner, b, start, end, unit)
+        .or_else(|| rectangular_tube_member_data(inner, b, start, end, unit))
+}
+
+fn read_frame_member(
+    b: &[u8], records: &[Record], start: usize, end: usize, reference_end: usize, name: &str,
+    kw: &str, saved_types: &HashMap<String, String>, previous: &[Feature],
+    unit: &mut Option<f64>,
+) -> Result<(String, FrameMemberData), String> {
+    if saved_types.get(name).map(String::as_str) != Some("Structural Member") { return Err("KeyWords does not identify a Structural Member".into()); }
+    let point = member_reference(b, records, start, reference_end, "moPointRef_w").map_err(|e| format!("point reference: {e}"))?;
+    let line = member_reference(b, records, start, reference_end, "moLineRef_w").map_err(|e| format!("line reference: {e}"))?;
+    if point.0 != line.0 { return Err("point and line references name different sketches".into()); }
+    let path = previous.iter().find(|f| f.kind == "sketch" && f.fid == line.0).ok_or("referenced path sketch is not read")?;
+    let sketch = path.sketch.as_ref().ok_or("referenced path sketch has no geometry")?;
+    let curve = sketch.curve_of.get(&("line".to_string(), line.1)).ok_or("referenced path line is not mapped to a drawn line")?;
+    if !curve.starts_with('l') { return Err("referenced path is not a straight line".into()); }
+    let inner = kw_feature_own(kw, name).ok_or("member profile dimensions are absent")?;
+    let mut member = member_profile_data(&inner, b, start, end, unit).ok_or("profile parameters do not match a supported angle or rectangular-tube signature")?;
+    member.line = curve.clone();
+    member.point_handle = point.1;
+    Ok((path.name.clone(), member))
+}
+
+fn near(a: f64, b: f64, tolerance: f64) -> bool { (a - b).abs() <= tolerance }
+
+fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
+
+fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+fn unit3(v: [f64; 3]) -> Option<[f64; 3]> {
+    let n = dot3(v, v).sqrt();
+    (n.is_finite() && n > 1e-12).then(|| v.map(|x| x / n))
+}
+
+fn point_on_frame(frame: Frame, point: (f64, f64)) -> [f64; 3] {
+    [0, 1, 2].map(|k| 1000.0 * (frame.1[k] + point.0 * frame.0[0][k] + point.1 * frame.0[1][k]))
+}
+
+fn angle_section_matches(sk: &Sketch, member: &FrameMemberData) -> bool {
+    if !sk.spatial_lines.is_empty() || sk.points.is_empty() || sk.arcs.len() != 3
+        || sk.lines.len().saturating_sub(sk.construction.len()) != 6 { return false; }
+    let Some((_, width)) = member.dimensions.get("width") else { return false };
+    let Some((_, height)) = member.dimensions.get("height") else { return false };
+    let Some((_, thickness)) = member.dimensions.get("thickness") else { return false };
+    let Some((_, root)) = member.dimensions.get("root_radius") else { return false };
+    let Some((_, toe)) = member.dimensions.get("toe_radius") else { return false };
+    let (width, height, thickness, root, toe) = (*width, *height, *thickness, *root, *toe);
+    let mut xs = Vec::new();
+    let mut ys = Vec::new();
+    for &(x, y) in sk.points.values() { xs.push(x * 1000.0); ys.push(y * 1000.0); }
+    let (min_x, max_x) = (xs.iter().copied().fold(f64::INFINITY, f64::min), xs.iter().copied().fold(f64::NEG_INFINITY, f64::max));
+    let (min_y, max_y) = (ys.iter().copied().fold(f64::INFINITY, f64::min), ys.iter().copied().fold(f64::NEG_INFINITY, f64::max));
+    if !near(min_x, 0.0, 0.02) || !near(min_y, 0.0, 0.02) || !near(max_x - min_x, width, 0.02) || !near(max_y - min_y, height, 0.02) { return false; }
+    let mut radii = Vec::new();
+    let mut centres = Vec::new();
+    for &(a, b, c) in &sk.arcs {
+        let (Some(&(ax, ay)), Some(&(bx, by)), Some(&(cx, cy))) = (sk.points.get(&a), sk.points.get(&b), sk.points.get(&c)) else { return false };
+        let (ax, ay, bx, by, cx, cy) = (ax * 1000.0, ay * 1000.0, bx * 1000.0, by * 1000.0, cx * 1000.0, cy * 1000.0);
+        radii.push((ax - cx).hypot(ay - cy));
+        if !near((bx - cx).hypot(by - cy), *radii.last().unwrap(), 0.02) { return false; }
+        centres.push([cx, cy]);
+    }
+    radii.sort_by(f64::total_cmp);
+    let mut expected = [toe, toe, root];
+    expected.sort_by(f64::total_cmp);
+    if !radii.iter().zip(expected).all(|(a, b)| near(*a, b, 0.02)) { return false; }
+    let root_at = [thickness + root, thickness + root];
+    let has_root = centres.iter().any(|c| (c[0] - root_at[0]).hypot(c[1] - root_at[1]) <= 0.02);
+    let toe_a = centres.iter().any(|c| near(c[0], width - toe, 0.03) && near(c[1], 0.0, 0.03));
+    let toe_b = centres.iter().any(|c| near(c[0], 0.0, 0.03) && near(c[1], height - toe, 0.03));
+    has_root && toe_a && toe_b
+}
+
+fn angle_orientation(path: &Sketch, line: &str, path_choice: usize, section: Frame, member: &FrameMemberData) -> Option<FrameMemberOrientation> {
+    let index = line.strip_prefix('l')?.parse::<usize>().ok()?.checked_sub(1)?;
+    let &(p, q) = path.lines.get(index)?;
+    let (p, q) = (*path.points.get(&p)?, *path.points.get(&q)?);
+    let &(path_frame, _) = path.planes.get(path_choice)?;
+    let a = point_on_frame(path_frame, p);
+    let b = point_on_frame(path_frame, q);
+    let t = unit3([b[0] - a[0], b[1] - a[1], b[2] - a[2]])?;
+    let normal = unit3(cross3(section.0[0], section.0[1]))?;
+    if dot3(normal, t).abs() < 0.9999 { return None; }
+    let origin = section.1.map(|x| x * 1000.0);
+    if (0..3).any(|k| (origin[k] - a[k]).abs() > 0.02) { return None; }
+    let up = [0.0, 0.0, 1.0];
+    let projected = [0, 1, 2].map(|k| up[k] - dot3(up, t) * t[k]);
+    let (x0, y0) = if let Some(y) = unit3(projected) {
+        let x = unit3(cross3(y, t))?;
+        (x, y)
+    } else {
+        let reference = if t[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+        (reference, unit3(cross3(t, reference))?)
+    };
+    let mut matches = Vec::new();
+    for degrees in [-180.0f64, -90.0, 0.0, 90.0] {
+        let radians = degrees.to_radians();
+        let (c, s) = (radians.cos(), radians.sin());
+        let base_x = [0, 1, 2].map(|k| c * x0[k] + s * y0[k]);
+        let y = [0, 1, 2].map(|k| c * y0[k] - s * x0[k]);
+        for mirror in [false, true] {
+            let x = if mirror { base_x.map(|v| -v) } else { base_x };
+            if dot3(x, section.0[0]) > 0.9999 && dot3(y, section.0[1]) > 0.9999 {
+                matches.push(FrameMemberOrientation { angle_deg: degrees, swap_dimensions: false, mirror });
+            }
+            if dot3(x, section.0[1]) > 0.9999 && dot3(y, section.0[0]) > 0.9999 {
+                matches.push(FrameMemberOrientation { angle_deg: degrees, swap_dimensions: true, mirror });
+            }
+        }
+    }
+    matches.sort_by(|a, b| a.angle_deg.total_cmp(&b.angle_deg)
+        .then(a.swap_dimensions.cmp(&b.swap_dimensions)).then(a.mirror.cmp(&b.mirror)));
+    matches.dedup();
+    if matches.len() == 1 { return matches.first().copied(); }
+    let square = member.dimensions.get("width").zip(member.dimensions.get("height"))
+        .is_some_and(|((_, width), (_, height))| near(*width, *height, 1e-9));
+    if square {
+        let direct: Vec<_> = matches.iter().filter(|candidate| !candidate.swap_dimensions).copied().collect();
+        if direct.len() == 1 { return direct.first().copied(); }
+    }
+    None
+}
+
+fn resolve_frame_members(features: &mut [Feature]) {
+    let candidates: Vec<(usize, String, IndexMap<usize, FrameMemberOrientation>)> = features.iter().enumerate().filter_map(|(i, f)| {
+        let member = f.frame_member.as_ref()?;
+        let path = features.iter().find(|p| p.kind == "sketch" && Some(&p.name) == f.path.as_ref())?.sketch.as_ref()?;
+        let mut hits = Vec::new();
+        for section in features.iter().filter(|s| s.kind == "sketch" && s.name != path.name) {
+            let Some(sk) = section.sketch.as_ref().filter(|s| angle_section_matches(s, member)) else { continue };
+            let Some(&(section_plane, _)) = sk.planes.first() else { continue };
+            let mut orientations = IndexMap::new();
+            for path_choice in 0..path.planes.len() {
+                if let Some(orientation) = angle_orientation(path, &member.line, path_choice, section_plane, member) {
+                    orientations.insert(path_choice, orientation);
+                }
+            }
+            if !orientations.is_empty() {
+                hits.push((section.name.clone(), orientations));
+            }
+        }
+        hits.sort_by(|a, b| a.0.cmp(&b.0));
+        if hits.len() == 1 {
+            Some((i, hits[0].0.clone(), hits.remove(0).1))
+        } else {
+            None
+        }
+    }).collect();
+    let resolved: HashSet<usize> = candidates.iter().map(|x| x.0).collect();
+    for (i, f) in features.iter_mut().enumerate().filter(|(_, f)| f.kind == "framemember") {
+        if !resolved.contains(&i) {
+            f.kind = "tbd".into();
+            f.reason = "structural member: section profile and orientation are not uniquely established".into();
+        }
+    }
+    for (i, section, orientations) in candidates {
+        let f = &mut features[i];
+        let member = f.frame_member.as_mut().unwrap();
+        if let Some((_, orientation)) = orientations.first() {
+            member.angle_deg = orientation.angle_deg;
+            member.mirror = orientation.mirror;
+        }
+        member.section_sketch = section;
+        member.orientations = orientations;
+    }
+}
+
+fn weldment_container(name: &str, offset: usize, cls: &str) -> Option<Feature> {
+    (cls == "moWeldmentFeature_c").then(|| {
+        let mut f = Feature::new("absorbed", name, offset, cls);
+        f.reason = "weldment container: member features create the solid bodies".into();
+        f
+    })
+}
+
 fn read_stream(sw: &SwFile, stream: &str) -> Option<Vec<Feature>> {
     let b: &[u8] = sw.streams.get(stream)?;
     if b.is_empty() {
@@ -2271,6 +2522,10 @@ fn read_stream(sw: &SwFile, stream: &str) -> Option<Vec<Feature>> {
     let kw = sw.xml("swXmlContents/KeyWords").unwrap_or_default();
     let walled = walled_extrudes(&kw);
     let recs = archive::records_typed(b, start, outside.as_ref(), true, Some(&kw_feature_types(&kw)));
+    // Structural-member point/line wrappers are ordinary archive classes. Their PF payloads
+    // aren't feature names, so use the raw class sequence for these references rather than the
+    // typed feature-name resynchronisation above.
+    let raw_recs = archive::records(b, None, outside.as_ref(), true);
     let kw_saved_types: HashMap<String, String> = kw_features(&kw).into_iter().filter_map(|(_e, name, kind)| kind.map(|k| (name, k))).collect();
     // each sketch's current dimensions by name, from KeyWords (a stale record isn't listed)
     let sk_re = Regex::new(r#"(?s)<Sketch id="\d+" Name="([^"]*)"[^>/]*>(.*?)</Sketch>"#).unwrap();
@@ -3178,6 +3433,21 @@ fn read_stream(sw: &SwFile, stream: &str) -> Option<Vec<Feature>> {
         } else if ["moCosmeticThread_c", "moRefAxis_c", "moRefPoint_c", "moSensor_c", "moHelix_c", "moRefCurve_c", "moSketchBitmap_c", "moExtObject_c", "moDatumTarget_c", "moCoordSys_c", "moFR_c", "moInkMarkupView_c", "moExtensionLineIndicator_c", "moNativeConfigurationTableFeature_c", "moDesignTableFeature_c"].contains(&cls) {
             f = Feature::new("absorbed", nm, r.offset, cls);
             f.reason = format!("{cls}: reference geometry or annotation, no solid; not converted yet");
+        } else if let Some(container) = weldment_container(nm, r.offset, cls) {
+            f = container;
+        } else if cls == "moWeldMemberFeat_c" {
+            f = Feature::new("tbd", nm, r.offset, cls);
+            let reference_end = named.iter().skip(n + 1).find(|(_, next, _)| next.cls == SKETCH || next.cls == "mo3DProfileFeature_c")
+                .map_or(end, |(_, next, _)| next.offset);
+            match read_frame_member(b, &raw_recs, r.offset, end, reference_end, nm, &kw, &kw_saved_types, &out, &mut unit) {
+                Ok((path, member)) => {
+                    f.kind = "framemember".into();
+                    f.path = Some(path);
+                    f.frame_member = Some(member);
+                    f.reason.clear();
+                }
+                Err(reason) => f.reason = format!("structural member: {reason}"),
+            }
         } else if cls == "moExtFeature_c" || cls == "moExtFeatureList_c" {
             // the references a part edited in an assembly keeps to it (named after the assembly's
             // file): no solid of their own; the sketches and features using them are read as
@@ -4012,8 +4282,84 @@ fn read_stream(sw: &SwFile, stream: &str) -> Option<Vec<Feature>> {
         }).collect();
     for (i, axis) in axis_refs { out[i].revolve_axis = axis; }
     super::sketch::settle_axes(b, out.iter_mut().filter_map(|f| f.sketch.as_mut()).collect());
+    resolve_frame_members(&mut out);
     out.retain(|f| !in_profile.contains(&f.offset));
     Some(out)
+}
+
+#[cfg(test)]
+mod weldment_tests {
+    use super::*;
+
+    #[test]
+    fn weldment_root_is_absorbed_and_member_is_decoded_separately() {
+        let root = weldment_container("Weldment", 10, "moWeldmentFeature_c").unwrap();
+        assert_eq!(root.kind, "absorbed");
+        assert_eq!(root.cls, "moWeldmentFeature_c");
+        assert!(weldment_container("Member", 20, "moWeldMemberFeat_c").is_none());
+    }
+
+    #[test]
+    fn point_and_line_references_read_the_unique_non_null_pf_marker() {
+        let mut bytes = vec![0u8; 96];
+        let marker = |bytes: &mut [u8], at: usize, fid: u32, handle: u16| {
+            bytes[at..at + 4].copy_from_slice(b"PF\0\0");
+            bytes[at + 4..at + 8].copy_from_slice(&fid.to_le_bytes());
+            bytes[at + 14..at + 16].copy_from_slice(&handle.to_le_bytes());
+        };
+        marker(&mut bytes, 8, 26, 1);
+        marker(&mut bytes, 30, 0, 0);
+        marker(&mut bytes, 60, 26, 2);
+        let records = vec![
+            Record { offset: 0, number: 1, cls: "moPointRef_w".into(), new_class: false },
+            Record { offset: 48, number: 2, cls: "moLineRef_w".into(), new_class: false },
+        ];
+        assert_eq!(member_reference(&bytes, &records, 0, bytes.len(), "moPointRef_w").unwrap(), (26, 1));
+        assert_eq!(member_reference(&bytes, &records, 0, bytes.len(), "moLineRef_w").unwrap(), (26, 2));
+        marker(&mut bytes, 32, 26, 3);
+        assert!(member_reference(&bytes, &records, 0, bytes.len(), "moPointRef_w").is_err());
+    }
+
+    #[test]
+    fn named_angle_dimensions_preserve_their_parameter_names() {
+        let inner = r#"<Dimension Name="a">50</Dimension><Dimension Name="b">50</Dimension><Dimension Name="t">3</Dimension><Dimension Name="r1">R6</Dimension><Dimension Name="r2">R3</Dimension>"#;
+        let mut unit = None;
+        let member = angle_member_data(inner, &[], 0, 0, &mut unit).unwrap();
+        assert_eq!(member.profile_kind, "angle");
+        assert_eq!(member.dimensions["width"], ("a".into(), 50.0));
+        assert_eq!(member.dimensions["height"], ("b".into(), 50.0));
+        assert_eq!(member.dimensions["thickness"], ("t".into(), 3.0));
+        assert_eq!(member.dimensions["root_radius"], ("r1".into(), 6.0));
+        assert_eq!(member.dimensions["toe_radius"], ("r2".into(), 3.0));
+        assert!(angle_member_data(&inner.replace("Name=\"r2\">R3", "Name=\"r2\">0"), &[], 0, 0, &mut unit).is_none());
+    }
+
+    #[test]
+    fn rectangular_tube_dimensions_keep_both_recorded_corner_radii() {
+        let inner = r#"<Dimension Name="d">150</Dimension><Dimension Name="t">5</Dimension><Dimension Name="b">100</Dimension><Dimension Name="r-inner">R8</Dimension><Dimension Name="r-outer">R13</Dimension>"#;
+        let mut unit = None;
+        let member = member_profile_data(inner, &[], 0, 0, &mut unit).unwrap();
+        assert_eq!(member.profile_kind, "rect_tube");
+        assert_eq!(member.dimensions["width"], ("b".into(), 100.0));
+        assert_eq!(member.dimensions["height"], ("d".into(), 150.0));
+        assert_eq!(member.dimensions["wall"], ("t".into(), 5.0));
+        assert_eq!(member.dimensions["inner_radius"], ("r-inner".into(), 8.0));
+        assert_eq!(member.dimensions["outer_radius"], ("r-outer".into(), 13.0));
+        assert!(member_profile_data(&inner.replace("Name=\"r-outer\">R13", "Name=\"r-outer\">R12"), &[], 0, 0, &mut unit).is_none());
+    }
+
+    #[test]
+    fn angle_orientation_is_selected_per_path_plane() {
+        let mut path = Sketch::new("Path", 0);
+        path.points.extend([(1, (0.0, 0.0)), (2, (0.0, 0.7))]);
+        path.lines.push((1, 2));
+        path.planes.push((([[1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]], [-0.162, 0.0, 0.0]), "negative Z".into()));
+        path.planes.push((([[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, -1.0, 0.0]], [-0.162, 0.0, 0.0]), "positive Z".into()));
+        let section = ([[0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0]], [-0.162, 0.0, 0.0]);
+        let member = FrameMemberData { dimensions: [("width".into(), ("a".into(), 50.0)), ("height".into(), ("b".into(), 50.0))].into(), ..Default::default() };
+        assert_eq!(angle_orientation(&path, "l1", 0, section, &member), Some(FrameMemberOrientation { angle_deg: 90.0, swap_dimensions: false, mirror: true }));
+        assert_eq!(angle_orientation(&path, "l1", 1, section, &member), Some(FrameMemberOrientation { angle_deg: 90.0, swap_dimensions: false, mirror: false }));
+    }
 }
 
 #[cfg(test)]
@@ -4116,7 +4462,8 @@ mod scale_factor_tests {
 }
 
 /// Bind a boss or cut to the one sketch its KeyWords record names. A later sketch is moved
-/// ahead of the feature. An intervening sketch can be a picture or an unused sketch.
+/// ahead of the feature. An earlier one replaces the sketch the feature was given only if no
+/// other record names that one: an intervening sketch can be a picture or an unused sketch.
 fn own_later_sketches(out: &mut Vec<Feature>, kw: &str) {
     let head = Regex::new(r#"<[A-Za-z]+\b[^>]*\bDissectableChildren="([^"]*)"[^>]*>"#).unwrap();
     let name = Regex::new(r#"\bName="([^"]*)""#).unwrap();
@@ -4131,7 +4478,14 @@ fn own_later_sketches(out: &mut Vec<Feature>, kw: &str) {
     while i < out.len() {
         let wanted = (out[i].kind == "boss" || out[i].kind == "cut").then(|| consumed.get(&out[i].name)).flatten();
         let matches: Vec<_> = wanted.map(|&id| (0..out.len()).filter(|&j| out[j].kind == "sketch" && out[j].fid == id && out[j].sketch.as_ref().is_some_and(|s| !s.points.is_empty())).collect()).unwrap_or_default();
+        // The sketch the feature holds now is another record's own: leave it there.
+        let owned = out[i].profile.as_ref().and_then(|p| out.iter().find(|f| f.kind == "sketch" && f.name == *p))
+            .is_some_and(|s| consumed.iter().any(|(n, &id)| id == s.fid && *n != out[i].name));
         if let [j] = matches[..] {
+            if j < i && owned {
+                i += 1;
+                continue;
+            }
             let used = out[j].name.clone();
             if j > i {
                 let sketch = out.remove(j);
@@ -6005,6 +6359,8 @@ mod tests {
         assert_eq!(feats[2].profile.as_deref(), Some("Profile"));
         feats[2].profile = Some("Intervening".into());
         own_later_sketches(&mut feats, r#"<Extrusion id="3" Name="Boss" DissectableChildren="1,2">"#);
+        assert_eq!(feats[2].profile.as_deref(), Some("Intervening"));
+        own_later_sketches(&mut feats, r#"<Extrusion id="4" Name="Other" DissectableChildren="2"><Extrusion id="3" Name="Boss" DissectableChildren="1">"#);
         assert_eq!(feats[2].profile.as_deref(), Some("Intervening"));
     }
 
