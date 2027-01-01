@@ -2152,12 +2152,21 @@ pub(super) fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, p
                 let round = |w: &String| sh.order[..i].iter().any(|x| x.name == *w && (x.kind == "fillet" || x.kind == "chamfer"));
                 let rounds = what.iter().any(round) && !what.iter().all(round);
                 let own_rounds = format!("rounds:{}", f.name);
+                let only_rounds = what.iter().all(round);
                 for p in pats.iter().take(if pats.first().is_some_and(|p| p["type"] == "path") { 64 } else { 40 }) {
                     let p2 = picks.with(&format!("pattern:{}", f.name), json!([p, what]));
                     let p2 = if rounds { p2.with(&own_rounds, json!("none")) } else { p2 };
                     let (mut p2, mut r) = copies_that_add(ctx, choices, p2, &f.name);
                     if let Some(p3) = on_solid(ctx, &f, &p2, &r) {
                         solid_later.push(p3);
+                    }
+                    // rounds alone whose copies fall on each other: each edge they reach, once
+                    if only_rounds && p["type"] == "circular" && r.as_ref().is_some_and(|e| !e.errors.is_empty()) {
+                        let p3 = p2.with(&own_rounds, json!("edges"));
+                        let r3 = ctx.prefix(choices, &p3, &f.name).1;
+                        if r3.as_ref().is_some_and(|e| e.errors.is_empty()) {
+                            (p2, r) = (p3, r3);
+                        }
                     }
                     // a row both ways SolidCraft fails on: as two rows
                     let back = (0..3).map(|k| p["dir1"][k].as_f64().unwrap_or(0.0) * p["dir2"][k].as_f64().unwrap_or(0.0)).sum::<f64>() < -0.5;

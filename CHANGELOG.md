@@ -17,6 +17,10 @@ Each release has a survey log in `logs/survey-<version>.md`.
   paired a face of one body with the face of another in the same place.
 - Read a loft between a sketch and the end face of an earlier extrusion: the face's outline is
   projected into a sketch and used as the profile. Such lofts were reported as unread.
+- A circular pattern whose feature record was taken for a face's id record is read: two private
+  gear parts had an unread pattern for it.
+- A circular pattern of fillets or chamfers whose copies fall on each other rounds each edge once,
+  as one feature: one private gear part now rebuilds with the right shape.
 - Read a draft whose neutral plane is stored on its own (one public part; it does not pass yet).
 - Keep a centred rectangle's sides straight where the file's curve records draw them so; they were
   read as arcs about the centre.

@@ -415,7 +415,10 @@ fn recover_class_owners(named: Vec<Named>, by_name: &HashMap<&str, (&str, Option
             let choices = by_type.get(kind)?;
             if choices.len() != 1 { return None; }
             let want = *choices.iter().next()?;
-            if by_class.get(want)?.len() == 1 && !by_class.get(r.cls.as_str())?.contains(kind) {
+            // (a face's or edge's id record is never a feature, so a class of that sort a tag
+            // resolves to needs no introduction of its own to be wrong)
+            let wrong = by_class.get(r.cls.as_str()).map_or(r.cls.contains("SurfIdRep"), |owned| !owned.contains(kind));
+            if by_class.get(want)?.len() == 1 && wrong {
                 Some(want.to_string())
             } else { None }
         }).collect()
@@ -6250,6 +6253,11 @@ mod tests {
         let kw = r#"<Feature id="1" Name="First" Type="Alpha"/><Feature id="2" Name="Second" Type="Beta"/>
             <Feature id="3" Name="Third" Type="Alpha"/><Feature id="4" Name="Fourth" Type="Alpha"/>"#;
         assert_eq!(recover(&[], records.clone(), kw), recovered);
+
+        // a tag resolved to a face's id record, never a feature, takes the type's class
+        let mut id_record = records.clone();
+        id_record[3].1.cls = "moCirPatternSurfIdRep2_c".into();
+        assert_eq!(recover_class_owners(id_record, &types)[3].1.cls, "AlphaClass");
 
         let mut ambiguous = records.clone();
         ambiguous[2].1.new_class = true;

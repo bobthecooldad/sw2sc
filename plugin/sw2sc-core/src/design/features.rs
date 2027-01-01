@@ -1074,6 +1074,29 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                         }
                     }
                 }
+                // (rounds alone, round an axis, where a round's own edges fall on another's copies,
+                // so SolidCraft finds no edge there to round: every other edge they reach, once)
+                if pick(&format!("rounds:{}", f.name)).and_then(Value::as_str) == Some("edges") {
+                    let sources = repeated_by_solidcraft(&out, &got[1], None);
+                    let sources: Vec<Value> = out.iter().filter(|x| sources.contains(&x["id"])).cloned().collect();
+                    let mut rounded = turned_rounds(&sources, &got[0]);
+                    let several = rounded.len() > 1;
+                    for (k, c) in rounded.iter_mut().enumerate() {
+                        c["id"] = json!(nid);
+                        c["name"] = json!(if several { format!("{} {}", f.name, k + 1) } else { f.name.clone() });
+                        nid += 1;
+                    }
+                    if !rounded.is_empty() {
+                        // (the sources by position too, as their copies are: the names an edge
+                        // cut by the copied faces takes change with the sketch's sizes)
+                        for x in out.iter_mut().filter(|x| sources.iter().any(|s| s["id"] == x["id"])) {
+                            let n = x["edges"].as_array().map_or(0, Vec::len);
+                            x["edge_names"] = json!(vec![""; n]);
+                        }
+                        out.extend(rounded);
+                        continue;
+                    }
+                }
                 let put = repeat_sheet(&mut out, &mut ids, &mut sk_of, &mut copies, &mut repeats, &mut nid, &g, &got[1], &moves, &idle(&f.name));
                 let mut feats_ids = repeated_by_solidcraft(&out, &got[1], put.as_deref());
                 // (the rounds among them on their own, after the pattern: one for each copy, as

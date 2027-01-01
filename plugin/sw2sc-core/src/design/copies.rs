@@ -70,6 +70,55 @@ pub(super) fn row_moves(pattern: &Value) -> Vec<Move> {
     out
 }
 
+/// Rounds or chamfers turned all the way round a circular pattern's axis: one for each of
+/// `sources`, on the edges its copies reach that none of `sources` or an earlier copy rounds.
+/// None where the pattern isn't a whole turn of equal steps or a source has no edge points.
+pub(super) fn turned_rounds(sources: &[Value], pattern: &Value) -> Vec<Value> {
+    let count = pattern["count"].as_str().and_then(|s| s.parse::<u32>().ok()).filter(|n| (2..=1000).contains(n));
+    let whole = pattern["type"].as_str() == Some("circular") && pattern["angle"].as_str() == Some("360 deg") && pattern["skip"].is_null();
+    let Some(count) = count.filter(|_| whole) else { return vec![] };
+    if sources.iter().any(|x| !matches!(x["type"].as_str(), Some("fillet" | "chamfer")) || x["edge_radii"].is_array() || x["edges"].as_array().is_none_or(Vec::is_empty)) {
+        return vec![];
+    }
+    let (origin, axis) = (v3_of(&pattern["origin"]), v3_of(&pattern["axis"]));
+    let length = (0..3).map(|k| axis[k] * axis[k]).sum::<f64>().sqrt();
+    if length < 1e-9 {
+        return vec![];
+    }
+    let n = axis.map(|v| v / length);
+    let turn = |p: [f64; 3], angle: f64| -> [f64; 3] {
+        let v = [0, 1, 2].map(|k| p[k] - origin[k]);
+        let along: f64 = (0..3).map(|k| v[k] * n[k]).sum();
+        let cross = [n[1] * v[2] - n[2] * v[1], n[2] * v[0] - n[0] * v[2], n[0] * v[1] - n[1] * v[0]];
+        let (s, c) = angle.sin_cos();
+        [0, 1, 2].map(|k| origin[k] + v[k] * c + cross[k] * s + n[k] * along * (1.0 - c))
+    };
+    let points = |x: &Value| -> Vec<[f64; 3]> { x["edges"].as_array().into_iter().flatten().map(v3_of).collect() };
+    let near = |a: &[f64; 3], b: &[f64; 3]| (0..3).all(|k| (a[k] - b[k]).abs() < 1e-3);
+    let mut seen: Vec<[f64; 3]> = sources.iter().flat_map(points).collect();
+    let mut out = Vec::new();
+    for x in sources {
+        let mut edges = Vec::new();
+        for i in 1..count {
+            for p in points(x) {
+                let q = turn(p, std::f64::consts::TAU * f64::from(i) / f64::from(count));
+                if !seen.iter().any(|s| near(s, &q)) {
+                    seen.push(q);
+                    edges.push(q);
+                }
+            }
+        }
+        if !edges.is_empty() {
+            let mut c = x.clone();
+            c["edges"] = json!(edges);
+            c["edge_names"] = json!([]);
+            c["tangent_chain"] = json!(false);
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// The copies a pattern leaves out, as its steps along each direction (SolidCraft's `skip`: each
 /// `[[0, i, j]]`).
 pub(super) fn skipped_steps(pattern: &Value) -> Vec<(i64, i64)> {
@@ -386,5 +435,24 @@ mod loose_curves_tests {
         sk.points.insert(6, (0.04, 0.02));
         let boss = json!({"id": 2, "type": "extrude", "sketch": 1, "profiles": {"type": "curves", "loops": [["c1"]]}});
         assert!(made(&sk, boss).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod turned_rounds_tests {
+    #[test]
+    fn turned_rounds_take_each_edge_once() {
+        use super::*;
+        // two edges a quarter turn apart, four times round: two are left to round
+        let round = json!({"type": "fillet", "edges": [[10.0, 5.0, 0.0], [0.0, 5.0, 10.0]], "edge_names": ["a", "b"], "radius": "r"});
+        let pattern = json!({"type": "circular", "origin": [0.0, 0.0, 0.0], "axis": [0.0, 1.0, 0.0], "count": "4", "angle": "360 deg"});
+        let got = turned_rounds(std::slice::from_ref(&round), &pattern);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0]["edges"].as_array().unwrap().len(), 2);
+        assert_eq!(got[0]["edge_names"], json!([]));
+        // part of a turn could go either way round
+        let mut part = pattern.clone();
+        part["angle"] = json!("90 deg");
+        assert!(turned_rounds(std::slice::from_ref(&round), &part).is_empty());
     }
 }
