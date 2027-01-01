@@ -5,6 +5,8 @@ Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
 
+- Re-check recorded circle centres after construction circles are read: one public bracket now
+  keeps all 25 sketch dimensions (its shape still differs).
 - Try the direction the file records first for a cut or boss that starts at an offset: one
   public part rebuilds in about a third of the time.
 - Assembly import: a SolidCraft fastener used in place of a Toolbox part is named, and given the
