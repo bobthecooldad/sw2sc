@@ -236,7 +236,30 @@ pub fn ways(sk: &Sketch, regions: &[Region], edges: &Value, frame: &Frame) -> Ve
     }
     let mut seen = BTreeSet::new();
     found.into_iter().filter(|(full, made)| !full.is_empty() && seen.insert(made.clone())).take(WAYS)
-        .map(|(full, _)| Value::Object(full.into_iter().map(|(id, n)| (id.to_string(), pool[n].0.clone())).collect::<Map<_, _>>())).collect()
+        .map(|(full, _)| Value::Object(full.into_iter().map(|(id, n)| (id.to_string(), pool[n].0.clone())).collect::<Map<_, _>>()))
+        .flat_map(|way| if halved(sk, regions, &way) {
+            ["left", "right"].map(|side| { let mut w = way.clone(); w[HALF] = json!(side); w }).to_vec()
+        } else {
+            vec![way]
+        })
+        .collect()
+}
+
+/// The key of a way that says which side of its line a half disc lies.
+const HALF: &str = "half";
+
+/// Whether a region is a circle and one line across it, which bound two regions alike: the record
+/// that names the line by an old number says nothing of the side.
+fn halved(sk: &Sketch, regions: &[Region], way: &Value) -> bool {
+    apply(sk, regions, way).is_some_and(|(sk, regions)| regions.iter().any(|r| half(&sk, r).is_some()))
+}
+
+/// The line and the circle of such a region.
+fn half<'a>(sk: &Sketch, region: &'a Region) -> Option<(&'a str, &'a str)> {
+    let named: BTreeSet<&str> = region.iter().map(|x| x.0.as_str()).collect();
+    let (circle, line) = (named.iter().find(|id| id.starts_with('c'))?, named.iter().find(|id| id.starts_with('l'))?);
+    let (Curve::Circle(m, r), Curve::Line(a, b)) = (drawn(sk, circle)?, drawn(sk, line)?) else { return None };
+    (named.len() == 2 && off_segment(m, a, b) < NEAR && dist(a, m) > r - NEAR && dist(b, m) > r - NEAR).then_some((line, circle))
 }
 
 /// The curves next to each `?n` in any region, and those that are a whole region's outline.
@@ -306,7 +329,7 @@ fn fill<'a>(way: &Way<'a>, unknown: &BTreeSet<&'a str>, around: &Around<'a>, poo
 pub fn apply(sk: &Sketch, regions: &[Region], way: &Value) -> Option<(Sketch, Vec<Region>)> {
     let mut sk = sk.clone();
     let mut names: BTreeMap<String, String> = BTreeMap::new();
-    for (id, c) in way.as_object()? {
+    for (id, c) in way.as_object()?.iter().filter(|(id, _)| *id != HALF) {
         let (kind, v) = c.as_object()?.iter().next()?;
         if kind == "own" {
             names.insert(id.clone(), v.as_str()?.to_string());
@@ -348,6 +371,12 @@ pub fn apply(sk: &Sketch, regions: &[Region], way: &Value) -> Option<(Sketch, Ve
         }
         if run.len() > 1 && region[0].0.starts_with('?') && run[0].0 == run[run.len() - 1].0 {
             run.remove(0);
+        }
+        if let Some(side) = way[HALF].as_str() {
+            if let Some((line, circle)) = half(&sk, &run).map(|(l, c)| (l.to_string(), c.to_string())) {
+                let side = if side == "left" { "left" } else { "right" };
+                run = vec![(line, Some(side)), (circle, Some("inside"))];
+            }
         }
         out.push(run);
     }
@@ -482,6 +511,18 @@ mod tests {
         sk.points.insert(4, (0.0, 0.001));
         sk.lines[2] = (3, 4);
         assert!(ways(&sk, &region, &Value::Null, &FRAME).is_empty());
+    }
+
+    #[test]
+    fn a_circle_cut_by_a_line_is_taken_on_either_side() {
+        let mut sk = Sketch::default();
+        sk.points.extend([(1, (-0.004, 0.0)), (2, (0.004, 0.0)), (3, (0.0, 0.0))]);
+        sk.lines = vec![(1, 2)];
+        sk.circles = vec![(3, 0.003)];
+        let regions = [vec![("?2".to_string(), None), ("c1".into(), None)]];
+        let got = ways(&sk, &regions, &Value::Null, &FRAME);
+        assert_eq!(got, [json!({"?2": {"own": "l1"}, "half": "left"}), json!({"?2": {"own": "l1"}, "half": "right"})]);
+        assert_eq!(apply(&sk, &regions, &got[1]).unwrap().1, [vec![("l1".to_string(), Some("right")), ("c1".into(), Some("inside"))]]);
     }
 
     #[test]

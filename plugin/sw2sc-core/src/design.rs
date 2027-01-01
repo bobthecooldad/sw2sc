@@ -6097,7 +6097,7 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                 }
                 if let (Some(way), Some(e)) = (pick(&format!("edges:{prof}")), &f.edge_regions) {
                     if let Some((drawn, regions)) = crate::edge_regions::apply(&e.0, &e.1, way) {
-                        g["profiles"] = crate::features::regions::profiles(&drawn, &regions, true);
+                        g["profiles"] = crate::features::regions::profiles(&drawn, &regions, way.get("half").is_none());
                     }
                 }
                 if all {

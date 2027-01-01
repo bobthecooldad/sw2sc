@@ -554,6 +554,8 @@ fn canonical_face(face: &Value) -> Option<Value> {
     let mut face = face.as_object()?.clone();
     face.remove("name");
     face.remove("index");
+    // (what a body is called is the design's own)
+    face.remove("body");
     // A point anywhere on a face's infinite surface is not a stable boundary measurement.
     face.remove("point");
     if let Some(cylinder) = face.get_mut("cylinder").and_then(Value::as_object_mut) {
@@ -724,6 +726,12 @@ pub fn mismatch_signature(ours: Option<&Eval>, rf: Option<&Eval>) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_face_is_the_same_whatever_its_body_is_called() {
+        let face = |body| serde_json::json!({"area": 1.0, "body": body});
+        assert_eq!(super::canonical_face(&face("A")), super::canonical_face(&face("B")));
+    }
+
     use super::*;
     use serde_json::json;
     use std::collections::VecDeque;
