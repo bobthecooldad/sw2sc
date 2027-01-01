@@ -2140,6 +2140,22 @@ mod tests {
     }
 
     #[test]
+    fn equal_unnamed_offsets_take_one_separate_pair_each() {
+        let mut sk = Sketch::new("S", 0);
+        sk.points.extend([(1, (0.0, 0.001)), (2, (0.010, 0.001)), (3, (0.0, 0.004)), (4, (0.010, 0.004)),
+                          (5, (0.0, -0.001)), (6, (0.010, -0.001)), (7, (0.0, -0.004)), (8, (0.010, -0.004))]);
+        sk.lines = vec![(1, 2), (3, 4), (5, 6), (7, 8)];
+        sk.curve_of.extend((1..=4).map(|n| (("line".into(), n), format!("l{n}"))));
+        sk.relations = (1..=4).map(|id| crate::features::Relation { kind: 4, groups: vec![vec![Handle { cls: "line".into(), id }]] }).collect();
+        sk.dims = ["D1", "D2"].map(|n| crate::features::Dim { name: n.into(), cls: "sgSkOffsetDim".into(), value: 0.003, handles: vec![] }).to_vec();
+        sk.add_plane(&(crate::features::FRONT, [0.0; 3]), "test", false);
+        let d = sketch_feature(&mut sk, 1, true);
+        assert!(sk.dims_skipped.is_empty());
+        let held = d["sketch"]["constraints"].as_array().unwrap().iter().filter(|c| c["type"] == "point_line_distance").count();
+        assert_eq!(held, 2);
+    }
+
+    #[test]
     fn unnamed_offset_of_several_pairs_is_told_by_a_half_round_end() {
         let mut sk = Sketch::new("S", 0);
         // two pairs 1 apart; only the first is closed by a half round of radius 0.5

@@ -338,6 +338,27 @@ pub(super) fn unnamed_offset(sk: &Sketch, index: &IndexMap<u32, usize>, curves: 
             [obj(json!({"type": "point_line_distance", "p": q, "l": b})), obj(json!({"type": "parallel", "a": a, "b": b}))]
         }).collect();
     }
+    // as many pairs of places as there are dimensions of this value still to write (the same
+    // offset drawn twice, say above and below a centre line, each side perhaps in several
+    // pieces): each takes one, and since they are equal it makes no difference which
+    let mm = round(val * 1000.0, 9);
+    let written = cons.iter().filter(|k| k["value"].as_f64() == Some(mm)).filter_map(|k| k["param"].as_str()).collect::<HashSet<_>>().len();
+    let waiting = sk.dims.iter().filter(|d| d.cls == "sgSkOffsetDim" && d.handles.is_empty() && (d.value - val).abs() < T)
+        .count().saturating_sub(written);
+    // (where a line lies, whatever piece of it this is: its direction and distance from the origin)
+    let place = |i: usize| -> [i64; 3] {
+        let (a, b) = (p[&sk.lines[i].0], p[&sk.lines[i].1]);
+        let l = (b.0 - a.0).hypot(b.1 - a.1);
+        let mut u = ((b.0 - a.0) / l, (b.1 - a.1) / l);
+        if u.1 < -T || (u.1.abs() <= T && u.0 < 0.0) { u = (-u.0, -u.1); }
+        [u.0, u.1, a.1 * u.0 - a.0 * u.1].map(|v| (v / T).round() as i64)
+    };
+    let places: HashSet<[[i64; 3]; 2]> = pairs.iter().map(|&(.., i, j)| { let mut k = [place(i), place(j)]; k.sort(); k }).collect();
+    let apart: HashSet<[i64; 3]> = places.iter().flatten().copied().collect();
+    if waiting > 0 && places.len() == waiting && apart.len() == 2 * waiting {
+        let (a, b, q, ..) = pairs[0];
+        return vec![obj(json!({"type": "point_line_distance", "p": q, "l": b})), obj(json!({"type": "parallel", "a": a, "b": b}))];
+    }
     let mitred: Vec<Map<String, Value>> = mitred_pairs(sk, val).into_iter().filter_map(|(i, j)| {
         let (a, b) = (cid(&format!("l{}", i + 1))?, cid(&format!("l{}", j + 1))?);
         let &q = index.get(&sk.lines[i].0)?;
