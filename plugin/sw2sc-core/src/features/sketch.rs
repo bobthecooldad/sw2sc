@@ -235,16 +235,17 @@ fn read_sketch_once(
     // earlier sketch, its tag not known here. Before the circles: a whole ellipse, like a
     // circle, has one point listing it. One with a curve from an end of an axis to the other end
     // is a line's: the ellipse's axes, drawn as construction
+    let half_axes = HalfAxes::new(if by_tag.is_empty() { None } else { Some(&sk.points) });
     let axis = |ps: &[u32]| {
         ps.len() == 2
-            && fit_ellipse(&sk.points, ps).is_some_and(|(c, ..)| {
+            && fit_ellipse(&half_axes, ps).is_some_and(|(c, ..)| {
                 let (a, b, m) = (sk.points[&ps[0]], sk.points[&ps[1]], sk.points[&c]);
                 hypot(((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0), m) < TOL
             })
     };
     let ellipse_tags: Vec<u32> = by_tag
         .iter()
-        .filter(|(_t, items)| items.iter().all(|(_c, ps)| fit_ellipse(&sk.points, &dedup(ps)).is_some()) && !items.iter().any(|(_c, ps)| axis(&dedup(ps))))
+        .filter(|(_t, items)| items.iter().all(|(_c, ps)| fit_ellipse(&half_axes, &dedup(ps)).is_some()) && !items.iter().any(|(_c, ps)| axis(&dedup(ps))))
         .map(|(t, _)| *t)
         .collect();
     for t in ellipse_tags {
@@ -1106,30 +1107,90 @@ fn handle_shift(sk: &Sketch, raw: &HashSet<u32>) -> u32 {
     }
 }
 
+/// A half-axis an ellipse about some centre could have: its end, length and unit direction.
+type HalfAxis = (u32, f64, (f64, f64));
+
+/// The possible half-axes of each centre in a sketch: the points that have another opposite them.
+/// Each centre is worked out once.
+///
+/// Every pair of a centre and a point is looked at, so a sketch of thousands of points (an outline
+/// drawn as short lines) needs the look to be cheap: places are whole numbers of TOL, and the place
+/// opposite a point is looked up among those at or next to a point. Only points that pass are
+/// measured.
+struct HalfAxes<'a> {
+    points: Option<&'a IndexMap<u32, (f64, f64)>>,
+    /// each point with its place, in the sketch's order
+    places: Vec<(u32, (f64, f64), (i64, i64))>,
+    /// the points at or next to a place
+    cells: HashMap<(i64, i64), Vec<u32>>,
+    known: std::cell::RefCell<HashMap<u32, std::rc::Rc<Vec<HalfAxis>>>>,
+}
+
+impl<'a> HalfAxes<'a> {
+    fn new(points: Option<&'a IndexMap<u32, (f64, f64)>>) -> Self {
+        let mut places = Vec::new();
+        let mut cells: HashMap<(i64, i64), Vec<u32>> = HashMap::new();
+        for (&q, &p) in points.into_iter().flatten() {
+            if !p.0.is_finite() || !p.1.is_finite() {
+                continue;
+            }
+            let k = Self::place(p);
+            places.push((q, p, k));
+            // the rounding of a centre (twice), a point and its opposite add up to 2, the tolerance to 3
+            for i in -3..=3 {
+                for j in -3..=3 {
+                    cells.entry((k.0.saturating_add(i), k.1.saturating_add(j))).or_default().push(q);
+                }
+            }
+        }
+        HalfAxes { points, places, cells, known: Default::default() }
+    }
+
+    fn place(p: (f64, f64)) -> (i64, i64) {
+        ((p.0 / TOL).round() as i64, (p.1 / TOL).round() as i64)
+    }
+
+    fn of(&self, c: u32, cp: (f64, f64)) -> std::rc::Rc<Vec<HalfAxis>> {
+        if let Some(h) = self.known.borrow().get(&c) {
+            return h.clone();
+        }
+        let near = |a: (f64, f64), b: (f64, f64)| hypot(a, b) < TOL;
+        let mut halves: Vec<HalfAxis> = Vec::new();
+        if let (Some(p), true) = (self.points, cp.0.is_finite() && cp.1.is_finite()) {
+            let k = Self::place(cp);
+            let twice = (k.0.saturating_mul(2), k.1.saturating_mul(2));
+            for &(a, ap, ka) in &self.places {
+                let Some(others) = self.cells.get(&(twice.0.saturating_sub(ka.0), twice.1.saturating_sub(ka.1))) else { continue };
+                let opp = (2.0 * cp.0 - ap.0, 2.0 * cp.1 - ap.1);
+                if !others.iter().any(|&o| o != a && near(p[&o], opp)) {
+                    continue;
+                }
+                let r = hypot(ap, cp);
+                if a == c || r < 1e3 * TOL || halves.iter().any(|h| (h.1 - r).abs() < TOL && near((cp.0 + h.2 .0 * r, cp.1 + h.2 .1 * r), ap)) {
+                    continue;
+                }
+                halves.push((a, r, ((ap.0 - cp.0) / r, (ap.1 - cp.1) / r)));
+            }
+        }
+        let halves = std::rc::Rc::new(halves);
+        self.known.borrow_mut().insert(c, halves.clone());
+        halves
+    }
+}
+
 /// The ellipse the points listing an ellipse's handle lie on: (centre, end of the major axis,
 /// minor radius, unit direction of the major axis). Only those points list the handle (one on a
 /// whole ellipse, its two ends on a part of one); its centre and the four ends of its axes are
 /// points of their own that list nothing (the ellipse's record names them, but its layout isn't
 /// decoded). So the ellipse is a centre with two pairs of points opposite each other across it,
 /// at right angles, through the points that list it.
-fn fit_ellipse(p: &IndexMap<u32, (f64, f64)>, on: &[u32]) -> Option<(u32, u32, f64, (f64, f64))> {
-    let near = |a: (f64, f64), b: (f64, f64)| hypot(a, b) < TOL;
+fn fit_ellipse(half_axes: &HalfAxes, on: &[u32]) -> Option<(u32, u32, f64, (f64, f64))> {
+    let p = half_axes.points?;
     if on.is_empty() || on.len() > 2 || on.iter().any(|q| !p.contains_key(q)) {
         return None;
     }
     for (&c, &cp) in p {
-        // half-axes: (end, length, unit direction) with a point opposite across c
-        let mut halves: Vec<(u32, f64, (f64, f64))> = Vec::new();
-        for (&a, &ap) in p {
-            let r = hypot(ap, cp);
-            if a == c || r < 1e3 * TOL || halves.iter().any(|h| (h.1 - r).abs() < TOL && near((cp.0 + h.2 .0 * r, cp.1 + h.2 .1 * r), ap)) {
-                continue;
-            }
-            let opp = (2.0 * cp.0 - ap.0, 2.0 * cp.1 - ap.1);
-            if p.iter().any(|(&o, &op)| o != a && near(op, opp)) {
-                halves.push((a, r, ((ap.0 - cp.0) / r, (ap.1 - cp.1) / r)));
-            }
-        }
+        let halves = half_axes.of(c, cp);
         for (i, h1) in halves.iter().enumerate() {
             for h2 in &halves[i + 1..] {
                 let dot = h1.2 .0 * h2.2 .0 + h1.2 .1 * h2.2 .1;
@@ -1161,9 +1222,10 @@ fn read_ellipses(sk: &mut Sketch, on: &IndexMap<u16, Vec<u32>>) {
     use std::f64::consts::PI;
     let p = sk.points.clone();
     let near = |a: (f64, f64), b: (f64, f64)| hypot(a, b) < TOL;
+    let half_axes = HalfAxes::new(if on.is_empty() { None } else { Some(&p) });
     for (cid, ps) in on {
         let ps: Vec<u32> = dedup(ps);
-        let Some((c, m, r, dir)) = fit_ellipse(&p, &ps) else {
+        let Some((c, m, r, dir)) = fit_ellipse(&half_axes, &ps) else {
             sk.problems.push(format!("ellipse {cid}: not read ({} points on it; its centre and axes not found)", ps.len()));
             continue;
         };
