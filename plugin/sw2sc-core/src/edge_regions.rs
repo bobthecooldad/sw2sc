@@ -399,7 +399,44 @@ pub fn apply(sk: &Sketch, regions: &[Region], way: &Value) -> Option<(Sketch, Ve
         }
         out.push(run);
     }
+    if let Some(sided) = told_apart(&sk, regions, &out, &names) {
+        out = sided;
+    }
     Some((sk, out))
+}
+
+/// The regions with the side of each circle taken for a `?n`, where two of them have the same curves
+/// and only the sides tell which is which. The record's side of a `?n` is left or right of a curve
+/// whose direction is not known, the same in every region. Nothing lies outside both of two circles
+/// and is bounded by them alone, which rules a direction out. None where that leaves not just one.
+fn told_apart(sk: &Sketch, regions: &[Region], taken: &[Region], names: &BTreeMap<String, String>) -> Option<Vec<Region>> {
+    let sets: Vec<BTreeSet<&str>> = taken.iter().map(|r| r.iter().map(|x| x.0.as_str()).collect()).collect();
+    if !sets.iter().enumerate().any(|(n, s)| sets[..n].contains(s)) {
+        return None;
+    }
+    let circle = |id: &str| matches!(drawn(sk, id), Some(Curve::Circle(..)));
+    // (one circle for two numbers has no one direction)
+    let circles: BTreeMap<&str, &str> = names.iter().filter(|(_, c)| circle(c)).map(|(id, c)| (c.as_str(), id.as_str())).collect();
+    if circles.is_empty() || circles.len() > 4 || circles.len() != names.len() {
+        return None;
+    }
+    let mut kept: Option<Vec<Region>> = None;
+    for turn in 0..1usize << circles.len() {
+        let mut out = taken.to_vec();
+        for (region, run) in regions.iter().zip(&mut out) {
+            for (c, side) in run.iter_mut().filter(|x| x.1.is_none()) {
+                let n = circles.keys().position(|k| *k == c.as_str())?;
+                let of: BTreeSet<_> = region.iter().filter(|x| x.0 == circles[c.as_str()]).map(|x| x.1).collect();
+                let left = match of.iter().next()? { Some(s) if of.len() == 1 => *s == "left", _ => return None };
+                *side = Some(if left == (turn >> n & 1 == 0) { "inside" } else { "outside" });
+            }
+        }
+        let unbounded = out.iter().zip(&sets).any(|(r, set)| set.len() <= 2 && r.iter().all(|x| x.1 == Some("outside")));
+        if !unbounded && kept.replace(out).is_some() {
+            return None;
+        }
+    }
+    kept
 }
 
 #[cfg(test)]
@@ -553,6 +590,29 @@ mod tests {
         let got = ways(&sk, &regions, &Value::Null, &FRAME);
         assert_eq!(got, [json!({"?2": {"own": "l1"}, "half": "left"}), json!({"?2": {"own": "l1"}, "half": "right"})]);
         assert_eq!(apply(&sk, &regions, &got[1]).unwrap().1, [vec![("l1".to_string(), Some("right")), ("c1".into(), Some("inside"))]]);
+    }
+
+    #[test]
+    fn regions_of_the_same_circles_are_told_apart_by_the_side_of_the_record() {
+        let mut sk = Sketch::default();
+        sk.points.extend([(1, (0.0, 0.0)), (2, (0.006, 0.0))]);
+        sk.circles = vec![(1, 0.015), (2, 0.015)];
+        let way = json!({"?3": {"own": "c2"}});
+        let region = |r: &[(&str, Option<&'static str>)]| -> Region { r.iter().map(|(c, s)| (c.to_string(), *s)).collect() };
+        let (inside, outside) = (Some("inside"), Some("outside"));
+        for (one, other) in [("left", "right"), ("right", "left")] {       // (whichever way the record runs)
+            let regions = [region(&[("c1", outside), ("?3", Some(one))]), region(&[("c1", inside), ("?3", Some(one))]),
+                           region(&[("?3", Some(other)), ("c1", inside)])];
+            assert_eq!(apply(&sk, &regions, &way).unwrap().1, [region(&[("c1", outside), ("c2", inside)]),
+                region(&[("c1", inside), ("c2", inside)]), region(&[("c2", outside), ("c1", inside)])]);
+        }
+        // left alone where no two regions are alike, where a side is not known, or where either way would do
+        for regions in [vec![region(&[("c1", outside), ("?3", Some("left"))])],
+                        vec![region(&[("c1", outside), ("?3", Some("left"))]), region(&[("c1", inside), ("?3", None)])],
+                        vec![region(&[("c1", inside), ("?3", Some("left"))]), region(&[("c1", inside), ("?3", Some("right"))])]] {
+            let got = apply(&sk, &regions, &way).unwrap().1;
+            assert!(got.iter().flatten().filter(|x| x.0 == "c2").all(|x| x.1.is_none()));
+        }
     }
 
     #[test]

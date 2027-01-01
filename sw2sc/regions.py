@@ -830,14 +830,15 @@ def picked_regions(b: bytes, source, start: int, contours: list, sk=None, outlin
             outline = []
             for _before, _after, number, cls in run:
                 cid, along = curves[number]
-                side = sides.get(cls) if cid[0] not in "?s" else None
+                side = sides.get(cls) if cid[0] != "s" else None
+                # (of a curve the sketch does not have, the side of its record, whichever way that runs)
                 if side and cid[0] == "l" and not along:
                     side = "left" if side == "right" else "right"
-                elif side and cid[0] != "l":
+                elif side and cid[0] not in "l?":
                     side = "inside" if (side == "left") == along else "outside"
-                if not outline or outline[-1] != (cid, side):
+                if not outline or outline[-1] != (cid, side) and not (cid[0] == "?" and outline[-1][0] == cid):
                     outline.append((cid, side))
-            if len(outline) > 1 and outline[0] == outline[-1]:
+            if len(outline) > 1 and (outline[0] == outline[-1] or outline[0][0][0] == "?" and outline[0][0] == outline[-1][0]):
                 outline.pop()
             outlines.append(outline)
         around = next((r for r in outlines if all(cid[0] == "?" for cid, _side in r)), None)
