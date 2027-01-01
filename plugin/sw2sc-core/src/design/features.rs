@@ -260,6 +260,13 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                     },
                     _ => (),
                 }
+                // lettering placed from its record is what the extrude takes of such a sketch
+                if sk.saved_text_plane.is_some() {
+                    let letters = out.iter().find(|x| x["id"] == json!(ids[&prof])).map(|x| profile_loops_from(text_loops(&x["sketch"]), &skip));
+                    if let Some(loops) = letters.filter(|l| !l.is_empty()) {
+                        g["profiles"] = json!({"type": "curves", "loops": loops});
+                    }
+                }
                 if let Some(regions) = &f.regions {     // the record says which parts of the sketch
                     g["profiles"] = crate::features::regions::profiles(sk, regions, pick(&format!("curves:{}", f.name)).is_some());
                 }

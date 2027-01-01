@@ -277,6 +277,32 @@ pub(super) fn profile_loops_from(lps: Vec<(Vec<String>, Poly)>, skip: &[String])
     out
 }
 
+/// The closed outlines of a written sketch's stored lettering, each with its corner points.
+pub(super) fn text_loops(sketch: &Value) -> Vec<(Vec<String>, Poly)> {
+    let at: HashMap<u64, (f64, f64)> = sketch["points"].as_array().into_iter().flatten().enumerate()
+        .filter(|(_, p)| p["id"].as_str().is_some_and(|id| id.starts_with("text_p")))
+        .filter_map(|(i, p)| Some((i as u64, (p["pos"][0].as_f64()?, p["pos"][1].as_f64()?)))).collect();
+    // each outline is written as consecutive lines that end where it began
+    let mut out = Vec::new();
+    let (mut ids, mut poly, mut first) = (Vec::new(), Vec::new(), None);
+    for curve in sketch["curves"].as_array().into_iter().flatten() {
+        // a spline's control points stand in for it: near enough to tell outlines apart
+        let pts: Vec<u64> = curve["pts"].as_array().map(|x| x.iter().filter_map(Value::as_u64).collect())
+            .unwrap_or_else(|| [&curve["a"], &curve["b"]].iter().filter_map(|x| x.as_u64()).collect());
+        let (Some(&a), Some(&b), Some(id)) = (pts.first(), pts.last(), curve["id"].as_str()) else { continue };
+        let Some(&p) = at.get(&a) else { continue };
+        first.get_or_insert(a);
+        ids.push(id.to_string());
+        poly.push(p);
+        poly.extend(pts[1..pts.len() - 1].iter().filter_map(|i| at.get(i).copied()));
+        if Some(b) == first {
+            out.push((std::mem::take(&mut ids), std::mem::take(&mut poly)));
+            first = None;
+        }
+    }
+    out
+}
+
 /// An extrude: `to` up to a face (a point on it), else through all or the feature's depth.
 pub fn extrude_feature(f: &Feature, fid: i64, sketch_id: i64, direction: &str, operation: &str, lps: &[Vec<String>], to: Option<&Value>) -> Value {
     let direction = if f.mid_plane { "symmetric" } else { direction };

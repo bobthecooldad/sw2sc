@@ -340,8 +340,8 @@ pub fn sketch_feature(sk: &mut Sketch, fid: i64, constraints: bool) -> Value {
         result["sketch"]["wire_constraints"] = json!(held);
     }
     if sk.saved_text_plane.is_some_and(|p| sk.plane().is_some_and(|q| crate::features::same_frame(&p, &q))) {
-        if let Some(text) = sk.texts.first() {
-            write_stored_text(&mut result, text);
+        for (i, text) in sk.texts.iter().enumerate() {
+            write_stored_text(&mut result, text, i + 1);
         }
     }
     result
@@ -361,22 +361,20 @@ pub fn sketch_feature_with_saved_text(sk: &mut Sketch, fid: i64, constraints: bo
 
 pub(crate) fn unique_saved_text_plane(sk: &Sketch, vertices: &[V3]) -> Option<usize> {
     const TOL: f64 = 1e-8;
-    if sk.texts.len() != 1 || vertices.is_empty() {
+    if sk.texts.is_empty() || vertices.is_empty() {
         return None;
     }
-    let text = &sk.texts[0];
-    if text.mode != 1 || text.font.as_deref().is_none_or(str::is_empty)
-        || !text.height.is_some_and(|h| h.is_finite() && h > 0.0) || text.contours.is_empty()
-    {
+    // a layout that names no font (mode 3) is placed the same way and written as its outlines only
+    if sk.texts.iter().any(|text| text.contours.is_empty()) {
         return None;
     }
     let mut local = Vec::new();
-    for contour in &text.contours {
+    for contour in sk.texts.iter().flat_map(|t| &t.contours) {
         for segment in contour {
             let Some(first) = segment.points.first() else { return None };
             let Some(last) = segment.points.last() else { return None };
-            local.push([first[0] + text.display_position[0], first[1] + text.display_position[1]]);
-            local.push([last[0] + text.display_position[0], last[1] + text.display_position[1]]);
+            local.push([first[0], first[1]]);
+            local.push([last[0], last[1]]);
         }
     }
     if local.is_empty() {
@@ -403,11 +401,10 @@ pub(crate) fn unique_saved_text_plane(sk: &Sketch, vertices: &[V3]) -> Option<us
     if placements.len() == 1 { Some(placements[0].1) } else { None }
 }
 
-pub(super) fn write_stored_text(feature: &mut Value, text: &crate::features::sketch_text::Text) {
-    let (Some(font), Some(height)) = (text.font.as_ref(), text.height) else { return };
-    if text.mode != 1 || font.is_empty() || !height.is_finite() || height <= 0.0 {
-        return;
-    }
+pub(super) fn write_stored_text(feature: &mut Value, text: &crate::features::sketch_text::Text, n: usize) {
+    // without a font and size there is no text to link: the outlines are plain fixed curves
+    let named = text.font.as_ref().filter(|f| !f.is_empty()).zip(text.height.filter(|h| h.is_finite() && *h > 0.0));
+    let link = named.map(|_| format!("j{n}"));
     let mut sketch = feature["sketch"].clone();
     let Some(points) = sketch["points"].as_array_mut() else { return };
     let mut points = std::mem::take(points);
@@ -417,12 +414,26 @@ pub(super) fn write_stored_text(feature: &mut Value, text: &crate::features::ske
     let mut line_no = counters.get("l").and_then(Value::as_u64).unwrap_or(0) as usize;
     let point = |p: [f64; 3], points: &mut Vec<Value>| {
         let id = points.len();
-        points.push(json!({"id": format!("text_p{id}"), "pos": [1000.0*(p[0]+text.display_position[0]), 1000.0*(p[1]+text.display_position[1])], "fixed": true, "link": "j1"}));
+        let mut v = json!({"id": format!("text_p{id}"), "pos": [1000.0*p[0], 1000.0*p[1]], "fixed": true});
+        if let Some(link) = &link { v["link"] = json!(link); }
+        points.push(v);
         id
     };
     for contour in &text.contours {
         let starts: Vec<usize> = contour.iter().map(|segment| point(segment.points[0], &mut points)).collect();
         for (i, segment) in contour.iter().enumerate() {
+            let samples: Vec<(f64, f64)> = segment.points.iter().map(|p| (p[0], p[1])).collect();
+            if let Some((poles, knots)) = (segment.kind == 2).then(|| crate::features::splines::natural(&samples)).flatten() {
+                let mut ids = vec![starts[i]];
+                ids.extend(poles[1..poles.len() - 1].iter().map(|&(x, y)| point([x, y, 0.0], &mut points)));
+                ids.push(starts[(i + 1) % starts.len()]);
+                line_no += 1;
+                let mut v = json!({"id": format!("l{line_no}"), "type": "spline", "pts": ids, "degree": 3,
+                                   "control": true, "nurbs": {"knots": knots}});
+                if let Some(link) = &link { v["link"] = json!(link); }
+                curves.push(v);
+                continue;
+            }
             let mut path = vec![starts[i]];
             if segment.kind == 2 {
                 for &sample in segment.points.iter().skip(1).take(segment.points.len().saturating_sub(2)) {
@@ -432,15 +443,25 @@ pub(super) fn write_stored_text(feature: &mut Value, text: &crate::features::ske
             path.push(starts[(i + 1) % starts.len()]);
             for pair in path.windows(2) {
                 line_no += 1;
-                curves.push(json!({"id": format!("l{line_no}"), "type": "line", "a": pair[0], "b": pair[1], "link": "j1"}));
+                let mut v = json!({"id": format!("l{line_no}"), "type": "line", "a": pair[0], "b": pair[1]});
+                if let Some(link) = &link { v["link"] = json!(link); }
+                curves.push(v);
             }
         }
     }
     sketch["points"] = json!(points);
     sketch["curves"] = json!(curves);
     sketch["counters"]["l"] = json!(line_no);
-    sketch["counters"]["j"] = json!(1);
+    let Some((font, height)) = named else {
+        feature["sketch"] = sketch;
+        return;
+    };
+    sketch["counters"]["j"] = json!(n);
     feature["sketch"] = sketch;
-    feature["sketch"]["links"] = json!([{"id":"j1", "kind":"text", "frozen":true,
-        "source":{"type":"text", "text":text.words, "at":[1000.0*text.display_position[0],1000.0*text.display_position[1]], "font":font, "height":1000.0*height}}]);
+    let added = json!({"id": link, "kind":"text", "frozen":true,
+        "source":{"type":"text", "text":text.words, "at":[1000.0*text.display_position[0],1000.0*text.display_position[1]], "font":font, "height":1000.0*height}});
+    match feature["sketch"]["links"].as_array_mut() {
+        Some(links) => links.push(added),
+        None => feature["sketch"]["links"] = json!([added]),
+    }
 }

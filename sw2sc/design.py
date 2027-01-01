@@ -560,7 +560,8 @@ def sketch_feature(sk: Sketch, fid: int, constraints: bool = True, saved_vertice
                          "counters": {"a": len(sk.arcs), "c": len(sk.circles), "e": len(getattr(sk, "ellipses", [])),
                                       "k": len(cons), "l": len(sk.lines), "n": len(getattr(sk, "conics", [])), "s": len(sk.splines)}}}
     if text_plane is not None:
-        _write_stored_text(result, sk.texts[0])
+        for i, text in enumerate(sk.texts):
+            _write_stored_text(result, text, i + 1)
     if sk.patterns:
         result["sketch"]["patterns"] = sk.patterns
         result["sketch"]["counters"]["pat"] = len(sk.patterns)
@@ -596,20 +597,19 @@ def sketch_feature(sk: Sketch, fid: int, constraints: bool = True, saved_vertice
     return result
 
 
-def _write_stored_text(feature: dict, text) -> None:
+def _write_stored_text(feature: dict, text, n: int = 1) -> None:
     """Keep a native text link while its frozen sketch curves retain the saved outlines."""
-    if text.mode != 1 or not text.font or not text.height or text.height <= 0:
-        return
+    # without a font and size there is no text to link: the outlines are plain fixed curves
+    named = bool(text.font and text.height and text.height > 0)
     sketch = feature["sketch"]
     points, curves, counters = sketch["points"], sketch["curves"], sketch["counters"]
-    link = "j1"
+    link = {"link": f"j{n}"} if named else {}
 
     def point(p):
         index = len(points)
         points.append({"id": f"text_p{index}",
-                       "pos": [1000 * (p[0] + text.display_position[0]),
-                               1000 * (p[1] + text.display_position[1])],
-                       "fixed": True, "link": link})
+                       "pos": [1000 * p[0], 1000 * p[1]],
+                       "fixed": True, **link})
         return index
 
     for contour in text.contours:
@@ -623,12 +623,15 @@ def _write_stored_text(feature: dict, text) -> None:
             for first, last in zip(path, path[1:]):
                 counters["l"] += 1
                 curves.append({"id": f"l{counters['l']}", "type": "line", "a": first, "b": last,
-                               "link": link})
-    counters["j"] = 1
+                               **link})
+    if not named:
+        return
+    counters["j"] = n
     x, y, _z = text.display_position
-    sketch["links"] = [{"id": link, "kind": "text", "frozen": True,
-                        "source": {"type": "text", "text": text.words, "at": [1000 * x, 1000 * y],
-                                   "font": text.font, "height": 1000 * text.height}}]
+    sketch.setdefault("links", []).append(
+        {"id": f"j{n}", "kind": "text", "frozen": True,
+         "source": {"type": "text", "text": text.words, "at": [1000 * x, 1000 * y],
+                    "font": text.font, "height": 1000 * text.height}})
 
 
 def param_name(sketch: str, dim: str) -> str:

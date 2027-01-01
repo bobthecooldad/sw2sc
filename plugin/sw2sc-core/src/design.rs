@@ -78,7 +78,7 @@ mod external_origin_tests {
         let text = Text {
             words: "R".into(), display_position: [0.5, 0.0, 0.0], mode: 1,
             font: Some("Example font".into()), height: Some(0.008), size_hint: Some(0),
-            contours: vec![vec![Segment { kind: 1, points: vec![[0.0,0.0,0.0],[1.0,0.0,0.0]] }]],
+            contours: vec![vec![Segment { kind: 1, points: vec![[0.5,0.0,0.0],[1.5,0.0,0.0]] }]],
         };
         let frame = (crate::features::FRONT, [0.0; 3]);
         let vertices = [[0.5,0.0,0.0], [1.5,0.0,0.0]];

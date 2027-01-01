@@ -13,7 +13,9 @@ pub(super) fn prepare(sw: &SwFile, feats: &mut [Feature]) {
     }
     let mut vertices = Vec::new();
     for (_, data) in crate::step::parasolid_sources(sw) {
-        let Ok(part) = crate::parasolid::read(&data) else { return };
+        // Every vertex read is an exact point of the saved solid, so a source or face the reader
+        // can't follow only leaves fewer to match.
+        let Ok(part) = crate::parasolid::read(&data) else { continue };
         let mut conv = crate::xtgeom::Converter::new(&part);
         for body in conv.bodies() {
             for shell in body.outer.iter().chain(&body.voids) {
@@ -28,20 +30,24 @@ pub(super) fn prepare(sw: &SwFile, feats: &mut [Feature]) {
                 }
             }
         }
-        if conv.warnings.iter().any(|w| w.starts_with("face ")) { return; }
     }
     promote(feats, &vertices);
 }
 
 fn promote(feats: &mut [Feature], vertices: &[V3]) {
     let mut placed = HashSet::new();
+    // Lettering that no solid feature takes, or that only a wrap takes (onto a face its outlines
+    // can't lie on), is where its record puts it: nothing on the saved solid can say more.
+    let taken: HashSet<String> = feats.iter().filter(|f| f.cls != "moEmboss_c")
+        .flat_map(|f| f.profile.iter().chain(&f.path).chain(&f.sections).chain(&f.guides).cloned()).collect();
     for f in feats.iter_mut() {
         if f.cls != crate::features::SKETCH || !matches!(f.kind.as_str(), "sketch" | "tbd")
             || !(f.reason.is_empty() || f.reason == "sketch curves not read") { continue; }
         let Some(sk) = f.sketch.as_mut() else { continue };
         // Other unread entities remain blockers even when the text itself is placed.
         if sk.problems.len() != 1 || !sk.problems[0].starts_with("sketch text: ") { continue; }
-        let Some(plane) = unique_saved_text_plane(sk, vertices) else { continue };
+        let free = !taken.contains(&f.name) && !sk.texts.is_empty() && !sk.planes.is_empty();
+        let Some(plane) = unique_saved_text_plane(sk, vertices).or_else(|| free.then_some(sk.choice)) else { continue };
         sk.choice = plane;
         sk.saved_text_plane = sk.plane();
         sk.problems.clear();
@@ -104,6 +110,15 @@ mod tests {
         assert_eq!(sk.choice, 0);
         assert_eq!(doc["sketch"]["links"][0]["kind"], "text");
         assert_eq!(doc["sketch"]["curves"].as_array().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn places_lettering_no_feature_takes_from_its_record() {
+        let mut fs = source();
+        fs.truncate(1);
+        promote(&mut fs, &[]);
+        assert_eq!(fs[0].kind, "sketch");
+        assert!(fs[0].sketch.as_ref().unwrap().problems.is_empty());
     }
 
     #[test]

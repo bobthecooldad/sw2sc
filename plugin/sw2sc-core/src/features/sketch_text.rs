@@ -13,6 +13,7 @@ pub struct Segment {
 #[derive(Clone, Debug)]
 pub struct Text {
     pub words: String,
+    /// Where the lettering starts. The contours are already placed, in sketch coordinates.
     pub display_position: [f64; 3],
     pub mode: u32,
     pub font: Option<String>,
@@ -87,7 +88,8 @@ fn distance(a: [f64; 3], b: [f64; 3]) -> f64 {
     ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
 }
 
-fn contours(b: &[u8], mut p: usize) -> Option<Vec<Vec<Segment>>> {
+/// The contour table and where it ends.
+fn contours(b: &[u8], mut p: usize) -> Option<(Vec<Vec<Segment>>, usize)> {
     let n = u32_at(b, p)? as usize;
     p += 4;
     if !(1..=256).contains(&n) {
@@ -148,7 +150,34 @@ fn contours(b: &[u8], mut p: usize) -> Option<Vec<Vec<Segment>>> {
         }
         out.push(loop_);
     }
-    Some(out)
+    Some((out, p))
+}
+
+/// After the contours, text laid out letter by letter keeps each character's place in the sketch and
+/// how many of the contours are its own: a letter's contours are then stored from that place. Returns
+/// the place of each contour, or None where the record has no such table.
+fn placements(b: &[u8], p: usize, contours: usize) -> Option<Vec<[f64; 3]>> {
+    if u32_at(b, p)? > 1 || u32_at(b, p + 4)? > 1 {
+        return None;
+    }
+    let n = u32_at(b, p + 8)? as usize;
+    if !(1..=4096).contains(&n) {
+        return None;
+    }
+    let mut out = Vec::new();
+    for i in 0..n {
+        let q = p + 12 + 24 * i;
+        let at = [f64_at(b, q)?, f64_at(b, q + 8)?, f64_at(b, q + 16)?];
+        if at.iter().any(|x| x.abs() >= 1e6) || at[2].abs() > 1e-10 {
+            return None;
+        }
+        let own = u32_at(b, p + 12 + 24 * n + 4 * i)? as usize;
+        if own > contours - out.len() {
+            return None;
+        }
+        out.extend(std::iter::repeat_n(at, own));
+    }
+    (out.len() == contours).then_some(out)
 }
 
 fn text(b: &[u8], p: usize, tags: &HashMap<u32, String>) -> Option<Text> {
@@ -162,6 +191,8 @@ fn text(b: &[u8], p: usize, tags: &HashMap<u32, String>) -> Option<Text> {
     }
     let mode = u32_at(b, p + 24)?;
     let mut p = p + 28;
+    // older versions keep four more bytes in the character format
+    let formats;
     let (font, height, size_hint) = match mode {
         1 => {
             let tag = u16_at(b, p)? as u32;
@@ -173,36 +204,47 @@ fn text(b: &[u8], p: usize, tags: &HashMap<u32, String>) -> Option<Text> {
                 }
                 end
             } else if (0x8000..0xffff).contains(&tag) && tags.get(&tag).is_none_or(|v| v == "utCharFormat_c") {
-                p + 2
+                // 0x7fff: a large file writes the class number in the next four bytes
+                if tag == 0x7fff { p + 6 } else { p + 2 }
             } else {
                 return None;
             };
             let (font, end) = string(b, start)?;
             let h = f64_at(b, end)?;
             let hint = u32_at(b, end + 8)?;
-            p = end + 100;
+            formats = vec![end + 100, end + 104];
             (Some(font), (h > 0.0).then_some(h), Some(hint))
         }
         3 => {
-            if u16_at(b, p)? != 0 || u32_at(b, p + 2)? != 2 {
+            if u16_at(b, p)? != 0 || !matches!(u32_at(b, p + 2)?, 0 | 2) {
                 return None;
             }
             for i in 0..4 {
                 f64_at(b, p + 6 + 8 * i)?;
             }
             p += 38;
+            formats = vec![p];
             (None, None, None)
         }
         _ => return None,
     };
+    let (mut contours, end) = formats.into_iter().find_map(|p| contours(b, p))?;
+    let places = placements(b, end, contours.len());
+    for (i, loop_) in contours.iter_mut().enumerate() {
+        let at = places.as_ref().map_or(position, |v| v[i]);
+        for point in loop_.iter_mut().flat_map(|s| s.points.iter_mut()) {
+            point[0] += at[0];
+            point[1] += at[1];
+        }
+    }
     Some(Text {
         words,
-        display_position: position,
+        display_position: places.and_then(|v| v.first().copied()).unwrap_or(position),
         mode,
         font,
         height,
         size_hint,
-        contours: contours(b, p)?,
+        contours,
     })
 }
 
@@ -213,15 +255,18 @@ pub fn read(b: &[u8], tags: &HashMap<u32, String>, start: usize, end: usize) -> 
     };
     let handles: Vec<_> = payloads(b, tags, "sgTextHandle")
         .into_iter()
-        .filter(|&(_, p)| b.get(p..p + 6) == Some(&[0, 0, 0xff, 0xff, 0xff, 0xff]))
+        // the first two bytes are a small number of the handle's own
+        .filter(|&(_, p)| b.get(p + 1..p + 6) == Some(&[0, 0xff, 0xff, 0xff, 0xff]))
         .collect();
     if handles.is_empty() {
         return (false, Vec::new());
     }
-    let texts = payloads(b, tags, "moDimText_c")
-        .into_iter()
-        .filter(|&(p, _)| handles.iter().any(|&(h, _)| p > h && p - h < 4096))
-        .filter_map(|(_, p)| text(b, p, tags))
+    // Each lettering is a counted string followed by its place and outlines. Only the first is
+    // sure to carry a class number the reader knows, and the whole layout is checked, so every
+    // string after the first handle is tried.
+    let first = handles[0].0;
+    let texts = memmem::find_iter(&b[first..], &[0xff, 0xfe, 0xff])
+        .filter_map(|p| text(b, first + p, tags))
         .collect();
     (true, texts)
 }
@@ -308,6 +353,45 @@ mod tests {
             assert_eq!(t.height, (mode == 1).then_some(0.008));
             assert_eq!(t.font.as_deref(), (mode == 1).then_some("Example font"));
         }
+    }
+
+    #[test]
+    fn places_contours_in_sketch_coordinates() {
+        let tags = HashMap::from([(0x8010, "utCharFormat_c".to_string())]);
+        let b = record(1, false);
+        let (_, texts) = read(&b, &tags, 0, b.len());
+        assert_eq!(texts[0].contours[0][0].points[0], [1.0, 2.0, 0.0]);
+        // letter by letter: each character's own place, whatever the size of the character format
+        let mut table = Vec::new();
+        for n in [0u32, 1, 2] {
+            table.extend(n.to_le_bytes());
+        }
+        for f in [5.0f64, 6.0, 0.0, 7.0, 8.0, 0.0] {
+            table.extend(f.to_le_bytes());
+        }
+        for n in [0u32, 1] {
+            table.extend(n.to_le_bytes());
+        }
+        for longer in [false, true] {
+            let mut b = record(1, false);
+            b.extend(&table);
+            if longer {
+                let p = memmem::find(&b, &0.008f64.to_le_bytes()).unwrap() + 12;
+                b.splice(p..p, [0; 4]);
+            }
+            let (_, texts) = read(&b, &tags, 0, b.len());
+            assert_eq!(texts[0].contours[0][0].points[0], [7.0, 8.0, 0.0]);
+            assert_eq!(texts[0].display_position, [7.0, 8.0, 0.0]);
+        }
+    }
+
+    #[test]
+    fn reads_every_lettering_after_the_handle() {
+        let mut b = record(1, false);
+        let p = memmem::find(&b, &wide("R")).unwrap();
+        b.extend(b[p..].to_vec());
+        let tags = HashMap::from([(0x8010, "utCharFormat_c".to_string())]);
+        assert_eq!(read(&b, &tags, 0, b.len()).1.len(), 2);
     }
 
     #[test]

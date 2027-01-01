@@ -1376,19 +1376,41 @@ three doubles for the displayed position and a layout discriminator. In mode 1
 a declaration of or a reference to `utCharFormat_c` precedes a counted UTF-16 font
 name and the format block. A positive double at the start of that block is the
 height in metres. Negative values were observed with a following integer hint.
-The hint's units and the other format fields are unresolved. In mode 3 there is
-a short numeric block in place of the inline font information.
+The hint's units and the other format fields are unresolved. The format block ends 100 bytes after the
+height, 104 in some older files, and a class tag of 0x7fff before the contour
+table adds four bytes. In mode 3 there is a short numeric block (a zero 16-bit
+word, a 32-bit 0 or 2 and four doubles) in place of the inline font information.
 
 Both layouts contain a contour table. It stores a contour count, segments per
 contour, the kind and point count of each segment, then planar triples of
 doubles. Kind 1 stores two points and kind 2 stores intermediate samples.
 Adjacent segments share endpoints, including closure. Multiple public files
 contain these tables, and two saves of one public part have identical contour
-tables despite different font names. Two other checked files with solid
-lettering place the endpoints on the saved solid when the stored position is
-added to the points in the sketch's frame. This has not established the transform
-for all records. The exact curves between samples and references for text on a
-path remain open. Neither reader uses the saved solid as a source of lettering.
+tables despite different font names.
+
+A second table can follow the contours: two 32-bit flags (0 or 1), a character
+count, one triple per character giving its place in the sketch, and the number
+of contours each character owns. A character's contours are stored relative to
+its place, already turned to follow it. Without this table they are relative to
+the display position. With these rules every endpoint lies on a vertex of the
+saved solid (within 1e-7 mm) in eleven checked files.
+
+A sketch can hold several texts. Lettering that a cut or boss takes is placed
+only when all its endpoints are saved vertices on one of the sketch's possible
+planes. Lettering that no solid feature takes, or that only a wrap takes, is
+placed on the sketch's chosen plane from its record. The saved samples are joined
+by the cubic with chord-length parameters and zero curvature at both ends: in
+checked cuts the saved solid's spline edges are exactly that curve (the Python
+reader still joins them by straight lines). Text on a path remains open.
+
+### Wrap
+
+`moEmboss_c` holds the wrap's thickness: after a run of more than 36 zero bytes
+come a 16-bit class number, a 32-bit 1, the thickness as a double in metres, a
+32-bit 0 or 1 (its meaning is open), a 32-bit 0, a 16-bit tag and zeros.
+Fourteen public and private files contain the record. The converter does not use
+it: the face is not decoded, and SolidCraft's emboss walls run parallel where
+the saved solids' run toward the wrapped face's axis.
 
 ### Display states
 

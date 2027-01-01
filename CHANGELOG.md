@@ -30,6 +30,9 @@ Each release has a survey log in `logs/survey-<version>.md`.
   gear parts had an unread pattern for it.
 - A circular pattern of fillets or chamfers whose copies fall on each other rounds each edge once,
   as one feature: one private gear part now rebuilds with the right shape.
+- Read sketch text in more layouts, with several texts in one sketch and each character at its own
+  place, so lettering lands where the saved solid has it, and draw curved letters as the curve
+  the saved solid has.
 - Read a draft whose neutral plane is stored on its own (one public part; it does not pass yet).
 - Keep a centred rectangle's sides straight where the file's curve records draw them so; they were
   read as arcs about the centre.

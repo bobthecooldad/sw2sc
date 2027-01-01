@@ -41,6 +41,26 @@ def test_stored_contours_and_path_layout():
         assert (t.font, t.height) == (("Example font", .008) if mode == 1 else (None, None))
 
 
+def test_contours_are_placed_in_sketch_coordinates():
+    tags = {0x8010: "utCharFormat_c"}
+    t = sketchtext.read(record(), tags, 0, len(record()))[1][0]
+    assert t.contours[0][0].points[0] == (1., 2., 0.)
+    # letter by letter: each character's own place replaces the text's, whatever the format's size
+    table = struct.pack("<3I", 0, 1, 2) + struct.pack("<6d", 5., 6., 0., 7., 8., 0.) + struct.pack("<2I", 0, 1)
+    for longer in (False, True):
+        b = record() + table
+        if longer:
+            b = b.replace(struct.pack("<dI", .008, 0) + bytes(88), struct.pack("<dI", .008, 0) + bytes(92))
+        t = sketchtext.read(b, tags, 0, len(b))[1][0]
+        assert t.contours[0][0].points[0] == (7., 8., 0.) == t.display_position
+
+
+def test_every_lettering_after_the_handle_is_read():
+    b = record()
+    b += b[b.index(wide("R")):]
+    assert len(sketchtext.read(b, {0x8010: "utCharFormat_c"}, 0, len(b))[1]) == 2
+
+
 def test_incomplete_and_open_contours_are_not_accepted():
     for b in (record()[:-1], record(broken=True)):
         found, texts = sketchtext.read(b, {0x8010: "utCharFormat_c"}, 0, len(b))
@@ -65,7 +85,7 @@ def test_font_declared_at_the_start_of_the_format_record():
 
 
 def test_text_plane_needs_all_endpoints_and_one_distinct_saved_placement():
-    points = [(0., 0., 0.), (1., 0., 0.)]
+    points = [(.5, 0., 0.), (1.5, 0., 0.)]
     text = SimpleNamespace(mode=1, font="Example font", height=.008,
                            display_position=(.5, 0., 0.),
                            contours=[[SimpleNamespace(points=points)]])
@@ -82,7 +102,7 @@ def test_text_plane_needs_all_endpoints_and_one_distinct_saved_placement():
 
 def test_unique_saved_text_plane_writes_frozen_native_text_link():
     text = sketchtext.Text("R", (.5, 0., 0.), 1, "Example font", .008, 0,
-                           [[sketchtext.Segment(1, [(0., 0., 0.), (1., 0., 0.)])]])
+                           [[sketchtext.Segment(1, [(.5, 0., 0.), (1.5, 0., 0.)])]])
     frame = (((1., 0., 0.), (0., 1., 0.), (0., 0., 1.)), (0., 0., 0.), "source frame")
     duplicate = (frame[0], frame[1], "duplicate frame")
     shifted = (frame[0], (0., 1., 0.), "other placement")
@@ -114,7 +134,7 @@ def test_unique_saved_text_plane_writes_frozen_native_text_link():
 def test_promote_saved_text_without_hiding_other_unread_entities():
     frame = (features.FRONT, (0., 0., 0.), "source frame")
     text = sketchtext.Text("R", (.5, 0., 0.), 1, "Example", .008, 0,
-                           [[sketchtext.Segment(1, [(0., 0., 0.), (1., 0., 0.)])]])
+                           [[sketchtext.Segment(1, [(.5, 0., 0.), (1.5, 0., 0.)])]])
 
     def source():
         sk = features.Sketch("Sketch", 0)

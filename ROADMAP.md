@@ -182,12 +182,11 @@ references. Three readable trees still fell back after rebuild search. Use the f
 and a reference-shape comparison to investigate these cases. Imported geometry and source
 histories without editable features remain separate outcomes.
 
-Both readers retain stored sketch text contours in the layouts described in
-[the clean-room notes](docs/clean-room.md#sketch-lettering). Source placement, curves between
-samples and path references still need verification before the converter can deliver editable text.
-The placement gate accepts a frame only when all stored endpoints match the saved solid and there is
-exactly one distinct matching placement. Both converters promote such sketches and retain the saved
-samples as frozen text-linked lines. Full part shape and dimension checks still block acceptance.
+Both readers read stored sketch text contours and where each character sits, as described in
+[the clean-room notes](docs/clean-room.md#sketch-lettering). Lettering that a cut or boss takes must
+match the saved solid's vertices; other lettering is placed from its record. The saved samples are
+joined by natural cubics (Python: straight lines). Text on a path is open. Wrap is not rebuilt:
+SolidCraft's emboss walls run parallel where the saved solid's run toward the wrapped face's axis.
 
 ## Priority 2: rebuild search and deterministic diagnosis
 

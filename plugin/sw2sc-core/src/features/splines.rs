@@ -276,6 +276,75 @@ fn drop_curves(sk: &mut Sketch, gone: &HashSet<String>) {
     sk.curve_of = sk.curve_of.iter().filter_map(|(k, v)| Some((k.clone(), name.get(v)?.clone()))).collect();
 }
 
+/// The cubic through lettering's stored samples: chord length parameters and no curvature at the
+/// ends, as the saved solids' edges have it.
+pub fn natural(q: &[P]) -> Option<(Vec<P>, Vec<f64>)> {
+    let n = q.len();
+    if !(3..=256).contains(&n) { return None; }
+    let mut t = vec![0.0; n];
+    for i in 1..n {
+        let d = dist(q[i], q[i - 1]);
+        if !d.is_finite() || d <= 1e-14 { return None; }
+        t[i] = t[i - 1] + d;
+    }
+    let total = t[n - 1];
+    for v in &mut t { *v /= total; }
+    let mut knots = vec![0.0; 4];
+    knots.extend_from_slice(&t[1..n - 1]);
+    knots.extend([1.0; 4]);
+    let m = n + 2;
+    // one row per sample, and no curvature at either end
+    let mut a = vec![vec![0.0; m + 2]; m];
+    for (i, &u) in t.iter().enumerate() {
+        let span = if i == n - 1 { m - 1 } else { i + 3 };
+        let mut basis = [1.0, 0.0, 0.0, 0.0];
+        for j in 1..=3 {
+            let mut saved = 0.0;
+            for r in 0..j {
+                let (right, left) = (knots[span + r + 1] - u, u - knots[span + r + 1 - j]);
+                let tmp = basis[r] / (right + left);
+                basis[r] = saved + right * tmp;
+                saved = left * tmp;
+            }
+            basis[j] = saved;
+        }
+        let row = &mut a[if i == 0 { 0 } else if i == n - 1 { m - 1 } else { i + 1 }];
+        row[span - 3..=span].copy_from_slice(&basis);
+        (row[m], row[m + 1]) = q[i];
+    }
+    let (first, second) = (knots[4], knots[5]);
+    a[1][0] = 1.0 / first;
+    a[1][1] = -1.0 / first - 1.0 / second;
+    a[1][2] = 1.0 / second;
+    let (last, before) = (1.0 - knots[m - 1], 1.0 - knots[m - 2]);
+    a[m - 2][m - 1] = 1.0 / last;
+    a[m - 2][m - 2] = -1.0 / last - 1.0 / before;
+    a[m - 2][m - 3] = 1.0 / before;
+    for c in 0..m {
+        let p = (c..m.min(c + 5)).max_by(|&x, &y| a[x][c].abs().total_cmp(&a[y][c].abs()))?;
+        a.swap(c, p);
+        if a[c][c].abs() < 1e-12 { return None; }
+        let pivot = a[c].clone();
+        for row in a.iter_mut().take(m.min(c + 5)).skip(c + 1) {
+            let f = row[c] / pivot[c];
+            if f == 0.0 { continue; }
+            for (x, y) in row.iter_mut().zip(&pivot).skip(c) { *x -= f * y; }
+        }
+    }
+    let mut poles = vec![(0.0, 0.0); m];
+    for i in (0..m).rev() {
+        let (mut x, mut y) = (a[i][m], a[i][m + 1]);
+        for j in i + 1..m {
+            x -= a[i][j] * poles[j].0;
+            y -= a[i][j] * poles[j].1;
+        }
+        poles[i] = (x / a[i][i], y / a[i][i]);
+    }
+    poles[0] = q[0];
+    poles[m - 1] = q[n - 1];
+    Some((poles, knots))
+}
+
 /// Return cubic control points and the full knot vector for the interpolant.
 /// Reject non-finite, repeated, or numerically singular input.
 pub fn cubic(q: &[(f64, f64)]) -> Option<(Vec<(f64, f64)>, Vec<f64>)> {
@@ -349,6 +418,20 @@ pub fn cubic(q: &[(f64, f64)]) -> Option<(Vec<(f64, f64)>, Vec<f64>)> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn lettering_cubic_goes_through_its_samples_without_end_curvature() {
+        let q = [(0.0, 0.0), (1.0, 2.0), (3.0, 3.0), (6.0, 2.0), (7.0, 0.0)];
+        let (poles, knots) = super::natural(&q).unwrap();
+        assert_eq!((poles.len(), knots.len()), (7, 11));
+        for (i, &u) in knots[3..8].iter().enumerate() {
+            let k = (3..7).rev().find(|&k| knots[k] <= u && knots[k] < knots[k + 1]).unwrap();
+            let p = super::polar(3, &knots, &poles, k, &[u; 3]);
+            assert!(super::dist(p, q[i]) < 1e-9);
+        }
+        let (a, b, c) = (poles[0], poles[1], poles[2]);
+        assert!(((b.0 - a.0) / knots[4] - (c.0 - b.0) / knots[5]).abs() < 1e-9);
+    }
+
     use super::*;
 
     #[test]
