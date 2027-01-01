@@ -5,6 +5,9 @@ Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
 
+- Edges of long threads and coils follow every turn: a curve taken from a surface was sampled at
+  too few points, and a point of an intersection sent to another turn is no longer kept. Three
+  parts that opened as loose surfaces now open as solids.
 - Take a region curve number with no record, between two parts of one line, as that line, and tell
   apart two regions of the same curves by their sides (34 parts have such sketches; none newly passes).
 - A cylinder face between two edges, one doubling back round it (a thread run out into its

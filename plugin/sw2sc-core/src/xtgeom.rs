@@ -551,7 +551,18 @@ impl<'a> Converter<'a> {
         while dense.len() < 33 {
             dense = double(&dense)?;
         }
-        let (fixed, left) = self.onto_intersection(n, dense)?;
+        let (mut fixed, left) = self.onto_intersection(n, dense.clone())?;
+        // (a point sent a good part of a step away, and far further than the others moved, went
+        // to another sheet of a surface that winds round and comes close again)
+        let step = dense.windows(2).map(|w| dist(w[0], w[1])).fold(0.0, f64::max);
+        let mut moved: Vec<f64> = fixed.iter().zip(&dense).map(|(a, b)| dist(*a, *b)).collect();
+        moved.sort_by(f64::total_cmp);
+        let usual = moved[moved.len() / 2];
+        for (f, q) in fixed.iter_mut().zip(&dense) {
+            if dist(*f, *q) > (0.1 * step).max(20.0 * usual) {
+                *f = *q;
+            }
+        }
         if left == 0 {
             return Ok(fixed);
         }
@@ -673,6 +684,11 @@ impl<'a> Converter<'a> {
             }
             // (an interpolant that swings out between its points is not taken)
             let len = |p: &[V]| p.windows(2).map(|w| dist(w[0], w[1])).sum::<f64>();
+            // (nor samples that went to and fro: each landed somewhere on a surface, no longer
+            // along one line)
+            if len(&q) > 1.1 * len(&pts) + SNAP_TOL {
+                break;
+            }
             match interp(&q) {
                 Ok(c2) => {
                     let (lo2, hi2) = c2.domain();
@@ -1130,7 +1146,7 @@ impl<'a> Converter<'a> {
         } else {
             let (f, dom) = self.curve_fn(cidx)?;
             let (a, b) = dom.ok_or(GeomError(format!("unbounded {}", n.name)))?;
-            (0..=64).map(|i| f.at(a + (b - a) * i as f64 / 64.0)).collect()
+            samples_along(|s| f.at(s), a, b)
         };
         if !sense {
             pts.reverse();
@@ -2879,6 +2895,34 @@ fn resample(pts: &[V], k: usize) -> Vec<V> {
     (0..k).map(|i| pts[py_round_half_even(i as f64 * step)]).collect()
 }
 
+/// The angle a polyline turns through from its first segment to its last, in radians.
+fn turning(pts: &[V]) -> f64 {
+    pts.windows(3).map(|w| dot(unit(sub(w[1], w[0])), unit(sub(w[2], w[1]))).clamp(-1.0, 1.0).acos()).filter(|a| a.is_finite()).sum()
+}
+
+/// A curve sampled at 64 steps, or finer where it turns so far between them (a helix of many
+/// turns) that the samples would not tell its shape.
+fn samples_along(at: impl Fn(f64) -> V, a: f64, b: f64) -> Vec<V> {
+    let sample = |n: usize| -> Vec<V> { (0..=n).map(|i| at(a + (b - a) * i as f64 / n as f64)).collect() };
+    // the sharpest bend at the point halfway along a step, which sees a whole turn in a step
+    let bend = |n: usize, pts: &[V]| {
+        pts.windows(2).enumerate().map(|(i, w)| {
+            let m = at(a + (b - a) * (i as f64 + 0.5) / n as f64);
+            dot(unit(sub(m, w[0])), unit(sub(w[1], m))).clamp(-1.0, 1.0).acos()
+        }).filter(|x| x.is_finite()).fold(0.0, f64::max)
+    };
+    let mut n = 64;
+    let mut pts = sample(n);
+    if bend(n, &pts) <= 0.7 {
+        return pts;
+    }
+    while n < 4096 && bend(n, &pts) > 0.125 {
+        n *= 2;
+        pts = sample(n);
+    }
+    pts
+}
+
 /// Python's `round(x)` (half to even).
 fn py_round_half_even(x: f64) -> usize {
     let r = x.round();
@@ -2997,8 +3041,10 @@ fn fit_between(pts: &[V], start: Option<V>, end: Option<V>) -> Result<Curve, Geo
     // (a vertex next to a sample, or a closed polyline started where it ends: two points almost
     // one at an end, which the interpolant swings out between; the inner one goes)
     q = drop_near(&q);
-    if q.len() > 240 {
-        q = resample(&q, 240);
+    // (a curve winding many times round, a long thread's, needs points for every turn)
+    let cap = ((turning(&q) / 0.25) as usize).clamp(240, 2000);
+    if q.len() > cap {
+        q = resample(&q, cap);
     }
     if q.len() == 2 {
         let mid = add(q[0], mul(sub(q[1], q[0]), 0.5));
@@ -3078,6 +3124,21 @@ fn drop_near(q: &[V]) -> Vec<V> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_helix_of_many_turns_is_sampled_and_fitted_turn_by_turn() {
+        use std::f64::consts::TAU;
+        let at = |s: f64| [0.005 * (55.0 * TAU * s).cos(), 0.005 * (55.0 * TAU * s).sin(), 0.08 * s];
+        let pts = super::samples_along(at, 0.0, 1.0);
+        let c = super::fit_between(&pts, Some(at(0.0)), Some(at(1.0))).unwrap();
+        let (lo, hi) = c.domain();
+        for i in 0..2000 {
+            let q = super::v3(&c.at(lo + (hi - lo) * i as f64 / 2000.0));
+            assert!((q[0].hypot(q[1]) - 0.005).abs() < 2e-6, "{i}: {q:?}");
+        }
+        // a curve of a turn or two keeps its 64 steps
+        assert_eq!(super::samples_along(|s| at(s / 40.0), 0.0, 1.0).len(), 65);
+    }
+
     use super::*;
 
     #[test]
