@@ -4140,6 +4140,10 @@ fn from_offset_span(f: &Feature, offset_mm: f64) -> Option<f64> {
     }
 }
 
+fn from_pair_rank(recorded_direction: Option<&str>, direction: &str, edges_off: i64) -> (bool, i64) {
+    (recorded_direction.is_some_and(|recorded| recorded != direction), edges_off)
+}
+
 /// Complete designs, built feature by feature (see the Python's `_sequential`).
 fn sequential(ctx: &mut Ctx, choices: &Choices, sink: &mut Sink) -> bool {
     use std::f64::consts::PI;
@@ -5521,20 +5525,20 @@ fn retry_planes(ctx: &mut Ctx, sh: &Shared, i: usize, f: &Feature, choices: &Cho
 /// Another of the sketch's recorded planes on which a cut, run the other way from the other end,
 /// takes as much as on this one and leaves at least a fifth fewer edges off the part: a sketch
 /// mirrored on its face takes the same volume, and only the part's edges tell it apart.
-fn mirrored_plane(ctx: &mut Ctx, f: &Feature, choices: &Choices, picks: &Picks, vol: Option<f64>, ranked: &[(i64, Attempt, GeoKey)]) -> Option<usize> {
+fn mirrored_plane(ctx: &mut Ctx, f: &Feature, choices: &Choices, picks: &Picks, vol: Option<f64>, ranked: &[((bool, i64), Attempt, GeoKey)]) -> Option<usize> {
     let others = profile_plane_alternatives(ctx.feats, f, &ctx.planes);
     let before = vol?;
-    let mut order: Vec<&(i64, Attempt, GeoKey)> = ranked.iter().collect();
+    let mut order: Vec<&((bool, i64), Attempt, GeoKey)> = ranked.iter().collect();
     order.sort_by_key(|x| x.0);
     // (the best of this plane's ways that takes material)
-    let (off, a, volume) = order.into_iter().find_map(|(off, a, _)| {
+    let (off, a, volume) = order.into_iter().find_map(|(rank, a, _)| {
         let mut c2 = choices.clone();
         c2.insert(f.name.clone(), json!([a.5, a.4]));
         let mut p = picks.clone();
         if let Some(st) = a.7 { p = p.with(&format!("start:{}", f.name), json!(st)); }
         if let Some(sp) = a.6 { p = p.with(&format!("span:{}", f.name), json!(sp)); }
         let volume = ctx.prefix(&c2, &p, &f.name).1.filter(|e| e.errors.is_empty())?.volume?;
-        (!extrude_unchanged(before, volume, "cut", None)).then_some((*off, a, volume))
+        (!extrude_unchanged(before, volume, "cut", None)).then_some((rank.1, a, volume))
     })?;
     let other_way = match a.5 { "positive" => "negative", "negative" => "positive", _ => return None };
     let profile = f.profile.clone()?;
@@ -6283,9 +6287,10 @@ fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Pick
             });
             if !from_pairs.is_empty() {
                 // tried before the sketch's plane: those leaving more of the part's edges first
-                let mut ranked: Vec<(i64, Attempt, GeoKey)> = Vec::new();
+                let mut ranked: Vec<((bool, i64), Attempt, GeoKey)> = Vec::new();
                 for (side, open, long) in &ways {
                     for op in &ops {
+                        let recorded = extrudeends::recorded_direction(&f, *op, normal);
                         for &(direction, span, start) in &from_pairs {
                             if ctx.late() { return false; }
                             let a: Attempt = (*side, *open, long.clone(), None, *op, direction, span, Some(start), None);
@@ -6296,7 +6301,7 @@ fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Pick
                             let (d, r) = ctx.prefix(&c2, &p, &f.name);
                             if !ok_at(ctx, sh, &r, i) { continue; }
                             let key = geometry_key(r.as_ref().unwrap());
-                            ranked.push((edges_off(ctx, &d), a, key));
+                            ranked.push((from_pair_rank(recorded, direction, edges_off(ctx, &d)), a, key));
                         }
                     }
                 }
@@ -6321,7 +6326,7 @@ fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Pick
                 ranked.retain(|x| { let new = !seen.contains(&x.2); seen.push(x.2.clone()); new });
                 ranked.truncate(8);
                 if std::env::var_os("SW2SC_TRACE").is_some() {
-                    for (off, a, _) in ranked.iter().take(6) {
+                    for ((_, off), a, _) in ranked.iter().take(6) {
                         eprintln!("trace: {}: from {:?}, {:?} {} deep: {off} mm of edges off the part", f.name, a.7, a.6, a.5);
                     }
                 }
@@ -9575,6 +9580,16 @@ mod tests {
     }
 
     use super::{on_edges, Product};
+
+    #[test]
+    fn from_offset_pairs_keep_recorded_direction_ahead_of_edge_score() {
+        use super::from_pair_rank;
+        let expected = Some("positive");
+        let mut ways = [("negative", 875_i64), ("positive", 1183_i64)];
+        ways.sort_by_key(|(direction, edges)| from_pair_rank(expected, direction, *edges));
+        assert_eq!(ways[0].0, "positive");
+        assert_eq!(from_pair_rank(None, "negative", 875), (false, 875));
+    }
 
     /// The whole product at once, in itertools.product's order (what `Product` replaced).
     fn product(sizes: &[usize]) -> Vec<Vec<usize>> {

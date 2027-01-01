@@ -5,6 +5,8 @@ Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
 
+- Try the direction the file records first for a cut or boss that starts at an offset: one
+  public part rebuilds in about a third of the time.
 - Assembly import: a SolidCraft fastener used in place of a Toolbox part is named, and given the
   part number, of the SolidWorks configuration (its designation), not SolidCraft's ISO name.
 - Recover parallel mates stored as two plain face references: 12 more joints on three public
