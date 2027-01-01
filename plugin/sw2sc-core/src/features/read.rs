@@ -4760,7 +4760,7 @@ fn tagged_faces(part: &crate::parasolid::Partition) -> std::collections::BTreeMa
     out
 }
 
-/// Each chamfer's own flat faces in the part's solid (see `tagged_faces`; kind 72), for the
+/// Each chamfer's own flat faces and cones in the part's solid (see `tagged_faces`; kind 72), for the
 /// rebuild search to check its edge choices against (see the Python `_chamfer_faces`).
 fn chamfer_faces(sw: &SwFile, feats: &mut [Feature]) {
     if !feats.iter().any(|f| f.kind == "chamfer") {
@@ -4773,8 +4773,11 @@ fn chamfer_faces(sw: &SwFile, feats: &mut [Feature]) {
     let mm = |p: [f64; 3]| p.map(|x| x * 1000.0);
     for f in feats.iter_mut().filter(|f| f.kind == "chamfer") {
         for (surf, face) in tagged.iter().filter(|(k, _)| k.0 == 72 && k.1 == f.fid as i64).flat_map(|(_, v)| v) {
-            if let Some(n) = part.get(*surf).filter(|n| n.name == "PLANE") {
+            let Some(n) = part.get(*surf) else { continue };
+            if n.name == "PLANE" {
                 f.own_faces.push((mm(n.v("pvec")), n.v("normal"), face_points(&part, *face).into_iter().map(mm).collect()));
+            } else if n.name == "CONE" {
+                f.own_cones.push((mm(n.v("pvec")), n.v("axis"), n.r("radius") * 1000.0, n.r("sin_half_angle")));
             }
         }
     }

@@ -565,6 +565,7 @@ class Feature:
     edge_lines: list = field(default_factory=list)  # for each edge, the line its two flat faces meet on (mm), from the face tags
     round_axes: list = field(default_factory=list)  # a fillet's (chamfer's) own faces in the part's solid, where all are cylinders (cones): [point, axis, radius], mm
     own_faces: list = field(default_factory=list)  # a chamfer's own flat faces in the part's solid: (point, normal, vertices), mm
+    own_cones: list = field(default_factory=list)  # likewise its own cones: (point on the axis, axis, radius there, sine of the half angle), mm
     draft_deg: float | None = None   # a draft's angle
     draft_faces: list = field(default_factory=list)  # faces after the neutral face in the record
     draft_selection: tuple | None = None  # side source id, side count, neutral source id
@@ -1825,8 +1826,8 @@ def _plane_line(p1, n1, p2, n2):
 
 
 def _chamfer_faces(sw, feats) -> None:
-    """Each chamfer's own flat faces in the part's solid (kind 72 of `_tagged_faces`), for the
-    rebuild search to check its edge choices against, never a source of the edges."""
+    """Each chamfer's own flat faces and cones in the part's solid (kind 72 of `_tagged_faces`), for
+    the rebuild search to check its edge choices against, never a source of the edges."""
     chamfers = [f for f in feats if f.kind == "chamfer"]
     if not chamfers:
         return
@@ -1836,6 +1837,9 @@ def _chamfer_faces(sw, feats) -> None:
         f.own_faces = [(mm(fl["pvec"]), list(fl["normal"]), [mm(p) for p in fl["face_points"]])
                        for k, v in sorted(tagged.items()) if k[0] == 72 and k[1] == f.fid
                        for nm, fl in v if nm == "PLANE"]
+        f.own_cones = [(mm(fl["pvec"]), list(fl["axis"]), fl["radius"] * 1000, fl["sin_half_angle"])
+                       for k, v in sorted(tagged.items()) if k[0] == 72 and k[1] == f.fid
+                       for nm, fl in v if nm == "CONE"]
 
 
 def _edge_lines(sw, feats) -> None:

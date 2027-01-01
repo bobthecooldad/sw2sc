@@ -5,6 +5,9 @@ Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
 
+- A chamfer's edge choices are checked against its own cones in the part's solid too, not only its
+  flat faces, so a chamfer on round edges is no longer put on the wrong rim (two private parts now
+  rebuild from their features).
 - Edges of long threads and coils follow every turn: a curve taken from a surface was sampled at
   too few points, and a point of an intersection sent to another turn is no longer kept. Three
   parts that opened as loose surfaces now open as solids.

@@ -2652,7 +2652,7 @@ pub(super) fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, p
                 load_ref_edges(ctx);
                 fillets::rounded_first(&mut cands, ctx.ref_edges.as_deref().unwrap_or(&[]));
             }
-            if f.kind == "chamfer" && ctx.feats.iter().any(|x| x.kind == "chamfer" && !x.own_faces.is_empty()) {
+            if f.kind == "chamfer" && ctx.feats.iter().any(|x| x.kind == "chamfer" && !(x.own_faces.is_empty() && x.own_cones.is_empty())) {
                 by_own_faces(ctx, &d, &f, &mut cands);
             }
             // an edge flange: where its bend starts on the edge, and which way it bends

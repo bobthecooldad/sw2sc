@@ -1337,6 +1337,26 @@ def _made_by(face, ends, back):
     return far is not None and any(abs(far - d) < 0.01 for d in back)
 
 
+def _cone_made_by(cone, on, back):
+    """Whether chamfering the round edge through `on` (its start, middle and end), set back by
+    `back`, could have left this cone: the edge goes round the cone's axis, just off the cone, one
+    setback from the circle the cone is given at, which is where the chamfer ends on one of its two
+    faces."""
+    tol = 0.01
+    p, axis, radius, sine = cone
+
+    def place(q):   # (distance from the axis, distance along it)
+        w = [q[i] - p[i] for i in range(3)]
+        t = sum(w[i] * axis[i] for i in range(3))
+        return math.sqrt(max(sum(x * x for x in w) - t * t, 0.0)), t
+    r, t = place(on[1])
+    if r < tol or any(abs(x - y) > 1e-3 for q in (on[0], on[2]) for x, y in zip(place(q), (r, t))):
+        return False
+    off = abs((r - radius) * math.sqrt(max(1 - sine * sine, 0.0)) - t * sine)
+    far = math.hypot(r - radius, t)
+    return tol < off < max(back) - tol and any(abs(far - d) < tol for d in back)
+
+
 def _on_plane(built, face):
     """Whether a built face lies in the plane of one of the part's faces."""
     p, n, _corners = face
@@ -1367,11 +1387,12 @@ def _by_own_faces(cli, design, tmp, f, feats, found):
     chamfer's faces (and none of this one's) may be taken out: SolidWorks can keep naming an edge
     that was since given to another chamfer. Those that could have made more of this one's faces go
     first, then those with fewer of a later one's edges, then those with more edges, then those with
-    fewer edges that made no face (a face may be gone since)."""
+    fewer edges that made no face (a face may be gone since). The faces are flat ones on straight
+    edges and cones on round ones."""
     from . import fillets
     at = next((i for i, g in enumerate(feats) if g.name == f.name), 0)
-    later = [g for g in feats[at + 1:] if g.kind == "chamfer" and g.own_faces]
-    if not f.own_faces and not later:
+    later = [g for g in feats[at + 1:] if g.kind == "chamfer" and (g.own_faces or g.own_cones)]
+    if not f.own_faces and not f.own_cones and not later:
         return found
 
     def backs(g):
@@ -1387,7 +1408,8 @@ def _by_own_faces(cli, design, tmp, f, feats, found):
 
     def fits(g, name):
         e = edges.get(name)
-        return e is not None and any(_made_by(face, e[1:], backs(g)) for face in g.own_faces)
+        return e is not None and (any(_made_by(face, e[1:], backs(g)) for face in g.own_faces)
+                                  or any(_cone_made_by(c, (e[1], e[0], e[2]), backs(g)) for c in g.own_cones))
     own = [n for n in edges if fits(f, n)]
     # a chamfer with faces of its own that no edge here could have made: an earlier step left its
     # edges gone
@@ -1396,6 +1418,9 @@ def _by_own_faces(cli, design, tmp, f, feats, found):
     if f.own_faces and not any(_near_edge(face, e[1:], reach) is not None for face in f.own_faces for e in edges.values()):
         return []
     claimed = {n for n in edges if n not in own and any(fits(g, n) for g in later)}
+    # (cones that fit no edge here, cut back since or on a slanted corner, say nothing of the sets)
+    if not f.own_faces and not own and not claimed:
+        return found
 
     def names(s):
         return frozenset(n for _mid, n in s[0])
@@ -1412,6 +1437,8 @@ def _by_own_faces(cli, design, tmp, f, feats, found):
         chosen = names(solution)
         lines = [edges[n][1:] for n in chosen if n in edges]
         lost = sum(not any(_made_by(face, e, backs(f)) for e in lines) for face in f.own_faces)
+        rings = [(edges[n][1], edges[n][0], edges[n][2]) for n in chosen if n in edges]
+        lost += sum(not any(_cone_made_by(c, e, backs(f)) for e in rings) for c in f.own_cones)
         return lost, len(chosen & claimed), -min(len(chosen), count), len(chosen - set(own))
     return sorted(list(found) + more, key=key)
 
@@ -3901,7 +3928,7 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                     yield from advance(choices, p2, r['volume'])
         flips = [False, True] if f.kind == "chamfer" and (f.chamfer_mm2 is not None or abs(f.chamfer_deg - 45) > 1e-6) else [False]
         found = fillets.rounded_first(fillets.candidates(d, f, feats, cli, tmp, picked.get(""), ref_edges), ref_edges)
-        if f.kind == "chamfer" and any(g.kind == "chamfer" and g.own_faces for g in feats):
+        if f.kind == "chamfer" and any(g.kind == "chamfer" and (g.own_faces or g.own_cones) for g in feats):
             found = _by_own_faces(cli, d, tmp, f, feats, found)
         if f.name in rounds_gone:
             # SolidCraft can't build it: kept suppressed, on the edges that fit best

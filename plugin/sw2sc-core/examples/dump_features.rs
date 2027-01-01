@@ -52,6 +52,7 @@ fn feature(f: &Feature) -> Value {
         "chamfer_deg": f.chamfer_deg, "chamfer_mm2": f.chamfer_mm2, "chamfer_dim2": f.chamfer_dim2, "hole": f.hole, "alt_kind": f.alt_kind, "own_body": f.own_body, "from_face": f.from_face,
         "edge_lines": f.edge_lines, "round_axes": f.round_axes.iter().map(|(p, a, r)| json!([p, a, r])).collect::<Vec<_>>(),
         "own_faces": f.own_faces.iter().map(|(p, n, c)| json!([p, n, c])).collect::<Vec<_>>(),
+        "own_cones": f.own_cones.iter().map(|(p, a, r, s)| json!([p, a, r, s])).collect::<Vec<_>>(),
         "mirror_face": f.mirror_face.as_ref().map(face), "mirror_planes": f.mirror_planes.iter().map(frame).collect::<Vec<_>>(),
         "thread": f.thread, "pattern": f.pattern, "thin_mm": f.thin_mm, "alt_thin_mm": f.alt_thin_mm, "dome_mm": f.dome_mm, "path": f.path, "translate": f.translate, "rib": f.rib, "scale": f.scale,
         "draft_deg": f.draft_deg, "draft_selection": f.draft_selection, "move_selection": f.move_selection, "move_mm": f.move_mm, "move_translation": f.move_translation, "variable_radii_mm": f.variable_radii_mm, "variable_edge_ids": f.variable_edge_ids, "variable_radius_points": f.variable_radius_points, "variable_edge_controls": f.variable_edge_controls,

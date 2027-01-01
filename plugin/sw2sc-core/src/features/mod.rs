@@ -493,6 +493,8 @@ impl Sketch {
 
 /// A flat face of the part's solid: (a point on it, its normal, its vertices), mm.
 pub type OwnFace = ([f64; 3], [f64; 3], Vec<[f64; 3]>);
+/// A chamfer's own cone in the part's solid: (a point on its axis, axis, radius there, sine of its half angle), mm.
+pub type OwnCone = ([f64; 3], [f64; 3], f64, f64);
 
 #[derive(Clone, Debug, Default)]
 pub struct Feature {
@@ -659,6 +661,8 @@ pub struct Feature {
     /// A chamfer's own flat faces in the part's solid, where any survive: what the search's edge
     /// choices are checked against (never a source of the edges).
     pub own_faces: Vec<OwnFace>,
+    /// Likewise its own cones, each made on a round edge.
+    pub own_cones: Vec<OwnCone>,
     /// A draft's angle (degrees).
     pub draft_deg: Option<f64>,
     /// Earlier side source id, side count, and neutral-end source id.

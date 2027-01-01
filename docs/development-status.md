@@ -1,5 +1,17 @@
 # Development working log
 
+## 2027-01-01: chamfers on round edges
+
+- Problem: a chamfer's record names four rims of a part made of two stacked tubes, and the saved
+  solid has three chamfers. The search put them on a bore's bottom rim in place of an outer one.
+  Edge sets were already checked against the chamfer's own faces, but only flat ones.
+- Change: the chamfer's own cones are read as well. A round edge fits a cone where it goes round the
+  cone's axis, lies off the cone by less than the setback, and is one setback from the circle the
+  cone is given at. As with flat faces this only orders and completes the sets the record gives:
+  the shape check still decides. Where no cone fits an edge, nothing changes.
+- Result: two private parts with such a chamfer rebuild from all 5 features (SolidCraft 0.79.0).
+  The 11 private parts with a chamfer that rebuilt before all still rebuild.
+
 ## 2026-12-29: projected points, shell construction and import edges
 
 - Feature placement now remaps sketch references in through-point planes. Projected corners are

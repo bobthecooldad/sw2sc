@@ -574,11 +574,12 @@ pub(super) fn surfaces_off(ctx: &mut Ctx, d: &Value) -> (i64, i64) {
 /// chamfer's faces (and none of this one's) may be taken out: SolidWorks can keep naming an edge
 /// that was since given to another chamfer. Those that could have made more of this one's faces go
 /// first, then those with fewer of a later one's edges, then those with more edges, then those
-/// with fewer edges that made no face (a face may be gone since).
+/// with fewer edges that made no face (a face may be gone since). The faces are flat ones on straight
+/// edges and cones on round ones.
 pub(super) fn by_own_faces(ctx: &mut Ctx, d: &Value, f: &Feature, cands: &mut Vec<fillets::Solution>) {
     let at = ctx.feats.iter().position(|x| x.name == f.name).unwrap_or(0);
-    let later: Vec<Feature> = ctx.feats[at + 1..].iter().filter(|x| x.kind == "chamfer" && !x.own_faces.is_empty()).cloned().collect();
-    if f.own_faces.is_empty() && later.is_empty() {
+    let later: Vec<Feature> = ctx.feats[at + 1..].iter().filter(|x| x.kind == "chamfer" && !(x.own_faces.is_empty() && x.own_cones.is_empty())).cloned().collect();
+    if f.own_faces.is_empty() && f.own_cones.is_empty() && later.is_empty() {
         return;
     }
     let backs = |f: &Feature| {
@@ -589,9 +590,15 @@ pub(super) fn by_own_faces(ctx: &mut Ctx, d: &Value, f: &Feature, cands: &mut Ve
     let edges: IndexMap<String, (Value, [f64; 3], [f64; 3])> = listed.iter()
         .filter_map(|e| Some((e["name"].as_str()?.to_string(), (e["mid"].clone(), v3(&e["start"]), v3(&e["end"])))))
         .collect();
-    let fits = |g: &Feature, name: &str| edges.get(name).is_some_and(|e| g.own_faces.iter().any(|face| made_by(face, &(e.1, e.2), backs(g))));
+    let fits = |g: &Feature, name: &str| edges.get(name).is_some_and(|e| {
+        g.own_faces.iter().any(|face| made_by(face, &(e.1, e.2), backs(g))) || g.own_cones.iter().any(|c| cone_made_by(c, &[e.1, v3(&e.0), e.2], backs(g)))
+    });
     let own: Vec<&String> = edges.keys().filter(|n| fits(f, n)).collect();
     let claimed: HashSet<&String> = edges.keys().filter(|n| !own.contains(n) && later.iter().any(|g| fits(g, n))).collect();
+    // (cones that fit no edge here, cut back since or on a slanted corner, say nothing of the sets)
+    if f.own_faces.is_empty() && own.is_empty() && claimed.is_empty() {
+        return;
+    }
     let names = |s: &fillets::Solution| s.0.iter().map(|e| e.1.clone()).collect::<std::collections::BTreeSet<String>>();
     let count = f.edges.len();
     let mut more: Vec<fillets::Solution> = Vec::new();
@@ -621,14 +628,16 @@ pub(super) fn by_own_faces(ctx: &mut Ctx, d: &Value, f: &Feature, cands: &mut Ve
     cands.sort_by_cached_key(|s| {
         let set = names(s);
         let lines: Vec<_> = set.iter().filter_map(|n| edges.get(n)).map(|e| (e.1, e.2)).collect();
+        let rings: Vec<_> = set.iter().filter_map(|n| edges.get(n)).map(|e| [e.1, v3(&e.0), e.2]).collect();
         let back = backs(f);
-        let lost = f.own_faces.iter().filter(|face| !lines.iter().any(|l| made_by(face, l, back))).count();
+        let lost = f.own_faces.iter().filter(|face| !lines.iter().any(|l| made_by(face, l, back))).count()
+            + f.own_cones.iter().filter(|c| !rings.iter().any(|e| cone_made_by(c, e, back))).count();
         let taken = set.iter().filter(|n| claimed.contains(n)).count();
         let idle = set.iter().filter(|n| !own.contains(n)).count();
         (lost, taken, std::cmp::Reverse(set.len().min(count)), idle)
     }); // stable
     if std::env::var_os("SW2SC_TRACE").is_some() {
-        eprintln!("trace: {}: {} own faces, edges that fit them {own:?}, later chamfers' {claimed:?}; first sets {:?}", f.name, f.own_faces.len(),
+        eprintln!("trace: {}: {} own faces, edges that fit them {own:?}, later chamfers' {claimed:?}; first sets {:?}", f.name, f.own_faces.len() + f.own_cones.len(),
             cands.iter().take(3).map(|c| c.0.iter().map(|e| &e.1).collect::<Vec<_>>()).collect::<Vec<_>>());
     }
 }
@@ -646,6 +655,27 @@ pub(super) fn on_plane(built: &Value, face: &crate::features::OwnFace) -> bool {
 /// face is further from the edge than the setback, with one that far.
 pub(super) fn made_by(face: &crate::features::OwnFace, ends: &([f64; 3], [f64; 3]), back: [f64; 2]) -> bool {
     near_edge(face, ends, back[0].max(back[1])) && back.iter().any(|d| (furthest(face, ends) - d).abs() < 0.01)
+}
+
+/// Whether chamfering the round edge through `on` (its start, middle and end), set back by `back`,
+/// could have left this cone: the edge goes round the cone's axis, just off the cone, one setback
+/// from the circle the cone is given at, which is where the chamfer ends on one of its two faces.
+pub(super) fn cone_made_by(cone: &crate::features::OwnCone, on: &[[f64; 3]; 3], back: [f64; 2]) -> bool {
+    const TOL: f64 = 0.01;
+    let (p, axis, radius, sine) = cone;
+    // (distance from the axis, distance along it)
+    let place = |q: &[f64; 3]| {
+        let w = [0, 1, 2].map(|i| q[i] - p[i]);
+        let t = dot(&w, axis);
+        ((dot(&w, &w) - t * t).max(0.0).sqrt(), t)
+    };
+    let (r, t) = place(&on[1]);
+    if r < TOL || [&on[0], &on[2]].iter().any(|q| (place(q).0 - r).abs() > 1e-3 || (place(q).1 - t).abs() > 1e-3) {
+        return false;
+    }
+    let off = ((r - radius) * (1.0 - sine * sine).max(0.0).sqrt() - t * sine).abs();
+    let far = (r - radius).hypot(t);
+    off > TOL && off < back[0].max(back[1]) - TOL && back.iter().any(|d| (far - d).abs() < TOL)
 }
 
 /// How far the furthest corner of a face is from the line of an edge.
@@ -1016,4 +1046,32 @@ pub(super) fn on_solid(ctx: &mut Ctx, f: &Feature, p: &Picks, r: &Option<Eval>) 
         return None;
     }
     Some(p.with(&key, json!(b)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cone_made_by;
+
+    /// A whole circle about Z as SolidCraft lists an edge: start, middle and end.
+    fn ring(r: f64, z: f64) -> [[f64; 3]; 3] {
+        [[r, 0.0, z], [-r, 0.0, z], [r, 0.0, z]]
+    }
+
+    #[test]
+    fn a_cone_is_made_on_the_round_edge_beside_it_only() {
+        // a tube of radii 3 and 6, 10 high, its outer rims and its top bore rim chamfered by 1
+        let edges = [ring(6.0, 10.0), ring(6.0, 0.0), ring(3.0, 10.0), ring(3.0, 0.0)];
+        let half = 0.5f64.sqrt();
+        let cones = [
+            ([0.0, 0.0, 10.0], [0.0, 0.0, -1.0], 5.0, half),
+            ([0.0, 0.0, 1.0], [0.0, 0.0, 1.0], 6.0, half),
+            ([0.0, 0.0, 9.0], [0.0, 0.0, 1.0], 3.0, half),
+        ];
+        for (i, cone) in cones.iter().enumerate() {
+            let on: Vec<usize> = (0..4).filter(|&k| cone_made_by(cone, &edges[k], [1.0, 1.0])).collect();
+            assert_eq!(on, [i]);
+        }
+        assert!(!cone_made_by(&cones[0], &edges[0], [2.0, 2.0]));
+        assert!(!cone_made_by(&cones[0], &[[6.0, -1.0, 10.0], [6.0, 0.0, 10.0], [6.0, 1.0, 10.0]], [1.0, 1.0]));
+    }
 }
