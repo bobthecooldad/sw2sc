@@ -6306,6 +6306,9 @@ fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Pick
                     if let Some(k) = mirrored_plane(ctx, &f, choices, picks, vol, &ranked) {
                         let Some(profile) = f.profile.clone() else { return false };
                         let previous = ctx.planes.insert(profile.clone(), k);
+                        if std::env::var_os("SW2SC_TRACE").is_some() {
+                            eprintln!("trace: {}: its sketch mirrored on plane {k} fits the part's edges better", f.name);
+                        }
                         let p2 = picks.with(&format!("plane_retry:{}", f.name), json!("mirrored"));
                         let found = step(ctx, sh, i, choices, &p2, vol, sink);
                         match previous { Some(old) => ctx.planes.insert(profile, old), None => ctx.planes.remove(&profile) };
