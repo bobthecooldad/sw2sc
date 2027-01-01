@@ -5,6 +5,8 @@ Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
 
+- A thread cut into a bore of its own diameter keeps the bore and takes the source's thread form
+  and starting angle, where it was rebuilt as a narrower metric thread.
 - Compare faces without their body's name, which made matching multi-body parts read as different.
 - Take either side of a circle cut by a line through its centre, where the file names only the line and the circle.
 - Read a sketch that came in empty from the same configuration's other record of it: two public

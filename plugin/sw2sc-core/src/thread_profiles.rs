@@ -100,6 +100,66 @@ pub fn profile(feats: &[Feature], thread: &Feature) -> Option<Profile> {
     })
 }
 
+impl Profile {
+    /// Whether this is the profile of a thread cut outward from a bore of the
+    /// thread's own diameter, given a cylinder's radius, axis and a point on that axis.
+    pub fn cuts_bore(&self, diameter: f64, radius: f64, axis: V3, centre: V3) -> bool {
+        let tol = 1e-5_f64.max(self.pitch * 1e-5);
+        if (2.0 * radius - diameter).abs() > tol {
+            return false;
+        }
+        let from = [0, 1, 2].map(|k| self.origin[k] - centre[k]);
+        let along = dot(from, axis) / dot(axis, axis);
+        let radial = [0, 1, 2].map(|k| from[k] - along * axis[k]);
+        (dot(radial, radial).sqrt() - radius).abs() <= tol && dot(radial, self.x) >= radius * (1.0 - 1e-7)
+    }
+
+    /// SolidCraft's fields for the source's own thread form. Its major diameter
+    /// is the profile's tip, which leaves a bore of the thread's diameter in place.
+    pub fn write(&self, thread: &mut Value, diameter: f64, hand: &str) {
+        thread["designation"] = json!(format!("Custom {:.6}x{:.6}x60", diameter + 2.0 * self.depth, self.pitch));
+        thread["series"] = json!("custom");
+        thread["hand"] = json!(hand);
+        thread["start_on_face"] = json!(true);
+        thread["offset"] = json!(format!("{:.12}", self.width / 2.0));
+        thread["face_as_drawn"] = json!(true);
+    }
+
+    /// SolidCraft starts a thread's groove on the y axis of the frame its bore was
+    /// built on. Turn a bore drawn by concentric circles, which the turn leaves
+    /// where they were, so that the groove starts where the source's profile is.
+    fn turn_bore(&self, out: &mut [Value], diameter: f64) {
+        let radius = diameter / 2.0;
+        let tol = 1e-5_f64.max(self.pitch * 1e-5);
+        let centre = [0, 1, 2].map(|k| self.origin[k] - radius * self.x[k]);
+        for sketch in out.iter_mut().filter(|g| g["type"] == "sketch" && g["plane"]["type"] == "custom") {
+            let plane = &sketch["plane"]["plane"];
+            let (Some(x), Some(y), Some(o)) = (vector(&plane["x_dir"]), vector(&plane["y_dir"]), vector(&plane["origin"])) else {
+                continue;
+            };
+            let normal = cross(x, y);
+            let from = [0, 1, 2].map(|k| o[k] - centre[k]);
+            let along = dot(from, self.inward);
+            let concentric = |p: &Value| {
+                p["pos"].as_array().is_some_and(|p| p.iter().all(|v| v.as_f64().is_some_and(|v| v.abs() <= 1e-7)))
+            };
+            if dot(normal, self.inward).abs() < 1.0 - 1e-7
+                || (dot(from, from) - along * along).abs().sqrt() > tol
+                || !sketch["sketch"]["points"].as_array().is_some_and(|ps| ps.iter().all(concentric))
+                || !sketch["sketch"]["curves"].as_array().is_some_and(|cs| {
+                    cs.iter().all(|c| c["type"] == "circle")
+                        && cs.iter().any(|c| c["construction"] != true && c["r"].as_f64().is_some_and(|r| (r - radius).abs() <= tol))
+                })
+            {
+                continue;
+            }
+            sketch["plane"]["plane"]["y_dir"] = json!(self.x);
+            sketch["plane"]["plane"]["x_dir"] = json!(cross(self.x, normal));
+            return;
+        }
+    }
+}
+
 /// The thread's following plane and sketch describe the thread itself. Keep
 /// them available when evaluating a prefix that stops at the thread.
 pub(crate) fn prefix_end(feats: &[Feature], end: usize) -> usize {
@@ -119,6 +179,11 @@ pub fn apply(feats: &[Feature], out: &mut Vec<Value>, mut nid: i64) -> i64 {
         else {
             continue;
         };
+        if out[ti].as_object_mut().and_then(|m| m.remove("_source_profile_bore")).is_some() {
+            if let (Some(form), Some(diameter)) = (profile(feats, thread), thread.thread.get("diameter").and_then(Value::as_f64)) {
+                form.turn_bore(&mut out[..ti], diameter);
+            }
+        }
         let hand = out[ti]
             .as_object_mut()
             .and_then(|m| m.remove("_source_profile_hand"));
@@ -351,6 +416,21 @@ mod tests {
         sketch.planes.push((actual, "rotation in its plane reference".into()));
         assert_eq!(profile(&feats, &feats[1]).unwrap().origin, [-2.5, 0.0, 15.0]);
         assert_eq!(apply(&feats, &mut out, 4), 6);
+    }
+
+    #[test]
+    fn a_thread_in_its_bore_turns_the_bore_to_its_start() {
+        let (feats, mut out) = example();
+        let form = profile(&feats, &feats[1]).unwrap();
+        assert!(form.cuts_bore(5.0, 2.5, [0.0, 0.0, 1.0], [0.0, 0.0, 0.0]));
+        // a shaft on the other side of the profile, and a wider hole
+        assert!(!form.cuts_bore(5.0, 2.5, [0.0, 0.0, 1.0], [-5.0, 0.0, 0.0]));
+        assert!(!form.cuts_bore(5.0, 2.6, [0.0, 0.0, 1.0], [0.0, 0.0, 0.0]));
+        out[0]["plane"]["plane"] = json!({"origin":[0,0,15],"x_dir":[1,0,0],"y_dir":[0,-1,0]});
+        out[2]["_source_profile_bore"] = json!(true);
+        apply(&feats, &mut out, 4);
+        assert_eq!(out[0]["plane"]["plane"]["y_dir"], json!([-1.0, 0.0, 0.0]));
+        assert!(out[2].get("_source_profile_bore").is_none());
     }
 
     #[test]

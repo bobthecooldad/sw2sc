@@ -7697,8 +7697,21 @@ fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, picks: &Pick
                 // Opposite hands can have equal mass properties.
                 let face = [0,1,2].map(|k| form.origin[k]+form.inward[k]*0.1);
                 let start = [0,1,2].map(|k| form.origin[k]+form.inward[k]*0.001);
-                for hand in ["right", "left"] {
-                    let p2 = picks.with(&format!("thread:{}", f.name), json!([face, start, hand]));
+                let diameter = f.thread.get("diameter").and_then(Value::as_f64).unwrap_or(0.0);
+                let d0 = ctx.design(choices, picks, None);
+                let bore = ctx.body_faces(&d0).iter().any(|face| {
+                    face.get("cylinder").filter(|c| !c.is_null()).is_some_and(|c| {
+                        form.cuts_bore(diameter, c["radius"].as_f64().unwrap_or(0.0), v3(&c["axis"]), v3(&face["centroid"]))
+                    })
+                });
+                // a bore already there takes the source's form as it is; otherwise the blind
+                // bore before the thread is extended to carry it
+                for (hand, as_drawn) in [("right", true), ("left", true), ("right", false), ("left", false)] {
+                    if as_drawn && !bore {
+                        continue;
+                    }
+                    let pick = if as_drawn { json!([face, start, hand, "bore"]) } else { json!([face, start, hand]) };
+                    let p2 = picks.with(&format!("thread:{}", f.name), pick);
                     if try_pick(ctx, sh, i, choices, p2, &mut Vec::new(), true, sink) {
                         return true;
                     }

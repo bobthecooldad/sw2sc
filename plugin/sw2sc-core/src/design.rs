@@ -6951,7 +6951,15 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                 }
                 g["modeled"] = json!(true);
                 g["continuous_flanks"] = json!(true);
-                if let Some(hand) = got.get(2) { g["_source_profile_hand"] = hand.clone(); }
+                if let Some(hand) = got.get(2).and_then(Value::as_str) {
+                    match crate::thread_profiles::profile(feats, f).filter(|_| got.get(3).is_some()) {
+                        Some(form) => {
+                            form.write(&mut g, num("diameter"), hand);
+                            g["_source_profile_bore"] = json!(true);
+                        }
+                        None => g["_source_profile_hand"] = json!(hand),
+                    }
+                }
                 out.push(g);
             }
             "mirror" => {
