@@ -5,6 +5,8 @@ Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
 
+- Keep a centred rectangle's sides straight where the file's curve records draw them so; they were
+  read as arcs about the centre.
 - A thread cut into a bore of its own diameter keeps the bore and takes the source's thread form
   and starting angle, where it was rebuilt as a narrower metric thread.
 - Compare faces without their body's name, which made matching multi-body parts read as different.

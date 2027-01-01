@@ -392,7 +392,7 @@ fn read_sketch_once(
     }
     sk.region = region_curves(b, s, e, &tags);
     sk.chain = chain_points(b, s, e);
-    place_curves(sk, &curves, &plain);
+    place_curves(sk, &curves, &plain, &drawn_straight(b, s, e));
     counted_centres(sk, &curves);
     let partial: IndexMap<u16, Vec<u32>> = sk_partial(&curves);
     // (in a sketch with a line read with one end, not before the lines are read and completed: a
@@ -1737,7 +1737,7 @@ fn counted_centres(sk: &mut Sketch, curves: &IndexMap<(String, u16), Vec<u32>>) 
 }
 
 /// Lines, arcs and circles from the curves read, with each arc's and circle's centre.
-fn place_curves(sk: &mut Sketch, curves: &IndexMap<(String, u16), Vec<u32>>, plain: &[u32]) {
+fn place_curves(sk: &mut Sketch, curves: &IndexMap<(String, u16), Vec<u32>>, plain: &[u32], straight: &HashSet<(u32, u32)>) {
     let p = sk.points.clone();
     let d = |a: u32, c: u32| hypot(p[&a], p[&c]);
     let mut used: HashSet<u32> = HashSet::new();
@@ -1876,6 +1876,13 @@ fn place_curves(sk: &mut Sketch, curves: &IndexMap<(String, u16), Vec<u32>>, pla
                 sk.problems.push(format!("line {cid} has {} end points", ps.len()));
             }
         } else if ps.len() == 1 || ps.len() == 2 {
+            // a centred rectangle's side read as an arc: the centre is as far from one of its ends
+            // as from the other, so only the curve records say it is straight
+            if ps.len() == 2 && !curves.contains_key(&(LINE.to_string(), *cid)) && straight.contains(&(ps[0].min(ps[1]), ps[0].max(ps[1]))) {
+                sk.lines.push((ps[0], ps[1]));
+                sk.curve_of.insert(("arc".into(), *cid), format!("l{}", sk.lines.len()));
+                continue;
+            }
             let Some(c) = centre_for(&ps, &used) else {
                 // two ends and no point of the sketch as far from one as from the other: a line
                 // whose handle tag was taken for an arc's (a rectangle's four sides with their
@@ -4157,6 +4164,32 @@ pub(super) enum Ent {
     E(u16, u16, [u16; 6]),
 }
 
+/// The pairs of points the curve records join with a drawn straight line and with no arc.
+fn drawn_straight(b: &[u8], s: usize, e: usize) -> HashSet<(u32, u32)> {
+    let mut seen = HashSet::new();
+    let ids: Vec<Option<u32>> = entities(b, s, e).iter().filter_map(|x| match x {
+        Ent::P(id, _, _, located) => Some((*located && *id != 0xFFFF_FFFF && seen.insert(*id)).then_some(*id)),
+        _ => None,
+    }).collect();
+    let at = |k: u16| ids.get(k as usize).copied().flatten();
+    let (mut lines, mut rounds) = (HashSet::new(), HashSet::new());
+    for x in entities_on(b, s, e, true, None) {
+        let (a, c, flag, round) = match x {
+            Ent::S(_, a, c, flag, tail) => (a, c, flag, tail[1] == 0xFFFE),
+            Ent::E(a, c, tail) => (a, c, 0, tail[1] == 0xFFFE),
+            Ent::P(..) => continue,
+        };
+        let (Some(p), Some(q)) = (at(a), at(c)) else { continue };
+        if round {
+            rounds.insert((p.min(q), p.max(q)));
+        } else if flag == 1 && p != q {
+            lines.insert((p.min(q), p.max(q)));
+        }
+    }
+    lines.retain(|x| !rounds.contains(x));
+    lines
+}
+
 /// The line at each position of the sketch's list of curve records, by which newer files name
 /// lines in dimensions: (first end, last end, whether it lies on a model edge, whether it is
 /// construction), None for a curve that is no line read.
@@ -6246,5 +6279,22 @@ mod placed_point_tests {
         assert_eq!([16, 17, 18, 19].map(|id| sk.points[&id]), [(-0.0254, 0.0225), (1.0, 1.0), (0.0, 1.0), (0.0, 0.0)]);
         let curves: Vec<_> = entities(&b, 0, b.len()).into_iter().filter_map(|x| match x { Ent::S(id, a, c, flag, _) => Some((id, a, c, flag)), _ => None }).collect();
         assert_eq!(curves, vec![(16, 30, 6, 1), (17, 30, 6, 0)]);
+    }
+}
+
+#[cfg(test)]
+mod straight_side_tests {
+    use super::*;
+
+    #[test]
+    fn a_side_the_records_draw_straight_is_a_line_though_a_centre_fits() {
+        // a square's side about its centre, numbered as an arc by its handles
+        let curves: IndexMap<(String, u16), Vec<u32>> = [((ARC.to_string(), 0), vec![1, 2])].into_iter().collect();
+        for (straight, lines, arcs) in [(HashSet::from([(1, 2)]), 1, 0), (HashSet::new(), 0, 1)] {
+            let mut sk = Sketch::new("s", 0);
+            sk.points.extend([(1, (-0.01, 0.01)), (2, (0.01, 0.01)), (3, (0.0, 0.0))]);
+            place_curves(&mut sk, &curves, &[3], &straight);
+            assert_eq!((sk.lines.len(), sk.arcs.len()), (lines, arcs));
+        }
     }
 }
