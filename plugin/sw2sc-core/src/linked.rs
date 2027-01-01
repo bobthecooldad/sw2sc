@@ -510,12 +510,17 @@ fn library_part(doc: &Doc, folder: &Path, runner: &Runner, done: &mut PartDone) 
     let inspect = json!({"command": "document.inspect", "params": {"measure": true, "bodies": true, "sketch_counts": false, "history": false}});
     let work = runner.dir.join(format!("part-{}.json", runner.n.fetch_add(1, Ordering::Relaxed)));
     let written = (|| -> Result<Option<([[f64; 4]; 4], usize, bool)>, String> {
+        // the assembly calls the fastener what SolidWorks did: its configuration is its designation
+        let called = doc.configuration.trim();
+        let mut insert = m.params();
+        insert["name"] = json!(called);
         let r = runner.run(None, &[
-            json!({"command": "parts.insert", "params": m.params()}),
+            json!({"command": "parts.insert", "params": insert}),
+            json!({"command": "component.metadata.set", "params": {"component": called, "part_number": called}}),
             inspect.clone(),
             json!({"command": "file.save_as", "params": {"path": work, "format": "json", "overwrite": true}}),
         ])?;
-        let Some(local) = bounds_of(&r[1]["bodies"]).and_then(|have| fasteners::placement(m.family, &have, &want, m.fit)) else { return Ok(None) };
+        let Some(local) = bounds_of(&r[2]["bodies"]).and_then(|have| fasteners::placement(m.family, &have, &want, m.fit)) else { return Ok(None) };
         let saved = std::fs::read(&work).map_err(|e| e.to_string())?;
         let mut design = as_part_file(serde_json::from_slice(&saved).map_err(|e| e.to_string())?);
         design["name"] = json!(doc.name);

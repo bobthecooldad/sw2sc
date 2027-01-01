@@ -5,6 +5,8 @@ Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
 
+- Assembly import: a SolidCraft fastener used in place of a Toolbox part is named, and given the
+  part number, of the SolidWorks configuration (its designation), not SolidCraft's ISO name.
 - Recover parallel mates stored as two plain face references: 12 more joints on three public
   assemblies, with no part moved.
 - Recover distance mates stored as two plain face references whose faces are the saved distance
