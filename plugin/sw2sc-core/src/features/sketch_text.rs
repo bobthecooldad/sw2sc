@@ -250,6 +250,7 @@ fn text(b: &[u8], p: usize, tags: &HashMap<u32, String>) -> Option<Text> {
 
 /// Return whether a text handle exists and any records whose contours could be read.
 pub fn read(b: &[u8], tags: &HashMap<u32, String>, start: usize, end: usize) -> (bool, Vec<Text>) {
+    let whole = b;
     let Some(b) = b.get(start..end.min(b.len())) else {
         return (false, Vec::new());
     };
@@ -258,17 +259,19 @@ pub fn read(b: &[u8], tags: &HashMap<u32, String>, start: usize, end: usize) -> 
         // the first two bytes are a small number of the handle's own
         .filter(|&(_, p)| b.get(p + 1..p + 6) == Some(&[0, 0xff, 0xff, 0xff, 0xff]))
         .collect();
-    if handles.is_empty() {
-        return (false, Vec::new());
-    }
     // Each lettering is a counted string followed by its place and outlines. Only the first is
     // sure to carry a class number the reader knows, and the whole layout is checked, so every
-    // string after the first handle is tried.
-    let first = handles[0].0;
+    // string after the first handle is tried. A later sketch's handle may carry only a class
+    // number the reader doesn't know; where an earlier sketch named the class, every string of
+    // the sketch is tried.
+    if handles.is_empty() && memmem::find(&whole[..start], b"sgTextHandle").is_none() {
+        return (false, Vec::new());
+    }
+    let first = handles.first().map_or(0, |h| h.0);
     let texts = memmem::find_iter(&b[first..], &[0xff, 0xfe, 0xff])
         .filter_map(|p| text(b, first + p, tags))
-        .collect();
-    (true, texts)
+        .collect::<Vec<_>>();
+    (!handles.is_empty() || !texts.is_empty(), texts)
 }
 
 #[cfg(test)]

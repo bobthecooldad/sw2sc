@@ -497,7 +497,7 @@ pub type OwnFace = ([f64; 3], [f64; 3], Vec<[f64; 3]>);
 #[derive(Clone, Debug, Default)]
 pub struct Feature {
     /// sketch / boss / cut / revolve / revcut / fillet / chamfer / hole / mirror / pattern /
-    /// thread / dome / sweep / sweepcut / shell / draft / import / sheetrule / sheetbase / sheetconvert / sheettab / sheetedge / sheetcorner / sheetunfold / sheetrefold / absorbed / tbd
+    /// thread / dome / sweep / sweepcut / framemember / shell / draft / import / sheetrule / sheetbase / sheetconvert / sheettab / sheetedge / sheetcorner / sheetunfold / sheetrefold / absorbed / tbd
     pub kind: String,
     pub name: String,
     pub offset: usize,
@@ -626,6 +626,8 @@ pub struct Feature {
     pub combine_bodies: Vec<u32>,
     /// A sweep's path sketch (its profile sketch is `profile`).
     pub path: Option<String>,
+    /// A structural member path line and its decoded built-in profile dimensions.
+    pub frame_member: Option<FrameMemberData>,
     /// A loft's profile sketches, in the order it goes through them.
     pub sections: Vec<String>,
     /// A loft profile that is a face of the body instead of a sketch.
@@ -682,6 +684,27 @@ pub struct Feature {
     /// A solid made sheet metal whose bends' edges could not all be read (its bends found from
     /// its faces instead).
     pub bends_unread: bool,
+}
+
+/// A straight structural member expressed with SolidCraft's `frame.member` command.
+/// Each command profile field holds its SolidWorks dimension name and measured millimetres.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FrameMemberData {
+    pub line: String,
+    pub point_handle: u16,
+    pub profile_kind: String,
+    pub angle_deg: f64,
+    pub mirror: bool,
+    pub dimensions: IndexMap<String, (String, f64)>,
+    pub section_sketch: String,
+    pub orientations: IndexMap<usize, FrameMemberOrientation>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct FrameMemberOrientation {
+    pub angle_deg: f64,
+    pub swap_dimensions: bool,
+    pub mirror: bool,
 }
 
 /// A sheet-metal rule's values (mm, unitless k-factor).

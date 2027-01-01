@@ -5,6 +5,9 @@ Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
 
+- Read weldment members and absorb weldment containers; write `frame_member` where the path and
+  profile orientation are established.
+- A shell opens several faces where the part keeps little of them, not only one.
 - Edges of long threads and coils follow every turn: a curve taken from a surface was sampled at
   too few points, and a point of an intersection sent to another turn is no longer kept. Three
   parts that opened as loose surfaces now open as solids.
@@ -14,6 +17,8 @@ Each release has a survey log in `logs/survey-<version>.md`.
   by the side the record gives (one private part now rebuilds from its features).
 - The memory limit of the conversion tools counts the processes a tool starts too: under a virtual
   environment's `python.exe`, which only starts the real one, it never applied.
+- Read weldment members and absorb weldment containers; write `frame_member` where the path and
+  profile orientation are established.
 - Take a region curve number with no record, between two parts of one line, as that line, and tell
   apart two regions of the same curves by their sides (34 parts have such sketches; none newly passes).
 - A cylinder face between two edges, one doubling back round it (a thread run out into its

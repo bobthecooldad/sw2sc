@@ -151,6 +151,20 @@ pub(super) fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, p
             }
         }
     }
+    // Lettering is taken as a list of its outer loops, which can fill a letter's hole: else as
+    // every region of the sketch.
+    if matches!(f.kind.as_str(), "boss" | "cut") && f.selected_loops.is_none() && f.regions.is_none() {
+        if let Some(profile) = f.profile.as_deref() {
+            let tried = format!("letters_tried:{profile}");
+            if picks.get(&tried).is_none()
+                && ctx.by_fname(profile).and_then(|g| g.sketch.as_ref()).is_some_and(|sk| sk.saved_text_plane.is_some()) {
+                let base = picks.with(&tried, json!(true));
+                if step(ctx, sh, i, choices, &base, vol, sink) { return true; }
+                if ctx.late() { return false; }
+                return step(ctx, sh, i, choices, &base.with(&format!("letters:{profile}"), json!("all")), vol, sink);
+            }
+        }
+    }
     // A sketch can bound a region with short pieces of its full circle, or
     // with the concentric circles alone. Keep the recorded reading as a candidate.
     if matches!(f.kind.as_str(), "boss" | "cut") && !f.from_face && f.thin_mm.is_none()
@@ -1200,9 +1214,27 @@ pub(super) fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, p
             let faces = ctx.body_faces(&d0);
             let mut flat: Vec<&Value> = faces.iter().filter(|x| x.get("plane_normal").is_some_and(|n| !n.is_null())).collect();
             flat.sort_by_key(|x| !fits_face(x, &want, &d0));
+            // a shell may open several faces: those the part keeps little of, together first
+            if ctx.ref_faces.is_none() {
+                let reference = ctx.reference.clone();
+                ctx.ref_faces = Some(fillets::body_faces(&reference, ctx.ev));
+            }
+            let theirs = ctx.ref_faces.as_deref().unwrap_or(&[]);
+            let mut gone: Vec<(&Value, f64)> = flat.iter().map(|&x| (x, kept_of(x, theirs))).filter(|x| x.1 < 0.5).collect();
+            gone.sort_by(|a, b| a.1.total_cmp(&b.1));
+            gone.truncate(4);
+            let mut open: Vec<Vec<&Value>> = Vec::new();
+            if gone.len() > 2 {
+                open.push(gone.iter().map(|x| x.0).collect());
+            }
+            for (a, x) in gone.iter().enumerate() {
+                open.extend(gone[a + 1..].iter().map(|y| vec![x.0, y.0]));
+            }
+            open.extend(flat.into_iter().take(16).map(|x| vec![x]));
             let mut seen = Vec::new();
-            for face in flat.into_iter().take(16) {
-                let p2 = picks.with(&format!("shell:{}", f.name), json!([face["point"]]));
+            for faces in open {
+                let points: Vec<&Value> = faces.iter().map(|x| &x["point"]).collect();
+                let p2 = picks.with(&format!("shell:{}", f.name), json!(points));
                 if try_pick(ctx, sh, i, choices, p2, &mut seen, true, sink) {
                     return true;
                 }
@@ -4120,4 +4152,15 @@ fn loft_face_points(ctx: &mut Ctx, f: &Feature, d: &Value) -> Vec<Value> {
             kind == "end" && of == id && (face.side || matches!((face.v, which.as_str()), (0, "start" | "bottom") | (1, "top" | "end")))
         })
     }).filter(|x| !x["plane_normal"].is_null() && x["point"].is_array()).map(|x| json!({"at": x["point"], "normal": x["plane_normal"]})).collect()
+}
+
+/// How much of a flat face's area the reference solid still has on its plane, facing its way.
+fn kept_of(face: &Value, theirs: &[Value]) -> f64 {
+    let v = |x: &Value, k: &str| [0, 1, 2].map(|i| x[k][i].as_f64().unwrap_or(0.0));
+    let (n, p) = (v(face, "plane_normal"), v(face, "point"));
+    let area: f64 = theirs.iter().filter(|x| {
+        let (m, q) = (v(x, "plane_normal"), v(x, "point"));
+        (0..3).map(|i| m[i] * n[i]).sum::<f64>() > 0.9999 && (0..3).map(|i| (q[i] - p[i]) * n[i]).sum::<f64>().abs() < 1e-3
+    }).filter_map(|x| x["area"].as_f64()).sum();
+    area / face["area"].as_f64().filter(|a| *a > 0.0).unwrap_or(1.0)
 }
