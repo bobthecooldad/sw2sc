@@ -4107,7 +4107,8 @@ fn loft_face_points(ctx: &mut Ctx, f: &Feature, d: &Value) -> Vec<Value> {
     ctx.body_faces(d).into_iter().filter(|x| {
         let named = x["name"].as_str().unwrap_or("");
         fillets::faces_in(&format!("{named}|{named}"), d).is_some_and(|((kind, of, which), _)| {
-            kind == "end" && of == id && matches!((face.v, which.as_str()), (0, "start" | "bottom") | (1, "top" | "end"))
+            // (a profile named by the faces beside it is an edge of either cap)
+            kind == "end" && of == id && (face.side || matches!((face.v, which.as_str()), (0, "start" | "bottom") | (1, "top" | "end")))
         })
     }).filter(|x| !x["plane_normal"].is_null() && x["point"].is_array()).map(|x| json!({"at": x["point"], "normal": x["plane_normal"]})).collect()
 }

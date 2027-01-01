@@ -59,6 +59,18 @@ pub fn face_profiles(recs: &[Record], start: usize, end: usize) -> Vec<(usize, u
     out
 }
 
+/// The one sketch a loft's span names after 12 zero bytes, where no profile record is read.
+pub fn named_sketch(b: &[u8], start: usize, end: usize, sketches: &[u32]) -> Option<u32> {
+    let mut out = Vec::new();
+    for w in b[start.min(b.len())..end.min(b.len())].windows(16) {
+        let id = u32::from_le_bytes([w[12], w[13], w[14], w[15]]);
+        if w[..12].iter().all(|&x| x == 0) && sketches.contains(&id) && !out.contains(&id) {
+            out.push(id);
+        }
+    }
+    (out.len() == 1).then(|| out[0])
+}
+
 /// A guide curve touches every profile, so a profile sketch with more than one plane read is on
 /// the one that puts most of its corners on the guides' ends: that one is tried first.
 pub fn planes_on_guides(feats: &mut [Feature], sections: &[String], guides: &[String]) {
@@ -101,6 +113,15 @@ mod tests {
         let recs = [rec(40, "moCompProfile_c"), rec(100, "moCompProfile_c"), rec(160, "moWireContact_c"),
                     rec(200, "moCompProfile_c"), rec(260, "moCompProfile_c")];
         assert_eq!(read_loft(&b, &recs, 0, 400, &[7, 9, 11], false), (vec![7, 9], vec![11]));
+    }
+
+    #[test]
+    fn a_span_naming_one_sketch_gives_it() {
+        let mut b = vec![0u8; 200];
+        b[62] = 7;
+        assert_eq!(named_sketch(&b, 0, 200, &[7, 9]), Some(7));
+        b[122] = 9;
+        assert_eq!(named_sketch(&b, 0, 200, &[7, 9]), None);
     }
 
     #[test]

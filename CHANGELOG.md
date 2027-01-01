@@ -5,10 +5,11 @@ Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
 
+- Read a loft from the edge of an extrusion's cap to a sketch, where its records name only faces
+  beside that edge: the rebuild tries either cap. One local motor now rebuilds from its features.
 - Read a sketch-driven pattern whose points form a grid with the seed at a corner, as a rectangular pattern (neither test part passes yet).
 - A loft whose sketches each hold several circles takes one circle of each, where the writer
   passed them all and SolidCraft refused the loft.
-
 - Read sketch blocks: a profile made of its own curves with copies of a block placed and turned on
   it is now read as one profile (19 local parts that used to open as their stored solid).
 - Refuse damaged or crafted files instead of crashing, looping or running out of memory (stream and chain lengths, curve and surface sizes, saved paths that climb out of the parts folder), and stop a fillet naming many sizes from building millions of combinations.

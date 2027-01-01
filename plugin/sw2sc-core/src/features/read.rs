@@ -3247,6 +3247,25 @@ fn read_stream(sw: &SwFile, stream: &str) -> Option<Vec<Feature>> {
                         f.sections.push(x.name.clone());
                     }
                 }
+                // a sketch and the edge of an extrusion's cap: its records name only faces beside
+                // it, all of that one extrusion (which cap: tried in the rebuild)
+                if f.section_face.is_none() && faces.is_empty() {
+                    let only = if f.sections.is_empty() { super::lofts::named_sketch(b, r.offset, end, &ids) } else { None };
+                    let (mut at, mut sources) = (r.offset, Vec::new());
+                    while let Some(m) = face_ref_at(b, end, at) {
+                        at = m.4 + 1;
+                        if out.iter().any(|x| x.fid == m.1 && (x.kind == "boss" || x.kind == "cut")) && !sources.contains(&m.1) {
+                            sources.push(m.1);
+                        }
+                    }
+                    if sources.len() == 1 && (f.sections.len() == 1 || only.is_some()) {
+                        f.section_face = Some(FaceRef { side: true, fid: sources[0], v: 0 });
+                        if let Some(x) = only.and_then(|id| out.iter_mut().find(|x| x.kind == "sketch" && x.fid == id)) {
+                            x.sketch.as_mut().unwrap().used = true;
+                            f.sections.push(x.name.clone());
+                        }
+                    }
+                }
             }
             if f.sections.len() + usize::from(f.section_face.is_some()) < 2 {
                 f.kind = "tbd".into();
