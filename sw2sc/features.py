@@ -2263,8 +2263,8 @@ def _place_by_profile(after: list) -> None:
 def _own_later_sketches(feats: list, kw: str) -> None:
     """Bind an extrude to its explicitly named sketch, moving a later sketch ahead of it.
 
-    An intervening sketch can be a picture or an unused sketch. A single child in
-    KeyWords identifies the consumed sketch independently of stream order.
+    An earlier one replaces the sketch the feature was given only if no other record
+    names that one: an intervening sketch can be a picture or an unused sketch.
     """
     heads = {}
     for m in re.finditer(r"<[A-Za-z]+\b[^>]*\bDissectableChildren=\"[^\"]*\"[^>]*>", kw):
@@ -2278,6 +2278,10 @@ def _own_later_sketches(feats: list, kw: str) -> None:
         if len(matches) != 1:
             continue
         own = matches[0]
+        if feats.index(own) < i and any(s.kind == "sketch" and s.name == f.profile
+                                        and any(n != f.name and c == s.fid for n, c in heads.items())
+                                        for s in feats):
+            continue
         if feats.index(own) > i:
             feats.remove(own)
             feats.insert(i, own)

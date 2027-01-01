@@ -4116,7 +4116,8 @@ mod scale_factor_tests {
 }
 
 /// Bind a boss or cut to the one sketch its KeyWords record names. A later sketch is moved
-/// ahead of the feature. An intervening sketch can be a picture or an unused sketch.
+/// ahead of the feature. An earlier one replaces the sketch the feature was given only if no
+/// other record names that one: an intervening sketch can be a picture or an unused sketch.
 fn own_later_sketches(out: &mut Vec<Feature>, kw: &str) {
     let head = Regex::new(r#"<[A-Za-z]+\b[^>]*\bDissectableChildren="([^"]*)"[^>]*>"#).unwrap();
     let name = Regex::new(r#"\bName="([^"]*)""#).unwrap();
@@ -4131,7 +4132,14 @@ fn own_later_sketches(out: &mut Vec<Feature>, kw: &str) {
     while i < out.len() {
         let wanted = (out[i].kind == "boss" || out[i].kind == "cut").then(|| consumed.get(&out[i].name)).flatten();
         let matches: Vec<_> = wanted.map(|&id| (0..out.len()).filter(|&j| out[j].kind == "sketch" && out[j].fid == id && out[j].sketch.as_ref().is_some_and(|s| !s.points.is_empty())).collect()).unwrap_or_default();
+        // The sketch the feature holds now is another record's own: leave it there.
+        let owned = out[i].profile.as_ref().and_then(|p| out.iter().find(|f| f.kind == "sketch" && f.name == *p))
+            .is_some_and(|s| consumed.iter().any(|(n, &id)| id == s.fid && *n != out[i].name));
         if let [j] = matches[..] {
+            if j < i && owned {
+                i += 1;
+                continue;
+            }
             let used = out[j].name.clone();
             if j > i {
                 let sketch = out.remove(j);
@@ -6002,6 +6010,8 @@ mod tests {
         assert_eq!(feats[2].profile.as_deref(), Some("Profile"));
         feats[2].profile = Some("Intervening".into());
         own_later_sketches(&mut feats, r#"<Extrusion id="3" Name="Boss" DissectableChildren="1,2">"#);
+        assert_eq!(feats[2].profile.as_deref(), Some("Intervening"));
+        own_later_sketches(&mut feats, r#"<Extrusion id="4" Name="Other" DissectableChildren="2"><Extrusion id="3" Name="Boss" DissectableChildren="1">"#);
         assert_eq!(feats[2].profile.as_deref(), Some("Intervening"));
     }
 
