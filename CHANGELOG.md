@@ -5,6 +5,7 @@ Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
 
+- Read edge flanges that pick a repeated single face, and the faces a hem picks.
 - Read weldment members and absorb weldment containers; write `frame_member` where the path and
   profile orientation are established.
 - A shell opens several faces where the part keeps little of them, not only one.

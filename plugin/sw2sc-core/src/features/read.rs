@@ -181,6 +181,15 @@ fn kw_length(text: Option<&str>, b: &[u8], lo: usize, hi: usize, unit: &mut Opti
     kw_found(v, dec, b, lo, hi, unit).or_else(|| Some(v * unit.unwrap_or(1.0)))
 }
 
+/// A length shown in KeyWords whose exact value must also occur in this feature's bytes.
+/// Unlike `kw_length`, do not substitute the rounded display value when the source double is
+/// absent.
+fn kw_length_record(text: Option<&str>, b: &[u8], lo: usize, hi: usize, unit: &mut Option<f64>) -> Option<f64> {
+    let (v, dec) = shown_number(text?)?;
+    if v == 0.0 { return Some(0.0); }
+    kw_found(v, dec, b, lo, hi, unit)
+}
+
 /// The record's own double that rounds to a shown length, where one does (see `kw_length`).
 fn kw_found(v: f64, dec: i32, b: &[u8], lo: usize, hi: usize, unit: &mut Option<f64>) -> Option<f64> {
     let order: Vec<f64> = match *unit {
@@ -1305,6 +1314,54 @@ fn edge_groups(b: &[u8], raw: &[RawRef], s0: usize, end: usize) -> Vec<RawRef> {
         j = find_in(b, &GROUP_HEAD, inside[3].4 + 20, end);
     }
     out
+}
+
+/// A newer edge-flange layout writes one face reference four times, with its local edge indices
+/// in the final word. The four-reference groups are repeated in the record; `edge_groups` keeps
+/// one copy. Retain this layout only when every reference names the same face and every trailing
+/// index is distinct and small enough to be a local edge number.
+fn single_face_edge_groups(b: &[u8], start: usize, end: usize, fids: &HashSet<u32>, own: u32) -> Vec<(FaceRef, Vec<u32>)> {
+    let mut raw = Vec::new();
+    let mut at = start;
+    while let Some(r) = face_ref_at(b, end, at) {
+        at = r.4 + 24;
+        if fids.contains(&r.1) && r.1 != own { raw.push(r); }
+    }
+    let groups = edge_groups(b, &raw, start, end);
+    let mut out: Vec<(FaceRef, Vec<u32>)> = Vec::new();
+    for group in groups.chunks_exact(4) {
+        let first = group[0];
+        let same_face = group.iter().all(|r| r.0 == first.0 && r.1 == first.1 && r.2 == first.2);
+        let mut sorted: Vec<u32> = group.iter().map(|r| r.3).collect();
+        sorted.sort_unstable();
+        if !same_face || !sorted.iter().all(|&i| (1..=4096).contains(&i)) || sorted.windows(2).any(|w| w[0] == w[1]) {
+            continue;
+        }
+        let face = FaceRef { side: first.2 > 1 || first.3 >= 16, fid: first.1, v: first.2 };
+        let indices: Vec<u32> = group.iter().map(|r| r.3).collect();
+        if !out.iter().any(|(f, ids)| *f == face && *ids == indices) {
+            out.push((face, indices));
+        }
+    }
+    out
+}
+
+/// A hem's selected open edge: one side face followed by its two distinct end faces.
+fn hem_edge_refs(b: &[u8], start: usize, end: usize, fids: &HashSet<u32>, own: u32) -> Option<(FaceRef, [FaceRef; 2])> {
+    let mut raw = Vec::new();
+    let mut at = start;
+    while let Some(r) = face_ref_at(b, end, at) {
+        at = r.4 + 24;
+        if fids.contains(&r.1) && r.1 != own { raw.push(r); }
+    }
+    let [face, a, c] = raw.as_slice() else { return None };
+    if face.1 != a.1 || face.1 != c.1 || face.2 == a.2 || face.2 == c.2 || a.2 == c.2
+        || face.0 == a.0 || face.0 == c.0 || a.0 != c.0 || raw.iter().any(|r| r.3 >= 16)
+    { return None; }
+    Some((
+        FaceRef { side: false, fid: face.1, v: face.2 },
+        [FaceRef { side: false, fid: a.1, v: a.2 }, FaceRef { side: false, fid: c.1, v: c.2 }],
+    ))
 }
 
 /// The edges at the end of a fillet's references that don't come in fours (groups naming its own
@@ -2817,6 +2874,7 @@ fn read_stream(sw: &SwFile, stream: &str) -> Option<Vec<Feature>> {
                     out.iter().find(|x| x.name == p).and_then(|x| x.sketch.as_ref()).map(|sk| !crate::design::profile_loops(sk).is_empty())
                 }) == Some(true)
             };
+            let single_face_groups = single_face_edge_groups(b, r.offset, stop, &fids, fid(b, r));
             // the references come in groups of four, an edge as a fillet's: the sheet face, the
             // face at the edge, then the two faces at its ends; the flange's own edges are the
             // groups written more than once (the others are edges it was checked against)
@@ -2882,7 +2940,15 @@ fn read_stream(sw: &SwFile, stream: &str) -> Option<Vec<Feature>> {
                 }
             }
             let repeated: Vec<(FaceRef, FaceRef)> = once.iter().filter(|p| pairs.iter().filter(|q| q == p).count() > 1).copied().collect();
-            if let (Some(w), false) = (what, once.is_empty()) {
+            if let [(source, indices)] = single_face_groups.as_slice() {
+                // In this layout one source face is repeated four times and each reference's
+                // trailing word is its local edge id. The following profile settles which of
+                // those boundary edges the flange uses.
+                f.hole.insert("edge_ref_face".into(), json!([source.fid, source.v]));
+                f.hole.insert("edge_ref_indices".into(), json!(indices));
+                f.hole.insert("edge_at".into(), json!("side"));
+                f.edges = indices.iter().map(|&edge| (*source, FaceRef { side: true, fid: source.fid, v: edge })).collect();
+            } else if let (Some(w), false) = (what, once.is_empty()) {
                 f.edges = if repeated.is_empty() { once } else { repeated };
                 f.hole.insert("edge_at".into(), json!(w));
             } else {
@@ -2912,6 +2978,49 @@ fn read_stream(sw: &SwFile, stream: &str) -> Option<Vec<Feature>> {
                 f.kind = "tbd".into();
                 f.reason = "edge flange's height, angle or edge not read".into();
             }
+        } else if cls == "moHem_c" {
+            f = Feature::new("tbd", nm, r.offset, cls);
+            let dims = kw_feature_own(&kw, nm).map(|i| kw_all_dims(&i)).unwrap_or_default();
+            let shown = |key: &str| dims.iter().find(|(k, _)| k == key).map(|(_, v)| unescape(v).trim().to_string());
+            let d7 = shown("D7");
+            let d8 = shown("D8");
+            f.depth_mm = kw_length_record(d7.as_deref(), b, r.offset, end, &mut unit).filter(|&x| x > 0.0);
+            let gap = kw_length_record(d8.as_deref(), b, r.offset, end, &mut unit).filter(|&x| x >= 0.0);
+            if let Some(value) = &d7 { f.hole.insert("D7_shown".into(), json!(value)); }
+            if let Some(value) = &d8 { f.hole.insert("D8_shown".into(), json!(value)); }
+            // A zero dimension is present in the display record, but it does
+            // not establish a usable geometric gap for the saved hem.
+            if let Some(value) = gap.filter(|&value| value > 0.0) { f.hole.insert("gap_mm".into(), json!(value)); }
+            // Hem's selected edge references follow its owned sketches and bend records rather
+            // than its first feature interval, so scan through those records to the next builder.
+            let rest = &named[n + 1..];
+            let mut hem_end = end;
+            for (j, x) in rest.iter().enumerate() {
+                let own = SHEET_ABSORBED.contains(&x.1.cls.as_str());
+                if x.1.cls == SKETCH {
+                    let next = rest[j + 1..].iter().find(|y| y.1.cls != SKETCH);
+                    if next.is_some_and(|y| !SHEET_ABSORBED.contains(&y.1.cls.as_str())) && j > 0 {
+                        hem_end = x.1.offset;
+                        break;
+                    }
+                } else if !own {
+                    hem_end = x.1.offset;
+                    break;
+                }
+            }
+            if let Some((face, ends)) = hem_edge_refs(b, r.offset, hem_end, &fids, fid(b, r)) {
+                f.hole.insert("selection_edge".into(), json!({
+                    "face": {"fid": face.fid, "local": face.v},
+                    "ends": ends.iter().map(|e| json!({"fid": e.fid, "local": e.v})).collect::<Vec<_>>()
+                }));
+            }
+            f.reason = if gap == Some(0.0) {
+                "hem's zero gap is rejected by SolidCraft's sheet.hem command".into()
+            } else if f.depth_mm.is_none() || gap.is_none() || !f.hole.contains_key("selection_edge") {
+                "hem length, gap or selected edge is not fully proven from its records".into()
+            } else {
+                "hem conversion is not implemented".into()
+            };
         } else if cls == "moSM3dBend_c" {
             // sketched bend: folds the sheet along the line of the sketch before it, by the angle
             // KeyWords gives (`90°`); the side that stays, the way it folds and where the line
@@ -4203,6 +4312,7 @@ fn read_stream(sw: &SwFile, stream: &str) -> Option<Vec<Feature>> {
             }
         }
     }
+    resolve_single_face_sheet_edges(&mut out);
     super::sources::read_sources(b, &recs, &mut out);
     apply_end_faces(&mut out, &edge_tags);
     own_later_sketches(&mut out, &kw);
@@ -4781,6 +4891,44 @@ fn profile_width_mm(sk: &Sketch) -> Option<f64> {
     let lo = xs.iter().copied().fold(f64::INFINITY, f64::min);
     let hi = xs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
     (hi - lo > 1e-6).then_some((hi - lo) * 1000.0)
+}
+
+/// Which recorded boundary indices have the edge length the flange's profile spans along its
+/// x axis. The index in the edge group is one-based, as are a sketch's line ids.
+fn profile_edge_indices(sk: &Sketch, indices: &[u32]) -> Vec<u32> {
+    let Some(width) = profile_width_mm(sk) else { return Vec::new() };
+    indices.iter().copied().filter(|&id| {
+        let Some(&(a, c)) = id.checked_sub(1).and_then(|i| sk.lines.get(i as usize)) else { return false };
+        let (Some(a), Some(c)) = (sk.points.get(&a), sk.points.get(&c)) else { return false };
+        let len = (a.0 - c.0).hypot(a.1 - c.1) * 1000.0;
+        (len - width).abs() <= 0.5_f64.max(width * 1e-3)
+    }).collect()
+}
+
+/// Resolve single-face edge groups against the following flange profile. Its width along x
+/// identifies the source boundary lines among the group's four local edge indices.
+fn resolve_single_face_sheet_edges(out: &mut [Feature]) {
+    for i in 0..out.len() {
+        if out[i].kind != "sheetedge" { continue; }
+        let Some(face) = out[i].hole.get("edge_ref_face").and_then(Value::as_array) else { continue; };
+        let (Some(fid), Some(local)) = (face.first().and_then(Value::as_u64), face.get(1).and_then(Value::as_u64)) else { continue; };
+        let Some(indices) = out[i].hole.get("edge_ref_indices").and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_u64).map(|n| n as u32).collect::<Vec<_>>()) else { continue; };
+        let profile = out[i + 1..].iter()
+            .take_while(|f| f.kind == "sketch" || f.kind == "absorbed")
+            .find(|f| f.cls == SKETCH && f.sketch.as_ref().is_some_and(|s| profile_width_mm(s).is_some()))
+            .and_then(|f| f.sketch.as_ref());
+        let selected = profile.map_or_else(Vec::new, |sk| profile_edge_indices(sk, &indices));
+        if selected.is_empty() {
+            out[i].kind = "tbd".into();
+            out[i].reason = "edge flange's grouped edge references do not match its profile".into();
+            out[i].edges.clear();
+            continue;
+        }
+        let source = FaceRef { side: false, fid: fid as u32, v: local as u32 };
+        out[i].edges = selected.iter().map(|&edge| (source, FaceRef { side: true, fid: fid as u32, v: edge })).collect();
+        out[i].hole.insert("selected_edge_indices".into(), json!(selected));
+    }
 }
 
 const EDGE_TAB: &str = "a face of the sheet, at the edge an extrude stands on";
@@ -6309,6 +6457,108 @@ fn body_move(b: &[u8], s: usize, e: usize) -> Option<([f64; 9], [f64; 3])> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn repeated_single_face_edge_groups_keep_their_local_edge_indices() {
+        use super::*;
+        fn reference(fid: u32, face: u32, edge: u32) -> Vec<u8> {
+            [
+                36107u16.to_le_bytes().as_slice(),
+                &[0, 0, 0x37, 0x80, 0, 0],
+                &fid.to_le_bytes(),
+                &[0; 4],
+                &face.to_le_bytes(),
+                &edge.to_le_bytes(),
+            ]
+            .concat()
+        }
+        let mut b = Vec::new();
+        for _ in 0..3 {
+            b.extend_from_slice(&GROUP_HEAD);
+            b.extend_from_slice(&[0; 22]);
+            for edge in [3, 1, 2, 4] {
+                b.extend(reference(129, 0, edge));
+            }
+        }
+        let groups = single_face_edge_groups(&b, 0, b.len(), &HashSet::from([129]), 210);
+        assert_eq!(
+            groups,
+            vec![(FaceRef { side: false, fid: 129, v: 0 }, vec![3, 1, 2, 4])]
+        );
+    }
+
+    #[test]
+    fn profile_width_selects_matching_local_edges_only() {
+        use super::*;
+        let mut sk = Sketch::new("Profile", 0);
+        sk.points.extend([
+            (1, (0.0, 0.0)),
+            (2, (0.0, 0.001)),
+            (3, (0.15648, 0.001)),
+            (4, (0.15648, 0.0)),
+        ]);
+        sk.lines.extend([(1, 2), (2, 3), (3, 4), (4, 1)]);
+        assert_eq!(profile_edge_indices(&sk, &[3, 1, 2, 4]), vec![2, 4]);
+    }
+
+    #[test]
+    fn hem_selection_requires_one_face_and_two_distinct_end_faces() {
+        use super::*;
+        let reference = |tag: u16, face: u32| {
+            [
+                tag.to_le_bytes().as_slice(),
+                &[0, 0, 0x37, 0x80, 0, 0],
+                &90u32.to_le_bytes(),
+                &[0; 4],
+                &face.to_le_bytes(),
+                &1u32.to_le_bytes(),
+            ]
+            .concat()
+        };
+        let b = [
+            reference(36107, 1),
+            reference(36680, 2),
+            reference(36680, 4),
+        ]
+        .concat();
+        assert_eq!(
+            hem_edge_refs(&b, 0, b.len(), &HashSet::from([90]), 129),
+            Some((
+                FaceRef { side: false, fid: 90, v: 1 },
+                [
+                    FaceRef { side: false, fid: 90, v: 2 },
+                    FaceRef { side: false, fid: 90, v: 4 },
+                ],
+            ))
+        );
+        let bad = [
+            reference(36107, 1),
+            reference(36680, 2),
+            reference(36107, 4),
+        ]
+        .concat();
+        assert!(hem_edge_refs(&bad, 0, bad.len(), &HashSet::from([90]), 129).is_none());
+    }
+
+    #[test]
+    fn shown_sheet_length_needs_a_matching_feature_double() {
+        use super::*;
+        let mut b = vec![0u8; 80];
+        b[32..40].copy_from_slice(&0.003048f64.to_le_bytes());
+        let mut unit = Some(25.4);
+        assert_eq!(
+            kw_length_record(Some("0.12"), &b, 0, b.len(), &mut unit),
+            Some(3.048)
+        );
+        assert_eq!(
+            kw_length_record(Some("0"), &b, 0, b.len(), &mut unit),
+            Some(0.0)
+        );
+        assert_eq!(
+            kw_length_record(Some("0.12"), &[0; 80], 0, 80, &mut unit),
+            None
+        );
+    }
+
     #[test]
     fn a_sweeps_profile_crosses_its_path() {
         let front: Frame = ([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], [0.0; 3]);
