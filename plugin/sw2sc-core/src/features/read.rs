@@ -1766,11 +1766,11 @@ fn config_sketch_starts(c: &[u8], recs: &[archive::Record]) -> Vec<usize> {
 }
 
 /// A sketch whose curves the feature stream doesn't hold (its record has a chain of points at
-/// most): the first `sgSketch` of the configuration's stream `c` not taken yet, read as the
-/// feature stream's sketches are (up to the next one), that has curves and dimensions, each one
-/// KeyWords lists for the sketch (`kw_dims`; not every kind of dimension is decoded, so some it
-/// lists can be missing; a sketch it lists none for, such as a flat pattern's, isn't looked for). Its name, place and chain stay the feature stream's; its dimensions are
-/// the ones written with its curves.
+/// most): a not-yet-used `sgSketch` in the configuration stream, read up to the next one, whose
+/// dimensions agree with KeyWords. Some old configuration records retain extra dimensions, so a
+/// unique closest superset of KeyWords' names is allowed after the exact and renamed-name checks.
+/// Its name, place and chain stay the feature stream's; its dimensions are the ones written with
+/// its curves.
 fn config_sketch(c: &[u8], tags: &Tags, at: &[usize], sk: &Sketch, kw_dims: Option<&HashSet<String>>, used: &mut HashSet<usize>, old: bool) -> Option<Sketch> {
     let kw_dims = kw_dims.filter(|d| !d.is_empty())?;
     let read = |i: usize, s: usize| {
@@ -1803,24 +1803,87 @@ fn config_sketch(c: &[u8], tags: &Tags, at: &[usize], sk: &Sketch, kw_dims: Opti
     // a `D` name may be another's. The one sketch of the stream that writes every name KeyWords
     // lists for this one, a new name among them, is it.
     let renamed = |n: &String| n.strip_prefix('D').is_none_or(|d| d.is_empty() || !d.bytes().all(|x| x.is_ascii_digit()));
-    if at.len() < 2 || !kw_dims.iter().any(renamed) {
-        return None;
+    if at.len() >= 2 && kw_dims.iter().any(renamed) {
+        let writes = |i: usize, s: usize| {
+            let e = at.get(i + 1).copied().unwrap_or(c.len());
+            kw_dims.iter().all(|n| {
+                let mut key = vec![0xff, 0xfe, 0xff, n.encode_utf16().count() as u8];
+                key.extend(n.encode_utf16().flat_map(u16::to_le_bytes));
+                find_in(c, &key, s, e).is_some()
+            })
+        };
+        let hits: Vec<(usize, usize)> = at.iter().copied().enumerate().filter(|&(i, s)| !used.contains(&s) && writes(i, s)).collect();
+        if let [(i, s)] = hits[..] {
+            let alt = read(i, s);
+            if !no_curves(&alt) {
+                return take(alt, s, used);
+            }
+        }
     }
-    let writes = |i: usize, s: usize| {
-        let e = at.get(i + 1).copied().unwrap_or(c.len());
-        kw_dims.iter().all(|n| {
-            let mut key = vec![0xff, 0xfe, 0xff, n.encode_utf16().count() as u8];
-            key.extend(n.encode_utf16().flat_map(u16::to_le_bytes));
-            find_in(c, &key, s, e).is_some()
-        })
-    };
-    let hits: Vec<(usize, usize)> = at.iter().copied().enumerate().filter(|&(i, s)| !used.contains(&s) && writes(i, s)).collect();
-    let [(i, s)] = hits[..] else { return None };
-    let alt = read(i, s);
-    if no_curves(&alt) {
-        return None;
-    }
+    // Old configuration streams may retain a few dimensions no longer listed for the sketch.
+    // Use that source only when it contains every current name and has a unique minimum number
+    // of extras; a broad or tied superset is too ambiguous to assign.
+    let candidates = at.iter().copied().enumerate()
+        .filter(|(_, s)| !used.contains(s))
+        .map(|(i, s)| (s, read(i, s)))
+        .collect();
+    let (s, alt) = unique_best_config_sketch(candidates, kw_dims)?;
     take(alt, s, used)
+}
+
+fn unique_best_config_sketch(candidates: Vec<(usize, Sketch)>, kw_dims: &HashSet<String>) -> Option<(usize, Sketch)> {
+    let mut best: Option<(usize, usize, Sketch)> = None;
+    let mut tied = false;
+    for (start, candidate) in candidates {
+        if no_curves(&candidate) || candidate.dims.is_empty() {
+            continue;
+        }
+        let names: HashSet<String> = candidate.dims.iter().map(|d| d.name.clone()).collect();
+        if !kw_dims.iter().all(|name| names.contains(name)) {
+            continue;
+        }
+        let extra = names.difference(kw_dims).count();
+        match best {
+            None => { best = Some((extra, start, candidate)); tied = false; }
+            Some((score, _, _)) if extra < score => { best = Some((extra, start, candidate)); tied = false; }
+            Some((score, _, _)) if extra == score => tied = true,
+            _ => {}
+        }
+    }
+    if tied { return None; }
+    best.map(|(_, start, candidate)| (start, candidate))
+}
+
+#[cfg(test)]
+mod config_sketch_superset_tests {
+    use super::*;
+
+    fn candidate(names: &[&str]) -> Sketch {
+        let mut sk = Sketch::new("candidate", 0);
+        sk.points.extend([(1, (0.0, 0.0)), (2, (0.01, 0.0))]);
+        sk.lines.push((1, 2));
+        sk.dims = names.iter().map(|name| Dim { name: (*name).into(), cls: String::new(), value: 0.0, handles: vec![] }).collect();
+        sk
+    }
+
+    #[test]
+    fn chooses_the_unique_closest_dimension_superset() {
+        let kw: HashSet<String> = (1..=8).map(|n| format!("D{n}")).collect();
+        let narrow = candidate(&["D1", "D2", "D3", "D4", "D5", "D6", "D7", "D8", "D9"]);
+        let broad = candidate(&["D1", "D2", "D3", "D4", "D5", "D6", "D7", "D8", "D9", "D10"]);
+        let (start, _) = unique_best_config_sketch(vec![(100, broad), (200, narrow)], &kw).unwrap();
+        assert_eq!(start, 200);
+    }
+
+    #[test]
+    fn rejects_missing_or_tied_dimension_supersets() {
+        let kw: HashSet<String> = ["D1", "D2", "D3"].into_iter().map(str::to_owned).collect();
+        let missing = candidate(&["D1", "D2", "D4"]);
+        assert!(unique_best_config_sketch(vec![(100, missing)], &kw).is_none());
+        let first = candidate(&["D1", "D2", "D3", "D4"]);
+        let second = candidate(&["D1", "D2", "D3", "D5"]);
+        assert!(unique_best_config_sketch(vec![(100, first), (200, second)], &kw).is_none());
+    }
 }
 
 /// An unnamed partition can represent only a single, unmodified import.

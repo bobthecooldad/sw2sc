@@ -7,6 +7,8 @@ Each release has a survey log in `logs/survey-<version>.md`.
 
 - Compare faces without their body's name, which made matching multi-body parts read as different.
 - Take either side of a circle cut by a line through its centre, where the file names only the line and the circle.
+- Read a sketch that came in empty from the same configuration's other record of it: two public
+  parts now read their revolve, and one screw rebuilds with the right shape.
 - A configuration table or design table makes no solid and is no longer reported as an unread
   feature (six public parts). It does not make any of them match by itself.
 - When every edge of a fillet lies between the same two faces, pick them by position: a
