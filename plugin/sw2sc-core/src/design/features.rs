@@ -734,11 +734,24 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                 // guide rails ("rails") or not at all ("plain")
                 let way = pick(&format!("loft:{}", f.name)).and_then(Value::as_str)
                     .unwrap_or(if ruled_loft(f, &sk_of) { "ruled" } else { "rails" });
-                let sections: Vec<Value> = f.sections.iter().map(|s| {
+                let mut sections: Vec<Value> = f.sections.iter().map(|s| {
                     let loops = profile_loops(&sk_of[s]);
                     let profiles = if loops.is_empty() { json!({"type": "all"}) } else { json!({"type": "curves", "loops": loops}) };
                     json!({"sketch": ids[s], "profiles": profiles})
                 }).collect();
+                if f.section_face.is_some() {
+                    // (which face of the design that is: chosen in the rebuild)
+                    let face = pick(&format!("loftface:{}", f.name))
+                        .and_then(|v| Some((v3_opt(&v["at"])?, v3_opt(&v["normal"])?)));
+                    let body = out.iter().find_map(|g| g.get("body_names").and_then(|b| b.get(0)).and_then(Value::as_str).map(String::from));
+                    let (Some((at, normal)), Some(body)) = (face, body) else {
+                        return pending(name, feats, planes, choices, constraints, &selected, &face_of, loose_curves(out, &ids, &sk_of), nid, &f.name.clone());
+                    };
+                    // (a sketch on the face with its outline projected is the profile)
+                    out.push(face_sketch(&format!("{} face", f.name), nid, at, normal, &body));
+                    sections.insert(0, json!({"sketch": nid, "profiles": {"type": "linked_faces", "links": ["j1"]}}));
+                    nid += 1;
+                }
                 // ruled: a loft of its own between each two sections, joined
                 let pieces: Vec<&[Value]> = if way == "ruled" { sections.windows(2).collect() } else { vec![&sections[..]] };
                 let count = pieces.len();
@@ -1421,4 +1434,9 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
         }
     }
     design_tail(name, feats, loose_curves(out, &ids, &sk_of), nid)
+}
+
+/// A JSON array of three numbers.
+fn v3_opt(v: &Value) -> Option<[f64; 3]> {
+    Some([v.get(0)?.as_f64()?, v.get(1)?.as_f64()?, v.get(2)?.as_f64()?])
 }

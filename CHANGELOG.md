@@ -10,6 +10,8 @@ Each release has a survey log in `logs/survey-<version>.md`.
 - Refuse damaged or crafted files instead of crashing, looping or running out of memory (stream and chain lengths, curve and surface sizes, saved paths that climb out of the parts folder), and stop a fillet naming many sizes from building millions of combinations.
 - A rebuilt part with several touching bodies is no longer rejected by the shape check, which
   paired a face of one body with the face of another in the same place.
+- Read a loft between a sketch and the end face of an earlier extrusion: the face's outline is
+  projected into a sketch and used as the profile. Such lofts were reported as unread.
 - Read a draft whose neutral plane is stored on its own (one public part; it does not pass yet).
 - Keep a centred rectangle's sides straight where the file's curve records draw them so; they were
   read as arcs about the centre.

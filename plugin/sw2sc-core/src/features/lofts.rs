@@ -39,6 +39,26 @@ pub fn read_loft(b: &[u8], recs: &[Record], start: usize, end: usize, sketches: 
     (sections, guides)
 }
 
+/// The records of a loft's profiles that are faces of the body (`moCompFace_c`, each holding the
+/// face's reference first, then its borders'): those after its first profile record. Returns where
+/// each starts and ends.
+pub fn face_profiles(recs: &[Record], start: usize, end: usize) -> Vec<(usize, usize)> {
+    let own: Vec<&Record> = recs.iter().filter(|r| r.offset > start && r.offset < end).collect();
+    let mut profiled = false;
+    let mut out = Vec::new();
+    for (i, r) in own.iter().enumerate() {
+        profiled |= r.cls == "moCompProfile_c";
+        if profiled && r.cls == "moCompFace_c" {
+            let stop = own[i + 1..]
+                .iter()
+                .find(|x| matches!(x.cls.as_str(), "moCompProfile_c" | "moCompFace_c" | "moProfileFeature_c"))
+                .map_or(end, |x| x.offset);
+            out.push((r.offset, stop));
+        }
+    }
+    out
+}
+
 /// A guide curve touches every profile, so a profile sketch with more than one plane read is on
 /// the one that puts most of its corners on the guides' ends: that one is tried first.
 pub fn planes_on_guides(feats: &mut [Feature], sections: &[String], guides: &[String]) {
@@ -81,6 +101,13 @@ mod tests {
         let recs = [rec(40, "moCompProfile_c"), rec(100, "moCompProfile_c"), rec(160, "moWireContact_c"),
                     rec(200, "moCompProfile_c"), rec(260, "moCompProfile_c")];
         assert_eq!(read_loft(&b, &recs, 0, 400, &[7, 9, 11], false), (vec![7, 9], vec![11]));
+    }
+
+    #[test]
+    fn faces_after_the_first_profile_are_profiles() {
+        let recs = [rec(10, "moCompFace_c"), rec(40, "moCompProfile_c"), rec(100, "moCompFace_c"),
+                    rec(130, "moFaceRef_c"), rec(200, "moProfileFeature_c")];
+        assert_eq!(face_profiles(&recs, 0, 400), vec![(100, 200)]);
     }
 
     #[test]

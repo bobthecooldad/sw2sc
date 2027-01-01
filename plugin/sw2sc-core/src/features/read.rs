@@ -3182,7 +3182,28 @@ fn read_stream(sw: &SwFile, stream: &str) -> Option<Vec<Feature>> {
             f.sections = names(&sections);
             f.guides = names(&guides);
             super::lofts::planes_on_guides(&mut out, &f.sections, &f.guides);
-            if f.sections.len() < 2 {
+            // one profile a sketch and the other a face of the body
+            if f.sections.len() < 2 && f.guides.is_empty() && !cls.starts_with("moNet") {
+                // (with a face profile, a record may name its sketch as a boundary's does)
+                let named = if f.sections.is_empty() { super::lofts::read_loft(b, &recs, r.offset, end, &ids, true).0 } else { vec![] };
+                let tags = class_tags(&recs);
+                let mut faces: Vec<FaceRef> = Vec::new();
+                for (at, stop) in super::lofts::face_profiles(&recs, r.offset, end) {
+                    let Some(m) = face_ref_at(b, stop, at) else { continue };
+                    let face = FaceRef { side: tags.get(&(m.0 as u32)).is_none_or(|c| c != "moEndFaceSurfIdRep_c"), fid: m.1, v: m.2 };
+                    if out.iter().any(|x| x.fid == face.fid) && !faces.contains(&face) {
+                        faces.push(face);
+                    }
+                }
+                if faces.len() == 1 && !faces[0].side && f.sections.len() + named.len() == 1 {
+                    f.section_face = Some(faces[0]);
+                    if let Some(x) = named.first().and_then(|&id| out.iter_mut().find(|x| x.kind == "sketch" && x.fid == id)) {
+                        x.sketch.as_mut().unwrap().used = true;
+                        f.sections.push(x.name.clone());
+                    }
+                }
+            }
+            if f.sections.len() + usize::from(f.section_face.is_some()) < 2 {
                 f.kind = "tbd".into();
                 f.reason = "loft's profiles not read".into();
             }

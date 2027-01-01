@@ -1717,6 +1717,15 @@ pub(super) fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, p
             // (ruled from section to section where the guides run so, following the guides as
             // rails, then without them)
             let mut built = false;
+            if f.section_face.is_some() {
+                let d = ctx.design(choices, picks, Some(&f.name));
+                for face in loft_face_points(ctx, &f, &d) {
+                    if ctx.late() { break; }
+                    let p2 = picks.with(&format!("loftface:{}", f.name), face);
+                    if try_pick(ctx, sh, i, choices, p2, &mut Vec::new(), true, sink) { return true; }
+                }
+                return false;
+            }
             for way in ["ruled", "rails", "plain"] {
                 if way != "plain" && f.guides.is_empty() { continue; }
                 if way == "ruled" && f.sections.len() < 3 { continue; }
@@ -4079,4 +4088,18 @@ mod both_ways_spans_tests {
         f.both_ways = false;
         assert_eq!(both_ways_spans(&f), None);
     }
+}
+
+/// Each planar face of the design that may be the end face a loft's profile names: a point on it
+/// and its normal.
+fn loft_face_points(ctx: &mut Ctx, f: &Feature, d: &Value) -> Vec<Value> {
+    let Some(face) = f.section_face else { return vec![] };
+    let Some(source) = ctx.feats.iter().find(|x| x.fid == face.fid).map(|x| x.name.clone()) else { return vec![] };
+    let Some(id) = d["features"].as_array().and_then(|fs| fs.iter().find(|g| g["name"] == source.as_str()).and_then(|g| g["id"].as_i64())) else { return vec![] };
+    ctx.body_faces(d).into_iter().filter(|x| {
+        let named = x["name"].as_str().unwrap_or("");
+        fillets::faces_in(&format!("{named}|{named}"), d).is_some_and(|((kind, of, which), _)| {
+            kind == "end" && of == id && matches!((face.v, which.as_str()), (0, "start" | "bottom") | (1, "top" | "end"))
+        })
+    }).filter(|x| !x["plane_normal"].is_null() && x["point"].is_array()).map(|x| json!({"at": x["point"], "normal": x["plane_normal"]})).collect()
 }

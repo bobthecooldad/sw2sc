@@ -627,6 +627,8 @@ pub struct Feature {
     pub path: Option<String>,
     /// A loft's profile sketches, in the order it goes through them.
     pub sections: Vec<String>,
+    /// A loft profile that is a face of the body instead of a sketch.
+    pub section_face: Option<FaceRef>,
     /// The sketches a loft's guide curves are drawn in.
     pub guides: Vec<String>,
     /// A helical sweep's recorded pitch in mm and number of turns.
