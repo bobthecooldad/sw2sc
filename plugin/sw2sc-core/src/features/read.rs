@@ -1719,6 +1719,51 @@ fn referenced_sketch(b: &[u8], start: usize, end: usize, feats: &[Feature], fits
     (found.len() == 1).then(|| found.remove(0))
 }
 
+/// Completes sketch-driven feature patterns after the shared feature-list alignment has resolved
+/// their seeds. Both the point sketch and the one-point seed profile must be uniquely identified.
+fn resolve_sketch_patterns(feats: &mut [Feature]) {
+    let indices: Vec<usize> = feats.iter().enumerate()
+        .filter(|(_, f)| f.cls == "moSketchPattern_c" && f.kind == "pattern")
+        .map(|(i, _)| i).collect();
+    for i in indices {
+        if feats[i].pattern.get("skip").and_then(Value::as_array).is_some_and(|skip| !skip.is_empty()) {
+            feats[i].kind = "tbd".into();
+            feats[i].reason = "sketch pattern's skipped instances are not read".into();
+            continue;
+        }
+        let sketch_name = feats[i].pattern.get("grid_sketch").and_then(Value::as_str).map(str::to_string);
+        let sources = feats[i].sources.clone();
+        let grid = (|| {
+            let sketch_name = sketch_name?;
+            if sources.len() != 1 {
+                return None;
+            }
+            let seed_feature = feats.iter().find(|f| f.name == sources[0] && f.kind != "tbd")?;
+            let seed_sketch_name = seed_feature.profile.as_deref()?;
+            let seed_sketch = feats.iter().find(|f| f.kind == "sketch" && f.name == seed_sketch_name)?.sketch.as_ref()?;
+            let seed_points: Vec<(f64, f64)> = seed_sketch.points.values().copied().collect();
+            let seed = super::patterns::sole_point(&seed_points)?;
+            let point_sketch = feats.iter().find(|f| f.kind == "sketch" && f.name == sketch_name)?.sketch.as_ref()?;
+            let points: Vec<(f64, f64)> = point_sketch.points.values().copied().collect();
+            let grid = super::patterns::sketch_grid(&points, seed)?;
+            Some((sketch_name, grid))
+        })();
+        if let Some((sketch_name, grid)) = grid {
+            let f = &mut feats[i];
+            f.pattern.insert("grid_sketch".into(), json!(sketch_name));
+            f.pattern.insert("dir1_local".into(), json!(grid.dir1));
+            f.pattern.insert("count1".into(), json!(grid.count1));
+            f.pattern.insert("spacing1".into(), json!(grid.spacing1_mm));
+            f.pattern.insert("dir2_local".into(), json!(grid.dir2));
+            f.pattern.insert("count2".into(), json!(grid.count2));
+            f.pattern.insert("spacing2".into(), json!(grid.spacing2_mm));
+        } else {
+            feats[i].kind = "tbd".into();
+            feats[i].reason = "sketch pattern's source, reference sketch or complete point grid not read".into();
+        }
+    }
+}
+
 fn first_face(b: &[u8], from: usize, end: usize, fids: &HashSet<u32>, own: u32) -> Option<FaceRef> {
     let hi = end.min(from + 2000);
     let mut i = from;
@@ -3367,6 +3412,12 @@ fn read_stream(sw: &SwFile, stream: &str) -> Option<Vec<Feature>> {
                     }
                 }
             }
+            if kind == "sketch" {
+                f.pattern.insert(
+                    "grid_sketch".into(),
+                    referenced_sketch(b, r.offset, end, &out, |_| true).map_or(Value::Null, |name| json!(name)),
+                );
+            }
             let skip = skipped_copies(b, &recs, r.offset, end);
             if !skip.is_empty() {
                 f.pattern.insert("skip".into(), json!(skip));
@@ -3375,7 +3426,7 @@ fn read_stream(sw: &SwFile, stream: &str) -> Option<Vec<Feature>> {
             if kind == "curve" && (zero(count1) || zero(spacing1) || f.path.is_none()) {
                 f.kind = "tbd".into();
                 f.reason = "curve pattern's path, count or spacing not read".into();
-            } else if zero(count1) || (kind == "circular" && zero(angle)) || (kind == "linear" && zero(spacing1)) {
+            } else if kind != "sketch" && (zero(count1) || (kind == "circular" && zero(angle)) || (kind == "linear" && zero(spacing1))) {
                 f.kind = "tbd".into();
                 f.reason = "pattern's counts not read".into();
             }
@@ -3787,6 +3838,7 @@ fn read_stream(sw: &SwFile, stream: &str) -> Option<Vec<Feature>> {
     apply_end_faces(&mut out, &edge_tags);
     own_later_sketches(&mut out, &kw);
     let mut out = place_holes(out);
+    resolve_sketch_patterns(&mut out);
     super::ribs::finish(&mut out, b);
     planes_offset_along_themselves(&mut out);
     super::regions::read(b, &mut out);

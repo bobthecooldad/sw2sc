@@ -203,6 +203,34 @@ mod named_end_tests;
 #[cfg(test)]
 mod tests {
     #[test]
+    fn sketch_point_grid_uses_the_selected_sketch_frame_for_rectangular_pattern() {
+        use super::{sketch_pattern_candidate, IndexMap};
+        use crate::features::{Sketch, FRONT};
+        use serde_json::json;
+
+        let mut sk = Sketch::new("Sketch21", 0);
+        sk.add_plane(&(FRONT, [0.0; 3]), "front", false);
+        let turned = [[0.0, 0.0, -1.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]];
+        sk.add_plane(&(turned, [0.0; 3]), "turned", false);
+        let pt = IndexMap::from([
+            ("dir1_local".into(), json!([1.0, 0.0])),
+            ("count1".into(), json!(2)),
+            ("spacing1".into(), json!(32.0)),
+            ("dir2_local".into(), json!([0.0, -1.0])),
+            ("count2".into(), json!(2)),
+            ("spacing2".into(), json!(31.8)),
+        ]);
+        let p = sketch_pattern_candidate(&pt, &sk, 1).unwrap();
+        assert_eq!(p["type"], json!("rectangular"));
+        assert_eq!(p["dir1"], json!([0.0, 0.0, -1.0]));
+        assert_eq!(p["dir2"], json!([0.0, -1.0, 0.0]));
+        assert_eq!(p["count1"], json!("2"));
+        assert_eq!(p["spacing1"], json!("32.0"));
+        assert_eq!(p["count2"], json!("2"));
+        assert_eq!(p["spacing2"], json!("31.8"));
+    }
+
+    #[test]
     fn profile_retry_never_moves_a_previously_used_sketch() {
         use super::{profile_plane_alternatives, Feature, HashMap};
         use crate::features::{Sketch, FRONT};

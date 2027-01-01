@@ -1985,7 +1985,16 @@ pub(super) fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, p
             let pt = &f.pattern;
             let num = |k: &str| pt.get(k).and_then(Value::as_f64);
             let mut pats: Vec<Value> = Vec::new();
-            if pt.get("kind").and_then(Value::as_str) == Some("linear") {
+            let int_repr = |x: f64| format!("{}", x.trunc() as i64);
+            if pt.get("kind").and_then(Value::as_str) == Some("sketch") {
+                let grid_sketch = pt.get("grid_sketch").and_then(Value::as_str);
+                let choice = grid_sketch.and_then(|name| ctx.planes.get(name).copied()).unwrap_or(0);
+                if let Some(pattern) = grid_sketch.and_then(|name| ctx.by_fname(name))
+                    .and_then(|f| f.sketch.as_ref()).and_then(|sk| sketch_pattern_candidate(pt, sk, choice))
+                {
+                    pats.push(pattern);
+                }
+            } else if pt.get("kind").and_then(Value::as_str) == Some("linear") {
                 let all_axes: [[f64; 3]; 6] = [[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, -1.0]];
                 // a row of holes or cut-outs lies in the plane of the sketch they're cut from: the
                 // axes along its normal are left out (all of them where the plane isn't known)
@@ -2013,7 +2022,6 @@ pub(super) fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, p
                         .unwrap_or_default(),
                     None => axes,
                 };
-                let int_repr = |x: f64| format!("{}", x.trunc() as i64);
                 let mut both_ways: Vec<Value> = Vec::new();
                 for &a in &axes {
                     let p = json!({"type": "rectangular", "dir1": a, "count1": int_repr(num("count1").unwrap_or(0.0)), "spacing1": repr(num("spacing1").unwrap_or(0.0))});

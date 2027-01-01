@@ -60,6 +60,38 @@ pub(super) fn recorded_patterns(f: &Feature) -> Vec<Value> {
     out
 }
 
+/// A sketch-point grid stores its steps in sketch coordinates. Use the same selected frame as the
+/// sketch feature so the SolidCraft rectangular pattern follows that sketch in model space.
+pub(super) fn sketch_pattern_candidate(pt: &IndexMap<String, Value>, sk: &Sketch, choice: usize) -> Option<Value> {
+    let vec2 = |key: &str| -> Option<[f64; 2]> {
+        let v = pt.get(key)?.as_array()?;
+        Some([v.first()?.as_f64()?, v.get(1)?.as_f64()?])
+    };
+    let count = |key: &str| {
+        let n = pt.get(key)?.as_f64()?;
+        (n >= 2.0 && n.fract() == 0.0).then_some(n)
+    };
+    let spacing = |key: &str| pt.get(key)?.as_f64().filter(|v| v.is_finite() && *v > 0.0);
+    let dir1 = vec2("dir1_local")?;
+    let dir2 = vec2("dir2_local")?;
+    let count1 = count("count1")?;
+    let count2 = count("count2")?;
+    let spacing1 = spacing("spacing1")?;
+    let spacing2 = spacing("spacing2")?;
+    let frame = sk.planes.get(choice.min(sk.planes.len().saturating_sub(1)))?.0 .0;
+    let world = |v: [f64; 2]| std::array::from_fn(|i| v[0] * frame[0][i] + v[1] * frame[1][i]);
+    let (dir1, dir2) = (world(dir1), world(dir2));
+    let unit = |v: &[f64; 3]| (dot(v, v) - 1.0).abs() < 1e-9;
+    if !unit(&dir1) || !unit(&dir2) || dot(&dir1, &dir2).abs() >= 1e-9 {
+        return None;
+    }
+    Some(json!({
+        "type": "rectangular", "dir1": dir1, "count1": format!("{}", count1 as i64), "spacing1": repr(spacing1),
+        "dir2": dir2, "count2": format!("{}", count2 as i64), "spacing2": repr(spacing2),
+        "alignment": "right", "alignment2": "right"
+    }))
+}
+
 /// Directions of a common sketch frame for the explicitly recorded sources.
 /// Conflicting or missing profiles leave the ordinary axis search unchanged.
 pub(super) fn source_pattern_axes(f: &Feature, feats: &[Feature], built: &[Feature], planes: &HashMap<String, usize>) -> Vec<[f64; 3]> {

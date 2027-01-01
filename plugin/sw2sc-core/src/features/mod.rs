@@ -139,6 +139,7 @@ pub fn pattern_kind(cls: &str) -> Option<&'static str> {
         "moLPattern_c" => Some("linear"),
         "moCirPattern_c" => Some("circular"),
         "moCurvePattern_c" => Some("curve"),
+        "moSketchPattern_c" => Some("sketch"),
         _ => None,
     }
 }

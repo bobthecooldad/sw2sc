@@ -5,6 +5,86 @@
 use super::{f64_at, f64s, find_in, u32_at};
 use serde_json::{json, Value};
 
+const SKETCH_POINT_TOL_M: f64 = 1e-9;
+
+/// A complete, axis-aligned 2D grid whose seed is at a corner. Directions point from the seed
+/// toward the adjacent grid point, which is the convention used by the feature-pattern writer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct SketchGrid {
+    pub dir1: [f64; 2],
+    pub count1: usize,
+    pub spacing1_mm: f64,
+    pub dir2: [f64; 2],
+    pub count2: usize,
+    pub spacing2_mm: f64,
+}
+
+fn near(a: (f64, f64), b: (f64, f64)) -> bool {
+    (a.0 - b.0).hypot(a.1 - b.1) <= SKETCH_POINT_TOL_M
+}
+
+/// Distinct finite sketch points, collapsing the duplicate handles some point sketches store.
+fn unique_points(points: &[(f64, f64)]) -> Option<Vec<(f64, f64)>> {
+    let mut out = Vec::new();
+    for &p in points {
+        if !p.0.is_finite() || !p.1.is_finite() {
+            return None;
+        }
+        if !out.iter().any(|&q| near(p, q)) {
+            out.push(p);
+        }
+    }
+    Some(out)
+}
+
+/// The sole distinct point of a one-point placement sketch. Ambiguous or empty sketches are not
+/// a seed reference.
+pub(super) fn sole_point(points: &[(f64, f64)]) -> Option<(f64, f64)> {
+    let points = unique_points(points)?;
+    (points.len() == 1).then_some(points[0])
+}
+
+/// Reads a complete rectangular point set in sketch coordinates. The pattern command places
+/// copies from its source along positive directions, so only a seed at a corner can be expressed
+/// as one rectangular pattern. Irregular, incomplete, rotated, or interior-seed sets are unread.
+pub(super) fn sketch_grid(points: &[(f64, f64)], seed: (f64, f64)) -> Option<SketchGrid> {
+    let points = unique_points(points)?;
+    let seed = points.iter().copied().find(|&p| near(p, seed))?;
+    if points.len() < 4 {
+        return None;
+    }
+    let mut xs: Vec<f64> = points.iter().map(|p| p.0).collect();
+    let mut ys: Vec<f64> = points.iter().map(|p| p.1).collect();
+    xs.sort_by(f64::total_cmp);
+    ys.sort_by(f64::total_cmp);
+    xs.dedup_by(|a, b| (*a - *b).abs() <= SKETCH_POINT_TOL_M);
+    ys.dedup_by(|a, b| (*a - *b).abs() <= SKETCH_POINT_TOL_M);
+    if xs.len() < 2 || ys.len() < 2 || xs.len().checked_mul(ys.len()) != Some(points.len()) {
+        return None;
+    }
+    let spacing_x = xs[1] - xs[0];
+    let spacing_y = ys[1] - ys[0];
+    if spacing_x <= SKETCH_POINT_TOL_M || spacing_y <= SKETCH_POINT_TOL_M
+        || xs.windows(2).any(|w| (w[1] - w[0] - spacing_x).abs() > SKETCH_POINT_TOL_M)
+        || ys.windows(2).any(|w| (w[1] - w[0] - spacing_y).abs() > SKETCH_POINT_TOL_M)
+        || xs.iter().any(|&x| ys.iter().any(|&y| !points.iter().any(|&p| near(p, (x, y)))))
+    {
+        return None;
+    }
+    let ix = xs.iter().position(|x| (*x - seed.0).abs() <= SKETCH_POINT_TOL_M)?;
+    let iy = ys.iter().position(|y| (*y - seed.1).abs() <= SKETCH_POINT_TOL_M)?;
+    let dir1 = if ix == 0 { [1.0, 0.0] } else if ix + 1 == xs.len() { [-1.0, 0.0] } else { return None };
+    let dir2 = if iy == 0 { [0.0, 1.0] } else if iy + 1 == ys.len() { [0.0, -1.0] } else { return None };
+    Some(SketchGrid {
+        dir1,
+        count1: xs.len(),
+        spacing1_mm: spacing_x * 1000.0,
+        dir2,
+        count2: ys.len(),
+        spacing2_mm: spacing_y * 1000.0,
+    })
+}
+
 /// (value's place, end of its record) of this feature's own dimension `D<digit>`: a node tag, the
 /// name, 8 flag bytes, `FF FF FF FF`, 4 zero bytes, an empty text (older files have none)
 /// and 2 zero bytes.
@@ -174,6 +254,31 @@ pub(super) fn placement(b: &[u8], start: usize, end: usize, kind: &str, second: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sketch_pattern_requires_a_complete_grid_containing_a_corner_seed() {
+        let seed = (-0.016, 0.03875);
+        let points = [
+            seed, seed, (0.016, 0.03875), (0.016, 0.03875),
+            (0.016, 0.00695), (0.016, 0.00695), (-0.016, 0.00695), (-0.016, 0.00695),
+        ];
+        let grid = sketch_grid(&points, seed).unwrap();
+        assert_eq!(grid.dir1, [1.0, 0.0]);
+        assert_eq!(grid.count1, 2);
+        assert!((grid.spacing1_mm - 32.0).abs() < 1e-9);
+        assert_eq!(grid.dir2, [0.0, -1.0]);
+        assert_eq!(grid.count2, 2);
+        assert!((grid.spacing2_mm - 31.8).abs() < 1e-9);
+
+        assert!(sketch_grid(&points[..6], seed).is_none()); // missing one grid location
+        assert!(sketch_grid(&points, (0.0, 0.0)).is_none()); // no matching seed point
+        let interior = [
+            (-1.0, -1.0), (0.0, -1.0), (1.0, -1.0),
+            (-1.0, 0.0), (0.0, 0.0), (1.0, 0.0),
+            (-1.0, 1.0), (0.0, 1.0), (1.0, 1.0),
+        ];
+        assert!(sketch_grid(&interior, (0.0, 0.0)).is_none()); // no single positive grid from seed
+    }
 
     #[test]
     fn renamed_dimensions_without_records_read_the_whole_number_as_the_count() {
