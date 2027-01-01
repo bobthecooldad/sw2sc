@@ -416,8 +416,10 @@ fn recover_class_owners(named: Vec<Named>, by_name: &HashMap<&str, (&str, Option
             if choices.len() != 1 { return None; }
             let want = *choices.iter().next()?;
             // (a face's or edge's id record is never a feature, so a class of that sort a tag
-            // resolves to needs no introduction of its own to be wrong)
-            let wrong = by_class.get(r.cls.as_str()).map_or(r.cls.contains("SurfIdRep"), |owned| !owned.contains(kind));
+            // resolves to needs no introduction of its own to be wrong;
+            //  nor is a `Feature` an extrude, which KeyWords lists as `Extrusion` or `Cut`)
+            let never = r.cls.contains("SurfIdRep") || matches!(r.cls.as_str(), "moICE_c" | "moExtrusion_c" | "moCut_c");
+            let wrong = by_class.get(r.cls.as_str()).map_or(never, |owned| !owned.contains(kind));
             if by_class.get(want)?.len() == 1 && wrong {
                 Some(want.to_string())
             } else { None }
@@ -2923,6 +2925,14 @@ fn read_stream(sw: &SwFile, stream: &str) -> Option<Vec<Feature>> {
                 Some(a) if a != 0.0 && 1e-6 < a.abs() && a.abs() <= 2.0 * std::f64::consts::PI + 1e-9 => a.to_degrees(),
                 _ => 360.0,
             };
+            // (the angle's record isn't found where the record count has drifted: KeyWords' D1,
+            // exact from the feature's records)
+            if ang.is_none() {
+                let shown = kw_feature_own(&kw, nm).map(|v| kw_dims(&v)).unwrap_or_default();
+                if let Some(a) = shown.iter().find(|(n, t)| n == "D1" && t.contains('°')).and_then(|(_, t)| kw_angle(t, b, r.offset, end)).filter(|a| 0.0 < *a && *a < 360.0) {
+                    f.angle_deg = a;
+                }
+            }
         } else if cls == "VarFillet_c" {
             // Keep the named radii and selected faces until their endpoint associations are read.
             f = Feature::new("tbd", nm, r.offset, cls);
@@ -6354,6 +6364,9 @@ mod tests {
         let mut id_record = records.clone();
         id_record[3].1.cls = "moCirPatternSurfIdRep2_c".into();
         assert_eq!(recover_class_owners(id_record, &types)[3].1.cls, "AlphaClass");
+        let mut extrude = records.clone();
+        extrude[3].1.cls = "moICE_c".into();
+        assert_eq!(recover_class_owners(extrude, &types)[3].1.cls, "AlphaClass");
 
         let mut ambiguous = records.clone();
         ambiguous[2].1.new_class = true;

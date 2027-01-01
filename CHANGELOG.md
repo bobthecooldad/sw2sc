@@ -12,6 +12,9 @@ Each release has a survey log in `logs/survey-<version>.md`.
 - A sweep's profile takes a plane that crosses its path, where the first one read lies along it.
 - A helix drawn after both of a cut sweep's sketches is read as going round the later circle.
 - A sweep whose path sketch another feature took up no longer stops the whole conversion.
+- A feature taken for an extrude where KeyWords lists another type is read as that type (seen
+  on a private part's half revolve); a part revolve or revolved cut whose angle record isn't found
+  takes KeyWords' angle rather than a full turn (seen on a private part's 40 degree cut).
 - Read a loft from the edge of an extrusion's cap to a sketch, where its records name only faces
   beside that edge: the rebuild tries either cap. One local motor now rebuilds from its features.
 - Read a sketch-driven pattern whose points form a grid with the seed at a corner, as a rectangular pattern (neither test part passes yet).
