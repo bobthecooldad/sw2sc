@@ -8591,6 +8591,22 @@ mod tests {
     }
 
     #[test]
+    fn recorded_draft_pick_writes_solidcraft_draft_command() {
+        let mut draft = Feature::new("draft", "Draft1", 0, "moDraft_c");
+        draft.draft_deg = Some(3.0);
+        draft.angle_deg = 3.0;
+        let picks = Picks::new().with("draft:Draft1", json!([["F2:side1"], [0.0, 0.0, 2.0], [0.0, 0.0, 1.0]]));
+        let written = design("case", &mut [draft], &Choices::new(), &HashMap::new(), true, &picks, None);
+        let command = &written["features"][0];
+        assert_eq!(command["type"], "draft");
+        assert_eq!(command["faces"], json!(["F2:side1"]));
+        assert_eq!(command["angle"], "Draft1_D1");
+        assert_eq!(command["neutral"]["type"], "custom");
+        assert_eq!(command["neutral"]["plane"]["origin"], json!([0.0, 0.0, 2.0]));
+        assert_eq!(command["pull"], json!([0.0, 0.0, 1.0]));
+    }
+
+    #[test]
     fn default_boss_uses_both_sides_without_overriding_search() {
         let mut sk = Sketch::new("S", 0);
         sk.points.insert(2, (0.005, 0.0));

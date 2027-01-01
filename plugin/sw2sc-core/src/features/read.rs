@@ -786,8 +786,9 @@ fn bbox_center_mm(b: &[u8], records: &[Record], start: usize, end: usize) -> Opt
 }
 
 /// A neutral-plane draft whose record gives its whole geometry (see the Python
-/// `drafts.recorded_draft`): a plane block after the neutral face's wrapper, then one
-/// point per drafted face after the last wrapper, all in model space.
+/// `drafts.recorded_draft`): either a plane block after the neutral face's wrapper or a
+/// standalone plane block before the drafted-face wrappers, then one point per drafted face
+/// after the last wrapper, all in model space.
 fn recorded_draft(b: &[u8], start: usize, end: usize) -> Option<DraftRecord> {
     static HEADER: OnceLock<BRegex> = OnceLock::new();
     let header = HEADER.get_or_init(|| BRegex::new(
@@ -799,27 +800,44 @@ fn recorded_draft(b: &[u8], start: usize, end: usize) -> Option<DraftRecord> {
         let after = start + m.end();
         (c.get(1)?.as_bytes() == &b[after - 4..after]).then_some((start + m.start(), after))
     }).collect();
-    if headers.len() < 2 || headers.iter().any(|h| b[h.1 - 4..h.1] != b[headers[0].1 - 4..headers[0].1]) {
+    if headers.is_empty() || headers.iter().any(|h| b[h.1 - 4..h.1] != b[headers[0].1 - 4..headers[0].1]) {
         return None;
     }
     let find = |mark: &[u8], from: usize, to: usize| b.get(from..to)?.windows(mark.len()).position(|w| w == mark).map(|i| from + i);
     let block: Vec<u8> = [-1.0f64, 1.0, 1.0, -1.0].iter().flat_map(|v| v.to_le_bytes()).collect();
-    let q = find(&block, headers[0].1, headers[1].0)?;
-    if q + 155 > headers[1].0 {
+    // Two explicit layouts are supported. Older records put the neutral wrapper first and
+    // the plane block after it. A second layout stores the plane block before all drafted-face
+    // wrappers. Requiring the encoded face count to match the wrappers prevents either form
+    // from consuming unrelated references in this feature's byte range.
+    let mut candidates = Vec::new();
+    if let Some(q) = find(&block, start, headers[0].0) {
+        if q + 155 <= headers[0].0 {
+            candidates.push((q, 0));
+        }
+    }
+    if headers.len() >= 2 {
+        if let Some(q) = find(&block, headers[0].1, headers[1].0) {
+            if q + 155 <= headers[1].0 {
+                candidates.push((q, 1));
+            }
+        }
+    }
+    if candidates.len() != 1 {
         return None;
     }
+    let (q, first_face) = candidates[0];
     let point = |at: usize| -> [f64; 3] { std::array::from_fn(|i| f64_at(b, at + 8 * i)) };
     let sane = |p: &[f64; 3]| p.iter().all(|v| v.is_finite() && v.abs() < 1000.0);
     let (origin, normal) = (point(q + 32), point(q + 56));
     let (reverse, count) = (u32_at(b, q + 138), u16_at(b, q + 153) as usize);
     // Only this form (3) has been seen; another kind of draft may use the block differently.
     if reverse > 1 || u32_at(b, q + 143) != 3 || u32_at(b, q + 149) != 1 || !(1..=255).contains(&count)
-        || headers.len() != count + 1 || !sane(&origin) || !sane(&normal)
+        || headers.len() != count + first_face || !sane(&origin) || !sane(&normal)
         || (normal.iter().map(|v| v * v).sum::<f64>() - 1.0).abs() > 1e-6 {
         return None;
     }
     let mut sources = Vec::new();
-    for (i, h) in headers.iter().enumerate().skip(1) {
+    for (i, h) in headers.iter().enumerate().skip(first_face) {
         // (a face named from a cylinder starts 120 bytes in, so its 24 bytes end past 140)
         let hi = headers.get(i + 1).map_or(end, |n| n.0).min(h.0 + 160);
         sources.push(face_ref_at(b, hi, h.1)?.1);
@@ -6410,6 +6428,18 @@ mod tests {
         assert_eq!(read(far).as_ref(), Some(&d));
         assert_eq!((d.points, d.origin, d.pull, d.sources),
                    (vec![[10.0, 0.0, 5.0], [0.0, 10.0, 5.0]], [0.0, 0.0, 2.0], [0.0, 0.0, 1.0], vec![7, 7]));
+        // A neutral plane stored before its one drafted-face wrapper (Front Body's layout).
+        let mut standalone = vec![9];
+        for v in [-1.0f64, 1.0, 1.0, -1.0, 0.0, 0.0, 0.002, 0.0, 0.0, 1.0] { standalone.extend(v.to_le_bytes()); }
+        standalone.extend([0u8; 58]);
+        standalone.extend([0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0]);
+        standalone.extend(wrapper(8, 1, 0));
+        standalone.extend([0u8; 20]);
+        standalone.extend(1u32.to_le_bytes());
+        for v in [0.01f64, 0.0, 0.005] { standalone.extend(v.to_le_bytes()); }
+        let single = read(standalone).unwrap();
+        assert_eq!((single.points, single.origin, single.pull, single.sources),
+                   (vec![[10.0, 0.0, 5.0]], [0.0, 0.0, 2.0], [0.0, 0.0, 1.0], vec![8]));
         assert_eq!(read(record(1, 3, 2, &pts)).unwrap().pull, [0.0, 0.0, -1.0]);
         assert_eq!(read(record(2, 3, 2, &pts)), None);              // unknown direction word
         assert_eq!(read(record(0, 1, 2, &pts)), None);              // another form of draft

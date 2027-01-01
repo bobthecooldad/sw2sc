@@ -5,6 +5,7 @@ Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
 
+- Read a draft whose neutral plane is stored on its own (one public part; it does not pass yet).
 - Keep a centred rectangle's sides straight where the file's curve records draw them so; they were
   read as arcs about the centre.
 - A thread cut into a bore of its own diameter keeps the bore and takes the source's thread form
