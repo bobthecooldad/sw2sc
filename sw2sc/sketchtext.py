@@ -201,7 +201,10 @@ def read(b, tags, start, end):
     # Each lettering is a counted string followed by its place and outlines. Only the first is
     # sure to carry a class number the reader knows, and the whole layout is checked, so every
     # string after the first handle is tried. A later sketch's handle may carry only a class
-    # number the reader doesn't know; then every string of the sketch is tried.
+    # number the reader doesn't know; where an earlier sketch named the class, every string of
+    # the sketch is tried.
+    if not handles and b.find(b"sgTextHandle", 0, start) < 0:
+        return False, []
     texts = []
     p = b.find(b"\xff\xfe\xff", handles[0][0] if handles else start, end)
     while p >= 0:
