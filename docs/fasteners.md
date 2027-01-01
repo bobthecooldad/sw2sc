@@ -13,6 +13,9 @@ The sizes are from `parts.library` of SolidCraft 0.79.0 (`sw2sc/solidcraft_faste
 
 ## In assembly import
 
+The fastener keeps SolidWorks' name: its component and part number are the configuration's
+designation (`DIN 912 M6 x 20`), though SolidCraft's own size table builds it.
+
 `sw2sc-linked` and `python -m sw2sc linked` write SolidCraft's own fastener for a part whose
 designation is in the table and whose own solid can't be had: its file is missing, the file doesn't
 tell which solid is the configuration placed, or that solid isn't the size saved. A part that has

@@ -486,12 +486,15 @@ def library_part(d: Doc, folder: str, runner: Runner, done: PartDone) -> bool:
         return False
     work = os.path.join(runner.dir, f"part-{runner.number()}.json")
     try:
+        # the assembly calls the fastener what SolidWorks did: its configuration is its designation
+        called = d.configuration.strip()
         r = runner.run(None, [
-            {"command": "parts.insert", "params": m.params()},
+            {"command": "parts.insert", "params": {**m.params(), "name": called}},
+            {"command": "component.metadata.set", "params": {"component": called, "part_number": called}},
             {"command": "document.inspect", "params": {"measure": True, "bodies": True, "sketch_counts": False, "history": False}},
             {"command": "file.save_as", "params": {"path": work, "format": "json", "overwrite": True}},
         ])
-        have = _bounds_of(r[1].get("bodies"))
+        have = _bounds_of(r[2].get("bodies"))
         local = fasteners.placement(m.family, have, d.bounds, m.fit) if have else None
         if local is None:
             done.notes.append(("Library fastener not used", d.name,

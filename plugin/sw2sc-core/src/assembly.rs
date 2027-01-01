@@ -819,6 +819,80 @@ fn saved_explicit_surface(part: &SwFile, face: &str, expired: &dyn Fn() -> bool)
     unique_saved_surface(&stamps, matches, &surfaces)
 }
 
+type ExplicitPlane = ([f64; 3], [f64; 3]);
+
+fn explicit_parallel_pair_holds(a: &Entity, b: &Entity) -> bool {
+    a.kind == "plane" && b.kind == "plane" && dot(a.dir, b.dir).abs() > 1.0 - 1e-6
+}
+
+/// A saved component segment must name the current definition exactly. Require the exact
+/// instance and one matching design occurrence at each level so nested sides cannot bind by name.
+fn strict_occurrence_chain<'a>(tree: &'a Tree, occs: &[Value], component: &str) -> Option<(Vec<Value>, &'a Model)> {
+    let mut model = tree.models.get(&tree.root)?;
+    let mut parent = json!(0);
+    let mut path = Vec::new();
+    for seg in component.split('/') {
+        let (inst_name, owner) = seg.rsplit_once('@')?;
+        if owner != model.name { return None; }
+        let (base, number) = inst_name.rsplit_once('-')?;
+        let number: i64 = number.parse().ok()?;
+        let insts: Vec<_> = model.instances.iter().filter(|i| i.number == number && i.name == base).collect();
+        if insts.len() != 1 { return None; }
+        let occurrence_name = format!("{}:{}", insts[0].name, insts[0].number);
+        let found: Vec<_> = occs.iter().filter(|o| o["parent"] == parent && o["name"].as_str() == Some(occurrence_name.as_str())).collect();
+        if found.len() != 1 { return None; }
+        path.push(found[0].clone());
+        parent = found[0]["component"].clone();
+        model = tree.models.get(&insts[0].model)?;
+    }
+    Some((path, model))
+}
+
+fn placed_explicit_plane(plane: ExplicitPlane, chain: &[Value]) -> Option<ExplicitPlane> {
+    let mut it = chain.iter();
+    let mut transform = it.next()?.get("transform")?.clone();
+    for occurrence in it { transform = compose(&transform, occurrence.get("transform")?); }
+    let point = to_world(&transform, plane.0, true);
+    let normal = to_world(&transform, plane.1, false);
+    (point.iter().chain(normal.iter()).all(|v| v.is_finite())).then_some((point, normal))
+}
+
+/// Recover only two explicit saved planar sides. The shared saved-surface lookup enforces a
+/// unique FACE_ID_2001 identity and supported surface; occurrence owners and placement are checked here.
+fn recover_explicit_parallel_sides(tree: &Tree, mates: &mut [crate::mates::Mate], occs: &[Value], open: &mut dyn FnMut(&str) -> Option<SwFile>, expired: &dyn Fn() -> bool) -> HashSet<String> {
+    let mut recovered = HashSet::new();
+    let mut cache: HashMap<(String, String), Option<SavedSurface>> = HashMap::new();
+    for mate in mates.iter_mut().filter(|m| m.kind == "Parallel" && m.side_refs.len() == 2 && m.entities.len() < 2 && m.side_refs.iter().all(|s| explicit_face_identity(&s.face).is_some())) {
+        if expired() { return recovered; }
+        let mut pair = Vec::new();
+        let mut owners = Vec::new();
+        for side in &mate.side_refs {
+            let Some((chain, model)) = strict_occurrence_chain(tree, occs, &side.component) else { pair.clear(); break; };
+            if model.doc_type != "PART" { pair.clear(); break; }
+            let key = (model.id.clone(), side.face.clone());
+            let saved = if let Some(found) = cache.get(&key) {
+                *found
+            } else {
+                let found = open(&model.file).and_then(|part| saved_explicit_surface(&part, &side.face, expired));
+                cache.insert(key, found);
+                found
+            };
+            let Some(("plane", point, normal, None)) = saved else { pair.clear(); break; };
+            if !point.iter().chain(normal.iter()).all(|v| v.is_finite()) { pair.clear(); break; }
+            let Some((point, normal)) = placed_explicit_plane((point, normal), &chain) else { pair.clear(); break; };
+            pair.push(Entity { kind: "plane", component: Some(side.component.clone()), face: Some(side.face.clone()), point, dir: normal, radius: None });
+            owners.push(chain.first().and_then(|o| o["id"].as_i64()));
+        }
+        if pair.len() != 2 || owners.len() != 2 || owners[0].is_none() || owners[1].is_none() || owners[0] == owners[1] { continue; }
+        if !explicit_parallel_pair_holds(&pair[0], &pair[1]) { continue; }
+        if mate.entities.is_empty() || mate.entities.len() == 1 && mate.entities.iter().all(|e| pair.iter().any(|p| e.component == p.component && e.face == p.face)) {
+            mate.entities = pair;
+            recovered.insert(mate.name.clone());
+        }
+    }
+    recovered
+}
+
 /// Where SolidCraft puts a joint on a planar face (`face_center`): the centre of the area its
 /// outer boundary encloses, holes not taken off (`model.faces`' centroid takes them off). Found
 /// from the face's edges (`model.edges`: start, middle and end, a curved one taken as the arc of
@@ -1019,12 +1093,12 @@ fn meeting_pair(ents: &[Entity], kind: &str, value: Option<f64>) -> Option<(usiz
 }
 
 /// The faces of a part component, in its own frame (evaluated alone, once).
-fn part_faces(cid: i64, feats: &[Value], next: i64, ev: &mut dyn crate::verify::Evaluator, cache: &mut HashMap<i64, Vec<Value>>) -> Vec<Value> {
+fn part_faces(cid: i64, feats: &[Value], next: i64, ev: &mut dyn crate::verify::Evaluator, cache: &mut HashMap<i64, Vec<Value>>, face_time_credit: f64) -> Vec<Value> {
     if cid == 0 {
         return vec![];
     }
     if !cache.contains_key(&cid) {
-        if !faces_worth_reading(cid, feats, &*ev) {
+        if !faces_worth_reading(cid, feats, &*ev, face_time_credit) {
             return vec![];
         }
         let one: Vec<Value> = feats.iter().filter(|f| f["component"] == cid).cloned().collect();
@@ -1040,17 +1114,17 @@ fn part_faces(cid: i64, feats: &[Value], next: i64, ev: &mut dyn crate::verify::
 
 /// Whether a part's faces and edges are read: not a part of more STEP than `BIG_PART_BYTES`,
 /// nor once the import is `FACES_UNTIL_SECONDS` in (its mates' sides go on frames).
-fn faces_worth_reading(cid: i64, feats: &[Value], ev: &dyn crate::verify::Evaluator) -> bool {
-    step_bytes(feats, Some(cid)) <= BIG_PART_BYTES && ev.now() < FACES_UNTIL_SECONDS
+fn faces_worth_reading(cid: i64, feats: &[Value], ev: &dyn crate::verify::Evaluator, face_time_credit: f64) -> bool {
+    step_bytes(feats, Some(cid)) <= BIG_PART_BYTES && ev.now() < FACES_UNTIL_SECONDS + face_time_credit
 }
 
 /// The edges of a part component, in its own frame (evaluated alone, once).
-fn part_edges(cid: i64, feats: &[Value], next: i64, ev: &mut dyn crate::verify::Evaluator, cache: &mut HashMap<i64, Vec<Value>>) -> Vec<Value> {
+fn part_edges(cid: i64, feats: &[Value], next: i64, ev: &mut dyn crate::verify::Evaluator, cache: &mut HashMap<i64, Vec<Value>>, face_time_credit: f64) -> Vec<Value> {
     if cid == 0 {
         return vec![];
     }
     if !cache.contains_key(&cid) {
-        if !faces_worth_reading(cid, feats, &*ev) {
+        if !faces_worth_reading(cid, feats, &*ev, face_time_credit) {
             return vec![];
         }
         let one: Vec<Value> = feats.iter().filter(|f| f["component"] == cid).cloned().collect();
@@ -1102,7 +1176,7 @@ fn renamed_instances(mates: &[crate::mates::Mate], occs: &[Value], feats: &[Valu
             let mut chain = prefix.clone();
             chain.push(o.clone());
             let placed = chain[1..].iter().fold(chain[0]["transform"].clone(), |acc, o| compose(&acc, &o["transform"]));
-            let faces = part_faces(cid, feats, next, ev, cache);
+            let faces = part_faces(cid, feats, next, ev, cache, 0.0);
             let hits = es.iter().filter(|e| face_for(&faces, e, to_local(&placed, e.point, true), to_local(&placed, e.dir, false)).is_some()).count();
             scored.push((hits, chain));
         }
@@ -1564,7 +1638,7 @@ fn joints(sw: &SwFile, design: &mut Value, ev: &mut dyn crate::verify::Evaluator
     let mut mates = crate::mates::read(sw);
     // (the searches for joints that move parts stop here: what they haven't checked then is left
     // out, or kept on frames)
-    let t_end = ev.now() + JOINT_CHECK_SECONDS;
+    let mut t_end = ev.now() + JOINT_CHECK_SECONDS;
     let occs = design["occurrences"].as_array().cloned().unwrap_or_default();
     recover_legacy_planes(sw, &mut mates, &occs, open, &|| ev.now() >= t_end);
     recover_explicit_concentric_sides(sw, &mut mates, &occs, open, &|| ev.now() >= t_end);
@@ -1578,6 +1652,18 @@ fn joints(sw: &SwFile, design: &mut Value, ev: &mut dyn crate::verify::Evaluator
     let mut faces_of: HashMap<i64, Vec<Value>> = HashMap::new();
     let mut edges_of: HashMap<i64, Vec<Value>> = HashMap::new();
     let renamed = if frames { HashMap::new() } else { renamed_instances(&mates, &occs, &feats, next, ev, &mut faces_of) };
+    let parallel_recovery_started = ev.now();
+    let strict_tree = tree(sw);
+    let parallel_t_end = ev.now() + 60.0;
+    let explicit_parallel_names = strict_tree.as_ref().map_or_else(HashSet::new, |tree| {
+        recover_explicit_parallel_sides(tree, &mut mates, &occs, open, &|| ev.now() >= parallel_t_end)
+    });
+    // Keep the pre-existing mates' face window and check order intact; check recovered parallels after them.
+    let face_time_credit = (ev.now() - parallel_recovery_started).max(0.0);
+    if !explicit_parallel_names.is_empty() {
+        mates.sort_by_key(|m| explicit_parallel_names.contains(&m.name));
+        t_end += face_time_credit + 60.0;
+    }
     let (mut joints, mut params, mut skipped) = (Vec::new(), Vec::new(), Vec::new());
     let mut pjoints: Vec<Value> = Vec::new();
     // the top-level placements each joint holds (a subassembly moves as a whole)
@@ -1796,7 +1882,11 @@ fn joints(sw: &SwFile, design: &mut Value, ev: &mut dyn crate::verify::Evaluator
         for e in &ents {
             // a side that names no instance is the assembly's own (one of its planes): the root
             let root = json!({"id": 0, "component": 0, "transform": [[1.0, 0, 0, 0], [0, 1.0, 0, 0], [0, 0, 1.0, 0], [0, 0, 0, 1.0]]});
-            let Some(chain) = (match e.component.as_deref() { Some(c) => occurrence_for(&occs, c).or_else(|| renamed.get(c).cloned()), None => Some(vec![root]) }) else {
+            let Some(chain) = (match e.component.as_deref() {
+                Some(c) if explicit_parallel_names.contains(&m.name) => strict_tree.as_ref().and_then(|tree| strict_occurrence_chain(tree, &occs, c).map(|(chain, _)| chain)),
+                Some(c) => occurrence_for(&occs, c).or_else(|| renamed.get(c).cloned()),
+                None => Some(vec![root]),
+            }) else {
                 why = Some("left over: it names an instance the assembly no longer holds".to_string());
                 break;
             };
@@ -1817,7 +1907,7 @@ fn joints(sw: &SwFile, design: &mut Value, ev: &mut dyn crate::verify::Evaluator
             let cid = leaf["component"].as_i64().unwrap_or(0);
             let t = &o["transform"];
             let (p, d) = (to_local(t, e.point, true), to_local(t, e.dir, false));
-            let faces = if frames { vec![] } else { part_faces(cid, &feats, next, ev, &mut faces_of) };
+            let faces = if frames { vec![] } else { part_faces(cid, &feats, next, ev, &mut faces_of, face_time_credit) };
             let faces = &faces;
             if std::env::var_os("SW2SC_TRACE_MATES").is_some() && face_for(faces, e, p, d).is_none() {
                 let near: Vec<String> = faces
@@ -1848,7 +1938,7 @@ fn joints(sw: &SwFile, design: &mut Value, ev: &mut dyn crate::verify::Evaluator
             // (the plane across its axis at its origin), its z that face's normal
             let side = if e.kind == "plane" {
                 // (the centre of what its outer boundary encloses: SolidCraft's, holes or not)
-                let edges = part_edges(cid, &feats, next, ev, &mut edges_of);
+                let edges = part_edges(cid, &feats, next, ev, &mut edges_of, face_time_credit);
                 let centre = outer_centre(&f, &edges).or_else(|| v3(&f["centroid"]));
                 centre.zip(v3(&f["plane_normal"])).map(|(o, z)| (o, z, None))
             } else {
@@ -2579,7 +2669,7 @@ pub fn add_patterns(sw: &SwFile, design: &mut Value, ev: &mut dyn crate::verify:
 
 #[cfg(test)]
 mod tests {
-    use super::{coaxial, explicit_face_identity, joint_for_check, legacy_owner_issue, lookup_paths, outer_centre, parse_tree, placement, saved_path_ends, split_missing, unique_legacy_pair, unique_saved_round, unique_saved_surface};
+    use super::{coaxial, explicit_face_identity, explicit_parallel_pair_holds, joint_for_check, legacy_owner_issue, lookup_paths, outer_centre, parse_tree, placement, saved_path_ends, split_missing, unique_legacy_pair, unique_saved_round, unique_saved_surface};
 
     struct AlwaysEvaluates;
     impl crate::verify::Evaluator for AlwaysEvaluates {
@@ -2647,6 +2737,14 @@ mod tests {
         assert_eq!(unique_saved_surface(&std::collections::HashSet::from([1]), 1, &[plane, plane]), None);
     }
 
+    #[test]
+    fn explicit_parallel_recovery_requires_parallel_planar_sides() {
+        let plane = |dir| Entity { kind: "plane", component: None, face: None, point: [0.0; 3], dir, radius: None };
+        let cylinder = Entity { kind: "cylinder", component: None, face: None, point: [0.0; 3], dir: [0.0, 0.0, 1.0], radius: Some(2.0) };
+        assert!(explicit_parallel_pair_holds(&plane([0.0, 0.0, 1.0]), &plane([0.0, 0.0, -1.0])));
+        assert!(!explicit_parallel_pair_holds(&plane([0.0, 0.0, 1.0]), &plane([0.0, 1.0, 0.0])));
+        assert!(!explicit_parallel_pair_holds(&plane([0.0, 0.0, 1.0]), &cylinder));
+    }
     #[test]
     fn explicit_coincident_faces_must_already_meet_at_kernel_precision() {
         let plane = |point, dir| crate::mates::Entity { kind: "plane", component: None, face: None, point, dir, radius: None };
