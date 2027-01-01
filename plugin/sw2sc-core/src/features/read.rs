@@ -3988,6 +3988,8 @@ fn read_stream(sw: &SwFile, stream: &str) -> Option<Vec<Feature>> {
         if (f.kind == "boss" || f.kind == "cut") && matches!(f.end_type, Some(3..=5)) {
             if let Some(k) = k {
                 (f.end_plane, f.end_point) = super::endrefs::read_end_reference(b, &recs, k, end, &by_id);
+                let sketches: HashSet<u32> = out.iter().filter(|x| x.sketch.is_some()).map(|x| x.fid).collect();
+                f.end_points = super::endrefs::read_end_points(b, &recs, k, end, &sketches);
                 f.end_face = super::endrefs::read_end_face(b, &recs, k, end, &out);
             }
             if matches!(f.end_type, Some(3 | 4)) {
@@ -4212,6 +4214,7 @@ fn read_stream(sw: &SwFile, stream: &str) -> Option<Vec<Feature>> {
     planes_offset_along_themselves(&mut out);
     super::regions::read(b, &mut out);
     turn_loose_polygons(&mut out);
+    super::endrefs::settle_end_points(&mut out);
     chamfer_faces(sw, &mut out);
     // NOTE: the saved solid is used ONLY by the rebuild check, never to source feature geometry
     // here. The former solid-evidence passes reconstructed fillet/draft/hole/surface geometry

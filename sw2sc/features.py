@@ -507,6 +507,7 @@ class Feature:
     end_type: int | None = None  # moEndSpec_c type, when read
     end_plane: tuple | None = None  # named reference plane frame
     end_point: tuple | None = None  # sketch feature id and local point id
+    end_points: list = field(default_factory=list)  # where the sketch points it ends at lie in the model (m)
     end_face: tuple | None = None  # face kind, feature id and entity number
     both_ways: bool = False      # opposing depth echoes with no end spec or a blind end spec
     depth_sides_mm: list = field(default_factory=list)  # a both-ways extrude's sides: [(name, sign, mm)]
@@ -1669,8 +1670,9 @@ def read(sw) -> list[Feature] | None:
                     last_sketch.sketch.add_plane(pl, "plane of the feature using it: " + how,
                                                  first=old_file)
         if f.kind in ("boss", "cut") and f.end_type in (3, 4, 5):
-            from .endrefs import read_end_face, read_end_reference
+            from .endrefs import read_end_face, read_end_points, read_end_reference
             f.end_plane, f.end_point = read_end_reference(b, recs, k, end, by_id)
+            f.end_points = read_end_points(b, recs, k, end, {x.fid for x in out if x.sketch})
             f.end_face = read_end_face(b, recs, k, end, out)
             if f.end_type in (3, 4):
                 f.through_all, f.depth_mm = False, None
@@ -1736,6 +1738,8 @@ def read(sw) -> list[Feature] | None:
     ribs.finish(out, b)
     from . import regions
     regions.read(b, out)
+    from .endrefs import settle_end_points
+    settle_end_points(out)
     _chamfer_faces(sw, out)
     # NOTE: the saved solid is used ONLY by the rebuild check (verify), never to source feature
     # geometry here. The former solid-evidence passes (_correct_repeated_sketches, _edge_lines,

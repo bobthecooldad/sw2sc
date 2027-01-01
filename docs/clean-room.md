@@ -1436,6 +1436,24 @@ circle of a cut's sketch has two whole-circle records, both numbered 0, and the 
 the other circles of the sketch each have one numbered record and a hole. One case only, so the reading is not
 changed: the rebuild tries the profile without the circle and checks it against the solid.
 
+### Where an extrusion's end points lie
+
+Read from private parts only, 10 of them with an extrusion up to a sketch point. The `moEndSpec_c`
+data holds 1 at +2 (u16) for one direction and 0 for two; +16 and +20 are the two directions' end
+types, 3 being up to a point. Each named point that follows is:
+
+    +0   u32 the sketch's feature id
+    +4   four bytes, not read
+    +8   u16 the handle's class tag, then a u16
+    +12  ff ff ff ff 00 00 00 00
+    +20  u32 the point's id, u32 1, u32 0
+    +84  three doubles, the point in the model's own space, in metres (+72 in two of the parts)
+
+Evidence: in the 7 parts that run two ways the two points lie at equal heights on opposite sides of
+the sketch's plane, and in one of them the sum is its solid's 0.45 mm thickness. That part rebuilds
+from its features with these depths. In two parts a second point follows `moFromEndSpec_c`, which
+fits an extrusion that starts at a point; that is not read.
+
 ### Which solid is which configuration's
 
 - The `N` of a part's `Contents/Config-N-*` streams is the id the part's own configuration list gives:

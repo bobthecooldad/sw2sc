@@ -137,6 +137,75 @@ pub fn read_end_reference(
     (None, None)
 }
 
+/// Where the points an extrusion ends at lie in the model (metres), from its end spec: one for one
+/// direction, two (the first direction's, then the second's) where both end at a point. Empty
+/// where they aren't read whole. Needs none of the class numbers after the end spec.
+///
+/// A named point is its sketch's feature id, a stamp, the handle's class tag, a u16, `FF`×4, `00`×4,
+/// then the point's id and a 1. Its place in the model follows.
+pub fn read_end_points(b: &[u8], records: &[Record], k: usize, end: usize, sketches: &std::collections::HashSet<u32>) -> Vec<[f64; 3]> {
+    let Some(i) = (k + 1..records.len()).find(|&i| records[i].offset < end && records[i].cls == "moEndSpec_c") else {
+        return vec![];
+    };
+    let s = data_start(b, &records[i]);
+    let limit = records[i + 1..].iter().find(|r| r.cls == "moEndSpec_c" || r.cls == "moFromEndSpec_c").map_or(end, |r| r.offset).min(end).min(b.len());
+    if s + 24 > limit {
+        return vec![];
+    }
+    let b = &b[..limit];
+    let one_way = u16::from_le_bytes([b[s + 2], b[s + 3]]);
+    if u32_at(b, s + 16) != Some(3) || one_way > 1 || one_way == 0 && u32_at(b, s + 20) != Some(3) {
+        return vec![];
+    }
+    let mut points = Vec::new();
+    let mut at = s + 24;
+    while at + 32 <= limit {
+        let named = b[at + 12..at + 20] == [255, 255, 255, 255, 0, 0, 0, 0] && b[at + 24..at + 32] == [1, 0, 0, 0, 0, 0, 0, 0];
+        if !named {
+            at += 1;
+            continue;
+        }
+        if u32_at(b, at).is_some_and(|id| sketches.contains(&id)) && b[at + 9] & 0x80 != 0 {
+            // (files of older versions have 12 bytes less before the place)
+            let place = |p: usize| -> Option<[f64; 3]> {
+                let mut v = [0.0; 3];
+                for (n, x) in v.iter_mut().enumerate() {
+                    *x = f64::from_le_bytes(b.get(p + 8 * n..p + 8 * n + 8)?.try_into().ok()?);
+                }
+                v.iter().all(|x| *x == 0.0 || (1e-30..1e3).contains(&x.abs())).then_some(v)
+            };
+            match (place(at + 72), place(at + 84)) {
+                (Some(p), None) | (None, Some(p)) => points.push(p),
+                _ => return vec![],
+            }
+        }
+        at += 32;
+    }
+    if points.len() == if one_way == 1 { 1 } else { 2 } { points } else { vec![] }
+}
+
+/// An extrusion that ends at a point each way, on opposite sides of its sketch, is one of two
+/// depths. One that ends at a single point keeps it for `target_spans`.
+pub fn settle_end_points(feats: &mut [Feature]) {
+    for n in 0..feats.len() {
+        let f = &feats[n];
+        if f.end_type != Some(3) || f.end_points.len() != 2 {
+            continue;
+        }
+        let Some(sk) = feats.iter().find(|x| Some(&x.name) == f.profile.as_ref() && x.sketch.is_some()).and_then(|x| x.sketch.as_ref()) else { continue };
+        let sides = sk.planes.iter().find_map(|((axes, origin), ..)| {
+            let [one, two] = [0, 1].map(|i| dot(&std::array::from_fn(|k| f.end_points[i][k] - origin[k]), &axes[2]) * 1000.0);
+            (one.abs().min(two.abs()) > 1e-6 && (one > 0.0) != (two > 0.0)).then_some((one, two))
+        });
+        if let Some((one, two)) = sides {
+            let side = |x: f64| if x > 0.0 { 1 } else { -1 };
+            let f = &mut feats[n];
+            (f.end_type, f.both_ways, f.depth_mm) = (Some(0), true, Some(one.abs()));
+            f.depth_sides_mm = vec![("D1".into(), side(one), one.abs()), ("D2".into(), side(two), two.abs())];
+        }
+    }
+}
+
 fn frame(f: &Feature, choices: &HashMap<String, usize>) -> Option<Frame> {
     let sk = f.sketch.as_ref()?;
     let i = choices
@@ -243,6 +312,9 @@ pub fn target_spans(
                 targets.push(std::array::from_fn(|k| so[k] + x * sx[k] + y * sy[k]));
             }
         }
+    }
+    if let (Some(3), [p]) = (f.end_type, f.end_points.as_slice()) {
+        targets.push(*p);
     }
     if let Some(([px, py, pn], t)) = f.end_plane {
         if (dot(&pn, &normal).abs() - 1.0).abs() < 1e-8 {

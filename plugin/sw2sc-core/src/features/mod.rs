@@ -538,6 +538,8 @@ pub struct Feature {
     /// Named plane, sketch point or body face used by an extrude end reference.
     pub end_plane: Option<Frame>,
     pub end_point: Option<(u32, u32)>,
+    /// Where the sketch points it ends at lie in the model (metres).
+    pub end_points: Vec<[f64; 3]>,
     pub end_face: Option<FaceRef>,
     /// Two length parameters whose signed depth echoes oppose and no end spec: the extrude
     /// reaches its per-side depths each way about the plane.

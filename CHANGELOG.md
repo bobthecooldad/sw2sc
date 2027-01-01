@@ -5,6 +5,8 @@ Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
 
+- An extrusion that ends at a sketch point, one way or both, takes its depths from where the file
+  says those points lie (10 private parts have one; a washer among them now rebuilds from its features).
 - Read weldment members and absorb weldment containers; write `frame_member` where the path and
   profile orientation are established.
 - A shell opens several faces where the part keeps little of them, not only one.
