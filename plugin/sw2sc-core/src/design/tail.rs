@@ -113,6 +113,9 @@ pub fn design_tail(name: &str, feats: &[Feature], mut out: Vec<Value>, nid: i64)
             params.push(json!({"name": param_name(&f.name, "D3"), "expr": format!("{} deg", repr(round(a, 9))), "model": true, "unit": "deg"}));
         }
     }
+    for f in feats.iter().filter(|f| f.kind == "framemember" && written.contains(&f.name)) {
+        params.extend(frame_member_parameters(f));
+    }
     for f in feats.iter().filter(|f| f.kind == "rib") {
         let half = format!("{}_half", param_name(&f.name, "D1"));
         let used = |g: &Value| g["sketch"].get("constraints").and_then(Value::as_array).is_some_and(|cons| cons.iter().any(|c| c["param"] == json!(half)));
