@@ -765,7 +765,9 @@ def profiles(sk, regions: list, by_curves: bool = False) -> dict:
     from .sketchread import _loops
     loops = [list(dict.fromkeys(c for c, _side in r)) for r in regions]
     whole = {frozenset(ids) for ids, _poly in _loops(sk)}
-    if by_curves or all(frozenset(loop) in whole for loop in loops) or any(side is None for r in regions for _c, side in r):
+    # (but two regions of the same curves are told apart by their sides)
+    alike = len({frozenset(loop) for loop in loops}) < len(loops)
+    if by_curves and not alike or all(frozenset(loop) in whole for loop in loops) or any(side is None for r in regions for _c, side in r):
         return {"type": "curves", "loops": loops}
     return {"type": "sided_curves", "loops": [
         [{"curve": c, "side": sides[0] if len(sides) == 1 else "both"} for c, sides in _sides(r).items()] for r in regions]}

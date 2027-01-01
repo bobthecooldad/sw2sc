@@ -234,15 +234,34 @@ pub fn ways(sk: &Sketch, regions: &[Region], edges: &Value, frame: &Frame) -> Ve
         }
         found = next;
     }
+    // (tried first: a number that stands for the line on both sides of it)
+    let split = split_line(sk, regions);
     let mut seen = BTreeSet::new();
-    found.into_iter().filter(|(full, made)| !full.is_empty() && seen.insert(made.clone())).take(WAYS)
+    let found: Vec<Value> = found.into_iter().filter(|(full, made)| !full.is_empty() && seen.insert(made.clone())).take(WAYS)
         .map(|(full, _)| Value::Object(full.into_iter().map(|(id, n)| (id.to_string(), pool[n].0.clone())).collect::<Map<_, _>>()))
         .flat_map(|way| if halved(sk, regions, &way) {
             ["left", "right"].map(|side| { let mut w = way.clone(); w[HALF] = json!(side); w }).to_vec()
         } else {
             vec![way]
         })
-        .collect()
+        .collect();
+    split.iter().cloned().chain(found.into_iter().filter(|w| Some(w) != split.as_ref())).collect()
+}
+
+/// A line cut in two can leave one part under a number no curve record has: where every `?n` has
+/// the same line before and after it, each is that line.
+fn split_line(sk: &Sketch, regions: &[Region]) -> Option<Value> {
+    let mut out: Map<String, Value> = Map::new();
+    for region in regions {
+        for (n, (id, _)) in region.iter().enumerate().filter(|(_, x)| x.0.starts_with('?')) {
+            let (before, after) = (&region[(n + region.len() - 1) % region.len()].0, &region[(n + 1) % region.len()].0);
+            let line = json!({"own": before});
+            if before != after || !matches!(drawn(sk, before), Some(Curve::Line(..))) || out.insert(id.clone(), line.clone()).is_some_and(|x| x != line) {
+                return None;
+            }
+        }
+    }
+    (!out.is_empty()).then(|| Value::Object(out))
 }
 
 /// The key of a way that says which side of its line a half disc lies.
@@ -406,6 +425,17 @@ mod tests {
     }
 
     fn numbers(v: &Value) -> Vec<f64> { v.as_array().unwrap().iter().map(|x| (x.as_f64().unwrap() * 1e12).round() / 1e12).collect() }
+
+    #[test]
+    fn a_number_between_two_parts_of_one_line_is_that_line() {
+        let (sk, _) = strip();
+        let side = |c: &str, s| (c.to_string(), s);
+        let regions = vec![vec![side("l1", Some("right")), side("l2", Some("inside")), side("l1", Some("right")), side("?4", None)]];
+        let got = ways(&sk, &regions, &json!([]), &FRAME);
+        assert_eq!(got[0], json!({"?4": {"own": "l1"}}));
+        let (_, by) = apply(&sk, &regions, &got[0]).unwrap();
+        assert_eq!(by[0].iter().map(|x| x.0.as_str()).collect::<Vec<_>>(), ["l1", "l2", "l1"]);
+    }
 
     #[test]
     fn the_edge_in_the_plane_that_meets_the_curves_beside_it() {

@@ -199,12 +199,30 @@ def ways(sk, regions: list, edges: list, frame) -> list:
             pool += [({"own": cid}, _drawn(sk, cid)) for cid in names]
             nxt = {(made | {frozenset(ring)}, n): {**way, **{cid: at[o] for cid, o in gaps.items()}} for n, (way, made) in enumerate(found)}
         found = [(full, made) for (made, _s), full in nxt.items()]
+    # (tried first: a number that stands for the line on both sides of it)
+    split = _split_line(sk, regions)
     out, seen = [], []
     for full, made in found:
         if full and made not in seen:
             seen.append(made)
             out.append({cid: pool[n][0] for cid, n in sorted(full.items())})
-    return out[:WAYS]
+    out = out[:WAYS]
+    return [split] + [w for w in out if w != split] if split else out
+
+
+def _split_line(sk, regions: list):
+    """A line cut in two can leave one part under a number no curve record has: where every `?n` has
+    the same line before and after it, each is that line."""
+    out: dict = {}
+    for region in regions:
+        for n, (cid, _side) in enumerate(region):
+            if cid[0] != "?":
+                continue
+            before, after = region[n - 1][0], region[(n + 1) % len(region)][0]
+            curve = before == after and _drawn(sk, before)
+            if not curve or curve[0] != "line" or out.setdefault(cid, {"own": before}) != {"own": before}:
+                return None
+    return out or None
 
 
 def _closed(sk, ring: list):

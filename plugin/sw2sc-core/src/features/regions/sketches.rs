@@ -258,7 +258,10 @@ pub fn profiles(sk: &Sketch, regions: &[Region], by_curves: bool) -> Value {
     }).collect();
     let whole: Vec<BTreeSet<String>> = design::loops(sk).into_iter().map(|(ids, _)| ids.into_iter().collect()).collect();
     let closed = loops.iter().all(|l| whole.contains(&l.iter().map(|c| c.to_string()).collect()));
-    if by_curves || closed || regions.iter().flatten().any(|(_, side)| side.is_none()) {
+    // (but two regions of the same curves are told apart by their sides)
+    let sets: Vec<BTreeSet<&str>> = loops.iter().map(|l| l.iter().copied().collect()).collect();
+    let alike = sets.iter().enumerate().any(|(n, s)| sets[..n].contains(s));
+    if by_curves && !alike || closed || regions.iter().flatten().any(|(_, side)| side.is_none()) {
         return json!({"type": "curves", "loops": loops});
     }
     let sided: Vec<Vec<Value>> = loops.iter().zip(regions).map(|(l, r)| l.iter().map(|c| {

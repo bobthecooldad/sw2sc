@@ -5,6 +5,8 @@ Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
 
+- Take a region curve number with no record, between two parts of one line, as that line, and tell
+  apart two regions of the same curves by their sides (34 parts have such sketches; none newly passes).
 - Read a loft from the edge of an extrusion's cap to a sketch, where its records name only faces
   beside that edge: the rebuild tries either cap. One local motor now rebuilds from its features.
 - Read a sketch-driven pattern whose points form a grid with the seed at a corner, as a rectangular pattern (neither test part passes yet).
