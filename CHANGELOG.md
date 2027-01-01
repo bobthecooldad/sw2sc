@@ -5,6 +5,11 @@ Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
 
+- Recover distance mates stored as two plain face references whose faces are the saved distance
+  apart: 18 more joints on three public assemblies, with no part moved.
+- Map GB fastener standards, more ISO and DIN ones and Toolbox ANSI inch parts to SolidCraft's
+  fasteners, and place a DIN or substitute part whose outside sizes differ instead of leaving it
+  out.
 - Read a From: Offset start on a through-all cut and keep the cut through all: one public part
   (RJ45) now rebuilds from its features with its shape checked.
 - Recover coincident mates stored as two plain face references where the faces already meet: 36

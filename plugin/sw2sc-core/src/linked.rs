@@ -245,7 +245,7 @@ impl Planner<'_> {
         // (a file of its own for each configuration whose solid is known; the others share the
         // file's first)
         let split = self.several.contains(&file);
-        let fastener = fasteners::convert(&m.configuration);
+        let fastener = fasteners::convert(&m.configuration, basename(&m.file));
         // a fastener whose solid can't be had gets a file per size, for the library's part
         let own = split && solid.is_none() && fastener.is_some();
         let key = (file, solid.filter(|_| split), if own { m.configuration.clone() } else { String::new() });
@@ -515,7 +515,7 @@ fn library_part(doc: &Doc, folder: &Path, runner: &Runner, done: &mut PartDone) 
             inspect.clone(),
             json!({"command": "file.save_as", "params": {"path": work, "format": "json", "overwrite": true}}),
         ])?;
-        let Some(local) = bounds_of(&r[1]["bodies"]).and_then(|have| fasteners::placement(m.family, &have, &want)) else { return Ok(None) };
+        let Some(local) = bounds_of(&r[1]["bodies"]).and_then(|have| fasteners::placement(m.family, &have, &want, m.fit)) else { return Ok(None) };
         let saved = std::fs::read(&work).map_err(|e| e.to_string())?;
         let mut design = as_part_file(serde_json::from_slice(&saved).map_err(|e| e.to_string())?);
         design["name"] = json!(doc.name);
