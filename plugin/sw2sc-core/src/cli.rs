@@ -324,7 +324,8 @@ impl CliEvaluator {
                 let m = s.measure()?;
                 let mut all = Vec::new();
                 for b in m["bodies"].as_array()?.iter().filter(|b| b["name"].is_string()) {
-                    all.extend(s.run(&format!("model.{what}"), json!({"body": b["name"]}))?[key].as_array().cloned().unwrap_or_default());
+                    let got = s.run(&format!("model.{what}"), json!({"body": b["name"]}))?[key].as_array().cloned().unwrap_or_default();
+                    all.extend(crate::verify::of_body(got, &b["name"]));
                 }
                 Some(all)
             })();
@@ -346,7 +347,8 @@ impl CliEvaluator {
         let _ = std::fs::remove_file(&out);
         output_by(Command::new(&self.cli).arg("run").arg(&script).arg("--in").arg(&src).arg("--results").arg("--json-out").arg(&out), self.deadline)?;
         let res: Value = serde_json::from_slice(&std::fs::read(&out).ok()?).ok()?;
-        let all: Vec<Value> = res.as_array()?.iter().flat_map(|r| r[key].as_array().cloned().unwrap_or_default()).collect();
+        let all: Vec<Value> = res.as_array()?.iter().zip(&names)
+            .flat_map(|(r, n)| crate::verify::of_body(r[key].as_array().cloned().unwrap_or_default(), &json!(n))).collect();
         Some(Value::Array(all))
     }
 }

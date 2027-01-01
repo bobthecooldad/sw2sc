@@ -456,7 +456,7 @@ impl HostEvaluator {
         let mut all = Vec::new();
         for (cmd, args) in cmds {
             let v = self.command(cmd, &args).ok()?;
-            all.extend(v[what].as_array().cloned().unwrap_or_default());
+            all.extend(sw2sc_core::verify::of_body(v[what].as_array().cloned().unwrap_or_default(), &args["body"]));
         }
         Some(Value::Array(all))
     }

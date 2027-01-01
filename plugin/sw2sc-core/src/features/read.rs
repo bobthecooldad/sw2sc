@@ -1988,6 +1988,30 @@ fn stored_string(s: &str) -> Vec<u8> {
     key
 }
 
+/// The single sketch line a revolve names in its component sketch entity handle. The owning
+/// sketch feature id is stored in that handle's base record; the following `sgLineHandle` stores
+/// the line id. Only accept a unique reference to a sketch this stream actually decoded.
+fn revolve_axis_ref(b: &[u8], recs: &[Record], start: usize, end: usize, sketch_fids: &[u32]) -> Option<(u32, u16)> {
+    let mut found = Vec::new();
+    for (i, entity) in recs.iter().enumerate().filter(|(_, r)| r.offset >= start && r.offset < end && r.cls == "moCompSketchEntHandle_c") {
+        let Some(line) = recs.iter().skip(i + 1)
+            .take_while(|r| r.offset < end && r.cls != "moCompSketchEntHandle_c" && r.cls != "moAngleParameter_c")
+            .find(|r| r.cls == "sgLineHandle") else { continue };
+        let lo = data_start(b, entity).min(b.len());
+        let hi = line.offset.min(b.len());
+        let Some(bytes) = b.get(lo..hi) else { continue };
+        let refs: Vec<u32> = sketch_fids.iter().copied().filter(|fid| {
+            let needle = fid.to_le_bytes();
+            bytes.windows(needle.len()).any(|w| w == needle)
+        }).collect();
+        if refs.len() != 1 { continue; }
+        let at = data_start(b, line);
+        let Some(raw) = b.get(at..at + 2) else { continue };
+        found.push((refs[0], u16::from_le_bytes([raw[0], raw[1]])));
+    }
+    if found.len() == 1 { found.first().copied() } else { None }
+}
+
 /// Put the solid features only the configuration's stream holds (`held`, with the sketches they
 /// use) into `out` where KeyWords' ids place them: before the first feature made after them.
 fn add_config_features(out: &mut Vec<Feature>, mut held: Vec<Feature>, kw: &str) {
@@ -3715,8 +3739,34 @@ fn read_stream(sw: &SwFile, stream: &str) -> Option<Vec<Feature>> {
             f.kind = "tbd".into();
         }
     }
+    let sketch_fids: Vec<u32> = out.iter().filter(|f| f.kind == "sketch" && f.sketch.is_some()).map(|f| f.fid).collect();
+    let axis_refs: Vec<(usize, Option<(u32, u16)>)> = out.iter().enumerate().filter(|(_, f)| matches!(f.kind.as_str(), "revolve" | "revcut"))
+        .map(|(i, f)| {
+            let end = out.iter().filter(|g| g.offset > f.offset).map(|g| g.offset).min().unwrap_or(b.len());
+            (i, revolve_axis_ref(b, &recs, f.offset, end, &sketch_fids))
+        }).collect();
+    for (i, axis) in axis_refs { out[i].revolve_axis = axis; }
     super::sketch::settle_axes(b, out.iter_mut().filter_map(|f| f.sketch.as_mut()).collect());
     Some(out)
+}
+
+#[cfg(test)]
+mod revolve_axis_ref_tests {
+    use super::*;
+
+    #[test]
+    fn names_the_sketch_and_zero_based_line_from_the_entity_handle() {
+        let mut b = vec![0u8; 16];
+        b[6..10].copy_from_slice(&2076u32.to_le_bytes());
+        b[14..16].copy_from_slice(&0u16.to_le_bytes());
+        let recs = vec![
+            Record { offset: 0, number: 1, cls: "moCompSketchEntHandle_c".into(), new_class: false },
+            Record { offset: 2, number: 2, cls: "pre47".into(), new_class: false },
+            Record { offset: 12, number: 3, cls: "sgLineHandle".into(), new_class: false },
+        ];
+        assert_eq!(revolve_axis_ref(&b, &recs, 0, b.len(), &[2076]), Some((2076, 0)));
+        assert_eq!(revolve_axis_ref(&b, &recs, 0, b.len(), &[2077]), None);
+    }
 }
 
 /// For studying a feature's records: the face references written from the named feature up to

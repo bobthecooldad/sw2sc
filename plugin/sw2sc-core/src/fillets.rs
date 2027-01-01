@@ -146,7 +146,7 @@ fn inherited_edge_sets(
 
 fn face_re() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
-    R.get_or_init(|| Regex::new(r"^F(\d+):(?:side:([A-Za-z]+\d+)|(start|top|bottom|end)|blend\((.*)\))(?:#\[.*\])?$").unwrap())
+    R.get_or_init(|| Regex::new(r"^F(\d+):(?:side:([A-Za-z]+\d+)|(start|top|bottom|end)|blend\((.*)\)|(wall:[A-Za-z]+\d+:(?:left|right)))(?:#\[.*\])?$").unwrap())
 }
 
 /// An edge's name without the number that tells edges with the same two faces apart
@@ -300,7 +300,8 @@ fn faces_typed(name: &str, type_of: &dyn Fn(i64) -> Option<String>) -> Option<Sc
         }
         let m = face_re().captures(&part)?;
         let fid: i64 = m[1].parse().ok()?;
-        out.push(if let Some(c) = m.get(2) {
+        // (a thin extrude's walls, `F12:wall:l6:left`: sides of the feature to SolidWorks)
+        out.push(if let Some(c) = m.get(2).or_else(|| m.get(5)) {
             ("side", fid, c.as_str().to_string())
         } else if let Some(c) = m.get(3) {
             ("end", fid, c.as_str().to_string())
@@ -765,7 +766,68 @@ fn solve_skipping(
 /// the assignments that reach it. Smooth edges (an arc running on from a line) are left out.
 pub fn candidates(prefix: &Value, fillet: &Feature, feats: &[Feature], ev: &mut dyn Evaluator, known: Option<&[Amap]>, part: &[PartEdge]) -> Vec<Solution> {
     let out = grouped_candidates(prefix, fillet, feats, ev, known, false, part);
-    if out.is_empty() { through_cut_edges(prefix, fillet, feats, ev) } else { out }
+    let out = if out.is_empty() { through_cut_edges(prefix, fillet, feats, ev) } else { out };
+    with_bodies(out, prefix, ev)
+}
+
+/// Faces of two bodies can have the same names (one cut through both), and SolidCraft then loses
+/// a pick by such a name: where one body alone has an edge of every name picked, the picks are
+/// its edges and the feature says which it is. Marked on the names here and taken off as the design
+/// is written (`name_bodies`).
+fn with_bodies(mut out: Vec<Solution>, prefix: &Value, ev: &mut dyn Evaluator) -> Vec<Solution> {
+    if out.is_empty() {
+        return out;
+    }
+    let Some((_, _, records)) = body_edges_records(prefix, ev) else { return out };
+    for (picks, _) in &mut out {
+        if let Some((body, mids)) = body_of(picks, &records) {
+            for ((mid, name), at) in picks.iter_mut().zip(mids) {
+                *mid = at;
+                *name = format!("{name}{IN_BODY}{body}");
+            }
+        }
+    }
+    out
+}
+
+/// The one body that has an edge of every pick's name, and those edges' mid points, for picks some
+/// of whose names two bodies share.
+fn body_of(picks: &[(Value, String)], records: &[Value]) -> Option<(String, Vec<Value>)> {
+    let bodies_of = |name: &str| records.iter().filter(|r| r["name"] == name).filter_map(|r| r["body"].as_str()).collect::<BTreeSet<_>>();
+    if !picks.iter().any(|p| bodies_of(&p.1).len() > 1) {
+        return None;
+    }
+    let mut all = bodies_of(&picks.first()?.1);
+    for (_, name) in picks {
+        let here = bodies_of(name);
+        all.retain(|b| here.contains(b));
+    }
+    let body = all.first().copied().filter(|_| all.len() == 1)?;
+    let mids = picks.iter().map(|(_, name)| records.iter().find(|r| r["body"] == body && r["name"] == name.as_str()).map(|r| r["mid"].clone())).collect::<Option<_>>()?;
+    Some((body.to_string(), mids))
+}
+
+const IN_BODY: char = '\u{a7}';
+
+/// A pick's name as the design holds it.
+pub fn unmarked_name(name: &str) -> &str {
+    name.split(IN_BODY).next().unwrap_or(name)
+}
+
+/// Every feature's edge names in `design` as it holds them, and the body they are on.
+pub fn name_bodies(design: &mut Value) {
+    for f in design["features"].as_array_mut().into_iter().flatten() {
+        let mut body = None;
+        for name in f.get_mut("edge_names").and_then(Value::as_array_mut).into_iter().flatten() {
+            if let Some((n, b)) = name.as_str().and_then(|n| n.split_once(IN_BODY)) {
+                body = Some(b.to_string());
+                *name = Value::from(n);
+            }
+        }
+        if let Some(body) = body {
+            f["body"] = Value::from(body);
+        }
+    }
 }
 
 /// A round on the mouth of a cut that goes through: SolidWorks can name the cut's end there, and
@@ -803,17 +865,28 @@ pub fn candidates_less_one(prefix: &Value, fillet: &Feature, feats: &[Feature], 
     if fillet.edges.len() < 3 {
         return vec![];
     }
-    grouped_candidates(prefix, fillet, feats, ev, known, true, &[])
+    let out = grouped_candidates(prefix, fillet, feats, ev, known, true, &[]);
+    with_bodies(out, prefix, ev)
 }
 
 fn grouped_candidates(prefix: &Value, fillet: &Feature, feats: &[Feature], ev: &mut dyn Evaluator, known: Option<&[Amap]>, less_one: bool, part: &[PartEdge]) -> Vec<Solution> {
+    // without the edges a later round or chamfer names too, tried first: a rounded edge is gone,
+    // so this one didn't round those
+    let mut out = vec![];
+    if let Some(alone) = not_named_later(fillet, feats).filter(|a| !less_one || a.edges.len() >= 3) {
+        append_alternatives(&mut out, candidates_with(prefix, &alone, feats, ev, known, less_one, part));
+    }
     if fillet.edge_alternatives.is_empty() {
-        return candidates_with(prefix, fillet, feats, ev, known, less_one, part);
+        let all = candidates_with(prefix, fillet, feats, ev, known, less_one, part);
+        if out.is_empty() {
+            return all;
+        }
+        append_alternatives(&mut out, all);
+        return out;
     }
     // the original selection first, unless it names one edge, with the same faces at its ends,
     // twice: it holds more than a selection then
     let last = repeats_an_edge(fillet);
-    let mut out = vec![];
     if !last {
         append_alternatives(&mut out, candidates_with(prefix, fillet, feats, ev, known, less_one, part));
     }
@@ -831,6 +904,32 @@ fn grouped_candidates(prefix: &Value, fillet: &Feature, feats: &[Feature], ev: &
         append_alternatives(&mut out, candidates_with(prefix, fillet, feats, ev, known, less_one, part));
     }
     out
+}
+
+/// The fillet on those of its edges that no round or chamfer after it names (the same two faces
+/// with the same faces at its ends), where that leaves out some and not all.
+fn not_named_later(fillet: &Feature, feats: &[Feature]) -> Option<Feature> {
+    if fillet.edge_ends.len() != fillet.edges.len() {
+        return None;
+    }
+    let sorted = |&(a, b): &(FaceRef, FaceRef)| if a <= b { (a, b) } else { (b, a) };
+    let at = feats.iter().position(|f| f.fid == fillet.fid)?;
+    let later: HashSet<(Edge, Edge)> = feats[at + 1..]
+        .iter()
+        .filter(|f| (f.kind == "fillet" || f.kind == "chamfer") && f.edge_ends.len() == f.edges.len())
+        .flat_map(|f| f.edges.iter().zip(&f.edge_ends).map(|(e, x)| (sorted(e), sorted(x))))
+        .collect();
+    let (edges, ends): (Vec<Edge>, Vec<Edge>) =
+        fillet.edges.iter().zip(&fillet.edge_ends).filter(|(e, x)| !later.contains(&(sorted(e), sorted(x)))).map(|(e, x)| (*e, *x)).unzip();
+    if edges.is_empty() || edges.len() == fillet.edges.len() {
+        return None;
+    }
+    let mut alone = fillet.clone();
+    alone.edges = edges;
+    alone.edge_ends = ends;
+    alone.edge_lines.clear();
+    alone.edge_alternatives.clear();
+    Some(alone)
 }
 
 fn repeats_an_edge(fillet: &Feature) -> bool {
@@ -1385,6 +1484,16 @@ fn candidates_with(prefix: &Value, fillet: &Feature, feats: &[Feature], ev: &mut
             curves.insert(f["id"].as_i64().unwrap_or(0), ids);
         }
     }
+    // a thin extrude's walls are two faces to each of its sketch's curves
+    for f in feats_json.iter().filter(|f| !f["thin"].is_null()) {
+        let id = f["id"].as_i64().unwrap_or(0);
+        for fc in sc.iter().flat_map(|e| [&e.0 .0, &e.0 .1]) {
+            let have = curves.entry(id).or_default();
+            if fc.1 == id && fc.2.starts_with("wall:") && !have.contains(&fc.2) {
+                have.push(fc.2.clone());
+            }
+        }
+    }
     for id in &ribs {
         curves.entry(*id).or_default().extend([format!("{RIB_FLAT}start"), format!("{RIB_FLAT}end")]);
     }
@@ -1671,6 +1780,43 @@ fn smooth_pairs(design: &Value) -> HashSet<(i64, (String, String))> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn edges_a_later_round_names_were_not_rounded() {
+        use super::{Edge, FaceRef, Feature};
+        let face = |v| FaceRef { side: true, fid: 1, v };
+        let edges: Vec<Edge> = vec![(face(1), face(2)), (face(3), face(4))];
+        let round = |fid, edges: &[Edge]| {
+            let mut f = Feature::new("fillet", "F", 0, "");
+            f.fid = fid;
+            f.edges = edges.to_vec();
+            f.edge_ends = edges.to_vec();
+            f
+        };
+        let feats = [round(5, &edges), round(6, &edges[1..])];
+        assert_eq!(super::not_named_later(&feats[0], &feats).expect("fewer").edges, edges[..1]);
+        assert!(super::not_named_later(&feats[1], &feats).is_none());
+    }
+
+    #[test]
+    fn thin_walls_are_sides() {
+        let (a, b) = super::faces("F12:wall:l6:left|F12:start").expect("two faces");
+        assert_eq!(a, ("side", 12, "wall:l6:left".to_string()));
+        assert_eq!(b, ("end", 12, "start".to_string()));
+    }
+
+    #[test]
+    fn picks_by_names_two_bodies_share_say_their_body() {
+        let record = |body, name, x| serde_json::json!({"body": body, "name": name, "mid": [x, 0, 0]});
+        let records = [record("A", "a|b", 1), record("B", "a|b", 1), record("B", "a|c", 2)];
+        let pick = |name: &str, x| (serde_json::json!([x, 0, 0]), name.to_string());
+        let (body, mids) = super::body_of(&[pick("a|b", 1), pick("a|c", 2)], &records).expect("one body");
+        assert_eq!((body.as_str(), mids), ("B", vec![serde_json::json!([1, 0, 0]), serde_json::json!([2, 0, 0])]));
+        assert!(super::body_of(&[pick("a|c", 2)], &records).is_none());
+        let mut d = serde_json::json!({"features": [{"edge_names": ["a|b\u{a7}B"]}]});
+        super::name_bodies(&mut d);
+        assert_eq!(d["features"][0], serde_json::json!({"edge_names": ["a|b"], "body": "B"}));
+    }
+
     #[test]
     fn a_round_on_a_shells_faces_is_offered_each_inside_loop_of_as_many_edges() {
         let mut shell = crate::features::Feature::new("shell", "Shell1", 0, "");

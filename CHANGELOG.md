@@ -8,6 +8,11 @@ Each release has a survey log in `logs/survey-<version>.md`.
 - Read an extrusion in two equal directions as two-sided when its records don't say which side
   each depth is, and find the KeyWords entry of a feature with an apostrophe in its name (such a
   cut was read as through all).
+- Fillet edges: pick the walls of thin extrudes, say which body the edges are on where two bodies
+  share edge names, and leave out edges a later fillet or chamfer names again. Two public parts now
+  build a fillet that was refused, matching the saved rounds; neither part matches in full yet.
+- Revolve about the sketch line the file records, where it can be read, instead of a guessed
+  default axis.
 - Re-check recorded circle centres after construction circles are read: one public bracket now
   keeps all 25 sketch dimensions (its shape still differs).
 - Try the direction the file records first for a cut or boss that starts at an offset: one
