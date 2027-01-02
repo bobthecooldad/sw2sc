@@ -1344,6 +1344,15 @@ of edges, then an edge reference (`moEdgeRef_c`) for each edge round the region.
 - **Neighbours:** a missing one is 0. An outline can be written with its holes as one run; its edges
   then lack a neighbour on one side at least. A loop that others touch is written in pieces there, and a
   piece can have the loop itself on both sides.
+- **The way to a hole and back:** it is an edge that lacks the curve before it, has the curve it leaves
+  after it and the curve it comes to as its own. It is written twice, once each way. The curve it leaves is
+  in two pieces, the first without a curve after it and the second without one before it; where it leaves from
+  where two curves meet, the first piece is of one and the second of the other. Without these edges, and
+  with the pieces joined, each loop closes by its own neighbours. Found in 7 regions of 5 private parts,
+  all of which close so, and none with an edge left over.
+- **A last piece left out:** a loop of 51 edges lacks its last one: the first edge names a curve before it, and the
+  last edge none after it (seen in one private part, whose solid has that curve). In others the last
+  edge names it too. Where the two name different curves (one loop of 49 edges) it is not read.
 - **A number no record has:** an edge of the body in the sketch's plane, or a curve deleted and drawn
   again since, which has a new number. Of the second kind, one cut names 30 such numbers and the curves
   of its sketch close its regions in one way only.

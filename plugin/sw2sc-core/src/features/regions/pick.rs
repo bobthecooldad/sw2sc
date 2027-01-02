@@ -45,6 +45,7 @@ pub(super) fn picked_regions(b: &[u8], source: &Sketch, start: usize, contours: 
     let mut sk = own.clone();
     let (points, by_number) = numbered(b, start, source.end);
     let sides = side_classes(b, contours);
+    let contours: Vec<Vec<Edge>> = contours.iter().map(|edges| with_closing_edge(edges).unwrap_or_else(|| edges.clone())).collect();
     let mut curves: BTreeMap<u32, (char, usize, bool)> = BTreeMap::new();
     for edge in contours.iter().flatten() {
         if curves.contains_key(&edge.2) {
@@ -71,9 +72,7 @@ pub(super) fn picked_regions(b: &[u8], source: &Sketch, start: usize, contours: 
         }
     }
     let mut out = Vec::new();
-    for edges in contours {
-        let whole = with_closing_edge(edges);
-        let edges = whole.as_deref().unwrap_or(edges);
+    for edges in &contours {
         let runs = rings(edges).ok_or("a region's edges do not close")?;
         let mut outlines: Vec<Region> = Vec::new();
         for run in runs {

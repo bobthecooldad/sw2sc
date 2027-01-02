@@ -1,5 +1,23 @@
 # Development working log
 
+## 2027-01-01: picked regions written as one run
+
+- Seen: eight private parts stopped with "a region's edges do not close". In five of them, seven regions
+  are an outline and its holes in one run, with several curves in a loop. The reader took each curve that
+  lacks a neighbour for a whole loop of its own, which only holds for circles.
+- Change: the edges that go from one loop to the next and back are told from curves and left out, each
+  loop is made from the curves that name each other, and a curve in two pieces is joined (layout in
+  `docs/clean-room.md`). A loop that does not close then is still not read.
+- Change: a loop without its last piece is closed where only its first edge names that piece, and its
+  side is left open where nothing says it. Python now has this rule as well as Rust.
+- Checked: over the 170 private parts that pick regions, all seven regions and one gear outline of 51
+  edges now close, and no region that closed before closes differently. Two parts then have all their
+  regions read. In three a loop names a curve number with no record, which goes on as an edge of the body,
+  and the gear rebuilds from its four features so: volume and area are those of the saved solid and the
+  pictures agree in 11 views. In the sixth the curves read close no region. Those five still stop, at a
+  fillet or a chamfer.
+- Not done: two private parts keep the message. In one the loop's first and last edges name different curves.
+
 ## 2026-12-29: projected points, shell construction and import edges
 
 - Feature placement now remaps sketch references in through-point planes. Projected corners are

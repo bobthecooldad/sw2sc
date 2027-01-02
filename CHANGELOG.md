@@ -8,6 +8,10 @@ Each release has a survey log in `logs/survey-<version>.md`.
 - Stop a command-line rebuild after 270 seconds, so a slow part still gets its report and design.
 - An extrude the file records as up to next is written as SolidCraft's up to next, not as a depth
   guessed from the part's flat faces.
+- Read a picked region whose outline and holes are written as one run where they have several curves
+  each, not only whole circles, and one whose last piece is left out with no other piece of that curve
+  (Python too; it had neither). Five private parts have the first and one, a gear, the second: the gear
+  now rebuilds from its features.
 - Read a draft whose neutral plane is a face of an earlier feature.
 - Read an extended surface and write it where its picked edges and distance resolve.
 - Where a four-edge blend face misses its own edges, fit it through them, so SolidCraft keeps the
