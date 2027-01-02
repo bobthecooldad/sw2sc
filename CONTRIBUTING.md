@@ -50,6 +50,9 @@ python plugin/tools/compare_designs.py <folders...>
 - `python -m unittest discover -s tests` passes (tests needing the third-party samples skip
   without them).
 - `cargo test --release -p sw2sc-core` passes.
+- The `regression` workflow passes. To run it yourself, build `convert_one` (below), set
+  `SOLIDCRAFT_CLI` and run `python tests/regression/run.py`. A change meant to alter a result is
+  recorded with `--update`; say why in the pull request.
 - Parts that rebuilt before still rebuild. Say which set you checked and what changed, with
   numbers ("21 of 22 rebuild, as before; 4 more of 200 now rebuild").
 

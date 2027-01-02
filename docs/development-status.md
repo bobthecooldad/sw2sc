@@ -1,5 +1,15 @@
 # Development working log
 
+## 2027-01-02: conversion regression tests in GitHub Actions
+
+Unit tests did not open a converted design. `tests/regression/make_parts.py` now writes small parts
+from nothing (bosses and cuts on the standard and offset planes, with sketch dimensions), and
+`tests/regression/run.py` converts them, opens them with SolidCraft 0.80.0's released
+`solidcraft-cli` and compares with `baseline.json`. Volumes were checked against hand-worked sizes;
+that caught two cuts first sketched where they removed nothing. Not covered: fillets, chamfers,
+revolves, patterns, shells and assemblies. The parts hold only what sw2sc reads, so they test that
+reading stays the same, not that it matches what SolidWorks writes.
+
 ## 2027-01-02: where a sketch's transform is
 
 `read.rs` looked for the sketch's own transform in the last 184 bytes of its record and took the

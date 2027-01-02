@@ -5,6 +5,8 @@ Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
 
+- A `regression` workflow in GitHub Actions converts parts built from nothing, opens them in
+  SolidCraft and compares their trees, dimensions and shapes with a recorded baseline.
 - Leave a shell unsupported when its record names no opening face.
 - Read picked sketch regions with a side the sketch has no curve for, from the box each region's
   record keeps: 10 more extrudes on the test parts are read. A curve recorded twice is read too.
