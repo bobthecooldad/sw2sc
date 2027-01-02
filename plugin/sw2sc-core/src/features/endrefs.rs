@@ -32,8 +32,24 @@ pub fn read_end_face(
     let face_index = inside.iter().position(|r| r.cls == "moFaceRef_c")?;
     let face = &inside[face_index];
 
-    // the picked face comes first: nothing but its wrapper and component path before it
-    let _ = face;
+    // The picked face comes first, after its wrapper and component path, whose length varies.
+    // Where the wrapper has the fixed one-face shape, its two copies of the id must agree.
+    let declared = records.iter().find(|r| r.cls == "moSingleFaceRef_w");
+    let signature = declared.and_then(|r| b.get(data_start(b, r)..data_start(b, r) + 6));
+    let broken = inside[..face_index].iter().any(|r| {
+        let p = if r.cls == "moSingleFaceRef_w" {
+            Some(data_start(b, r))
+        } else if r.cls.starts_with("pre") {
+            r.offset.checked_sub(2)
+        } else {
+            None
+        };
+        p.is_some_and(|p| p + 72 == face.offset && signature.is_some() && b.get(p..p + 6) == signature
+            && (u32_at(b, p + 11) != u32_at(b, p + 15) || u32_at(b, p + 11) == Some(0)))
+    });
+    if broken {
+        return None;
+    }
     let rep = inside.get(face_index + 1)?;
     let side = match rep.cls.as_str() {
         "moFromSktEntSurfIdRep_c" | "moFromSktEnt3IntSurfIdRep_c" => true,
