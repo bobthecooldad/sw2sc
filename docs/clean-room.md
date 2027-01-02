@@ -650,6 +650,17 @@ also end at one metre. Non-finite candidates are skipped. The checked corpus's
 previously decoded transforms remain unchanged. Selection counts and face
 references in body Move/Copy records have unresolved layouts and remain advisory.
 
+### Separate pieces in one solid region
+
+A solid region's shells are normally its outside and its hollows. Parts made by importing a board's
+components can keep separate pieces, such as a connector's pins, as shells of one solid region. Each
+piece then has a void region of its own on its far side, just as a hollow does, so the regions do not
+tell them apart. The loops do: they run anticlockwise seen from outside the material, so the volume
+they enclose is positive for a piece and negative for a hollow.
+
+Found by comparing files. In 18 of 235 private parts a solid region has more than one shell. In 17 of
+them every shell encloses a positive volume, and in one, a seal with a hollow, the second is negative.
+
 ### Standalone imported bodies
 
 An older file can store its sole imported body in an unnamed partition. The
@@ -1061,6 +1072,29 @@ first-choice sketch frames changed to the corroborated origin. Twelve isolated
 SolidCraft extrusions preserved their volumes and shifted their bounds by the
 expected displacement. Full-part matches were not established.
 
+### A sketch's own transform
+
+A sketch's record keeps the transform from the model to the sketch. Each transform is a byte that
+says whether it turns, nine f64 for the rotation by rows if it does, a translation in metres and a
+scale of exactly 1.0. Two layouts occur:
+
+- one transform, then `00 00 00`;
+- one transform, `00 01 00`, a second transform, then `00`.
+
+Both end in a u32 from 2 to 4, a small negative i32 and three zero bytes. With axes as the columns
+of a rotation, the first transform gives the sketch's axes and origin. What follows varies in
+length, so it can lie thousands of bytes before the record's end.
+
+The second is a half turn in the sketch's plane or no turn, never a move, and does not place the
+sketch. The point an extrude measures its depth from shows it: in model
+space it lies on a point of the sketch or on a circle of it. Of 164 extrudes of sketches with a half
+turn there, it lies on the sketch with the first transform alone in 153, and with both combined in
+49, where both fit. No extrude fits only the combination. What the second is for is not known.
+
+Observed in 419 private parts with 2,758 sketches. 2,716 have one of the two layouts; the other 42
+are mostly repeated uses of a shared sketch. In 2,638 the result equals one of the planes read
+independently from plane and face references. It was not the first of them in 559.
+
 ### Joined edges and curved split faces
 
 A merged body can retain the name of an earlier pad on a straight edge that
@@ -1344,6 +1378,15 @@ of edges, then an edge reference (`moEdgeRef_c`) for each edge round the region.
 - **Neighbours:** a missing one is 0. An outline can be written with its holes as one run; its edges
   then lack a neighbour on one side at least. A loop that others touch is written in pieces there, and a
   piece can have the loop itself on both sides.
+- **The way to a hole and back:** it is an edge that lacks the curve before it, has the curve it leaves
+  after it and the curve it comes to as its own. It is written twice, once each way. The curve it leaves is
+  in two pieces, the first without a curve after it and the second without one before it; where it leaves from
+  where two curves meet, the first piece is of one and the second of the other. Without these edges, and
+  with the pieces joined, each loop closes by its own neighbours. Found in 7 regions of 5 private parts,
+  all of which close so, and none with an edge left over.
+- **A last piece left out:** a loop of 51 edges lacks its last one: the first edge names a curve before it, and the
+  last edge none after it (seen in one private part, whose solid has that curve). In others the last
+  edge names it too. Where the two name different curves (one loop of 49 edges) it is not read.
 - **A region's box:** after its edges, 4 to 12 bytes, `01 00`, a class, u32 1 and four f64: the
   centre of the region's box in model space and the length of its diagonal. A side with no curve
   record is drawn where the other sides and the box leave one place for it: a straight side closing
@@ -1351,6 +1394,10 @@ of edges, then an edge reference (`moEdgeRef_c`) for each edge round the region.
 - **A number no record has:** an edge of the body in the sketch's plane, or a curve deleted and drawn
   again since, which has a new number. Of the second kind, one cut names 30 such numbers and the curves
   of its sketch close its regions in one way only.
+  The side classes hold for such a number too, along a direction the sketch does not give. Found on a
+  boss on all five regions of two crossing circles and two lines tangent to them, one circle being a
+  model edge: of its two directions, one puts a region outside both circles, and with the other the
+  five regions add up to the saved volume.
 - **A sketch used twice:** its second reading has the same curves with few of their records, so fewer of
   them are marked construction.
 - **A copy of a sketch:** a second feature that uses a sketch gets an empty copy of it, `Sketch1<2>`. Its id
@@ -1439,6 +1486,24 @@ A curve record's segment number is also the number of the face the curve made, 0
 circle of a cut's sketch has two whole-circle records, both numbered 0, and the saved solid has no hole there;
 the other circles of the sketch each have one numbered record and a hole. One case only, so the reading is not
 changed: the rebuild tries the profile without the circle and checks it against the solid.
+
+### Where an extrusion's end points lie
+
+Read from private parts only, 10 of them with an extrusion up to a sketch point. The `moEndSpec_c`
+data holds 1 at +2 (u16) for one direction and 0 for two; +16 and +20 are the two directions' end
+types, 3 being up to a point. Each named point that follows is:
+
+    +0   u32 the sketch's feature id
+    +4   four bytes, not read
+    +8   u16 the handle's class tag, then a u16
+    +12  ff ff ff ff 00 00 00 00
+    +20  u32 the point's id, u32 1, u32 0
+    +84  three doubles, the point in the model's own space, in metres (+72 in two of the parts)
+
+Evidence: in the 7 parts that run two ways the two points lie at equal heights on opposite sides of
+the sketch's plane, and in one of them the sum is its solid's 0.45 mm thickness. That part rebuilds
+from its features with these depths. In two parts a second point follows `moFromEndSpec_c`, which
+fits an extrusion that starts at a point; that is not read.
 
 ### Which solid is which configuration's
 

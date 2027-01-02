@@ -3,7 +3,8 @@ import struct
 import unittest
 
 from sw2sc import archive
-from sw2sc.endrefs import curved_face_points, read_end_face, read_end_reference, target_spans
+from sw2sc.endrefs import (curved_face_points, read_end_face, read_end_points, read_end_reference,
+                           settle_end_points, target_spans)
 from sw2sc.features import Feature, Sketch
 
 
@@ -18,6 +19,16 @@ def sketch_feature(name, fid, axes, origin, points=None):
     f = Feature("sketch", name, 0, "test", sketch=s)
     f.fid = fid
     return f
+
+
+def end_at_points(points, one_way, older=False):
+    """An end spec that names sketch points, and its records: `points` is (sketch, point, place)."""
+    b = bytearray(b"\xff" * 40)
+    struct.pack_into("<HHIIIII", b, 12, 0, one_way, 0, 0, 0, 3, 0 if one_way else 3)
+    for sketch, point, place in points:
+        b += struct.pack("<IIHHiIIII", sketch, 77, 0x8abc, 5, -1, 0, point, 1, 0)
+        b += b"\xff" * (40 if older else 52) + struct.pack("<3d", *place) + b"\xff" * 30
+    return bytes(b), [archive.Record(0, 0, "feature", False), archive.Record(10, 1, "moEndSpec_c", False)]
 
 
 class EndReferenceTests(unittest.TestCase):
@@ -104,6 +115,42 @@ class EndReferenceTests(unittest.TestCase):
         self.assertEqual(read_end_reference(b, records, 0, len(b), {}), (None, (12, 7)))
         struct.pack_into("<I", b, 136, 8)
         self.assertEqual(read_end_reference(b, records, 0, len(b), {}), (None, None))
+
+    def test_points_named_by_an_end_spec_are_read_with_their_places(self):
+        up, down = (0., .004, .01), (0., -.004, -.02)
+        for older in (False, True):
+            b, records = end_at_points([(12, 7, up), (12, 9, down)], 0, older)
+            self.assertEqual(read_end_points(b, records, 0, len(b), {12}), [up, down])
+            # a handle of something that isn't one of the part's sketches
+            self.assertEqual(read_end_points(b, records, 0, len(b), {13}), [])
+        b, records = end_at_points([(12, 7, up)], 1)
+        self.assertEqual(read_end_points(b, records, 0, len(b), {12}), [up])
+        # both directions end at a point, and only one was read
+        b, records = end_at_points([(12, 7, up)], 0)
+        self.assertEqual(read_end_points(b, records, 0, len(b), {12}), [])
+        # no place, and a record cut short
+        b, records = end_at_points([(12, 7, (float("nan"), 0., 0.))], 1)
+        self.assertEqual(read_end_points(b, records, 0, len(b), {12}), [])
+        self.assertEqual(read_end_points(b[:30], records, 0, 30, {12}), [])
+
+    def test_points_on_both_sides_are_two_depths(self):
+        profile = sketch_feature("profile", 20, XY, (0., 0., 0.))
+        boss = Feature("boss", "boss", 0, "test", profile="profile", end_type=3)
+        boss.end_points = [(0., .03, -.01), (0., 0., .004)]
+        settle_end_points([profile, boss])
+        self.assertTrue(boss.both_ways)
+        self.assertEqual([(n, s, round(d, 9)) for n, s, d in boss.depth_sides_mm], [("D1", -1, 10.), ("D2", 1, 4.)])
+        self.assertAlmostEqual(boss.depth_mm, 10.)
+
+    def test_one_point_gives_the_depth_and_side(self):
+        profile = sketch_feature("profile", 20, XY, (0., 0., .002))
+        boss = Feature("boss", "boss", 0, "test", profile="profile", end_type=3)
+        boss.end_points = [(.5, .03, -.01)]
+        settle_end_points([profile, boss])
+        self.assertFalse(boss.both_ways)
+        [(side, span)] = target_spans(boss, [profile, boss], {})
+        self.assertEqual(side, "negative")
+        self.assertAlmostEqual(span, 12.)
 
 
 if __name__ == "__main__":

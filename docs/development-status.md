@@ -1,5 +1,102 @@
 # Development working log
 
+## 2027-01-02: where a sketch's transform is
+
+`read.rs` looked for the sketch's own transform in the last 184 bytes of its record and took the
+last one there. In some records it lies further in, so the sketch fell back to a plane reference,
+often the Front plane. In others the last one is a second transform that doesn't place the sketch, so
+its plane was lost. `planes::own_transform` now finds the two by the bytes that close them, and takes
+the first. 3D sketches are left out, as they have no plane.
+
+A first version combined the two. The volumes agreed, and the pictures of two parts showed features
+on the opposite side. The points that extrudes measure their depth from settle it: see
+`docs/clean-room.md`.
+
+Of 419 private parts converted with and without this, 23 more match their saved solid in volume,
+area and box (105, from 82), none stop matching, and all 23 show no difference in 11 views. 194
+designs change. Of the 146 measured on both sides, the volume is nearer in 55, further in 26 and the
+same in 65; where the box changes it is nearer in 69 and further in 5. Eleven more parts run past 90
+seconds: their cuts now reach the body, and the rounds and chamfers after them are slow to place.
+
+## 2027-01-01: large sketches, regions between two circles, and the memory limit
+
+- Problem: a private part of one imported body and one extrusion never finished reading. Its sketch
+  has 4,856 points and 739 curves with handle tags of no known class, and each was fitted to an
+  ellipse by trying every pair of points about every centre. The entry on curve records read as
+  points below left this search open.
+- Change: a centre's half-axes are worked out once in Rust too, as in Python, and in both the point
+  opposite another is looked up by its place in whole tolerances. Points that pass are measured as
+  before, in the same order.
+- Result: reading that part went from over 200 s to about 7 s in Rust and 22 s in Python.
+- Problem: a boss on five regions of two crossing circles and two tangent lines was built on three of
+  them. One circle is a model edge, which the record numbers but draws nowhere, so the region had no
+  side for it, and two regions between the same two circles read alike.
+- Change: the side the record gives for such a curve is kept. Its curve's direction is not known, but
+  it is the same in every region, and no region lies outside both of two circles and is bounded by them
+  alone. Where that leaves one direction, the regions get their sides. Otherwise nothing changes.
+- Result: that part rebuilds from its 8 features in 21 s, where it found no match in 400 s. 88 parts
+  that rebuilt before, of 1 to 48 s each, all still rebuild (SolidCraft 0.79.0).
+- Problem: `tools/process_limit.py` measured only the process it started. In a virtual environment on
+  Windows that is a small launcher, so the limit never applied and its test failed.
+- Change: it adds up the process and all it started.
+- Open: a chamfer on two stacked tubes is refused edges: its record names four edges, the saved solid
+  has three chamfers, and the search picks a bore's edge in place of an outer one.
+
+## 2027-01-01: extrusions up to a sketch point
+
+- Problem: 11 private parts have an extrusion that ends at a point and had no depth, so the whole
+  part stayed a plain solid. The point's reference was only read in the layout of the issue #5
+  samples, and never for a second direction.
+- Change: where the end spec names its points with their places in the model, the depths are taken
+  from those: both sides where there are two, one span to try where there is one. The shape check
+  still decides. The layout is in `docs/clean-room.md`.
+- Result: one private part, a washer, rebuilds from its 3 features in both converters (SolidCraft 0.79.0).
+  Nine others now have their depths but still open as solids, mostly for sweeps, revolves and fillets
+  not read yet. The 88 private parts that rebuilt before all still rebuild.
+- Open: an extrusion that also starts at a point (two parts), and one that ends at a model vertex
+  (`moEndPointRef_w`, one part).
+
+## 2027-01-02: separate pieces in one solid region
+
+- Found by evaluating delivered parts and looking at their volume. Six private parts opened with no
+  volume at all, and others opened with the volume of their pins taken away from the body's.
+- `_solids_of_region` (Rust `solids_of_region`) gives each shell with its material inside a solid of
+  its own, and puts a hollow in the closest solid round it. Where the largest shell's side can't be
+  told, the shells are kept together as before.
+- Open: a shell with no edges, such as a whole ball, has no side this way and stays a hollow.
+
+## 2027-01-01: picked regions written as one run
+
+- Seen: eight private parts stopped with "a region's edges do not close". In five of them, seven regions
+  are an outline and its holes in one run, with several curves in a loop. The reader took each curve that
+  lacks a neighbour for a whole loop of its own, which only holds for circles.
+- Change: the edges that go from one loop to the next and back are told from curves and left out, each
+  loop is made from the curves that name each other, and a curve in two pieces is joined (layout in
+  `docs/clean-room.md`). A loop that does not close then is still not read.
+- Change: a loop without its last piece is closed where only its first edge names that piece, and its
+  side is left open where nothing says it. Python now has this rule as well as Rust.
+- Checked: over the 170 private parts that pick regions, all seven regions and one gear outline of 51
+  edges now close, and no region that closed before closes differently. Two parts then have all their
+  regions read. In three a loop names a curve number with no record, which goes on as an edge of the body,
+  and the gear rebuilds from its four features so: volume and area are those of the saved solid and the
+  pictures agree in 11 views. In the sixth the curves read close no region. Those five still stop, at a
+  fillet or a chamfer.
+- Not done: two private parts keep the message. In one the loop's first and last edges name different curves.
+
+## 2027-01-02: edges that can't all be named
+
+`solve` names a round's edges by trying assignments of faces. Where a few of them can't be named
+together, it finds that out only after every order of the others (a plate's like holes, say), up to
+its budget for each start: 2 to 4 seconds. `candidates_less_one` then asks again without each edge
+and each face, 48 searches on one part. `sides_clash` first searches the edges on one feature's sides
+by themselves, with a twentieth of the budget. Other features' sides are not told apart there, so
+finding nothing holds for the whole set too. It counts only if that small search looked at
+everything.
+
+Of 419 private parts converted with and without this, the 386 that finish within 90 seconds on both
+sides give the same design or error, byte for byte. Two that took over 90 seconds take 7 and 19. 28 parts still run past
+90 seconds, for other reasons.
+
 ## 2026-12-29: projected points, shell construction and import edges
 
 - Feature placement now remaps sketch references in through-point planes. Projected corners are

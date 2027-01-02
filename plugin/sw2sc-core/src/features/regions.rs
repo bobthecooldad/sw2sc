@@ -26,6 +26,7 @@ const WRITTEN_OUT: usize = 600;
 enum Class {
     Name(String),
     Number(u16),
+    Unknown,
 }
 
 /// (the number of the curve before, of the curve after, its own number, its own class)
@@ -352,7 +353,7 @@ mod tests {
     fn a_curve_no_record_draws_is_an_edge_of_the_body() {
         let (_, boss) = part(&CROSSED, &crossed(1), &[vec![(9, 9, 1, LEFT), (1, 1, 9, RIGHT)]], two, 0);
         assert!(boss.regions.is_none() && !boss.regions_unread.is_empty());
-        assert_eq!(boss.edge_regions.unwrap().1, vec![vec![("c1".to_string(), Some("inside")), ("?9".to_string(), None)]]);
+        assert_eq!(boss.edge_regions.unwrap().1, vec![vec![("c1".to_string(), Some("inside")), ("?9".to_string(), Some("right"))]]);
     }
 
     #[test]
@@ -515,6 +516,49 @@ mod tests {
         assert_eq!(boss.regions, region(&[("c1", "inside")]));
     }
 
+    /// Half a disc with a smaller one as its hole, a line and an arc each, and a boss that picks these edges.
+    fn nested(edges: &[(u32, u32, u32, &'static str)]) -> Feature {
+        let points = [(0.0, 0.0), (0.01, 0.0), (-0.01, 0.0), (0.0, 0.004), (0.002, 0.004), (-0.002, 0.004)];
+        let curves = [drawn(1, 2, 1, None, 1, false, 1), drawn(2, 1, 2, Some(0), 1, false, 1),
+                      drawn(3, 5, 4, None, 1, false, 1), drawn(4, 4, 5, Some(3), 1, false, 1)];
+        part(&points, &curves, &[edges.to_vec()], |sk| {
+            (sk.lines, sk.arcs) = (vec![(3, 2), (6, 5)], vec![(2, 3, 1), (5, 6, 4)]);
+        }, 0).1
+    }
+
+    #[test]
+    fn an_outline_and_a_hole_of_several_curves_in_one_run() {
+        // (the way from one to the other leaves each partway along its line)
+        let boss = nested(&[(0, 2, 1, LEFT), (1, 1, 2, LEFT), (2, 0, 1, LEFT), (0, 1, 3, RIGHT),
+                            (0, 4, 3, RIGHT), (3, 3, 4, RIGHT), (4, 0, 3, RIGHT), (0, 3, 1, LEFT)]);
+        assert_eq!(boss.regions, region(&[("l1", "left"), ("a1", "inside")]), "{}", boss.regions_unread);
+    }
+
+    #[test]
+    fn a_way_to_a_hole_from_where_two_curves_meet() {
+        let boss = nested(&[(0, 2, 1, LEFT), (1, 0, 2, LEFT), (0, 2, 4, RIGHT), (0, 3, 4, RIGHT), (4, 0, 3, RIGHT), (0, 3, 1, LEFT)]);
+        assert_eq!(boss.regions, region(&[("l1", "left"), ("a1", "inside")]), "{}", boss.regions_unread);
+    }
+
+    #[test]
+    fn an_outline_in_one_run_that_does_not_close_is_not_read() {
+        let boss = nested(&[(0, 2, 1, LEFT), (1, 1, 2, LEFT), (2, 0, 1, LEFT), (0, 1, 3, RIGHT),
+                            (0, 4, 3, RIGHT), (3, 3, 4, RIGHT), (0, 3, 1, LEFT)]);
+        assert!(boss.regions.is_none() && boss.regions_unread == "a region's edges do not close");
+    }
+
+    #[test]
+    fn an_outline_without_its_last_piece() {
+        let points = [(0.0, 0.0), (0.01, 0.0), (0.0, 0.01)];
+        let curves = [drawn(1, 0, 1, None, 1, false, 1), drawn(2, 1, 2, None, 1, false, 1), drawn(3, 2, 0, None, 1, false, 1)];
+        let read = |edges: Vec<_>| part(&points, &curves, &[edges], |sk| sk.lines = vec![(1, 2), (2, 3), (3, 1)], 0).1;
+        for after in [0, 3] {
+            let boss = read(vec![(3, 2, 1, LEFT), (1, after, 2, LEFT)]);
+            assert_eq!(boss.regions, Some(vec![vec![("l1".into(), Some("left")), ("l2".into(), Some("left")), ("l3".into(), None)]]));
+        }
+        assert_eq!(read(vec![(0, 2, 1, LEFT), (1, 3, 2, LEFT)]).regions_unread, "a region's edges do not close");
+    }
+
     #[test]
     fn a_hole_under_an_arc() {
         // half a disc, with a hole above both ends of its arc
@@ -554,7 +598,7 @@ mod tests {
     fn a_number_on_two_records_is_an_edge_to_look_for() {
         let curves = [crossed(1), vec![drawn(2, 0, 2, None, 1, false, 1)]].concat();
         let (_, boss) = part(&CROSSED, &curves, &[vec![(2, 2, 1, LEFT), (1, 1, 2, RIGHT)]], two, 0);
-        assert_eq!(boss.edge_regions.unwrap().1, vec![vec![("c1".to_string(), Some("inside")), ("?2".to_string(), None)]]);
+        assert_eq!(boss.edge_regions.unwrap().1, vec![vec![("c1".to_string(), Some("inside")), ("?2".to_string(), Some("right"))]]);
     }
 
     #[test]

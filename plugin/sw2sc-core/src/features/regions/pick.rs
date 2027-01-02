@@ -45,6 +45,7 @@ pub(super) fn picked_regions(b: &[u8], source: &Sketch, start: usize, contours: 
     let mut sk = own.clone();
     let (points, by_number) = numbered(b, start, source.end);
     let sides = side_classes(b, contours);
+    let contours: Vec<Vec<Edge>> = contours.iter().map(|edges| with_closing_edge(edges).unwrap_or_else(|| edges.clone())).collect();
     let mut curves: BTreeMap<u32, (char, usize, bool)> = BTreeMap::new();
     for edge in contours.iter().flatten() {
         if curves.contains_key(&edge.2) {
@@ -70,9 +71,7 @@ pub(super) fn picked_regions(b: &[u8], source: &Sketch, start: usize, contours: 
         }
     }
     let mut out = Vec::new();
-    for edges in contours {
-        let whole = with_closing_edge(edges);
-        let edges = whole.as_deref().unwrap_or(edges);
+    for edges in &contours {
         let runs = rings(edges).ok_or("a region's edges do not close")?;
         let mut outlines: Vec<Region> = Vec::new();
         for run in runs {
@@ -80,18 +79,19 @@ pub(super) fn picked_regions(b: &[u8], source: &Sketch, start: usize, contours: 
             for edge in run {
                 let (kind, n, along) = curves[&edge.2];
                 let left = sides.iter().find(|(c, _)| *c == edge.3).map(|(_, side)| (*side == "left") == along);
-                let side = left.filter(|_| !matches!(kind, '?' | 's')).map(|left| match (kind, left) {
-                    ('l', true) => "left",
-                    ('l', false) => "right",
+                // (of a curve the sketch does not have, the side of its record, whichever way that runs)
+                let side = left.filter(|_| kind != 's').map(|left| match (kind, left) {
+                    ('l' | '?', true) => "left",
+                    ('l' | '?', false) => "right",
                     (_, true) => "inside",
                     (_, false) => "outside",
                 });
                 let item = (if kind == '?' { format!("?{n}") } else { format!("{kind}{}", n + 1) }, side);
-                if outline.last() != Some(&item) {
+                if outline.last().is_none_or(|x| *x != item && !(kind == '?' && x.0 == item.0)) {
                     outline.push(item);
                 }
             }
-            if outline.len() > 1 && outline.first() == outline.last() {
+            if outline.len() > 1 && (outline.first() == outline.last() || outline[0].0.starts_with('?') && outline[0].0 == outline[outline.len() - 1].0) {
                 outline.pop();
             }
             outlines.push(outline);

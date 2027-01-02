@@ -65,24 +65,37 @@ def _chain_points(b: bytes, s: int, e: int) -> list:
 
 def _half_axes(points: dict):
     """A function giving a centre's possible half-axes, (end, length, direction): the points that
-    have another opposite them. Points are looked up by place, and each centre is worked out once."""
+    have another opposite them. Each centre is worked out once.
+
+    Every pair of a centre and a point is looked at, so a sketch of thousands of points (an
+    outline drawn as short lines) needs the look to be cheap: places are whole numbers of TOL,
+    and the place opposite a point is looked up among those at or next to a point. Only points
+    that pass are measured."""
     near = lambda a, b: math.dist(a, b) < TOL
-    cells, known = {}, {}
-    for q, (x, y) in points.items():
-        if math.isfinite(x) and math.isfinite(y):
-            cells.setdefault((math.floor(x / TOL), math.floor(y / TOL)), []).append(q)
+    row = 1 << 64
+    place = lambda p: round(p[0] / TOL) * row + round(p[1] / TOL)
+    order, at, cells = {}, {}, {}
+    for n, (q, p) in enumerate(points.items()):
+        if math.isfinite(p[0]) and math.isfinite(p[1]):
+            order[q] = n
+            at.setdefault(place(p), []).append(q)
+    # the rounding of a centre (twice), a point and its opposite add up to 2, the tolerance to 3
+    for k, qs in at.items():
+        for i in range(-3, 4):
+            for j in range(-3, 4):
+                cells.setdefault(k + i * row + j, []).extend(qs)
+    places, known = list(at), {}
 
     def of(centre):
         if centre in known:
             return known[centre]
         cp, halves = points[centre], []
-        for a, ap in points.items():
+        twice = 2 * place(cp) if centre in order else None
+        found = [] if twice is None else [k for k in places if twice - k in cells]
+        for a in sorted((a for k in found for a in at[k]), key=order.get):
+            ap = points[a]
             opposite = (2 * cp[0] - ap[0], 2 * cp[1] - ap[1])
-            if not (math.isfinite(opposite[0]) and math.isfinite(opposite[1])):
-                continue
-            i, j = math.floor(opposite[0] / TOL), math.floor(opposite[1] / TOL)
-            if not any(o != a and near(points[o], opposite) for di in (0, -1, 1) for dj in (0, -1, 1)
-                       for o in cells.get((i + di, j + dj), ())):
+            if not any(o != a and near(points[o], opposite) for o in cells[twice - place(ap)]):
                 continue
             radius = math.dist(ap, cp)
             if a == centre or radius < 1000 * TOL:
@@ -249,6 +262,8 @@ def _counted_centres(sk: Sketch, curves: dict) -> None:
 
 def _recover_ellipse_tags(points: dict, by_tag: dict, tags: dict) -> None:
     """Identify a handle from fitted ellipses, excluding their recorded axes."""
+    if not by_tag:
+        return
     half_axes = _half_axes(points)
     for tag, items in list(by_tag.items()):
         fits = []

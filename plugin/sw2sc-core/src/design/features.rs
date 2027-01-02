@@ -1542,6 +1542,12 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                         pids.sort();
                     }
                 }
+                // (a point of its own lying on the origin is merged into it in the sketch as written)
+                let on_origin = |q: &u32| sk.points[q].0.abs().max(sk.points[q].1.abs()) < 1e-12;
+                if at_origin.is_none() && !pids.is_empty() && pids.iter().all(on_origin) && pick(&format!("holepts:{}", f.name)).is_none() {
+                    at_origin = Some(true);
+                    pids.clear();
+                }
                 // a point at the sketch's origin (a hole on a part's axis): SolidCraft's fixed origin point
                 let at_origin = at_origin.unwrap_or(pids.is_empty() && sk.points.contains_key(&1));
                 // (its sketch moved in its plane, mm: see the sketch's)

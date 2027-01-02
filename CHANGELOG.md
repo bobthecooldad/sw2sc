@@ -23,18 +23,36 @@ Each release has a survey log in `logs/survey-<version>.md`.
 - An extrude the file records as up to next is written as SolidCraft's up to next, not as a depth
   guessed from the part's flat faces.
 - Read a draft whose neutral plane is a face of an earlier feature.
+- An extrusion that ends at a sketch point, one way or both, takes its depths from where the file
+  says those points lie (10 private parts have one; a washer among them now rebuilds from its features).
 - Read an extended surface and write it where its picked edges and distance resolve.
+- Separate pieces that an imported part keeps as shells of one region are written as solids of their
+  own, not as hollows in the largest piece. Such a part had a wrong volume, or opened with none.
 - Where a four-edge blend face misses its own edges, fit it through them, so SolidCraft keeps the
   face and the part opens as a solid.
 - Read a revolved surface with its thicken, and an offset surface, where the recorded picks resolve.
 - Read edge flanges that pick a repeated single face, and the faces a hem picks.
+- Skip a search for a round's or chamfer's edges that one feature's edges alone rule out. Two
+  private parts that took over 90 seconds take 7 and 19.
 - Read weldment members and absorb weldment containers; write `frame_member` where the path and
   profile orientation are established.
+- Read a picked region whose outline and holes are written as one run where they have several curves
+  each, not only whole circles, and one whose last piece is left out with no other piece of that curve
+  (Python too; it had neither). Five private parts have the first and one, a gear, the second: the gear
+  now rebuilds from its features.
 - A feature suppressed in the configuration read is left out of a part's tree, as it is in the saved solid.
+- Read the transform that places a sketch wherever it is in the sketch's record, and the first of
+  the two where it has two. Of 419 private parts, 23 more match their saved solid.
 - A shell opens several faces where the part keeps little of them, not only one.
 - Edges of long threads and coils follow every turn: a curve taken from a surface was sampled at
   too few points, and a point of an intersection sent to another turn is no longer kept. Three
   parts that opened as loose surfaces now open as solids.
+- Read a sketch of thousands of points without stalling in the search for ellipses (one private
+  part's sketch of 4,856 points took over 200 s, now about 7 s).
+- Tell regions between the same two circles apart where one circle is a model edge or was drawn again,
+  by the side the record gives (one private part now rebuilds from its features).
+- The memory limit of the conversion tools counts the processes a tool starts too: under a virtual
+  environment's `python.exe`, which only starts the real one, it never applied.
 - Read weldment members and absorb weldment containers; write `frame_member` where the path and
   profile orientation are established.
 - Take a region curve number with no record, between two parts of one line, as that line, and tell
