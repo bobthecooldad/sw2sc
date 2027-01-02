@@ -371,8 +371,9 @@ fn stored_transform(b: &[u8], end: usize) -> Option<(usize, Frame)> {
 
 /// The sketch's own place in the model, from the transforms that close its record between `from` and
 /// `to`: either one and the bytes 0 0 0, or one, the bytes 0 1 0, a second and a 0; then a number
-/// from 2 to 4 and a small negative one. The first takes the model to the plane the sketch is on,
-/// the second turns and moves the sketch in that plane, so both together say where its axes are.
+/// from 2 to 4 and a small negative one. The first takes the model to the sketch. The second is a
+/// half turn or nothing, and does not place the sketch: the point an extrude measures its depth
+/// from lies on the sketch's curves without it, and off them with it.
 pub(crate) fn own_transform(b: &[u8], from: usize, to: usize) -> Option<Frame> {
     let closes = |p: usize| b.get(p..p + 11).is_some_and(|x| {
         (2..=4).contains(&x[0]) && x[1..4] == [0; 3] && x[4] >= 0xF0 && x[5..8] == [0xFF; 3] && x[8..] == [0; 3]
@@ -381,11 +382,9 @@ pub(crate) fn own_transform(b: &[u8], from: usize, to: usize) -> Option<Frame> {
         let (r, t) = match p.checked_sub(3).filter(|&q| b[q..p] == [0; 3]).and_then(|q| stored_transform(b, q)) {
             Some((_, only)) => only,
             None => {
-                let (start, (r2, t2)) = p.checked_sub(1).filter(|&q| b[q] == 0).and_then(|q| stored_transform(b, q))?;
+                let (start, _) = p.checked_sub(1).filter(|&q| b[q] == 0).and_then(|q| stored_transform(b, q))?;
                 let first = start.checked_sub(3).filter(|&q| b[q..start] == [0, 1, 0])?;
-                let (_, (r1, t1)) = stored_transform(b, first)?;
-                let along = |a: &V3| [0, 1, 2].map(|k| a[0] * r1[0][k] + a[1] * r1[1][k] + a[2] * r1[2][k]);
-                ([along(&r2[0]), along(&r2[1]), along(&r2[2])], [0, 1, 2].map(|i| dot(&r2[i], &t1) + t2[i]))
+                stored_transform(b, first)?.1
             }
         };
         // (0.0 - x, so that no coordinate is a negative zero)
@@ -1085,10 +1084,9 @@ mod own_transform_tests {
     }
 
     #[test]
-    fn a_second_one_turns_and_moves_the_sketch_in_its_plane() {
-        let b = record(&[&stored(Some(TOP), [0.0, 0.0, -0.01]), &[0, 1, 0], &stored(Some(HALF_TURN), [0.003, 0.0, 0.0]), &[0], &CLOSE]);
-        let want = ([[-1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]], [0.003, 0.01, 0.0]);
-        assert!(near(own_transform(&b, 0, b.len()).unwrap(), want));
+    fn the_first_of_two_places_the_sketch() {
+        let b = record(&[&stored(Some(TOP), [0.0, 0.0, -0.01]), &[0, 1, 0], &stored(Some(HALF_TURN), [0.0; 3]), &[0], &CLOSE]);
+        assert!(near(own_transform(&b, 0, b.len()).unwrap(), (TOP, [0.0, 0.01, 0.0])));
     }
 
     #[test]
