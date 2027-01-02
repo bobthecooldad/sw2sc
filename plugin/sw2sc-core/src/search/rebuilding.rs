@@ -245,7 +245,16 @@ pub(super) fn partial_tree(ctx: &mut Ctx) -> Option<Partial> {
             continue;
         }
         let mut d = ctx.raw_design(&choices, &picks, Some(name));
-        let pending = d.as_object_mut().and_then(|o| o.remove("pending"));
+        let mut pending = d.as_object_mut().and_then(|o| o.remove("pending"));
+        // an extrusion up to a face or a point ends where its own reference says
+        if pending.as_ref().and_then(Value::as_str) == Some(name.as_str()) && matches!(f.kind.as_str(), "boss" | "cut") {
+            suppress(&mut d, &suppressed);
+            if let Some((key, value)) = recorded_end(ctx, &f, &d) {
+                picks = picks.with(&key, value);
+                d = ctx.raw_design(&choices, &picks, Some(name));
+                pending = d.as_object_mut().and_then(|o| o.remove("pending"));
+            }
+        }
         if let Some(p) = pending.as_ref().and_then(Value::as_str) {
             if p != name || !["fillet", "chamfer"].contains(&f.kind.as_str()) {
                 missing.push((name.clone(), "no way to make it was found".into()));
@@ -463,4 +472,22 @@ pub(super) fn sheet_again(ctx: &mut Ctx, d: Value) -> Value {
     } else {
         d
     }
+}
+
+/// Where the file says an extrusion up to a vertex or surface ends, on the body `d` built so far:
+/// the one face its end reference names, or else the one length its end point or plane gives.
+/// None where the reference leaves more than one.
+fn recorded_end(ctx: &mut Ctx, f: &Feature, d: &Value) -> Option<(String, Value)> {
+    if !matches!(f.end_type, Some(3..=5)) {
+        return None;
+    }
+    if f.end_face.is_some() {
+        let faces = ctx.body_faces(d);
+        if let [face] = named_end_faces(f, ctx.feats, d, &faces)[..] {
+            return Some((format!("to:{}", f.name), face["point"].clone()));
+        }
+    }
+    let spans = crate::features::endrefs::target_spans(f, ctx.feats, &ctx.planes);
+    let [(_, span)] = spans[..] else { return None };
+    Some((format!("span:{}", f.name), json!(span)))
 }
