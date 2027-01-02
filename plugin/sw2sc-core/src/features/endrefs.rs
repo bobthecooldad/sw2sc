@@ -32,26 +32,24 @@ pub fn read_end_face(
     let face_index = inside.iter().position(|r| r.cls == "moFaceRef_c")?;
     let face = &inside[face_index];
 
-    let declared = records.iter().find(|r| r.cls == "moSingleFaceRef_w")?;
-    let p = data_start(b, declared);
-    let signature = b.get(p..p + 6)?;
-    let wrapper = inside[..face_index].iter().find_map(|r| {
+    // The picked face comes first, after its wrapper and component path, whose length varies.
+    // Where the wrapper has the fixed one-face shape, its two copies of the id must agree.
+    let declared = records.iter().find(|r| r.cls == "moSingleFaceRef_w");
+    let signature = declared.and_then(|r| b.get(data_start(b, r)..data_start(b, r) + 6));
+    let broken = inside[..face_index].iter().any(|r| {
         let p = if r.cls == "moSingleFaceRef_w" {
-            data_start(b, r)
+            Some(data_start(b, r))
         } else if r.cls.starts_with("pre") {
-            r.offset.checked_sub(2)?
+            r.offset.checked_sub(2)
         } else {
-            return None;
+            None
         };
-        let id = u32_at(b, p + 11)?;
-        (p + 72 == face.offset
-            && b.get(p..p + 6) == Some(signature)
-            && b.get(p + 4..p + 6) == Some(&[2, 0])
-            && b.get(p + 6..p + 11) == Some(&[0; 5])
-            && id != 0 && u32_at(b, p + 15) == Some(id))
-            .then_some(p)
-    })?;
-    let _ = wrapper;
+        p.is_some_and(|p| p + 72 == face.offset && signature.is_some() && b.get(p..p + 6) == signature
+            && (u32_at(b, p + 11) != u32_at(b, p + 15) || u32_at(b, p + 11) == Some(0)))
+    });
+    if broken {
+        return None;
+    }
     let rep = inside.get(face_index + 1)?;
     let side = match rep.cls.as_str() {
         "moFromSktEntSurfIdRep_c" | "moFromSktEnt3IntSurfIdRep_c" => true,
@@ -63,9 +61,6 @@ pub fn read_end_face(
         return None;
     }
     let p = data_start(b, fr);
-    if b.get(p..p + 2) != Some(&[0x27, 0x01]) {
-        return None;
-    }
     let fid = u32_at(b, p + 2)?;
     let v = u32_at(b, p + 10)?;
     let tail = u32_at(b, p + 14)?;
