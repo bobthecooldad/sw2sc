@@ -8,7 +8,7 @@ pub(super) fn sequential(ctx: &mut Ctx, choices: &Choices, sink: &mut Sink) -> b
         .iter()
         .filter(|f| {
             [
-                "boss", "cut", "revolve", "revcut", "fillet", "chamfer", "hole", "mirror", "thread", "pattern", "dome", "rib", "split", "sweep", "sweepcut", "loft", "loftcut", "shell", "draft", "moveface", "scale",
+                "boss", "cut", "revolve", "revcut", "surface_revolve", "surface_offset", "surface_thicken", "fillet", "chamfer", "hole", "mirror", "thread", "pattern", "dome", "rib", "split", "sweep", "sweepcut", "loft", "loftcut", "shell", "draft", "moveface", "scale",
                 "sheetbase", "sheetconvert", "sheettab", "sheetedge", "sheetcorner", "sheetclose", "sheetfold", "surfcut", "deletebody", "thicken", "combine",
             ]
             .contains(&f.kind.as_str())
@@ -106,7 +106,7 @@ pub(super) fn sequential(ctx: &mut Ctx, choices: &Choices, sink: &mut Sink) -> b
     // (a pattern copies features: one with nothing before it that adds material but the first
     // solid only copies cuts, holes and rounds, and adds none)
     let adds_kind = |x: &Feature| {
-        ["boss", "revolve", "sweep", "loft", "mirror", "thread", "dome", "rib", "scale", "draft", "moveface", "import", "thicken", "sheetbase", "sheetconvert", "sheettab", "sheetedge", "sheetclose"]
+        ["boss", "revolve", "surface_thicken", "sweep", "loft", "mirror", "thread", "dome", "rib", "scale", "draft", "moveface", "import", "thicken", "sheetbase", "sheetconvert", "sheettab", "sheetedge", "sheetclose"]
             .contains(&x.kind.as_str())
             || x.alt_kind.as_deref() == Some("boss")
     };
