@@ -1,5 +1,20 @@
 # Development working log
 
+## 2027-01-02: fewer rebuilds of a finished part
+
+`hold_under_edits` changes every dimension by 1% and rebuilds, to see whether each sketch's
+projected corners hold. A dimension first used after the last such sketch can't change what its
+projections see, so its edits are now skipped (`used_by`: in a feature up to there, by its own name
+or that of a dimension worked out from it; any text with the name in it counts as a use).
+
+The command line's evaluator also builds a finished part step by step in its open session, as it
+does the trees before it. Until now the component and metadata made it open the whole design for
+each prefix and edit. The plugin has its own evaluator and only gains from the first change.
+
+Of 419 private parts converted with and without both, the 391 that finish within 90 seconds either
+way give the same design or error, byte for byte. Four more now finish within 90 seconds. Where
+most time went to these checks, a part takes a half to a sixth of the time (42 to 7 seconds).
+
 ## 2027-01-02: where a sketch's transform is
 
 `read.rs` looked for the sketch's own transform in the last 184 bytes of its record and took the

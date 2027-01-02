@@ -137,6 +137,29 @@ fn nudged_near(design: &Value, n: usize, direction: f64) -> Option<Value> {
     Some(out)
 }
 
+/// Whether the dimension at `n`, or one worked out from it, is named in the first `upto` features.
+/// (any text with its name in it counts, so that a doubtful one is taken as used)
+fn used_by(design: &Value, n: usize, upto: usize) -> bool {
+    let params = design["params"].as_array().map_or(&[][..], Vec::as_slice);
+    let name = |i: usize| params[i]["name"].as_str().filter(|s| !s.is_empty());
+    let mut names = vec![n];
+    let mut next = 0;
+    while let Some(&i) = names.get(next) {
+        next += 1;
+        let Some(of) = name(i) else { return true };
+        for (k, p) in params.iter().enumerate() {
+            if !names.contains(&k) && p["expr"].as_str().is_some_and(|e| e.contains(of)) {
+                names.push(k);
+            }
+        }
+    }
+    let features = design["features"].as_array().map_or(&[][..], Vec::as_slice);
+    features.iter().take(upto).any(|f| {
+        let text = f.to_string();
+        names.iter().any(|&i| name(i).is_none_or(|of| text.contains(of)))
+    })
+}
+
 /// `linked` without the projections of each sketch that fails when a dimension is edited either
 /// way, where `design`, without any, takes an edit: a corner can be named by faces that meet elsewhere,
 /// or not at all, at other sizes. None where no projection is left.
@@ -146,8 +169,10 @@ fn hold_under_edits(design: &Value, mut linked: Value, ev: &mut dyn Evaluator) -
         (0..f.len()).filter(|&i| f[i]["sketch"].get("links").is_some() && design["features"][i]["sketch"].get("links").is_none()).collect::<Vec<_>>()
     });
     for n in 0..params {
-        if tied(&linked).is_empty() {
-            break;
+        let Some(&last) = tied(&linked).last() else { break };
+        // (up to the last projection all stays as it is, and builds: the edit does the same to both)
+        if !used_by(design, n, last + 1) {
+            continue;
         }
         // An edit may cross a topological boundary in one direction. A projection
         // remains useful when the dimension can be edited in at least one direction.
@@ -202,6 +227,34 @@ mod tests {
         fn faces(&mut self, _: &Value) -> Option<Value> { None }
         fn difference_volume(&mut self, _: &Value, _: &Value) -> Option<f64> { None }
         fn now(&self) -> f64 { 0.0 }
+    }
+
+    #[test]
+    fn a_dimension_is_used_by_the_features_that_name_it_or_one_worked_out_from_it() {
+        let d = json!({
+            "params": [{"name": "w", "expr": "10"}, {"name": "half", "expr": "w / 2"}, {"name": "depth", "expr": "3"}, {"expr": "1"}],
+            "features": [{"name": "Sketch1", "sketch": {"value": "half"}}, {"name": "Cut1", "distance": "depth"}],
+        });
+        assert!(used_by(&d, 0, 1) && used_by(&d, 1, 1));
+        assert!(!used_by(&d, 2, 1) && used_by(&d, 2, 2));
+        assert!(used_by(&d, 3, 1)); // (without a name it can't be told)
+    }
+
+    #[test]
+    fn a_dimension_first_used_after_the_last_projection_is_not_edited() {
+        struct Never;
+        impl Evaluator for Never {
+            fn evaluate(&mut self, _: &Value) -> Option<crate::verify::Eval> { panic!("nothing to check") }
+            fn edges(&mut self, _: &Value) -> Option<Value> { None }
+            fn faces(&mut self, _: &Value) -> Option<Value> { None }
+            fn difference_volume(&mut self, _: &Value, _: &Value) -> Option<f64> { None }
+            fn now(&self) -> f64 { 0.0 }
+        }
+        let original = json!({"params": [{"name": "depth", "expr": "3"}],
+            "features": [{"name": "Sketch1", "sketch": {"points": []}}, {"name": "Cut1", "distance": "depth"}]});
+        let mut linked = original.clone();
+        linked["features"][0]["sketch"]["links"] = json!([{"id": "j1"}]);
+        assert_eq!(hold_under_edits(&original, linked.clone(), &mut Never), Some(linked));
     }
 
     #[test]
