@@ -493,6 +493,12 @@ fn annotate_depths(b: &[u8], feats: &mut [Feature], offsets: &std::collections::
                 f.thin_end = depth_ends(b, f.offset, end, b'5', thickness);
             }
         }
+        if matches!(f.kind.as_str(), "boss" | "cut") && f.end_type == Some(5) {
+            if let Some(offset) = f.depth_mm.filter(|d| *d > 0.0) {
+                let end = offsets.range(f.offset + 1..).next().copied().unwrap_or(b.len());
+                f.end_offset = depth_ends(b, f.offset, end, b'1', offset).map(|(_, v)| v);
+            }
+        }
         if !matches!(f.kind.as_str(), "boss" | "cut") || !matches!(f.end_type, None | Some(0 | 6)) {
             continue;
         }
