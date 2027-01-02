@@ -91,7 +91,7 @@ pub(super) fn read_regions(b: &[u8], feats: &mut [Feature]) {
                 Some(with_construction_of(to, from).ok_or("its regions are of another sketch")?)
             };
             let to = shared.as_ref().unwrap_or(to);
-            let (mut sk, mut regions) = picked_regions(b, from, feats[source].offset, &contours, to, &outlines)?;
+            let (mut sk, mut regions) = picked_regions(b, from, feats[source].offset, &contours, to, &outlines, &bounds)?;
             if regions.iter().flatten().any(|(id, _)| id.starts_with('?')) {
                 if let Some(resolved) = round_corner_regions(&sk, &regions, &bounds) { regions = resolved; }
             }
@@ -100,14 +100,15 @@ pub(super) fn read_regions(b: &[u8], feats: &mut [Feature]) {
             if feats.iter().filter(|g| g.profile == f.profile).count() > 1 && !same_curves(to, &sk) {
                 return Err(NO_CURVE.into());
             }
-            Ok((sk, regions))
+            Ok((sk, regions, bounds))
         });
         match got {
-            Ok((sk, regions)) if regions.iter().flatten().any(|(id, _)| id.starts_with('?')) => {
+            Ok((sk, regions, bounds)) if regions.iter().flatten().any(|(id, _)| id.starts_with('?')) => {
                 feats[k].regions_unread = NO_CURVE.into();
                 feats[k].edge_regions = Some(Box::new((sk, regions)));
+                feats[k].region_boxes = bounds;
             }
-            Ok((mut sk, mut regions)) => {
+            Ok((mut sk, mut regions, _)) => {
                 drop_crossed_circles(&sk, &mut regions);
                 join_cut_circles(&sk, &mut regions);
                 // (not where another feature takes its profile from the sketch as it is)

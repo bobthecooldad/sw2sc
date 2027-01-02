@@ -532,6 +532,8 @@ pub struct Feature {
     /// The same where some of their curves (`?n`) are edges of the body the sketch lies on, with
     /// the sketch they are of (see `edge_regions`).
     pub edge_regions: Option<Box<(Sketch, Vec<regions::Region>)>>,
+    /// The recorded box of each of those regions: its centre in model space and its diagonal, in metres.
+    pub region_boxes: Vec<[f64; 4]>,
     /// Why a choice of regions in its record could not be used.
     pub regions_unread: String,
     /// The split uses a complete, explicitly referenced open chain of sketch lines.

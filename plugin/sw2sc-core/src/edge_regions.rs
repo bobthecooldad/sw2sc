@@ -60,15 +60,28 @@ fn on(p: P, c: Curve) -> bool {
 
 /// Whether two curves meet, each between its ends.
 pub(crate) fn meet(a: Curve, b: Curve) -> bool {
+    if let (Curve::Line(p, q), Curve::Line(u, v)) = (a, b) {
+        let side = |a: P, b: P, c: P| (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0);
+        return side(p, q, u) * side(p, q, v) < 0.0 && side(u, v, p) * side(u, v, q) < 0.0
+            || off_segment(p, u, v).min(off_segment(q, u, v)).min(off_segment(u, p, q)).min(off_segment(v, p, q)) < NEAR;
+    }
+    !places(a, b).is_empty()
+}
+
+/// The places where two curves meet, each between its ends, each place once.
+fn places(a: Curve, b: Curve) -> Vec<P> {
     let mut at: Vec<P> = Vec::new();
     for c in [a, b] {
         if let Curve::Line(p, q) | Curve::Arc(p, q, _) = c { at.extend([p, q]); }
     }
     match (a, b) {
         (Curve::Line(p, q), Curve::Line(u, v)) => {
-            let side = |a: P, b: P, c: P| (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0);
-            return side(p, q, u) * side(p, q, v) < 0.0 && side(u, v, p) * side(u, v, q) < 0.0
-                || off_segment(p, u, v).min(off_segment(q, u, v)).min(off_segment(u, p, q)).min(off_segment(v, p, q)) < NEAR;
+            let (d, e) = ((q.0 - p.0, q.1 - p.1), (v.0 - u.0, v.1 - u.1));
+            let across = d.0 * e.1 - d.1 * e.0;
+            if across.abs() > 1e-9 * d.0.hypot(d.1) * e.0.hypot(e.1) {
+                let k = ((u.0 - p.0) * e.1 - (u.1 - p.1) * e.0) / across;
+                at.push((p.0 + k * d.0, p.1 + k * d.1));
+            }
         }
         (Curve::Line(p, q), other) | (other, Curve::Line(p, q)) => {
             let ((m, r), d) = (round(other).unwrap(), dist(p, q));
@@ -90,7 +103,13 @@ pub(crate) fn meet(a: Curve, b: Curve) -> bool {
             }
         }
     }
-    at.into_iter().any(|p| on(p, a) && on(p, b))
+    let mut out: Vec<P> = Vec::new();
+    for p in at {
+        if on(p, a) && on(p, b) && !out.iter().any(|q| dist(p, *q) < NEAR) {
+            out.push(p);
+        }
+    }
+    out
 }
 
 pub(crate) fn drawn(sk: &Sketch, id: &str) -> Option<Curve> {
@@ -180,6 +199,111 @@ type Way<'a> = BTreeMap<&'a str, usize>;
 /// features left of a circle, which is taken where the arc does not reach them all. A region with no
 /// such curve closes without them where its other curves meet (`closed`).
 pub fn ways(sk: &Sketch, regions: &[Region], edges: &Value, frame: &Frame) -> Vec<Value> {
+    find(sk, regions, edges, frame, WAYS).0
+}
+
+/// The ways (`ways`) the record leaves: those with an outline that has each region's recorded box
+/// (`bounds`: its centre in model space and its diagonal), else all of them. A box can be of the
+/// size the sketch had before it was last edited, so one that fits no way says nothing. And whether
+/// every way was looked at: without that, one way alone is not known to be the only one.
+pub fn recorded_ways(sk: &Sketch, regions: &[Region], bounds: &[[f64; 4]], edges: &Value, frame: &Frame) -> (Vec<Value>, bool) {
+    let (ways, whole) = find(sk, regions, edges, frame, KEPT);
+    let borne_out: Vec<Value> = ways.iter().filter(|way| {
+        bounds.len() == regions.len() && apply(sk, regions, way).is_some_and(|(sk, regions)| {
+            regions.iter().zip(bounds).all(|(region, bound)| has_box(&sk, region, bound, frame) == Some(true))
+        })
+    }).cloned().collect();
+    (if borne_out.is_empty() { ways } else { borne_out }, whole)
+}
+
+/// The most outlines along one region's curves that are looked at.
+const OUTLINES: usize = 4096;
+
+/// Whether an outline along a region's curves, from one to the next, has the recorded box. None
+/// where that can't be told: the box lies off the plane, or its curves don't each meet the next.
+pub(crate) fn has_box(sk: &Sketch, region: &Region, bound: &[f64; 4], frame: &Frame) -> Option<bool> {
+    let ([x, y, n], t) = frame;
+    let d = [bound[0] - t[0], bound[1] - t[1], bound[2] - t[2]];
+    let dot = |v: &[f64; 3]| (0..3).map(|i| d[i] * v[i]).sum::<f64>();
+    if dot(n).abs() > NEAR {
+        return None;
+    }
+    let (centre, diagonal) = ((dot(x), dot(y)), bound[3]);
+    let fits = |b: [f64; 4]| {
+        let tol = NEAR + diagonal * 1e-6;
+        dist(((b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0), centre) < tol && ((b[2] - b[0]).hypot(b[3] - b[1]) - diagonal).abs() < tol
+    };
+    let curves: Vec<Curve> = region.iter().map(|(id, _)| drawn(sk, id)).collect::<Option<_>>()?;
+    if let [Curve::Circle(m, r)] = curves[..] {
+        return Some(fits([m.0 - r, m.1 - r, m.0 + r, m.1 + r]));
+    }
+    if curves.len() < 2 {
+        return None;
+    }
+    // where each curve can go on to the next, and the boxes of its parts from one such place to another
+    let corners: Vec<Vec<P>> = (0..curves.len()).map(|k| places(curves[k], curves[(k + 1) % curves.len()])).collect();
+    if corners.iter().any(Vec::is_empty) || corners.iter().try_fold(1usize, |n, c| n.checked_mul(2 * c.len())).is_none_or(|n| n > OUTLINES) {
+        return None;
+    }
+    // (a half disc lies on one side of its line)
+    let side = half(sk, region).and_then(|(line, _)| {
+        let to = region.iter().find(|x| x.0 == line)?.1?;
+        match drawn(sk, line)? { Curve::Line(a, b) => Some((a, b, to == "left")), _ => None }
+    });
+    let mut boxes: Vec<(Vec<usize>, [f64; 4])> = vec![(vec![], [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY])];
+    for k in 0..corners.len() {
+        // `boxes` holds the corners chosen so far; the curve between the last two adds its part
+        let mut next = Vec::new();
+        for (chosen, b) in &boxes {
+            for (i, p) in corners[k].iter().enumerate() {
+                let parts = match chosen.last() {
+                    Some(&j) => parts(curves[k], corners[k - 1][j], *p, side),
+                    None => vec![[p.0, p.1, p.0, p.1]],
+                };
+                next.extend(parts.into_iter().map(|q| ([&chosen[..], &[i]].concat(), joined(*b, q))));
+            }
+        }
+        boxes = next;
+    }
+    Some(boxes.iter().any(|(chosen, b)| {
+        let (first, last) = (corners[0][chosen[0]], corners[corners.len() - 1][chosen[chosen.len() - 1]]);
+        parts(curves[0], last, first, side).into_iter().any(|q| fits(joined(*b, q)))
+    }))
+}
+
+fn joined(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
+    [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]
+}
+
+/// The boxes of the parts of a curve from one place on it to another: a round one has two, less
+/// what an arc leaves out. With `side` (a line, and whether to its left), those on that side of it.
+fn parts(c: Curve, p: P, q: P, side: Option<(P, P, bool)>) -> Vec<[f64; 4]> {
+    let Some((m, r)) = round(c) else { return vec![[p.0.min(q.0), p.1.min(q.1), p.0.max(q.0), p.1.max(q.1)]] };
+    let angle = |z: P| (z.1 - m.1).atan2(z.0 - m.0);
+    let at = |a: f64| (m.0 + r * a.cos(), m.1 + r * a.sin());
+    let mut out = Vec::new();
+    for (from, to) in [(p, q), (q, p)] {
+        let (start, turn) = (angle(from), (angle(to) - angle(from)).rem_euclid(TAU));
+        let middle = at(start + turn / 2.0);
+        let off = side.is_some_and(|(a, b, left)| ((b.0 - a.0) * (middle.1 - a.1) - (b.1 - a.1) * (middle.0 - a.0) > 0.0) != left);
+        if off || !on(middle, c) {
+            continue;
+        }
+        let mut b = joined([p.0, p.1, p.0, p.1], [q.0, q.1, q.0, q.1]);
+        for quarter in 0..4 {
+            let a = f64::from(quarter) * TAU / 4.0;
+            if (a - start).rem_euclid(TAU) < turn {
+                let z = at(a);
+                b = joined(b, [z.0, z.1, z.0, z.1]);
+            }
+        }
+        out.push(b);
+    }
+    out
+}
+
+/// The ways (see `ways`), at most so many, and whether the search for them looked at everything.
+fn find(sk: &Sketch, regions: &[Region], edges: &Value, frame: &Frame, most: usize) -> (Vec<Value>, bool) {
     let mut pool: Vec<(Value, Curve)> = own_curves(sk, regions).into_iter().map(|(id, c)| (json!({"own": id}), c)).collect();
     // (an edge under a curve of the sketch is that curve)
     let known: Vec<Curve> = pool.iter().map(|x| x.1).chain(regions.iter().flatten().filter_map(|(id, _)| drawn(sk, id))).collect();
@@ -202,6 +326,7 @@ pub fn ways(sk: &Sketch, regions: &[Region], edges: &Value, frame: &Frame) -> Ve
         }
     }
     let mut steps = STEPS;
+    let mut whole = true;
     let mut found: Vec<(Way, BTreeSet<BTreeSet<String>>)> = vec![(Way::new(), BTreeSet::new())];     // (and the regions so far)
     for region in regions {
         let unknown: BTreeSet<&str> = region.iter().map(|x| x.0.as_str()).filter(|id| id.starts_with('?')).collect();
@@ -215,8 +340,8 @@ pub fn ways(sk: &Sketch, regions: &[Region], edges: &Value, frame: &Frame) -> Ve
                 let mut made = made.clone();
                 made.insert(region.iter().map(|(id, _)| full.get(id.as_str()).map_or(id.clone(), usize::to_string)).collect());
                 let shared: Vec<(&str, usize)> = full.iter().filter(|(id, _)| used_in[*id].len() > 1).map(|(id, n)| (*id, *n)).collect();
-                if next.len() < KEPT && keys.insert((made.clone(), shared)) {
-                    next.push((full.clone(), made));
+                if keys.insert((made.clone(), shared)) {
+                    if next.len() < KEPT { next.push((full.clone(), made)); } else { whole = false; }
                 }
             });
         }
@@ -237,7 +362,7 @@ pub fn ways(sk: &Sketch, regions: &[Region], edges: &Value, frame: &Frame) -> Ve
     // (tried first: a number that stands for the line on both sides of it)
     let split = split_line(sk, regions);
     let mut seen = BTreeSet::new();
-    let found: Vec<Value> = found.into_iter().filter(|(full, made)| !full.is_empty() && seen.insert(made.clone())).take(WAYS)
+    let found: Vec<Value> = found.into_iter().filter(|(full, made)| !full.is_empty() && seen.insert(made.clone())).take(most)
         .map(|(full, _)| Value::Object(full.into_iter().map(|(id, n)| (id.to_string(), pool[n].0.clone())).collect::<Map<_, _>>()))
         .flat_map(|way| if halved(sk, regions, &way) {
             ["left", "right"].map(|side| { let mut w = way.clone(); w[HALF] = json!(side); w }).to_vec()
@@ -245,7 +370,7 @@ pub fn ways(sk: &Sketch, regions: &[Region], edges: &Value, frame: &Frame) -> Ve
             vec![way]
         })
         .collect();
-    split.iter().cloned().chain(found.into_iter().filter(|w| Some(w) != split.as_ref())).collect()
+    (split.iter().cloned().chain(found.into_iter().filter(|w| Some(w) != split.as_ref())).collect(), whole && steps > 0)
 }
 
 /// A line cut in two can leave one part under a number no curve record has: where every `?n` has
@@ -462,6 +587,27 @@ mod tests {
     }
 
     fn numbers(v: &Value) -> Vec<f64> { v.as_array().unwrap().iter().map(|x| (x.as_f64().unwrap() * 1e12).round() / 1e12).collect() }
+
+    #[test]
+    fn a_box_is_that_of_the_outline_and_not_of_its_whole_curves() {
+        // a disc of radius 5 and the line x = 3 across it, longer than the chord: two parts
+        let mut sk = Sketch::default();
+        sk.points.extend([(1, (0.0, 0.0)), (2, (3.0, -9.0)), (3, (3.0, 9.0))]);
+        sk.circles = vec![(1, 5.0)];
+        sk.lines = vec![(2, 3)];
+        let region: Region = vec![("c1".into(), None), ("l1".into(), None)];
+        let has = |x: f64, y: f64, d: f64| has_box(&sk, &region, &[x, y, 0.01, d], &FRAME);
+        assert_eq!(has(4.0, 0.0, 2.0_f64.hypot(8.0)), Some(true)); // (right of the line)
+        assert_eq!(has(-1.0, 0.0, 8.0_f64.hypot(10.0)), Some(true)); // (left of it)
+        assert_eq!(has(0.0, 0.0, 10.0_f64.hypot(18.0)), Some(false));
+        assert_eq!(has_box(&sk, &region, &[4.0, 0.0, 0.5, 8.0], &FRAME), None); // (off the plane)
+        assert_eq!(has_box(&sk, &vec![("c1".into(), None)], &[0.0, 0.0, 0.01, 10.0 * 2.0_f64.sqrt()], &FRAME), Some(true));
+        // a half disc is on the side its line says
+        sk.points.insert(2, (0.0, -9.0));
+        sk.points.insert(3, (0.0, 9.0));
+        let sided = |side| has_box(&sk, &vec![("l1".into(), Some(side)), ("c1".into(), Some("inside"))], &[2.5, 0.0, 0.01, 5.0_f64.hypot(10.0)], &FRAME);
+        assert_eq!((sided("right"), sided("left")), (Some(true), Some(false)));
+    }
 
     #[test]
     fn a_number_between_two_parts_of_one_line_is_that_line() {

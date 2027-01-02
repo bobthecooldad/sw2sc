@@ -269,6 +269,32 @@ pub(super) fn partial_tree(ctx: &mut Ctx) -> Option<Partial> {
             suppressed.push((name.clone(), "not tried: the time ran out".into()));
             continue;
         }
+        // regions that name curves their sketch has no record of: taken where the record leaves one
+        // way to take those, else the feature stays suppressed
+        if let (Some(e), Some(profile)) = (&f.edge_regions, f.profile.as_deref()) {
+            let key = format!("edges:{profile}");
+            if picks.get(&key).is_none() {
+                let before = order.iter().take_while(|n| *n != name).filter(|n| ctx.feats.iter().any(|g| g.name == **n)).last();
+                let edges = before.and_then(|b| {
+                    let mut d = ctx.raw_design(&choices, &picks, Some(b));
+                    suppress(&mut d, &suppressed);
+                    ctx.ev.edges(&d)
+                }).unwrap_or_default();
+                let on = ctx.planes.get(profile).copied().unwrap_or(0);
+                let (mut ways, whole) = e.0.planes.get(on.min(e.0.planes.len().saturating_sub(1)))
+                    .map_or((vec![], true), |p| crate::edge_regions::recorded_ways(&e.0, &e.1, &f.region_boxes, &edges, &p.0));
+                if ways.len() == 1 && whole {
+                    picks = picks.with(&key, ways.remove(0));
+                } else {
+                    suppressed.push((name.clone(), match ways.len() {
+                        0 => "its regions name curves that weren't found".into(),
+                        n if whole => format!("its regions name curves its sketch has no record of, and there are {n} ways to take them"),
+                        n => format!("its regions name curves its sketch has no record of, and there are at least {n} ways to take them"),
+                    }));
+                    continue;
+                }
+            }
+        }
         let mut d = ctx.raw_design(&choices, &picks, Some(name));
         let mut pending = d.as_object_mut().and_then(|o| o.remove("pending"));
         // an extrusion up to a face or a point ends where its own reference says

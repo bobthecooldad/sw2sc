@@ -41,7 +41,7 @@ pub(super) fn extent(sk: &Sketch, region: &Region) -> [f64; 4] {
 /// construction: a region of the record is bounded by it. A region's inner outlines are left out:
 /// SolidCraft takes what lies inside a region as its holes. `picked` are the outlines picked
 /// whole besides, by their curves. An empty reason where they are all the sketch has.
-pub(super) fn picked_regions(b: &[u8], source: &Sketch, start: usize, contours: &[Vec<Edge>], own: &Sketch, picked: &[Vec<u32>]) -> Result<(Sketch, Vec<Region>), String> {
+pub(super) fn picked_regions(b: &[u8], source: &Sketch, start: usize, contours: &[Vec<Edge>], own: &Sketch, picked: &[Vec<u32>], bounds: &[[f64; 4]]) -> Result<(Sketch, Vec<Region>), String> {
     let mut sk = own.clone();
     let (points, by_number) = numbered(b, start, source.end);
     let sides = side_classes(b, contours);
@@ -71,7 +71,7 @@ pub(super) fn picked_regions(b: &[u8], source: &Sketch, start: usize, contours: 
         }
     }
     let mut out = Vec::new();
-    for edges in &contours {
+    for (k, edges) in contours.iter().enumerate() {
         let runs = rings(edges).ok_or("a region's edges do not close")?;
         let mut outlines: Vec<Region> = Vec::new();
         for run in runs {
@@ -97,7 +97,15 @@ pub(super) fn picked_regions(b: &[u8], source: &Sketch, start: usize, contours: 
             outlines.push(outline);
         }
         let edges = |r: &Region| r.iter().filter(|(id, _)| id.starts_with('?')).count();
-        if let Some(n) = outlines.iter().position(|r| edges(r) == r.len()) {      // (all round it: an edge of the body)
+        // (the recorded box is that of the outer outline)
+        let boxed: Vec<usize> = match (bounds.get(k), sk.planes.first()) {
+            (Some(bound), Some((frame, _))) if outlines.len() > 1 => (0..outlines.len())
+                .filter(|&n| edge_regions::has_box(&sk, &outlines[n], bound, frame) == Some(true)).collect(),
+            _ => Vec::new(),
+        };
+        if let [n] = boxed[..] {
+            outlines.swap(0, n);
+        } else if let Some(n) = outlines.iter().position(|r| edges(r) == r.len()) {      // (all round it: an edge of the body)
             outlines.swap(0, n);
         } else if outlines.len() > 1 {
             let boxes: Vec<[f64; 4]> = outlines.iter().map(|r| extent(&sk, r)).collect();
