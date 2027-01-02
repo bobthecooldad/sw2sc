@@ -228,6 +228,21 @@ fn recorded_pick(ctx: &mut Ctx, f: &Feature, at: usize, choices: &Choices, picks
     Some(json!([pattern, what]))
 }
 
+/// The faces a draft or shell takes, from its record alone: a draft record names a point on each
+/// face; a shell's is the one flat face of the body so far that its record names.
+fn recorded_faces(ctx: &mut Ctx, f: &Feature, d: &Value) -> Option<(String, Value)> {
+    if f.kind == "draft" {
+        let r = f.draft_record.as_ref()?;
+        return Some((format!("draft:{}", f.name), json!([r.points, r.origin, r.pull])));
+    }
+    // (an end face is told by which end it is; side faces of one feature not yet by number)
+    let mut named = f.clone();
+    (named.end_face, named.end_type) = (f.mirror_face, Some(4));
+    let faces = ctx.body_faces(d);
+    let [face] = named_end_faces(&named, ctx.feats, d, &faces)[..] else { return None };
+    face.get("plane_normal").is_some_and(|n| !n.is_null()).then(|| (format!("shell:{}", f.name), json!([face["point"]])))
+}
+
 /// The tree built a feature at a time, each feature that doesn't build left suppressed, from the
 /// choices the search got furthest with.
 pub(super) fn partial_tree(ctx: &mut Ctx) -> Option<Partial> {
@@ -314,6 +329,28 @@ pub(super) fn partial_tree(ctx: &mut Ctx) -> Option<Partial> {
                     continue;
                 }
                 missing.push((name.clone(), "what it copies, or how, isn't read".into()));
+                ctx.feats.remove(at);
+                continue;
+            }
+            // a draft or shell takes the faces its record names, or stays out
+            if p == name && ["draft", "shell"].contains(&f.kind.as_str()) {
+                suppress(&mut d, &suppressed);
+                if let Some((key, value)) = recorded_faces(ctx, &f, &d) {
+                    let next = picks.with(&key, value);
+                    let mut built = ctx.design(&choices, &next, Some(name));
+                    suppress(&mut built, &suppressed);
+                    picks = next;
+                    match ctx.ev.evaluate(&built) {
+                        Some(e) if e.errors.is_empty() => {}
+                        Some(e) => suppressed.push((name.clone(), format!("SolidCraft can't build it: {}", e.errors[0]))),
+                        None => {
+                            suppressed.push((name.clone(), "not tried: the time ran out".into()));
+                            late = true;
+                        }
+                    }
+                    continue;
+                }
+                missing.push((name.clone(), "the faces it takes aren't read".into()));
                 ctx.feats.remove(at);
                 continue;
             }
