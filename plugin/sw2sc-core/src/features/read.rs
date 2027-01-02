@@ -4489,6 +4489,16 @@ fn read_stream(sw: &SwFile, stream: &str) -> Option<Vec<Feature>> {
         }
     }
     sweep_profiles_across(&mut out);
+    // a sketch keeps its own transform (where its axes and origin are in the model): that is the
+    // plane it is on, ahead of the plane references written around it
+    for f in out.iter_mut().filter(|f| f.kind == "sketch") {
+        let sk = f.sketch.as_mut().unwrap();
+        // (the one that closes the sketch's record; dimensions keep transforms too, further in)
+        let close = sk.end.saturating_sub(184).max(sk.offset);
+        if let Some(&own) = super::planes::sketch_transforms(b, close, sk.end).last() {
+            sk.planes.insert(0, (own, "the sketch's own transform".into()));
+        }
+    }
     // a sketch keeps its transform too, which says how it is turned in its plane and where its
     // origin is on it: the last one facing as the first plane does, at that plane's height, is
     // kept for a part nothing else rebuilds
