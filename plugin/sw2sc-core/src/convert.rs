@@ -390,31 +390,9 @@ pub fn renumbered_features(built: &Value, base_id: i64) -> Vec<Value> {
     for f in &bf {
         let mut g = f.clone();
         g["id"] = json!(remap[&f["id"].as_i64().unwrap_or(0)]);
-        // (a path pattern names its sketch inside its own "pattern")
-        if let Some(s) = f["pattern"]["path_sketch"].as_i64() {
-            g["pattern"]["path_sketch"] = serde_json::json!(remap.get(&s).copied().unwrap_or(s));
-        }
-        for key in ["sketch", "path_sketch"] {
-            if let Some(s) = g.get(key).and_then(Value::as_i64) {
-                g[key] = json!(remap.get(&s).copied().unwrap_or(s));
-            }
-        }
-        for key in ["sections", "rails"] {
-            // a loft's profiles and guide curves
-            for item in g.get_mut(key).and_then(Value::as_array_mut).into_iter().flatten() {
-                if let Some(s) = item.get("sketch").and_then(Value::as_i64) {
-                    item["sketch"] = json!(remap.get(&s).copied().unwrap_or(s));
-                }
-            }
-        }
-        if let Some(s) = g.get("points").and_then(|p| p.get("sketch")).and_then(Value::as_i64) {
-            g["points"]["sketch"] = json!(remap.get(&s).copied().unwrap_or(s)); // a hole's sketch
-        }
-        for link in g.pointer_mut("/sketch/links").and_then(Value::as_array_mut).into_iter().flatten() {
-            if let Some(s) = link["source"]["sketch"].as_i64() {
-                link["source"]["sketch"] = json!(remap.get(&s).copied().unwrap_or(s)); // a point projected from another sketch
-            }
-        }
+        // every reference to a sketch, wherever it stands: a feature's own, a sweep's path, a
+        // loft's sections, a hole's points, a revolve's or pattern's axis line, a projected point
+        remap_sketches(&mut g, &remap);
         // A sketch placed through a point also refers to the source sketch in
         // its plane definition. Its base may itself be a through-point plane.
         fn remap_plane(plane: &mut Value, remap: &HashMap<i64, i64>) {
@@ -427,9 +405,6 @@ pub fn renumbered_features(built: &Value, base_id: i64) -> Vec<Value> {
             if let Some(base) = plane.get_mut("base") { remap_plane(base, remap); }
         }
         if let Some(plane) = g.get_mut("plane") { remap_plane(plane, &remap); }
-        if let Some(s) = g.get("extent").and_then(|e| e.get("to_ref")).and_then(|r| r.get("sketch")).and_then(Value::as_i64) {
-            g["extent"]["to_ref"]["sketch"] = json!(remap.get(&s).copied().unwrap_or(s)); // the point an extrude ends at
-        }
         if let Some(names) = g.get("edge_names").and_then(Value::as_array).cloned() {
             // a fillet's edges are named after the features that made them
             g["edge_names"] = json!(names.iter().map(|n| renamed_edge(n.as_str().unwrap_or(""), &remap)).collect::<Vec<_>>());
@@ -446,6 +421,21 @@ pub fn renumbered_features(built: &Value, base_id: i64) -> Vec<Value> {
         feats_out.push(g);
     }
     feats_out
+}
+
+fn remap_sketches(value: &mut Value, remap: &HashMap<i64, i64>) {
+    match value {
+        Value::Object(map) => {
+            for (key, v) in map.iter_mut() {
+                match v.as_i64() {
+                    Some(s) if key == "sketch" || key == "path_sketch" => *v = json!(remap.get(&s).copied().unwrap_or(s)),
+                    _ => remap_sketches(v, remap),
+                }
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(|v| remap_sketches(v, remap)),
+        _ => {}
+    }
 }
 
 /// An edge's name with the features in it numbered anew, wherever they stand in it: the one that
