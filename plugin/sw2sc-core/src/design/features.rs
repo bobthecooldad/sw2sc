@@ -375,6 +375,14 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                     }
 
                 }
+                // "offset from surface": the side of the surface its dimension measures to
+                if g["extent"].get("to").is_some() {
+                    if let (Some(v), Some(frame)) = (f.end_offset, frame) {
+                        let along: f64 = (0..3).map(|k| v[k] * frame.0[2][k]).sum::<f64>() * 1000.0;
+                        let past = if d == "negative" { -along } else { along };
+                        g["extent"]["to_offset"] = json!(repr(round(past, 9)));
+                    }
+                }
                 if f.kind == "cut" && pick(&format!("flipside:{}", f.name)).and_then(Value::as_bool).unwrap_or(false) {
                     // flip side to cut: the profile kept, the rest taken. A square far round the
                     // sketch's loops makes them holes in one region, cut instead (see the Python)
