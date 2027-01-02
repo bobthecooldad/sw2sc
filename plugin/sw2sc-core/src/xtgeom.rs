@@ -2052,7 +2052,7 @@ impl<'a> Converter<'a> {
         let colour = colour(self.p, fnode);
         if let SurfSpec::Blend(b) = spec {
             let bn = self.node(b, "missing blend")?;
-            let s = self.blend_surface(bn, &loops)?;
+            let s = self.blend_surface(bn, &loops, sidx)?;
             let spec = SurfSpec::BSpline(s);
             let same = self.orient_by_neighbours(&spec, &loops, idx);
             return Ok(Face { surface: spec, same_sense: same, loops, approx: true, source: format!("{} {sidx}", snode.name), colour });
@@ -2064,13 +2064,13 @@ impl<'a> Converter<'a> {
         Ok(Face { surface: spec, same_sense: same, loops, approx, source: format!("{} {sidx}", snode.name), colour })
     }
 
-    fn blend_surface(&mut self, sn: &Node, loops: &[Loop]) -> Result<Surface, GeomError> {
+    fn blend_surface(&mut self, sn: &Node, loops: &[Loop], source_surface: i64) -> Result<Surface, GeomError> {
         match self.blend_surface_exact(sn, loops) {
-            Ok(s) => Ok(s),
+            Ok(s) => Ok(blend_boundary_surface(s, loops, source_surface)),
             Err(e) => {
                 let id = sn.i("node_id");
                 self.warn(format!("fillet {id}: exact construction failed ({}); fitted instead", e.0));
-                self.blend_surface_fit(sn, loops)
+                self.blend_surface_fit(sn, loops, source_surface)
             }
         }
     }
@@ -2202,7 +2202,7 @@ impl<'a> Converter<'a> {
         Ok(nurbs::interpolate_grid(&rows, 3, ring)?)
     }
 
-    fn blend_surface_fit(&mut self, sn: &Node, loops: &[Loop]) -> Result<Surface, GeomError> {
+    fn blend_surface_fit(&mut self, sn: &Node, loops: &[Loop], source_surface: i64) -> Result<Surface, GeomError> {
         let r0 = self.range(sn, 0);
         let mut r = if !is_null(r0) { r0.abs() } else { 0.0 };
         let spine_idx = sn.p("spine");
@@ -2284,7 +2284,8 @@ impl<'a> Converter<'a> {
             );
         }
         let rows = extend_rows(rows, 0.04);
-        Ok(nurbs::interpolate_grid(&rows, 3, false)?)
+        let fitted = nurbs::interpolate_grid(&rows, 3, false)?;
+        Ok(blend_boundary_surface(fitted, loops, source_surface))
     }
 
     /// Orientation of a fitted surface: match the outward normal of a tangent neighbour.
@@ -2762,6 +2763,135 @@ pub fn edge_samples(e: &Edge, k: usize) -> Vec<V> {
     }
 }
 
+const BLEND_BOUNDARY_TOL: f64 = 1e-6;
+
+/// Keep the independently constructed surface when it already contains all four boundary edges
+/// within 1 micron. A Coons patch is retained only when it lowers the measured maximum gap.
+fn blend_boundary_surface(original: Surface, loops: &[Loop], source_surface: i64) -> Surface {
+    if loops.len() != 1 || loops[0].edges.len() != 4 {
+        return original;
+    }
+    let edge_points: Vec<Vec<V>> = loops[0]
+        .edges
+        .iter()
+        .map(|(edge, forward)| {
+            let mut points = edge_samples(edge, 129);
+            if !forward {
+                points.reverse();
+            }
+            points
+        })
+        .collect();
+    if edge_points.iter().any(|edge| edge.len() != 129) {
+        return original;
+    }
+    let original_gap = max_boundary_gap(&original, &edge_points);
+    if original_gap <= BLEND_BOUNDARY_TOL {
+        trace_blend_boundary(source_surface, original_gap, None, false);
+        return original;
+    }
+    let Some(candidate) = coons_blend_surface(loops) else {
+        trace_blend_boundary(source_surface, original_gap, None, false);
+        return original;
+    };
+    let candidate_gap = max_boundary_gap(&candidate, &edge_points);
+    let improved = boundary_candidate_is_better(original_gap, candidate_gap);
+    trace_blend_boundary(source_surface, original_gap, Some(candidate_gap), improved);
+    if improved { candidate } else { original }
+}
+
+fn boundary_candidate_is_better(original_gap: f64, candidate_gap: f64) -> bool {
+    candidate_gap + 1e-12 < original_gap
+}
+
+fn trace_blend_boundary(source_surface: i64, original_gap: f64, candidate_gap: Option<f64>, applied: bool) {
+    if std::env::var_os("SW2SC_TRACE_BLEND_BOUNDARY").is_some() {
+        let candidate = candidate_gap.map_or_else(|| "not-built".to_string(), |gap| format!("{:.9}", gap * 1000.0));
+        eprintln!("blend-boundary surface={source_surface} original_max_mm={:.9} candidate_max_mm={candidate} applied={applied}", original_gap * 1000.0);
+    }
+}
+
+/// Maximum closest-surface distance for a set of oriented edge samples. The coarse search handles
+/// differing surface and edge parameter ranges; local refinement resolves the 1-micron threshold.
+fn max_boundary_gap(surface: &Surface, edges: &[Vec<V>]) -> f64 {
+    let ((u0, u1), (v0, v1)) = surface.domain();
+    if !u0.is_finite() || !u1.is_finite() || !v0.is_finite() || !v1.is_finite() || u0 == u1 || v0 == v1 {
+        return f64::INFINITY;
+    }
+    let mut worst = 0.0f64;
+    for edge in edges {
+        for point in edge {
+            let mut best = (f64::INFINITY, u0, v0);
+            for i in 0..=16 {
+                let u = u0 + (u1 - u0) * i as f64 / 16.0;
+                for j in 0..=16 {
+                    let v = v0 + (v1 - v0) * j as f64 / 16.0;
+                    let gap = dist(surface.at(u, v), *point);
+                    if gap < best.0 { best = (gap, u, v); }
+                }
+            }
+            let (mut du, mut dv) = ((u1 - u0).abs() / 16.0, (v1 - v0).abs() / 16.0);
+            for _ in 0..14 {
+                let old = best;
+                for i in -2..=2 {
+                    let u = (old.1 + i as f64 * du).clamp(u0.min(u1), u0.max(u1));
+                    for j in -2..=2 {
+                        let v = (old.2 + j as f64 * dv).clamp(v0.min(v1), v0.max(v1));
+                        let gap = dist(surface.at(u, v), *point);
+                        if gap < best.0 { best = (gap, u, v); }
+                    }
+                }
+                du *= 0.5;
+                dv *= 0.5;
+            }
+            worst = worst.max(best.0);
+        }
+    }
+    worst
+}
+
+/// Coons patch from the four oriented boundary curves, evaluated only after the original failed
+/// its gap test.
+fn coons_blend_surface(loops: &[Loop]) -> Option<Surface> {
+    if loops.len() != 1 || loops[0].edges.len() != 4 { return None; }
+    const N: usize = 65;
+    let edges: Vec<Vec<V>> = loops[0].edges.iter().map(|(edge, forward)| {
+        let mut points = edge_samples(edge, N);
+        if !forward { points.reverse(); }
+        points
+    }).collect();
+    if edges.iter().any(|edge| edge.len() != N) { return None; }
+    let mut corners = [[0.0; 3]; 4];
+    let joins = [(0, 0, 3, N - 1), (0, N - 1, 1, 0), (1, N - 1, 2, 0), (2, N - 1, 3, 0)];
+    for (i, &(a, ai, b, bi)) in joins.iter().enumerate() {
+        let (pa, pb) = (edges[a][ai], edges[b][bi]);
+        if dist(pa, pb) > 1e-4 { return None; }
+        corners[i] = mul(add(pa, pb), 0.5);
+    }
+    let [p00, p10, p11, p01] = corners;
+    let (mut c0, mut d1) = (edges[0].clone(), edges[1].clone());
+    let (mut c1, mut d0) = (edges[2].iter().rev().copied().collect::<Vec<_>>(), edges[3].iter().rev().copied().collect::<Vec<_>>());
+    c0[0] = p00; c0[N - 1] = p10;
+    d1[0] = p10; d1[N - 1] = p11;
+    c1[0] = p01; c1[N - 1] = p11;
+    d0[0] = p00; d0[N - 1] = p01;
+    let sample = |points: &[V], t: f64| {
+        let at = t.clamp(0.0, 1.0) * (points.len() - 1) as f64;
+        let i = (at.floor() as usize).min(points.len() - 2);
+        add(points[i], mul(sub(points[i + 1], points[i]), at - i as f64))
+    };
+    let grid: Vec<Vec<V>> = (0..N).map(|i| {
+        let u = i as f64 / (N - 1) as f64;
+        (0..N).map(|j| {
+            let v = j as f64 / (N - 1) as f64;
+            let ruled = add(add(mul(sample(&c0, u), 1.0 - v), mul(sample(&c1, u), v)), add(mul(sample(&d0, v), 1.0 - u), mul(sample(&d1, v), u)));
+            let bilinear = add(add(mul(p00, (1.0 - u) * (1.0 - v)), mul(p10, u * (1.0 - v))), add(mul(p11, u * v), mul(p01, (1.0 - u) * v)));
+            sub(ruled, bilinear)
+        }).collect()
+    }).collect();
+    nurbs::interpolate_grid(&grid, 3, false).ok()
+}
+
 /// The one loop of a band of a surface of revolution whose profile is a closed spline, bounded by
 /// two of its meridians (part of a ring): the two loops joined by an arc about the axis, used
 /// there and back. SolidCraft takes no loop that goes round such a profile by itself.
@@ -3162,6 +3292,104 @@ mod tests {
         let v = Rc::new(Vertex { id: new_id(), point: p });
         let e = Edge { id: new_id(), start: Some(v.clone()), end: Some(v), curve: CurveSpec::Circle(c, n, x, r), same_sense: true, approx: false, source: String::new() };
         Loop { edges: vec![(Rc::new(e), true)], vertex: None }
+    }
+
+    #[test]
+    fn fitted_blend_surface_contains_its_four_boundary_curves() {
+        let patch = |u: f64, v: f64| [u, v, 0.4 * u * (1.0 - u) + 0.25 * v * (1.0 - v) + 0.15 * u * v];
+        let points = |f: &dyn Fn(f64) -> V| (0..=16).map(|i| f(i as f64 / 16.0)).collect::<Vec<_>>();
+        let (p00, p10, p11, p01) = (patch(0.0, 0.0), patch(1.0, 0.0), patch(1.0, 1.0), patch(0.0, 1.0));
+        let vertices = [p00, p10, p11, p01].map(|point| Rc::new(Vertex { id: new_id(), point }));
+        let make_edge = |samples: Vec<V>, start: Rc<Vertex>, end: Rc<Vertex>| {
+            Rc::new(Edge { id: new_id(), start: Some(start), end: Some(end), curve: CurveSpec::BSpline(interp(&samples).unwrap()), same_sense: true, approx: true, source: "synthetic blend boundary".into() })
+        };
+        let loop0 = Loop {
+            edges: vec![
+                (make_edge(points(&|t| patch(t, 0.0)), vertices[0].clone(), vertices[1].clone()), true),
+                (make_edge(points(&|t| patch(1.0, t)), vertices[1].clone(), vertices[2].clone()), true),
+                (make_edge(points(&|t| patch(1.0 - t, 1.0)), vertices[2].clone(), vertices[3].clone()), true),
+                (make_edge(points(&|t| patch(0.0, 1.0 - t)), vertices[3].clone(), vertices[0].clone()), true),
+            ],
+            vertex: None,
+        };
+        let surface = coons_blend_surface(&[loop0.clone()]).unwrap();
+        let ((u0, u1), (v0, v1)) = surface.domain();
+        for (side, (edge, forward)) in loop0.edges.iter().enumerate() {
+            let mut edge_points = edge_samples(edge, 33);
+            if !forward { edge_points.reverse(); }
+            let mut worst = 0.0f64;
+            for p in edge_points {
+                let mut best = (f64::INFINITY, 0.5f64);
+                for i in 0..=512 {
+                    let t = i as f64 / 512.0;
+                    let q = match side {
+                        0 => surface.at(u0 + (u1 - u0) * t, v0),
+                        1 => surface.at(u1, v0 + (v1 - v0) * t),
+                        2 => surface.at(u0 + (u1 - u0) * t, v1),
+                        _ => surface.at(u0, v0 + (v1 - v0) * t),
+                    };
+                    let d = dist(q, p);
+                    if d < best.0 { best = (d, t); }
+                }
+                let mut step = 1.0 / 512.0;
+                for _ in 0..10 {
+                    let old = best;
+                    for offset in -2..=2 {
+                        let t = (old.1 + offset as f64 * step).clamp(0.0, 1.0);
+                        let q = match side {
+                            0 => surface.at(u0 + (u1 - u0) * t, v0),
+                            1 => surface.at(u1, v0 + (v1 - v0) * t),
+                            2 => surface.at(u0 + (u1 - u0) * t, v1),
+                            _ => surface.at(u0, v0 + (v1 - v0) * t),
+                        };
+                        let d = dist(q, p);
+                        if d < best.0 { best = (d, t); }
+                    }
+                    step *= 0.5;
+                }
+                worst = worst.max(best.0);
+            }
+            assert!(worst < 1e-5, "boundary edge {side} is {worst} m from fitted surface");
+        }
+    }
+
+    #[test]
+    fn blend_boundary_replacement_is_conditional_and_improves_the_fit() {
+        let corners = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]];
+        let vertices = corners.map(|point| Rc::new(Vertex { id: new_id(), point }));
+        let edges = [
+            (0, 1, CurveSpec::Line(corners[0], sub(corners[1], corners[0]))),
+            (1, 2, CurveSpec::Line(corners[1], sub(corners[2], corners[1]))),
+            (2, 3, CurveSpec::Line(corners[2], sub(corners[3], corners[2]))),
+            (3, 0, CurveSpec::Line(corners[3], sub(corners[0], corners[3]))),
+        ];
+        let loop0 = Loop {
+            edges: edges.into_iter().map(|(a, b, curve)| {
+                (Rc::new(Edge { id: new_id(), start: Some(vertices[a].clone()), end: Some(vertices[b].clone()), curve, same_sense: true, approx: false, source: String::new() }), true)
+            }).collect(),
+            vertex: None,
+        };
+        let grid: Vec<Vec<V>> = (0..=4).map(|i| (0..=4).map(|j| [i as f64 / 4.0, j as f64 / 4.0, 0.0]).collect()).collect();
+        let exact = nurbs::interpolate_grid(&grid, 3, false).unwrap();
+        let kept = blend_boundary_surface(exact.clone(), &[loop0.clone()], 0);
+        assert_eq!(kept.g, exact.g, "a surface already on its boundary must be retained");
+
+        let mut offset = exact;
+        for row in &mut offset.g {
+            for point in row { point[2] += 0.001; }
+        }
+        let edge_points: Vec<Vec<V>> = loop0.edges.iter().map(|(edge, forward)| {
+            let mut points = edge_samples(edge, 129);
+            if !forward { points.reverse(); }
+            points
+        }).collect();
+        let before = max_boundary_gap(&offset, &edge_points);
+        let repaired = blend_boundary_surface(offset, &[loop0], 0);
+        let after = max_boundary_gap(&repaired, &edge_points);
+        assert!(before > BLEND_BOUNDARY_TOL, "synthetic miss was only {before} m");
+        assert!(boundary_candidate_is_better(before, after), "candidate did not improve edge gap: {before} to {after} m");
+        assert!(!boundary_candidate_is_better(before, before * 2.0), "a worse candidate must be rejected");
+        assert!(after < BLEND_BOUNDARY_TOL, "repaired boundary gap remains {after} m");
     }
 
     #[test]

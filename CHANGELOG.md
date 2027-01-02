@@ -5,6 +5,8 @@ Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
 
+- Where a four-edge blend face misses its own edges, fit it through them, so SolidCraft keeps the
+  face and the part opens as a solid.
 - Read a revolved surface with its thicken, and an offset surface, where the recorded picks resolve.
 - Read edge flanges that pick a repeated single face, and the faces a hem picks.
 - Read weldment members and absorb weldment containers; write `frame_member` where the path and
