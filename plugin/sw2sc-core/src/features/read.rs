@@ -2335,6 +2335,12 @@ fn typed_record_refs(b: &[u8], recs: &[Record], at: usize) -> Vec<RawRef> {
     let Some(record) = recs.get(at) else { return Vec::new() };
     let start = record.offset;
     let end = recs.get(at + 1).map_or(b.len(), |next| next.offset).min(b.len());
+    refs_in_range(b, start, end)
+}
+
+/// References in a caller-proven object span, for wrappers whose child records interrupt the data.
+fn refs_in_range(b: &[u8], start: usize, end: usize) -> Vec<RawRef> {
+    let end = end.min(b.len());
     let mut found = Vec::new();
     let mut pos = start;
     while let Some(reference) = face_ref_at(b, end, pos) {
@@ -2414,6 +2420,49 @@ fn surface_offset_distance_mm(b: &[u8], recs: &[Record], start: usize, end: usiz
     if params.len() != 1 { return None; }
     let mm = param_value(b, data_start(b, params[0]))? * 1000.0;
     (mm.is_finite() && shown_as(Some(shown), mm)).then_some(mm)
+}
+
+/// Resolve a surface extension's face and two boundary selectors through the offset surface it
+/// names. The data record stores three body-reference / from-end-spec pairs: the first selector
+/// must be the offset face, and the next two must be the exact boundary curves the offset made.
+fn surface_extend_curves(
+    b: &[u8], recs: &[Record], start: usize, end: usize, surface: &Feature, features: &[Feature],
+) -> Option<Vec<String>> {
+    if surface.kind != "surface_offset" || surface.cls != "moOffsetRefSurface_c"
+        || surface.surface_edge_curves.len() != 2 || surface.surface_source.is_none() { return None; }
+    let data_records: Vec<usize> = recs.iter().enumerate()
+        .filter(|(_, r)| start <= r.offset && r.offset < end && r.cls == "moExtendRefSurfaceData_c")
+        .map(|(i, _)| i).collect();
+    if data_records.len() != 1 { return None; }
+    let data = recs[data_records[0]].offset;
+    let data_end = recs.iter().filter(|r| data < r.offset && r.offset < end
+        && (r.cls.ends_with("Dim_c") || r.cls.ends_with("Parameter_c")))
+        .map(|r| r.offset).min().unwrap_or(end);
+    let refs = refs_in_range(b, data, data_end);
+    if refs.len() != 6 { return None; }
+    let pairs: Vec<(&RawRef, &RawRef)> = refs.chunks_exact(2).map(|pair| (&pair[0], &pair[1])).collect();
+    let (body_id, body_object) = (pairs[0].0.1, pairs[0].0.2);
+    if body_id != surface.fid || body_object == 0
+        || pairs.iter().any(|(body, spec)| body.1 != body_id || body.2 != body_object
+            || spec.1 == 0 || spec.2 == 0) { return None; }
+    let base_id = pairs[0].1.1;
+    let base: Vec<&Feature> = features.iter().filter(|f| f.fid == base_id && f.name == surface.surface_source.as_deref().unwrap_or("")
+        && f.kind == "revolve" && f.cls == "moRevolution_c").collect();
+    if base.len() != 1 { return None; }
+    let profile = base[0].profile.as_deref()?;
+    let sketches: Vec<&Sketch> = features.iter().filter(|f| f.kind == "sketch" && f.name == profile)
+        .filter_map(|f| f.sketch.as_ref()).collect();
+    if sketches.len() != 1 { return None; }
+    let sketch = sketches[0];
+    let selectors: Vec<u32> = pairs.iter().map(|(_, spec)| {
+        (spec.1 == base_id).then_some(spec.2)
+    }).collect::<Option<Vec<_>>>()?;
+    let curves: Vec<String> = selectors.iter().map(|selector| sketch.numbered.get(selector).cloned())
+        .collect::<Option<Vec<_>>>()?;
+    if curves.len() != 3 || curves[0] != surface.surface_face_curve.as_deref()? || curves[1] == curves[2]
+        || !surface.surface_edge_curves.contains(&curves[1]) || !surface.surface_edge_curves.contains(&curves[2])
+        || surface.surface_edge_curves.iter().any(|curve| !curves[1..].contains(curve)) { return None; }
+    Some(curves[1..].to_vec())
 }
 
 /// Put the solid features only the configuration's stream holds (`held`, with the sketches they
@@ -3921,6 +3970,19 @@ fn read_stream(sw: &SwFile, stream: &str) -> Option<Vec<Feature>> {
             } else {
                 "surface offset's face and two edge selectors not resolved".into()
             };
+        } else if cls == "moExtendRefSurface_c" {
+            f = Feature::new("tbd", nm, r.offset, cls);
+            let d1: Vec<(String, String)> = kw_feature_own(&kw, nm)
+                .map(|inner| kw_dims(&inner).into_iter().filter(|d| d.0 == "D1").collect())
+                .unwrap_or_default();
+            if d1.len() == 1 {
+                f.surface_extend_mm = surface_offset_distance_mm(b, &recs, r.offset, end, &d1[0].1);
+            }
+            f.reason = if d1.len() != 1 || f.surface_extend_mm.is_none() {
+                "surface extend's unique D1 length parameter not read".into()
+            } else {
+                "surface extend's face and two edge selectors not resolved".into()
+            };
         } else if cls == "moThicken_c" {
             // thicken: with no thickness in KeyWords, the volume a closed surface bounds taken out
             // of the solid or added to it (which, and which body is the surface, the rebuild
@@ -4551,6 +4613,29 @@ fn read_stream(sw: &SwFile, stream: &str) -> Option<Vec<Feature>> {
                 "surface offset's face and two edge selectors did not resolve to one earlier profile".into()
             } else {
                 "surface offset's selectors resolve to more than one earlier profile".into()
+            };
+        }
+    }
+    for i in 0..out.len() {
+        if out[i].cls != "moExtendRefSurface_c" || out[i].surface_extend_mm.is_none() {
+            continue;
+        }
+        let start = out[i].offset;
+        let end = out.iter().filter(|f| f.offset > start).map(|f| f.offset).min().unwrap_or(b.len());
+        let mapped: Vec<(String, Vec<String>)> = out[..i].iter()
+            .filter_map(|surface| surface_extend_curves(b, &recs, start, end, surface, &out)
+                .map(|edges| (surface.name.clone(), edges)))
+            .collect();
+        if mapped.len() == 1 {
+            out[i].kind = "surface_extend".into();
+            out[i].reason.clear();
+            out[i].surface_source = Some(mapped[0].0.clone());
+            out[i].surface_extend_edge_curves = mapped[0].1.clone();
+        } else {
+            out[i].reason = if mapped.is_empty() {
+                "surface extend's selected face and two edges did not resolve to one earlier offset surface".into()
+            } else {
+                "surface extend's selected face and two edges resolve to more than one earlier offset surface".into()
             };
         }
     }
@@ -8399,6 +8484,24 @@ mod surface_offset_selector_tests {
         (bytes, records, vec![profile, source])
     }
 
+    fn extend_fixture(body_fid: u32, selectors: [u32; 3]) -> (Vec<u8>, Vec<Record>, Vec<Feature>) {
+        let mut bytes = Vec::new();
+        for selector in selectors {
+            bytes.extend(reference(body_fid, 33476));
+            bytes.extend(reference(56, selector));
+        }
+        let records = vec![Record { offset: 0, number: 1, cls: "moExtendRefSurfaceData_c".into(), new_class: false }];
+        let (_, _, mut features) = fixture(56);
+        let mut surface = Feature::new("surface_offset", "Surface-Offset1", 100, "moOffsetRefSurface_c");
+        surface.fid = 58;
+        surface.surface_source = Some("Revolve1".into());
+        surface.surface_offset_mm = Some(0.0);
+        surface.surface_face_curve = Some("l3".into());
+        surface.surface_edge_curves = vec!["l2".into(), "l4".into()];
+        features.push(surface);
+        (bytes, records, features)
+    }
+
     #[test]
     fn offset_face_and_boundary_selectors_resolve_through_source_profile_numbers() {
         let (b, recs, features) = fixture(56);
@@ -8421,6 +8524,24 @@ mod surface_offset_selector_tests {
         sketch.lines[3] = (8, 9);
         let source = features.iter().find(|f| f.name == "Revolve1").unwrap();
         assert_eq!(surface_offset_curves(&b, &recs, 0, b.len(), source, &features), None);
+    }
+
+    #[test]
+    fn extend_selectors_resolve_to_the_two_edges_of_its_offset_face() {
+        let (b, recs, features) = extend_fixture(58, [10, 1, 7]);
+        let surface = features.iter().find(|f| f.name == "Surface-Offset1").unwrap();
+        assert_eq!(surface_extend_curves(&b, &recs, 0, b.len(), surface, &features),
+            Some(vec!["l4".into(), "l2".into()]));
+    }
+
+    #[test]
+    fn extend_rejects_a_different_surface_or_an_unrelated_edge_selector() {
+        let (b, recs, features) = extend_fixture(57, [10, 1, 7]);
+        let surface = features.iter().find(|f| f.name == "Surface-Offset1").unwrap();
+        assert_eq!(surface_extend_curves(&b, &recs, 0, b.len(), surface, &features), None);
+        let (b, recs, features) = extend_fixture(58, [10, 1, 6]);
+        let surface = features.iter().find(|f| f.name == "Surface-Offset1").unwrap();
+        assert_eq!(surface_extend_curves(&b, &recs, 0, b.len(), surface, &features), None);
     }
 }
 
