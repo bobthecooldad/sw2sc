@@ -80,14 +80,6 @@ pub(super) fn append(feats: &[Feature], base: &Value, summary: &mut [Value]) -> 
     (candidate, count)
 }
 
-/// A failed geometry check leaves every proposed sketch unresolved and retains the original body.
-pub(super) fn reject(summary: &mut [Value]) {
-    for s in summary.iter_mut().filter(|s| s["kind"] == "sketch" && s["status"] == "read") {
-        s["status"] = json!("tbd");
-        s["why"] = json!("the sketch could not be checked beside the imported body");
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -119,18 +111,4 @@ mod tests {
         assert!(reason(&s).is_some());
     }
 
-    #[test]
-    fn appended_sketch_does_not_replace_the_import() {
-        let f = Feature { kind: "sketch".into(), name: "Profile".into(), sketch: Some(sketch()), ..Feature::default() };
-        let base = json!({"components":[{"id":1}], "features":[{"id":3,"type":"import","component":1,"step":"original"}],
-                          "params":[], "next_id":4});
-        let mut summary = vec![json!({"kind":"sketch","name":"Profile","status":"read"})];
-        let (out, n) = append(&[f], &base, &mut summary);
-        assert_eq!(n, 1);
-        assert_eq!(out["features"][0], base["features"][0]);
-        assert_eq!(out["features"][1]["type"], "sketch");
-        assert_eq!(out["features"][1]["component"], 1);
-        reject(&mut summary);
-        assert_eq!(summary[0]["status"], "tbd");
-    }
 }

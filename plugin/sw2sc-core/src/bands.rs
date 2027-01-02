@@ -19,21 +19,6 @@ thread_local! {
     static SEEN: Cell<bool> = const { Cell::new(false) };
 }
 
-/// What `write` gives with such bands written as they are, and whether it met one.
-pub fn noting<T>(write: impl FnOnce() -> T) -> (T, bool) {
-    SEEN.with(|s| s.set(false));
-    let out = write();
-    (out, SEEN.with(Cell::get))
-}
-
-/// What `write` gives with such bands parted.
-pub fn parted<T>(write: impl FnOnce() -> T) -> T {
-    PART.with(|p| p.set(true));
-    let out = write();
-    PART.with(|p| p.set(false));
-    out
-}
-
 /// The faces to write for one: itself, or its parts inside `parted`.
 pub fn written(f: &Face) -> Option<Vec<Face>> {
     let parts = split_folded(f)?;
