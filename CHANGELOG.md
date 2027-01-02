@@ -33,6 +33,8 @@ Each release has a survey log in `logs/survey-<version>.md`.
 - Read edge flanges that pick a repeated single face, and the faces a hem picks.
 - Skip a search for a round's or chamfer's edges that one feature's edges alone rule out. Two
   private parts that took over 90 seconds take 7 and 19.
+- Check a finished part with fewer rebuilds: a dimension first used after the last sketch tied to
+  the model's corners is not edited to see whether the ties hold.
 - Read weldment members and absorb weldment containers; write `frame_member` where the path and
   profile orientation are established.
 - Read a picked region whose outline and holes are written as one run where they have several curves

@@ -115,13 +115,17 @@ impl Drop for CliEvaluator {
 }
 
 /// The design without what a session adds step by step, or None for one with more in it than a
-/// part has (an assembly's joints …), which is opened whole.
+/// part has (an assembly's components and joints …), which is opened whole. A finished part has
+/// its one component, placed once, and metadata, which changes no shape.
 fn head_of(design: &Value) -> Option<Value> {
     let mut o = design.as_object()?.clone();
-    if o.keys().any(|k| !["format", "name", "units", "params", "features", "next_id", "sheet"].contains(&k.as_str())) {
+    if o.keys().any(|k| !["format", "name", "units", "params", "features", "next_id", "sheet", "metadata", "components", "occurrences"].contains(&k.as_str())) {
         return None;
     }
-    for k in ["name", "params", "features", "next_id"] {
+    if ["components", "occurrences"].iter().any(|k| o.get(*k).is_some_and(|v| v.as_array().is_none_or(|a| a.len() > 1))) {
+        return None;
+    }
+    for k in ["name", "params", "features", "next_id", "metadata"] {
         o.remove(k);
     }
     Some(Value::Object(o))
@@ -169,7 +173,9 @@ impl Session {
         let mut base = design.clone();
         base["params"] = json!([]);
         base["features"] = json!([]);
-        base["next_id"] = json!(1);
+        // (past the ids of a finished part's component and its placement)
+        let ids = ["components", "occurrences"].iter().flat_map(|k| design[*k].as_array().into_iter().flatten()).filter_map(|x| x["id"].as_u64());
+        base["next_id"] = json!(ids.max().unwrap_or(0) + 1);
         let p = dir.join("session.solidcraft");
         std::fs::write(&p, serde_json::to_vec(&base).ok()?).ok()?;
         let mut child = Command::new(cli)
@@ -471,6 +477,19 @@ mod tests {
         let t = Instant::now();
         assert!(output_by(&mut slow, Some(t + Duration::from_millis(200))).is_none());
         assert!(t.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn a_finished_part_is_built_step_by_step_and_an_assembly_is_not() {
+        let mut part = json!({"format": "f", "name": "P", "units": "mm", "params": [], "metadata": {"a": 1},
+            "components": [{"id": 1}], "occurrences": [{"id": 2, "component": 1}], "features": [{"id": 3}], "next_id": 4});
+        let head = head_of(&part).expect("a part");
+        assert_eq!(head, json!({"format": "f", "units": "mm", "components": part["components"], "occurrences": part["occurrences"]}));
+        part["occurrences"] = json!([{"id": 2, "component": 1}, {"id": 5, "component": 1}]);
+        assert!(head_of(&part).is_none());
+        part["occurrences"] = json!([]);
+        part["joints"] = json!([]);
+        assert!(head_of(&part).is_none());
     }
 
     #[test]
