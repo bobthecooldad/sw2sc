@@ -25,6 +25,8 @@ Each release has a survey log in `logs/survey-<version>.md`.
 - An extrusion that ends at a sketch point, one way or both, takes its depths from where the file
   says those points lie (10 private parts have one; a washer among them now rebuilds from its features).
 - Read an extended surface and write it where its picked edges and distance resolve.
+- Separate pieces that an imported part keeps as shells of one region are written as solids of their
+  own, not as hollows in the largest piece. Such a part had a wrong volume, or opened with none.
 - Where a four-edge blend face misses its own edges, fit it through them, so SolidCraft keeps the
   face and the part opens as a solid.
 - Read a revolved surface with its thicken, and an offset surface, where the recorded picks resolve.

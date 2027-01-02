@@ -2415,9 +2415,9 @@ impl<'a> Converter<'a> {
                 si = snode.p("next");
             }
             if btype == "solid" && !shells.is_empty() {
-                shells.sort_by(|a, b| shell_size(b).total_cmp(&shell_size(a))); // stable, largest first
-                let rest = shells.split_off(1);
-                out.push(Body { kind: "solid".into(), outer: shells, voids: rest, name: String::new(), colour });
+                for (outer, voids) in solids_of_region(shells) {
+                    out.push(Body { kind: "solid".into(), outer: vec![outer], voids, name: String::new(), colour });
+                }
             } else {
                 sheet_shells.extend(shells);
             }
@@ -2441,14 +2441,76 @@ impl<'a> Converter<'a> {
     }
 }
 
-fn shell_size(sh: &Shell) -> f64 {
+fn shell_box(sh: &Shell) -> (V, V) {
     let pts: Vec<V> = sh.faces.iter().flat_map(|f| f.loops.iter().flat_map(|lp| lp.edges.iter().filter_map(|(e, _)| e.start.as_ref().map(|s| s.point)))).collect();
     if pts.is_empty() {
-        return 0.0;
+        return ([0.0; 3], [0.0; 3]);
     }
     let lo = [0, 1, 2].map(|i| pts.iter().map(|p| p[i]).fold(f64::INFINITY, f64::min));
     let hi = [0, 1, 2].map(|i| pts.iter().map(|p| p[i]).fold(f64::NEG_INFINITY, f64::max));
+    (lo, hi)
+}
+
+fn shell_size(sh: &Shell) -> f64 {
+    let (lo, hi) = shell_box(sh);
     dist(lo, hi)
+}
+
+/// 1 for a shell with its material inside, -1 for the wall of a hollow, 0 where it can't be told.
+///
+/// Loops run anticlockwise seen from outside the material. With every face drawn as cones from the
+/// middle of its edges to its loops, the shell is closed still, and the sign of its volume tells.
+fn shell_side(sh: &Shell) -> i8 {
+    let mut volume = 0.0;
+    for f in &sh.faces {
+        let loops: Vec<Vec<V>> = f.loops.iter().map(|lp| {
+            let mut pts = Vec::new();
+            for (e, forward) in &lp.edges {
+                let mut run = edge_samples(e, 8);
+                if !*forward {
+                    run.reverse();
+                }
+                run.pop();
+                pts.extend(run);
+            }
+            pts
+        }).collect();
+        let count: usize = loops.iter().map(Vec::len).sum();
+        if count == 0 {
+            continue;
+        }
+        let tip = [0, 1, 2].map(|i| loops.iter().flatten().map(|p| p[i]).sum::<f64>() / count as f64);
+        for pts in &loops {
+            for (p, q) in pts.iter().zip(pts.iter().cycle().skip(1)) {
+                volume += dot(tip, cross(*p, *q)) / 6.0;
+            }
+        }
+    }
+    let (lo, hi) = shell_box(sh);
+    let least = 1e-3 * (hi[0] - lo[0]) * (hi[1] - lo[1]) * (hi[2] - lo[2]);
+    if volume.abs() <= least { 0 } else if volume > 0.0 { 1 } else { -1 }
+}
+
+/// The solids a region's shells make, each with its hollows. Imported parts can hold separate
+/// pieces as shells of one region: a shell with its material inside is a piece, not a hollow.
+fn solids_of_region(mut shells: Vec<Shell>) -> Vec<(Shell, Vec<Shell>)> {
+    shells.sort_by(|a, b| shell_size(b).total_cmp(&shell_size(a))); // stable, largest first
+    if shells.len() == 1 || shell_side(&shells[0]) <= 0 {
+        let rest = shells.split_off(1);
+        return shells.into_iter().map(|outer| (outer, rest.clone())).collect();
+    }
+    let (pieces, hollows): (Vec<Shell>, Vec<Shell>) = shells.into_iter().partition(|sh| shell_side(sh) > 0);
+    let mut solids: Vec<(Shell, Vec<Shell>)> = pieces.into_iter().map(|sh| (sh, Vec::new())).collect();
+    for sh in hollows {
+        let (lo, hi) = shell_box(&sh);
+        // largest first, so the last is the closest round it
+        let at = solids.iter().rposition(|(s, _)| {
+            let (a, b) = shell_box(s);
+            (0..3).all(|i| a[i] <= lo[i] && b[i] >= hi[i])
+        }).unwrap_or(0);
+        solids[at].1.push(sh);
+    }
+    solids
 }
 
 /// Cubic B-spline through points; round a smooth loop it has no ends (interpolate_ring).
@@ -3270,6 +3332,37 @@ mod tests {
     }
 
     use super::*;
+
+    /// The shell of a box, its loops running anticlockwise seen from outside it, or clockwise.
+    fn box_shell(lo: V, hi: V, hollow: bool) -> Shell {
+        let at = |c: usize| Vertex { id: c, point: [0, 1, 2].map(|i| if c >> i & 1 == 1 { hi[i] } else { lo[i] }) };
+        let quads = [[0, 4, 6, 2], [1, 3, 7, 5], [0, 1, 5, 4], [2, 6, 7, 3], [0, 2, 3, 1], [4, 5, 7, 6]];
+        let faces = quads.iter().map(|q| {
+            let mut edges: Vec<_> = (0..4).map(|i| {
+                let (a, b) = (at(q[i]), at(q[(i + 1) % 4]));
+                let way = unit(sub(b.point, a.point));
+                (Rc::new(Edge { id: 0, curve: CurveSpec::Line(a.point, way), start: Some(Rc::new(a)), end: Some(Rc::new(b)), same_sense: true, approx: false, source: String::new() }), !hollow)
+            }).collect();
+            if hollow {
+                edges.reverse();
+            }
+            Face { surface: SurfSpec::Plane(at(q[0]).point, [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]), same_sense: true,
+                loops: vec![Loop { edges, vertex: None }], source: String::new(), approx: false, colour: None }
+        }).collect();
+        Shell { faces, closed: true }
+    }
+
+    #[test]
+    fn separate_pieces_of_a_region_are_solids_and_hollows_stay_hollows() {
+        let body = box_shell([0.0; 3], [10.0; 3], false);
+        let pin = box_shell([20.0, 0.0, 0.0], [24.0, 4.0, 4.0], false);
+        let in_body = box_shell([1.0; 3], [2.0; 3], true);
+        let in_pin = box_shell([21.0, 1.0, 1.0], [22.0, 2.0, 2.0], true);
+        assert_eq!([&body, &pin, &in_body, &in_pin].map(shell_side), [1, 1, -1, -1]);
+        let got = solids_of_region(vec![in_pin, pin, in_body, body]);
+        let near: Vec<_> = got.iter().map(|(o, v)| (shell_box(o).0[0], v.iter().map(|s| shell_box(s).0[0]).collect::<Vec<_>>())).collect();
+        assert_eq!(near, [(0.0, vec![1.0]), (20.0, vec![21.0])]);
+    }
 
     #[test]
     fn a_closed_edge_started_at_its_polyline_end_has_no_hook() {
