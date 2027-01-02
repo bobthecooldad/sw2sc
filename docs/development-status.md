@@ -4,16 +4,20 @@
 
 `read.rs` looked for the sketch's own transform in the last 184 bytes of its record and took the
 last one there. In some records it lies further in, so the sketch fell back to a plane reference,
-often the Front plane. In others the last one is only the turn within the sketch's plane, so that
-plane was lost. `planes::own_transform` now finds it by the bytes that close it, and combines the two
-where there are two. 3D sketches are left out, as they have no plane.
+often the Front plane. In others the last one is a second transform that doesn't place the sketch, so
+its plane was lost. `planes::own_transform` now finds the two by the bytes that close them, and takes
+the first. 3D sketches are left out, as they have no plane.
 
-Of 419 private parts converted with and without this, 15 more match their saved solid in volume,
-area and box (91, from 76), none stop matching, and all 15 show no difference in 11 views. 196
-designs change. Of the 156 measured on both sides, the volume is nearer in 37, further in 40 and the
-same in 79; where the box changes it is nearer in 58 and further in 11. In the one further part
+A first version combined the two. The volumes agreed, and the pictures of two parts showed features
+on the opposite side. The points that extrudes measure their depth from settle it: see
+`docs/clean-room.md`.
+
+Of 419 private parts converted with and without this, 16 more match their saved solid in volume,
+area and box (93, from 77), none stop matching, and all 16 show no difference in 11 views. 199
+designs change. Of the 162 measured on both sides, the volume is nearer in 40, further in 40 and the
+same in 82; where the box changes it is nearer in 72 and further in 4. In the one further part
 looked at closely, the body now has its right orientation and its cuts point away from it, which the
-wrong plane had hidden. Two pulleys that were wrong before now take about two minutes each.
+wrong plane had hidden.
 
 ## 2026-12-29: projected points, shell construction and import edges
 

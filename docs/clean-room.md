@@ -1075,14 +1075,14 @@ of a rotation, the first transform gives the sketch's axes and origin. What foll
 length, so it can lie thousands of bytes before the record's end.
 
 The second is a half turn in the sketch's plane or no turn, never a move, and does not place the
-sketch. The point an extrude measures its depth from (Boss or cut depth ends) shows it: in model
+sketch. The point an extrude measures its depth from shows it: in model
 space it lies on a point of the sketch or on a circle of it. Of 164 extrudes of sketches with a half
 turn there, it lies on the sketch with the first transform alone in 153, and with both combined in
 49, where both fit. No extrude fits only the combination. What the second is for is not known.
 
 Observed in 419 private parts with 2,758 sketches. 2,716 have one of the two layouts; the other 42
-are mostly repeated uses of a shared sketch. In 2,647 the result equals one of the planes read
-independently from plane and face references. It was not the first of them in 498.
+are mostly repeated uses of a shared sketch. In 2,638 the result equals one of the planes read
+independently from plane and face references. It was not the first of them in 559.
 
 ### Joined edges and curved split faces
 
