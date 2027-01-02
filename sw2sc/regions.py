@@ -349,15 +349,59 @@ def picked_outlines(b: bytes, start: int, end: int) -> list:
 def rings(edges: list):
     """The edges of a region as closed runs, each edge naming the ones before and after it, or
     None where they do not close. An outline and the holes in it can also be written as one run,
-    going from each to the next and back: its edges name no neighbour on one side at least, and
-    each curve there is a whole loop of its own."""
-    out, run = [], []
+    going from each to the next and back (`_linked_runs`)."""
     if any((e[0] is None) != (e[1] is None) for e in edges):
-        joined = {e[2]: e for e in reversed(edges) if None in e[:2]}      # (the first edge of each curve)
-        # (a loop other curves touch is written in pieces, some between two of its own)
-        rest = [e for e in edges if None not in e[:2] and e[2] not in joined]
-        others = rings(rest) if rest else []
-        return None if others is None else [[e] for e in reversed(joined.values())] + others
+        return _linked_runs(edges)
+    return _closed_runs(edges)
+
+
+def _linked_runs(edges: list):
+    """The closed runs of an outline written with the holes in it as one run. The way from one loop
+    to another and back is no curve: it is written as an edge that names nothing before it, the
+    curve it leaves after it, and the curve it comes to as its own. A curve is in two pieces where
+    it leaves, or the loop goes on with its next curve, and neither end there names a neighbour."""
+    def way(n):
+        (before, after, own), nxt = edges[n][:3], edges[(n + 1) % len(edges)]
+        return before is None and after not in (None, own) and edges[n - 1][2] == after and (nxt[0], nxt[2]) != (own, after)
+    loops: list = []        # (the curves of each, its edges)
+    for n, edge in enumerate(edges):
+        if way(n):
+            continue
+        names, run = {c for c in edge[:3] if c is not None}, [(n, edge)]
+        for loop in [x for x in loops if x[0] & names]:
+            loops.remove(loop)
+            names, run = names | loop[0], run + loop[1]
+        loops.append((names, run))
+    out = []
+    for names, run in sorted(loops, key=lambda x: min(n for n, _edge in x[1])):
+        run = [list(edge) for _n, edge in sorted(run, key=lambda x: x[0])]
+        if len(names) == 1:     # (a curve that is a whole loop, in pieces where others touch it)
+            out.append([tuple(run[0])])
+            continue
+        run = [e for e in run if e[0] is not None or e[1] is not None]      # (a piece between two ways)
+        whole = []
+        for n, edge in enumerate(run):
+            last = run[n - 1]
+            if (last[1] is None) != (edge[0] is None):
+                return None
+            if edge[0] is None and last[2] != edge[2]:
+                last[1], edge[0] = edge[2], last[2]
+        for edge in run:
+            if edge[0] is None and whole:
+                whole[-1][1] = edge[1]
+            else:
+                whole.append(edge)
+        if whole and whole[0][0] is None:       # (the run starts partway along a curve)
+            whole[0][0] = whole.pop()[0]
+        closed = _closed_runs([tuple(e) for e in whole])
+        if closed is None or len(closed) != 1:
+            return None
+        out += closed
+    return out
+
+
+def _closed_runs(edges: list):
+    out, run = [], []
     for n, edge in enumerate(edges):
         if run and (run[-1][2], run[-1][1]) != (edge[0], edge[2]):
             return None
@@ -373,6 +417,19 @@ def rings(edges: list):
             out.append(run)
             run = []
     return None if run or not out else out
+
+
+def with_closing_edge(edges: list) -> list:
+    """A long loop can be written without its last piece, which the first edge names before it and the
+    last one after it, or nothing: the edges with that piece added. Its side is as the curve's other
+    pieces have it, None where it has none. The edges as they are where they close."""
+    first, last = edges[0], edges[-1]
+    missing = first[0]
+    if len(edges) < 2 or missing in (None, first[2], last[2]) or last[1] not in (None, missing) or rings(edges) is not None:
+        return edges
+    side = next((e[3] for e in edges if e[2] == missing), None)
+    out = [*edges[:-1], (last[0], missing, *last[2:]), (last[2], first[2], missing, side)]
+    return edges if rings(out) is None else out
 
 
 def side_classes(b: bytes, contours: list) -> dict:
@@ -796,6 +853,7 @@ def picked_regions(b: bytes, source, start: int, contours: list, sk=None, outlin
     sk = copy.deepcopy(source if sk is None else sk)
     points, by_number = _numbered(b, start, source.end)
     sides = side_classes(b, contours)
+    contours = [with_closing_edge(edges) for edges in contours]
     curves: dict = {}
     for edges in contours:
         for _before, _after, number, _cls in edges:

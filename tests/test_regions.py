@@ -285,6 +285,39 @@ class RegionTests(unittest.TestCase):
         _sk, boss = self.read(points, crossed(), [edges], circles=[(1, 0.01), (3, 0.002)])
         self.assertEqual(boss.regions, [[("c1", "inside")]])
 
+    # half a disc with a smaller one as its hole: a line and an arc each
+    NESTED = dict(lines=[(3, 2), (6, 5)], arcs=[(2, 3, 1), (5, 6, 4)])
+
+    def nested(self, edges, **how):
+        points = [(0.0, 0.0), (0.01, 0.0), (-0.01, 0.0), (0.0, 0.004), (0.002, 0.004), (-0.002, 0.004)]
+        curves = [curve(1, 2, 1), curve(2, 1, 2, 0), curve(3, 5, 4), curve(4, 4, 5, 3)]
+        return self.read(points, curves, [edges], **self.NESTED, **how)[1]
+
+    def test_an_outline_and_a_hole_of_several_curves_in_one_run(self):
+        # (the way from one to the other leaves each partway along its line)
+        boss = self.nested([(None, 2, 1, LEFT), (1, 1, 2, LEFT), (2, None, 1, LEFT), (None, 1, 3, RIGHT),
+                            (None, 4, 3, RIGHT), (3, 3, 4, RIGHT), (4, None, 3, RIGHT), (None, 3, 1, LEFT)])
+        self.assertEqual((boss.regions, boss.regions_unread), ([[("l1", "left"), ("a1", "inside")]], ""))
+
+    def test_a_way_to_a_hole_from_where_two_curves_meet(self):
+        boss = self.nested([(None, 2, 1, LEFT), (1, None, 2, LEFT), (None, 2, 4, RIGHT), (None, 3, 4, RIGHT),
+                            (4, None, 3, RIGHT), (None, 3, 1, LEFT)])
+        self.assertEqual((boss.regions, boss.regions_unread), ([[("l1", "left"), ("a1", "inside")]], ""))
+
+    def test_an_outline_in_one_run_that_does_not_close_is_not_read(self):
+        boss = self.nested([(None, 2, 1, LEFT), (1, 1, 2, LEFT), (2, None, 1, LEFT), (None, 1, 3, RIGHT),
+                            (None, 4, 3, RIGHT), (3, 3, 4, RIGHT), (None, 3, 1, LEFT)])
+        self.assertEqual((boss.regions, boss.regions_unread), (None, "a region's edges do not close"))
+
+    def test_an_outline_without_its_last_piece(self):
+        points = [(0.0, 0.0), (0.01, 0.0), (0.0, 0.01)]
+        curves, lines = [curve(1, 0, 1), curve(2, 1, 2), curve(3, 2, 0)], [(1, 2), (2, 3), (3, 1)]
+        for after in (None, 3):
+            _sk, boss = self.read(points, curves, [[(3, 2, 1, LEFT), (1, after, 2, LEFT)]], lines=lines)
+            self.assertEqual(boss.regions, [[("l1", "left"), ("l2", "left"), ("l3", None)]])
+        _sk, boss = self.read(points, curves, [[(None, 2, 1, LEFT), (1, 3, 2, LEFT)]], lines=lines)
+        self.assertEqual(boss.regions_unread, "a region's edges do not close")
+
     def test_a_hole_under_an_arc(self):
         # half a disc, with a hole above both ends of its arc
         points = [(0.0, 0.0), (0.01, 0.0), (-0.01, 0.0), (0.0, 0.005), (0.002, 0.005)]

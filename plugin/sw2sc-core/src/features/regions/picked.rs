@@ -82,45 +82,99 @@ pub(super) fn picked_outlines(b: &[u8], start: usize, end: usize) -> Vec<Vec<u32
 }
 
 /// The edges of a region as closed runs, each edge naming the ones before and after it. An outline
-/// and the holes in it can also be written as one run, going from each to the next and back: its
-/// edges name no neighbour on one side at least, and each curve there is a whole loop of its own.
-pub(super) fn rings(edges: &[Edge]) -> Option<Vec<Vec<&Edge>>> {
-    if edges.iter().any(|e| e.0.is_none() != e.1.is_none()) {
-        let (joined, mut rest): (Vec<&Edge>, Vec<&Edge>) = edges.iter().partition(|e| e.0.is_none() || e.1.is_none());
-        // (a loop other curves touch is written in pieces, some between two of its own)
-        rest.retain(|e| !joined.iter().any(|x| x.2 == e.2));
-        let mut seen = BTreeSet::new();
-        let mut out: Vec<Vec<&Edge>> = joined.into_iter().filter(|e| seen.insert(e.2)).map(|e| vec![e]).collect();
-        if !rest.is_empty() {
-            out.extend(closed_runs(&rest)?);
-        }
-        return Some(out);
-    }
-    closed_runs(&edges.iter().collect::<Vec<_>>())
+/// and the holes in it can also be written as one run, going from each to the next and back
+/// ([`linked_runs`]).
+pub(super) fn rings(edges: &[Edge]) -> Option<Vec<Vec<Edge>>> {
+    if edges.iter().any(|e| e.0.is_none() != e.1.is_none()) { linked_runs(edges) } else { closed_runs(edges) }
 }
 
-/// A long loop can be written without its last piece, a stretch of the curve before its first
-/// edge and after its last: the edges with that piece added (its side as the curve's other
-/// stretches have it). None where the edges close as written, or nothing says what is missing.
+/// The closed runs of an outline written with the holes in it as one run. The way from one loop to
+/// another and back is no curve: it is written as an edge that names nothing before it, the curve it
+/// leaves after it, and the curve it comes to as its own. A curve is in two pieces where it leaves,
+/// or the loop goes on with its next curve, and neither end there names a neighbour.
+fn linked_runs(edges: &[Edge]) -> Option<Vec<Vec<Edge>>> {
+    let len = edges.len();
+    let way = |n: usize| {
+        let ((before, after, own, _), last, next) = (&edges[n], &edges[(n + len - 1) % len], &edges[(n + 1) % len]);
+        before.is_none() && *after != Some(*own) && *after == Some(last.2) && (next.0, Some(next.2)) != (Some(*own), *after)
+    };
+    // (the curves of each loop, the places of its edges)
+    let mut loops: Vec<(BTreeSet<u32>, BTreeSet<usize>)> = Vec::new();
+    for (n, edge) in edges.iter().enumerate().filter(|(n, _)| !way(*n)) {
+        let mut names: BTreeSet<u32> = edge.0.into_iter().chain(edge.1).chain([edge.2]).collect();
+        let mut run = BTreeSet::from([n]);
+        loops.retain(|x| {
+            let apart = x.0.is_disjoint(&names);
+            if !apart {
+                names.extend(&x.0);
+                run.extend(&x.1);
+            }
+            apart
+        });
+        loops.push((names, run));
+    }
+    loops.sort_by_key(|x| x.1.first().copied());
+    let mut out = Vec::new();
+    for (names, run) in loops {
+        let mut run: Vec<Edge> = run.into_iter().map(|n| edges[n].clone()).collect();
+        if names.len() == 1 {       // (a curve that is a whole loop, in pieces where others touch it)
+            run.truncate(1);
+            out.push(run);
+            continue;
+        }
+        run.retain(|e| e.0.is_some() || e.1.is_some());     // (a piece between two ways)
+        for n in 0..run.len() {
+            let last = (n + run.len() - 1) % run.len();
+            if run[last].1.is_none() != run[n].0.is_none() {
+                return None;
+            }
+            if run[n].0.is_none() && run[last].2 != run[n].2 {
+                (run[last].1, run[n].0) = (Some(run[n].2), Some(run[last].2));
+            }
+        }
+        let mut whole: Vec<Edge> = Vec::new();
+        for edge in run {
+            match whole.last_mut() {
+                Some(last) if edge.0.is_none() => last.1 = edge.1,
+                _ => whole.push(edge),
+            }
+        }
+        if whole.first().is_some_and(|e| e.0.is_none()) {       // (the run starts partway along a curve)
+            let last = whole.pop()?;
+            whole.first_mut()?.0 = last.0;
+        }
+        let mut closed = closed_runs(&whole)?;
+        if closed.len() != 1 {
+            return None;
+        }
+        out.append(&mut closed);
+    }
+    Some(out)
+}
+
+/// A long loop can be written without its last piece, which the first edge names before it and the
+/// last one after it, or nothing: the edges with that piece added. Its side is as the curve's other
+/// pieces have it, unknown where it has none. None where the edges close as written.
 pub(super) fn with_closing_edge(edges: &[Edge]) -> Option<Vec<Edge>> {
     let (first, last) = (edges.first()?, edges.last()?);
-    let missing = first.0.filter(|&n| last.1 == Some(n) && n != first.2 && n != last.2)?;
-    if rings(edges).is_some() {
+    let missing = first.0.filter(|&n| last.1.is_none_or(|x| x == n) && n != first.2 && n != last.2)?;
+    if edges.len() < 2 || rings(edges).is_some() {
         return None;
     }
-    let class = edges.iter().find(|e| e.2 == missing)?.3.clone();
+    let class = edges.iter().find(|e| e.2 == missing).map_or(Class::Unknown, |e| e.3.clone());
     let mut out = edges.to_vec();
+    out.last_mut()?.1 = Some(missing);
     out.push((Some(last.2), Some(first.2), missing, class));
     rings(&out).is_some().then_some(out)
 }
 
-pub(super) fn closed_runs<'a>(edges: &[&'a Edge]) -> Option<Vec<Vec<&'a Edge>>> {
-    let (mut out, mut run): (Vec<Vec<&Edge>>, Vec<&Edge>) = (Vec::new(), Vec::new());
-    for (n, &edge) in edges.iter().enumerate() {
+pub(super) fn closed_runs(edges: &[Edge]) -> Option<Vec<Vec<Edge>>> {
+    let (mut out, mut run): (Vec<Vec<Edge>>, Vec<Edge>) = (Vec::new(), Vec::new());
+    for (n, edge) in edges.iter().enumerate() {
         if run.last().is_some_and(|x| (Some(x.2), x.1) != (edge.0, Some(edge.2))) {
             return None;
         }
-        run.push(edge);
+        run.push(edge.clone());
         let own = Some(edge.2);
         let next = edges.get(n + 1).map_or((None, None), |x| (x.0, Some(x.2)));
         let closed = if run.len() == 1 {

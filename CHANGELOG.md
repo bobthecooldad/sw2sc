@@ -33,6 +33,10 @@ Each release has a survey log in `logs/survey-<version>.md`.
 - Read edge flanges that pick a repeated single face, and the faces a hem picks.
 - Read weldment members and absorb weldment containers; write `frame_member` where the path and
   profile orientation are established.
+- Read a picked region whose outline and holes are written as one run where they have several curves
+  each, not only whole circles, and one whose last piece is left out with no other piece of that curve
+  (Python too; it had neither). Five private parts have the first and one, a gear, the second: the gear
+  now rebuilds from its features.
 - A feature suppressed in the configuration read is left out of a part's tree, as it is in the saved solid.
 - Read the transform that places a sketch wherever it is in the sketch's record, and the first of
   the two where it has two. Of 419 private parts, 23 more match their saved solid.
