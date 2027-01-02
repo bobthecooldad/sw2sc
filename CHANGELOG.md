@@ -5,6 +5,9 @@ Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
 
+- Read the transform that places a sketch wherever it is in the sketch's record, and both parts of
+  it where the sketch is also turned in its plane. Of 419 private parts, 15 more match their saved
+  solid.
 - Place each sketch by the transform it keeps, so sketches on the Top plane and turned planes no
   longer come out on the Front plane. Checked shapes that match without the saved solid rose from
   21 to 36 on the test parts.

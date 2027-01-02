@@ -1061,6 +1061,24 @@ first-choice sketch frames changed to the corroborated origin. Twelve isolated
 SolidCraft extrusions preserved their volumes and shifted their bounds by the
 expected displacement. Full-part matches were not established.
 
+### A sketch's own transform
+
+A sketch's record keeps the transform from the model to the sketch. Each transform is a byte that
+says whether it turns, nine f64 for the rotation by rows if it does, a translation in metres and a
+scale of exactly 1.0. Two layouts occur:
+
+- one transform, then `00 00 00`;
+- the transform to the sketch's plane, `00 01 00`, a second transform that turns and moves the
+  sketch within that plane, then `00`.
+
+Both end in a u32 from 2 to 4, a small negative i32 and three zero bytes. With axes as the columns
+of a rotation, the sketch's axes are those of the second transform expressed in the first's. What
+follows varies in length, so the transform can lie thousands of bytes before the record's end.
+
+Observed in 419 private parts with 2,758 sketches. 2,716 have one of the two layouts; the other 42
+are mostly repeated uses of a shared sketch. In 2,647 the result equals one of the planes read
+independently from plane and face references. It was not the first of them in 498.
+
 ### Joined edges and curved split faces
 
 A merged body can retain the name of an earlier pad on a straight edge that
