@@ -44,6 +44,8 @@ mod pick;
 use pick::*;
 mod chain;
 use chain::*;
+mod bounded;
+use bounded::*;
 mod sketches;
 pub use sketches::*;
 

@@ -5,6 +5,9 @@ Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
 
+- Leave a shell unsupported when its record names no opening face.
+- Read picked sketch regions with a side the sketch has no curve for, from the box each region's
+  record keeps: 10 more extrudes on the test parts are read. A curve recorded twice is read too.
 - Place each sketch by the transform it keeps, so sketches on the Top plane and turned planes no
   longer come out on the Front plane. Checked shapes that match without the saved solid rose from
   21 to 36 on the test parts.
@@ -18,10 +21,6 @@ Each release has a survey log in `logs/survey-<version>.md`.
 - Stop a command-line rebuild after 270 seconds, so a slow part still gets its report and design.
 - An extrude the file records as up to next is written as SolidCraft's up to next, not as a depth
   guessed from the part's flat faces.
-- Read a picked region whose outline and holes are written as one run where they have several curves
-  each, not only whole circles, and one whose last piece is left out with no other piece of that curve
-  (Python too; it had neither). Five private parts have the first and one, a gear, the second: the gear
-  now rebuilds from its features.
 - Read a draft whose neutral plane is a face of an earlier feature.
 - Read an extended surface and write it where its picked edges and distance resolve.
 - Where a four-edge blend face misses its own edges, fit it through them, so SolidCraft keeps the
@@ -30,6 +29,10 @@ Each release has a survey log in `logs/survey-<version>.md`.
 - Read edge flanges that pick a repeated single face, and the faces a hem picks.
 - Read weldment members and absorb weldment containers; write `frame_member` where the path and
   profile orientation are established.
+- Read a picked region whose outline and holes are written as one run where they have several curves
+  each, not only whole circles, and one whose last piece is left out with no other piece of that curve
+  (Python too; it had neither). Five private parts have the first and one, a gear, the second: the gear
+  now rebuilds from its features.
 - A feature suppressed in the configuration read is left out of a part's tree, as it is in the saved solid.
 - A shell opens several faces where the part keeps little of them, not only one.
 - Edges of long threads and coils follow every turn: a curve taken from a surface was sampled at

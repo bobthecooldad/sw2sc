@@ -207,14 +207,17 @@ pub(super) fn joined(edges: Vec<Written>) -> Option<Vec<Edge>> {
 /// The last region choice in b[start..end], the one the extrude recorded at `end` reads: (sketch
 /// id, the edges of each region), None where there is none, or why it could not be read.
 pub(super) fn region_bound(b: &[u8], p: usize) -> Option<(Class, [f64; 4])> {
-    if b.get(p..p + 6)? != [0, 0, 0, 0, 1, 0] { return None; }
-    let (class, q) = class_at(b, p + 6)?;
-    if b.get(q..q + 4)? != [1, 0, 0, 0] { return None; }
-    let mut values = [0.0; 4];
-    for (i, v) in values.iter_mut().enumerate() {
-        *v = f64::from_le_bytes(b.get(q + 4 + 8 * i..q + 12 + 8 * i)?.try_into().ok()?);
-    }
-    (values.iter().all(|v| v.is_finite()) && values[3] > 0.0).then_some((class, values))
+    // (the `01 00` before the class follows 4, 8 or 12 bytes of the region's own data)
+    (p + 4..=p + 12).step_by(4).find_map(|at| {
+        if b.get(at..at + 2)? != [1, 0] { return None; }
+        let (class, q) = class_at(b, at + 2)?;
+        if b.get(q..q + 4)? != [1, 0, 0, 0] { return None; }
+        let mut values = [0.0; 4];
+        for (i, v) in values.iter_mut().enumerate() {
+            *v = f64::from_le_bytes(b.get(q + 4 + 8 * i..q + 12 + 8 * i)?.try_into().ok()?);
+        }
+        (values.iter().all(|v| v.is_finite()) && values[3] > 0.0 && values[3] < 1e4).then_some((class, values))
+    })
 }
 
 /// Resolve the straight supports of corner cells around an inscribed circle.

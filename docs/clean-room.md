@@ -1353,6 +1353,10 @@ of edges, then an edge reference (`moEdgeRef_c`) for each edge round the region.
 - **A last piece left out:** a loop of 51 edges lacks its last one: the first edge names a curve before it, and the
   last edge none after it (seen in one private part, whose solid has that curve). In others the last
   edge names it too. Where the two name different curves (one loop of 49 edges) it is not read.
+- **A region's box:** after its edges, 4 to 12 bytes, `01 00`, a class, u32 1 and four f64: the
+  centre of the region's box in model space and the length of its diagonal. A side with no curve
+  record is drawn where the other sides and the box leave one place for it: a straight side closing
+  a chain, the other sides of a rectangle, or a circle that is the whole region.
 - **A number no record has:** an edge of the body in the sketch's plane, or a curve deleted and drawn
   again since, which has a new number. Of the second kind, one cut names 30 such numbers and the curves
   of its sketch close its regions in one way only.
