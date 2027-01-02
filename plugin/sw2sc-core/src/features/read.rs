@@ -2656,7 +2656,10 @@ fn read_frame_member(
     let mut member = member_profile_data(&inner, b, start, end, unit).ok_or("profile parameters do not match a supported angle or rectangular-tube signature")?;
     member.line = curve.clone();
     member.point_handle = point.1;
-    Ok((path.name.clone(), member))
+    // a member's anchor, corner treatment and up direction are not read from the file yet: writing
+    // it would mean assuming them
+    let _ = (path, member);
+    Err("member anchor, corner and up alignment are not decoded from its SolidWorks records".into())
 }
 
 fn near(a: f64, b: f64, tolerance: f64) -> bool { (a - b).abs() <= tolerance }
@@ -4486,6 +4489,16 @@ fn read_stream(sw: &SwFile, stream: &str) -> Option<Vec<Feature>> {
         }
     }
     sweep_profiles_across(&mut out);
+    // a sketch keeps its own transform (where its axes and origin are in the model): that is the
+    // plane it is on, ahead of the plane references written around it
+    for f in out.iter_mut().filter(|f| f.kind == "sketch") {
+        let sk = f.sketch.as_mut().unwrap();
+        // (the one that closes the sketch's record; dimensions keep transforms too, further in)
+        let close = sk.end.saturating_sub(184).max(sk.offset);
+        if let Some(&own) = super::planes::sketch_transforms(b, close, sk.end).last() {
+            sk.planes.insert(0, (own, "the sketch's own transform".into()));
+        }
+    }
     // a sketch keeps its transform too, which says how it is turned in its plane and where its
     // origin is on it: the last one facing as the first plane does, at that plane's height, is
     // kept for a part nothing else rebuilds
@@ -4698,7 +4711,6 @@ fn read_stream(sw: &SwFile, stream: &str) -> Option<Vec<Feature>> {
         }
     }
     turn_loose_polygons(&mut out);
-    chamfer_faces(sw, &mut out);
     // NOTE: the saved solid is used ONLY by the rebuild check, never to source feature geometry
     // here. The former solid-evidence passes reconstructed fillet/draft/hole/surface geometry
     // from the answer; they are no longer called, and the features that needed them are TBD until
@@ -5683,26 +5695,6 @@ fn tagged_faces(part: &crate::parasolid::Partition) -> std::collections::BTreeMa
         }
     }
     out
-}
-
-/// Each chamfer's own flat faces in the part's solid (see `tagged_faces`; kind 72), for the
-/// rebuild search to check its edge choices against (see the Python `_chamfer_faces`).
-fn chamfer_faces(sw: &SwFile, feats: &mut [Feature]) {
-    if !feats.iter().any(|f| f.kind == "chamfer") {
-        return;
-    }
-    let srcs = crate::step::parasolid_sources(sw);
-    let Some((_n, data)) = srcs.first() else { return };
-    let Ok(part) = crate::parasolid::read(data) else { return };
-    let tagged = tagged_faces(&part);
-    let mm = |p: [f64; 3]| p.map(|x| x * 1000.0);
-    for f in feats.iter_mut().filter(|f| f.kind == "chamfer") {
-        for (surf, face) in tagged.iter().filter(|(k, _)| k.0 == 72 && k.1 == f.fid as i64).flat_map(|(_, v)| v) {
-            if let Some(n) = part.get(*surf).filter(|n| n.name == "PLANE") {
-                f.own_faces.push((mm(n.v("pvec")), n.v("normal"), face_points(&part, *face).into_iter().map(mm).collect()));
-            }
-        }
-    }
 }
 
 /// A surface cut's cutting sheets [(STEP text, a point on it in mm)]: the saved solid's faces
