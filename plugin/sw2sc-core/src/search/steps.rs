@@ -1,5 +1,39 @@
 use super::*;
 
+/// Map profile boundary selectors to the edges of an unshifted offset surface. A SolidCraft edge
+/// pick is a world point, so require the corresponding source and target midpoints to coincide;
+/// ambiguous or shifted edges stay unread instead of being guessed from edge numbering.
+fn surface_extend_points(
+    all_edges: &[Value], solid: &str, surface: &str, face_curve: &str, boundary_curves: &[String],
+) -> Option<Vec<Value>> {
+    if boundary_curves.len() != 2 { return None; }
+    let has_curve = |name: &str, curve: &str| {
+        let suffix = format!(":side:{curve}");
+        name.split(['|', '~']).any(|piece| piece.ends_with(&suffix))
+    };
+    let midpoint = |edge: &Value| -> Option<[f64; 3]> {
+        let p = edge.get("mid")?.as_array()?;
+        if p.len() != 3 { return None; }
+        Some([p[0].as_f64()?, p[1].as_f64()?, p[2].as_f64()?])
+    };
+    let mut out = Vec::with_capacity(2);
+    for curve in boundary_curves {
+        let suffix = format!(":side:{face_curve}");
+        let source: Vec<&Value> = all_edges.iter().filter(|edge| edge["body"].as_str() == Some(solid))
+            .filter(|edge| edge["name"].as_str().is_some_and(|name| has_curve(name, face_curve) && has_curve(name, curve)))
+            .collect();
+        if source.len() != 1 { return None; }
+        let point = midpoint(source[0])?;
+        let candidates: Vec<&Value> = all_edges.iter().filter(|edge| edge["body"].as_str() == Some(surface))
+            .filter(|edge| edge["name"].as_str().is_some_and(|name| name.split(['|', '~']).any(|piece| piece.ends_with(&suffix))))
+            .filter(|edge| midpoint(edge).is_some_and(|p| (0..3).all(|k| (p[k] - point[k]).abs() <= 1e-5)))
+            .collect();
+        if candidates.len() != 1 { return None; }
+        out.push(candidates[0]["mid"].clone());
+    }
+    (out[0] != out[1]).then_some(out)
+}
+
 /// A step of the search, once for each solid built so far: different ways to make its cuts often
 /// come to the same one, and where no way on from it made the part, none will.
 #[allow(clippy::too_many_arguments)]
@@ -1198,6 +1232,20 @@ pub(super) fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, p
                 .collect();
             if faces.len() != 1 || !faces[0]["point"].is_array() { return false; }
             let p2 = picks.with(&format!("surface_offset:{}", f.name), faces[0]["point"].clone());
+            let (_d, r) = ctx.prefix(choices, &p2, &f.name);
+            let Some(r) = r.filter(|r| r.errors.is_empty()) else { return false; };
+            step(ctx, sh, i + 1, choices, &p2, r.volume, sink)
+        }
+        "surface_extend" => {
+            if ctx.late() { return false; }
+            let Some(source) = f.surface_source.as_deref() else { return false; };
+            let selected = ctx.feats.iter().find(|g| g.name == source && g.kind == "surface_offset")
+                .and_then(|surface| Some((surface.surface_source.clone()?, surface.surface_face_curve.clone()?)));
+            let Some((solid, face_curve)) = selected else { return false; };
+            let (before, _) = ctx.prefix(choices, picks, source);
+            let Some(all_edges) = ctx.ev.edges(&before).and_then(|v| v.as_array().cloned()) else { return false; };
+            let Some(points) = surface_extend_points(&all_edges, &solid, source, &face_curve, &f.surface_extend_edge_curves) else { return false; };
+            let p2 = picks.with(&format!("surface_extend:{}", f.name), json!(points));
             let (_d, r) = ctx.prefix(choices, &p2, &f.name);
             let Some(r) = r.filter(|r| r.errors.is_empty()) else { return false; };
             step(ctx, sh, i + 1, choices, &p2, r.volume, sink)
@@ -4199,4 +4247,27 @@ fn kept_of(face: &Value, theirs: &[Value]) -> f64 {
         (0..3).map(|i| m[i] * n[i]).sum::<f64>() > 0.9999 && (0..3).map(|i| (q[i] - p[i]) * n[i]).sum::<f64>().abs() < 1e-3
     }).filter_map(|x| x["area"].as_f64()).sum();
     area / face["area"].as_f64().filter(|a| *a > 0.0).unwrap_or(1.0)
+}
+
+#[cfg(test)]
+mod surface_extend_pick_tests {
+    use super::*;
+
+    fn edges(shift: f64) -> Vec<Value> {
+        vec![
+            json!({"body":"Revolve1", "name":"F2:side:l2|F2:side:l3", "mid":[0.0,-20.25,0.0]}),
+            json!({"body":"Revolve1", "name":"F2:side:l3|F2:side:l4", "mid":[5.626,-20.25,0.0]}),
+            json!({"body":"Surface-Offset1", "name":"F2:side:l3~1", "mid":[0.0,-20.25,shift]}),
+            json!({"body":"Surface-Offset1", "name":"F2:side:l3~2", "mid":[5.626,-20.25,shift]}),
+            json!({"body":"Surface-Offset1", "name":"F2:side:l3~3", "mid":[2.813,20.25,0.0]}),
+        ]
+    }
+
+    #[test]
+    fn extension_picks_follow_profile_boundaries_only_when_midpoints_match() {
+        let curves = vec!["l4".into(), "l2".into()];
+        assert_eq!(surface_extend_points(&edges(0.0), "Revolve1", "Surface-Offset1", "l3", &curves),
+            Some(vec![json!([5.626,-20.25,0.0]), json!([0.0,-20.25,0.0])]));
+        assert_eq!(surface_extend_points(&edges(0.1), "Revolve1", "Surface-Offset1", "l3", &curves), None);
+    }
 }
