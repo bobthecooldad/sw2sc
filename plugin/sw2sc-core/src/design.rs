@@ -809,6 +809,7 @@ use relations::*;
 mod loops;
 pub use loops::*;
 mod paths;
+mod thin_side;
 pub use paths::*;
 mod features;
 pub use features::*;

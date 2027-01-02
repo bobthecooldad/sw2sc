@@ -445,7 +445,11 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                     let mut cur: Vec<String> = (0..sk.lines.len()).filter(|n| !sk.construction.contains(n)).map(|n| format!("l{}", n + 1)).collect();
                     cur.extend((0..sk.arcs.len()).filter(|n| !construction_arc(sk, *n)).map(|n| format!("a{}", n + 1)));
                     cur.extend((0..sk.circles.len()).map(|n| format!("c{}", n + 1)));
-                    let side = pick(&format!("thin:{}", f.name)).and_then(Value::as_str).unwrap_or("center").to_string();
+                    let recorded = f.thin_end.and_then(|(base, across)| {
+                        let sketch = out.iter().find(|x| x["id"] == json!(ids[&prof]))?;
+                        thin_side::side(sketch, &cur, base, across, th)
+                    });
+                    let side = pick(&format!("thin:{}", f.name)).and_then(Value::as_str).or(recorded).unwrap_or("center").to_string();
                     g["thin"] = json!({"curves": cur, "thickness": repr(th), "side": side});
                     g["profiles"] = json!({"type": "all"});
                 }
