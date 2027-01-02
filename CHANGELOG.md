@@ -5,6 +5,7 @@ Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
 
+- Without the saved solid, build a draft from its record and a shell whose record names one end face.
 - Leave a shell unsupported when its record names no opening face.
 - Read picked sketch regions with a side the sketch has no curve for, from the box each region's
   record keeps: 10 more extrudes on the test parts are read. A curve recorded twice is read too.
