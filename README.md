@@ -106,9 +106,15 @@ assembly).
 
 ### Features that don't convert
 
-The shape is not checked during conversion. A feature that isn't read is left out, and one
-SolidCraft can't build is left suppressed; the import report names both. Compare the result with
-your part.
+The conversion reads the file's feature records only. A feature that isn't read is left out,
+and one SolidCraft can't build is left suppressed; the import report names both. When the tree
+is finished, the plugin compares it with the solid saved in the file and the report says whether
+it matches, how far it differs, or that it couldn't be checked. The comparison never changes the
+tree, so still look at the result next to your part.
+
+To open a part as that saved solid instead, tick **Import as a plain solid, without a feature
+tree** when importing. The shape then comes from the saved solid, and there are no features to
+edit.
 
 ## Large assemblies: a folder of linked files
 

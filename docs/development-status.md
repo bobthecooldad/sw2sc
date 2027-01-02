@@ -1,5 +1,15 @@
 # Development working log
 
+## 2027-01-02: a shape report and a plain-solid option (issue #34)
+
+- Problem: since conversion stopped using the saved solid, a wrong tree could import without a
+  warning, and a part that didn't convert had no way in.
+- Change: after `convert_part`, the plugin calls `report_shape_check`, which compares the design
+  with the saved solid and writes only the report. The importer option `plain_solid` calls
+  `convert_solid` instead. Python and the command-line tools are unchanged; the tools already have
+  their own checks.
+- Results: unit tests and the wasm build. Not yet run in SolidCraft.
+
 ## 2027-01-02: where a sketch's transform is
 
 `read.rs` looked for the sketch's own transform in the last 184 bytes of its record and took the
