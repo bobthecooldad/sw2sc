@@ -387,25 +387,6 @@ pub(super) fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, p
                 return false;
             }
             let mut end_spans = crate::features::endrefs::target_spans(&f, ctx.feats, &ctx.planes);
-            if f.end_type == Some(2) && !first {
-                let prefix = design_before(ctx, sh, i, choices, picks);
-                let faces = ctx.body_faces(&prefix);
-                end_spans = crate::features::endrefs::next_spans(&f, ctx.feats, &ctx.planes, &faces);
-                // the next face the outline meets isn't always the nearest level one (a groove
-                // beside it): those where the part has edges along the outline first
-                load_ref_edges(ctx);
-                if let Some((sk, plane)) = ctx.by_fname(f.profile.as_deref().unwrap_or("")).and_then(|g| {
-                    let sk = g.sketch.as_ref()?;
-                    let k = ctx.planes.get(&g.name).copied().unwrap_or(0).min(sk.planes.len().checked_sub(1)?);
-                    Some((sk, &sk.planes[k].0))
-                }) {
-                    let edges = ctx.ref_edges.as_deref().unwrap_or(&[]);
-                    end_spans.sort_by_cached_key(|(side, span)| {
-                        let height = if *side == "positive" { *span } else { -*span };
-                        -(outline_on_edges(sk, plane, height, edges).round() as i64)
-                    });
-                }
-            }
             // no depth in the file: through all, or up to a flat face of the body so far
             let mut named_spans = Vec::new();
             let mut named_pairs = Vec::new();
@@ -782,6 +763,11 @@ pub(super) fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, p
             let mut order = extrude_order(&f, order);
             if f.kind == "cut" && f.end_type == Some(2) && !first && mid_part {
                 order.sort_by_key(|side| *side != "symmetric"); // stable
+            }
+            // up to next stays up to next: no depth stands in for it
+            if f.end_type == Some(2) {
+                end_spans.clear();
+                spans.clear();
             }
             let mut attempts: Vec<Attempt> = Vec::new();
             for (side, open, long) in &ways {
