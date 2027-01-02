@@ -50,8 +50,7 @@ pub(super) fn picked_regions(b: &[u8], source: &Sketch, start: usize, contours: 
         if curves.contains_key(&edge.2) {
             continue;
         }
-        let record = by_number.get(&edge.2).filter(|x| x.len() == 1).map(|x| x[0]);
-        let Some((record, got)) = record.and_then(|x| Some((x, curve(&mut sk, &x, &points)?))) else {
+        let Some((record, got)) = by_number.get(&edge.2).and_then(|x| one_curve(&mut sk, x, &points)) else {
             // (an edge of the body the sketch lies on, or a curve drawn again since)
             curves.insert(edge.2, ('?', edge.2 as usize, true));
             continue;
@@ -122,8 +121,8 @@ pub(super) fn picked_regions(b: &[u8], source: &Sketch, start: usize, contours: 
         let not_clear = || "a picked outline is not clear".to_string();
         let mut ids = BTreeSet::new();
         for number in named {
-            let record = *by_number.get(number).filter(|x| x.len() == 1).ok_or_else(not_clear)?.first().unwrap();
-            let (kind, n, _) = curve(&mut sk, &record, &points).ok_or_else(not_clear)?;
+            let records = by_number.get(number).ok_or_else(not_clear)?;
+            let (_, (kind, n, _)) = one_curve(&mut sk, records, &points).ok_or_else(not_clear)?;
             ids.insert(format!("{kind}{}", n + 1));
         }
         let mut loops: Vec<Vec<String>> = design::loops(&sk).into_iter().map(|(loop_ids, _)| loop_ids).filter(|x| {
