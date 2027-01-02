@@ -216,52 +216,6 @@ fn frame(f: &Feature, choices: &HashMap<String, usize>) -> Option<Frame> {
     Some(sk.planes[i].0)
 }
 
-/// Candidate lengths to parallel faces for an up-to-next extrusion.
-/// A face can lie outside the swept profile, so the caller verifies the solid.
-pub fn next_spans(
-    f: &Feature,
-    feats: &[Feature],
-    choices: &HashMap<String, usize>,
-    faces: &[serde_json::Value],
-) -> Vec<(&'static str, f64)> {
-    if f.end_type != Some(2) {
-        return Vec::new();
-    }
-    let Some(profile) = feats.iter().find(|x| Some(&x.name) == f.profile.as_ref()) else {
-        return Vec::new();
-    };
-    let Some(([_, _, normal], origin)) = frame(profile, choices) else {
-        return Vec::new();
-    };
-    let vector = |v: &serde_json::Value| -> Option<[f64; 3]> {
-        Some([v[0].as_f64()?, v[1].as_f64()?, v[2].as_f64()?])
-    };
-    let mut out: Vec<(&str, f64)> = Vec::new();
-    for face in faces {
-        let (Some(n), Some(p)) = (vector(&face["plane_normal"]), vector(&face["point"])) else {
-            continue;
-        };
-        let norm = dot(&n, &n).sqrt();
-        if norm < 1e-12 || (dot(&n, &normal).abs() / norm - 1.0).abs() > 1e-8 {
-            continue;
-        }
-        let signed = dot(&std::array::from_fn(|k| p[k] - origin[k] * 1000.0), &normal);
-        if !signed.is_finite() || signed.abs() < 1e-6 {
-            continue;
-        }
-        let direction = if signed > 0.0 { "positive" } else { "negative" };
-        let span = signed.abs();
-        if !out
-            .iter()
-            .any(|(d, v)| *d == direction && (v - span).abs() < 1e-6)
-        {
-            out.push((direction, span));
-        }
-    }
-    out.sort_by(|a, b| a.1.total_cmp(&b.1));
-    out
-}
-
 /// Distinct analytic curved-face picks for an explicit surface or offset end.
 /// The normal rebuild comparison verifies each candidate against the reference.
 pub fn curved_face_points(f: &Feature, faces: &[serde_json::Value]) -> Vec<serde_json::Value> {

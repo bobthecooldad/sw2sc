@@ -39,6 +39,8 @@ fn a_cut_up_to_a_round_wall_is_rebuilt() {
         let (built, _out) = rebuild(&mut bar_with_a_side_hole(Some(end_type)), &saved, "t", &mut ev);
         let built = built.expect("a rebuild that matches");
         let extent = &built["features"].as_array().unwrap().last().unwrap()["extent"];
-        assert_eq!((extent["direction"].as_str(), extent["through_all"].as_bool()), (Some(side), Some(true)));
+        // up to next stays up to next; a lost surface end is reached by going through all
+        let end = if end_type == 2 { "to_next" } else { "through_all" };
+        assert_eq!((extent["direction"].as_str(), extent[end].as_bool()), (Some(side), Some(true)));
     }
 }

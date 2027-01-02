@@ -112,24 +112,6 @@ fn rejects_inconsistent_point_handles() {
 }
 
 #[test]
-fn up_to_next_projects_parallel_faces_in_both_directions() {
-    let profile = sketch("profile", 20, XY, [0., 0., 0.01]);
-    let mut cut = Feature::new("cut", "cut", 0, "test");
-    cut.profile = Some("profile".into());
-    cut.end_type = Some(2);
-    let faces = vec![
-        serde_json::json!({"plane_normal":[0,0,1],"point":[1,2,30]}),
-        serde_json::json!({"plane_normal":[0,0,-1],"point":[0,0,-5]}),
-        serde_json::json!({"plane_normal":[1,0,0],"point":[0,0,40]}),
-        serde_json::json!({"plane_normal":[0,0,1],"point":[0,0,30]}),
-    ];
-    assert_eq!(
-        endrefs::next_spans(&cut, &[profile, cut.clone()], &HashMap::new(), &faces),
-        vec![("negative", 15.), ("positive", 20.)]
-    );
-}
-
-#[test]
 fn selected_face_uses_its_first_surface_and_checks_the_source() {
     fn record(offset: usize, cls: &str) -> Record {
         Record { offset, number: offset as i64, cls: cls.into(), new_class: false }
