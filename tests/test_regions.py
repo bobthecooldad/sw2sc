@@ -162,7 +162,7 @@ class RegionTests(unittest.TestCase):
     def test_a_curve_no_record_draws_is_an_edge_of_the_body(self):
         _sk, boss = self.read(CROSSED, crossed(), [[(9, 9, 1, LEFT), (1, 1, 9, RIGHT)]], circles=[(1, 0.01), (3, 0.01)])
         self.assertEqual((boss.regions, bool(boss.regions_unread)), (None, True))
-        self.assertEqual(boss.edge_regions[1], [[("c1", "inside"), ("?9", None)]])
+        self.assertEqual(boss.edge_regions[1], [[("c1", "inside"), ("?9", "right")]])
 
     def test_model_edges_between_two_pieces_of_a_curve_are_passed_over(self):
         # (a number of 0 is an edge of the model; one with no numbers at all has its own vertex)
@@ -305,7 +305,7 @@ class RegionTests(unittest.TestCase):
 
     def test_a_number_on_two_records_is_an_edge_to_look_for(self):
         _sk, boss = self.read(CROSSED, crossed() + [curve(2, 0, 2)], [[(2, 2, 1, LEFT), (1, 1, 2, RIGHT)]], circles=[(1, 0.01), (3, 0.01)])
-        self.assertEqual(boss.edge_regions[1], [[("c1", "inside"), ("?2", None)]])
+        self.assertEqual(boss.edge_regions[1], [[("c1", "inside"), ("?2", "right")]])
 
     def test_a_sketch_read_again_has_the_construction_of_the_first(self):
         first, again = Sketch("Sketch1", 0), Sketch("Sketch1", 0)

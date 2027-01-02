@@ -18,6 +18,30 @@ designs change. Of the 146 measured on both sides, the volume is nearer in 55, f
 same in 65; where the box changes it is nearer in 69 and further in 5. Eleven more parts run past 90
 seconds: their cuts now reach the body, and the rounds and chamfers after them are slow to place.
 
+## 2027-01-01: large sketches, regions between two circles, and the memory limit
+
+- Problem: a private part of one imported body and one extrusion never finished reading. Its sketch
+  has 4,856 points and 739 curves with handle tags of no known class, and each was fitted to an
+  ellipse by trying every pair of points about every centre. The entry on curve records read as
+  points below left this search open.
+- Change: a centre's half-axes are worked out once in Rust too, as in Python, and in both the point
+  opposite another is looked up by its place in whole tolerances. Points that pass are measured as
+  before, in the same order.
+- Result: reading that part went from over 200 s to about 7 s in Rust and 22 s in Python.
+- Problem: a boss on five regions of two crossing circles and two tangent lines was built on three of
+  them. One circle is a model edge, which the record numbers but draws nowhere, so the region had no
+  side for it, and two regions between the same two circles read alike.
+- Change: the side the record gives for such a curve is kept. Its curve's direction is not known, but
+  it is the same in every region, and no region lies outside both of two circles and is bounded by them
+  alone. Where that leaves one direction, the regions get their sides. Otherwise nothing changes.
+- Result: that part rebuilds from its 8 features in 21 s, where it found no match in 400 s. 88 parts
+  that rebuilt before, of 1 to 48 s each, all still rebuild (SolidCraft 0.79.0).
+- Problem: `tools/process_limit.py` measured only the process it started. In a virtual environment on
+  Windows that is a small launcher, so the limit never applied and its test failed.
+- Change: it adds up the process and all it started.
+- Open: a chamfer on two stacked tubes is refused edges: its record names four edges, the saved solid
+  has three chamfers, and the search picks a bore's edge in place of an outer one.
+
 ## 2026-12-29: projected points, shell construction and import edges
 
 - Feature placement now remaps sketch references in through-point planes. Projected corners are

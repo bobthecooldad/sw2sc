@@ -112,6 +112,21 @@ class EdgeRegionTests(unittest.TestCase):
         sk.lines[2] = (3, 4)
         self.assertEqual(edge_regions.ways(sk, region, [], FRAME), [])
 
+    def test_regions_of_the_same_circles_are_told_apart_by_the_side_of_the_record(self):
+        sk = Sketch("Sketch1", 0)
+        sk.points.update({1: (0.0, 0.0), 2: (0.006, 0.0)})
+        sk.circles = [(1, 0.015), (2, 0.015)]
+        way = {"?3": {"own": "c2"}}
+        for one, other in (("left", "right"), ("right", "left")):       # (whichever way the record runs)
+            regions = [[("c1", "outside"), ("?3", one)], [("c1", "inside"), ("?3", one)], [("?3", other), ("c1", "inside")]]
+            self.assertEqual(edge_regions.apply(sk, regions, way)[1], [
+                [("c1", "outside"), ("c2", "inside")], [("c1", "inside"), ("c2", "inside")], [("c2", "outside"), ("c1", "inside")]])
+        # left alone where no two regions are alike, where a side is not known, or where either way would do
+        for regions in ([[("c1", "outside"), ("?3", "left")]],
+                        [[("c1", "outside"), ("?3", "left")], [("c1", "inside"), ("?3", None)]],
+                        [[("c1", "inside"), ("?3", "left")], [("c1", "inside"), ("?3", "right")]]):
+            self.assertTrue(all(side is None for r in edge_regions.apply(sk, regions, way)[1] for c, side in r if c == "c2"))
+
     def test_no_edge_no_way(self):
         self.assertEqual(edge_regions.ways(strip(), REGION, [], FRAME), [])
         self.assertIsNone(edge_regions.apply(strip(), REGION, {}))

@@ -1374,6 +1374,10 @@ of edges, then an edge reference (`moEdgeRef_c`) for each edge round the region.
 - **A number no record has:** an edge of the body in the sketch's plane, or a curve deleted and drawn
   again since, which has a new number. Of the second kind, one cut names 30 such numbers and the curves
   of its sketch close its regions in one way only.
+  The side classes hold for such a number too, along a direction the sketch does not give. Found on a
+  boss on all five regions of two crossing circles and two lines tangent to them, one circle being a
+  model edge: of its two directions, one puts a region outside both circles, and with the other the
+  five regions add up to the saved volume.
 - **A sketch used twice:** its second reading has the same curves with few of their records, so fewer of
   them are marked construction.
 - **A copy of a sketch:** a second feature that uses a sketch gets an empty copy of it, `Sketch1<2>`. Its id

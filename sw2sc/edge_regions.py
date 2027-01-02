@@ -9,6 +9,7 @@ then drawn in the sketch, and the region picked."""
 from __future__ import annotations
 
 import copy
+import itertools
 import math
 
 NEAR = 1e-6     # how far (m) a curve can be from the edge it ends at
@@ -309,4 +310,36 @@ def apply(sk, regions: list, way: dict):
         if len(run) > 1 and region[0][0][0] == "?" and run[0][0] == run[-1][0]:
             del run[0]
         out.append(run)
-    return sk, out
+    return sk, _told_apart(sk, regions, out, names) or out
+
+
+def _told_apart(sk, regions: list, taken: list, names: dict):
+    """The regions with the side of each circle taken for a `?n`, where two of them have the same
+    curves and only the sides tell which is which. The record's side of a `?n` is left or right of a
+    curve whose direction is not known, the same in every region. Nothing lies outside both of two
+    circles and is bounded by them alone, which rules a direction out. None where that leaves not
+    just one."""
+    sets = [frozenset(c for c, _side in r) for r in taken]
+    if len(set(sets)) == len(sets):
+        return None
+    circles = {c: cid for cid, c in names.items() if c[0] == "c" and _drawn(sk, c)}
+    # (one circle for two numbers has no one direction)
+    if not 0 < len(circles) <= 4 or len(circles) != len(names):
+        return None
+    left = []       # (by region: whether it lies left of each)
+    for region, run in zip(regions, taken):
+        need = {c for c, side in run if side is None}
+        if not need <= set(circles):
+            return None
+        of = {c: {side for cid, side in region if cid == circles[c]} for c in need}
+        if any(len(x) != 1 or None in x for x in of.values()):
+            return None
+        left.append({c: x == {"left"} for c, x in of.items()})
+    kept = []
+    for turned in itertools.product((False, True), repeat=len(circles)):
+        turn = dict(zip(sorted(circles), turned))
+        out = [[(c, side or ("outside" if at[c] == turn[c] else "inside")) for c, side in run]
+               for run, at in zip(taken, left)]
+        if not any(len(s) <= 2 and all(side == "outside" for _c, side in r) for r, s in zip(out, sets)):
+            kept.append(out)
+    return kept[0] if len(kept) == 1 else None

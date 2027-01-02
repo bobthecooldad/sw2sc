@@ -352,7 +352,7 @@ mod tests {
     fn a_curve_no_record_draws_is_an_edge_of_the_body() {
         let (_, boss) = part(&CROSSED, &crossed(1), &[vec![(9, 9, 1, LEFT), (1, 1, 9, RIGHT)]], two, 0);
         assert!(boss.regions.is_none() && !boss.regions_unread.is_empty());
-        assert_eq!(boss.edge_regions.unwrap().1, vec![vec![("c1".to_string(), Some("inside")), ("?9".to_string(), None)]]);
+        assert_eq!(boss.edge_regions.unwrap().1, vec![vec![("c1".to_string(), Some("inside")), ("?9".to_string(), Some("right"))]]);
     }
 
     #[test]
@@ -554,7 +554,7 @@ mod tests {
     fn a_number_on_two_records_is_an_edge_to_look_for() {
         let curves = [crossed(1), vec![drawn(2, 0, 2, None, 1, false, 1)]].concat();
         let (_, boss) = part(&CROSSED, &curves, &[vec![(2, 2, 1, LEFT), (1, 1, 2, RIGHT)]], two, 0);
-        assert_eq!(boss.edge_regions.unwrap().1, vec![vec![("c1".to_string(), Some("inside")), ("?2".to_string(), None)]]);
+        assert_eq!(boss.edge_regions.unwrap().1, vec![vec![("c1".to_string(), Some("inside")), ("?2".to_string(), Some("right"))]]);
     }
 
     #[test]
