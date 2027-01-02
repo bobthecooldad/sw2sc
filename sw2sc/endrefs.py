@@ -5,6 +5,7 @@ far. Parallel planes and points can be expressed as an axial distance. Every
 candidate still goes through the ordinary solid comparison.
 """
 import math
+import re
 import struct
 
 
@@ -103,42 +104,62 @@ def read_end_reference(b, records, k, end, by_id):
     return None, None
 
 
+# A sketch point named by an end spec: the sketch's feature id, a stamp, the handle's class tag, a
+# u16, then the point's id and a 1. The point's place in the model follows.
+_POINT = re.compile(rb"(....)....(..)..\xff{4}\x00{4}....\x01\x00{7}", re.S)
+
+
+def read_end_points(b, records, k, end, sketch_ids):
+    """Where the points an extrusion ends at lie in the model (metres), from its end spec: one
+    for one direction, two (the first direction's, then the second's) where both end at a point.
+    [] where they aren't read whole. Needs none of the class numbers after the end spec."""
+    from .features import _data_start
+
+    i = next((i for i in range(k + 1, len(records))
+              if records[i].offset < end and records[i].cls == "moEndSpec_c"), None)
+    if i is None:
+        return []
+    s = _data_start(b, records[i])
+    limit = next((r.offset for r in records[i + 1:] if r.cls in ("moEndSpec_c", "moFromEndSpec_c")), end)
+    limit = min(limit, end, len(b))
+    if s + 24 > limit:
+        return []
+    one_way, kind, second = struct.unpack_from("<H", b, s + 2)[0], *struct.unpack_from("<II", b, s + 16)
+    if kind != 3 or one_way > 1 or (not one_way and second != 3):
+        return []
+    points = []
+    for m in _POINT.finditer(b, s + 24, limit):
+        sketch, tag = struct.unpack("<I", m[1])[0], struct.unpack("<H", m[2])[0]
+        if sketch not in sketch_ids or not tag & 0x8000:
+            continue
+        # (files of older versions have 12 bytes less before the place)
+        places = [struct.unpack_from("<3d", b, m.start() + at) for at in (72, 84) if m.start() + at + 24 <= limit]
+        places = [p for p in places if all(x == 0 or 1e-30 < abs(x) < 1e3 for x in p)]
+        if len(places) != 1:
+            return []
+        points.append(places[0])
+    return points if len(points) == (1 if one_way else 2) else []
+
+
+def settle_end_points(feats):
+    """An extrusion that ends at a point each way, on opposite sides of its sketch, is one of two
+    depths. One that ends at a single point keeps it for `target_spans`."""
+    for f in feats:
+        if f.end_type != 3 or len(f.end_points) != 2:
+            continue
+        profile = next((x for x in feats if x.name == f.profile and x.sketch), None)
+        for axes, origin, *_ in profile.sketch.planes if profile else ():
+            one, two = (sum((p[i] - origin[i]) * axes[2][i] for i in range(3)) * 1000 for p in f.end_points)
+            if min(abs(one), abs(two)) > 1e-6 and (one > 0) != (two > 0):
+                f.end_type, f.both_ways, f.depth_mm = 0, True, abs(one)
+                f.depth_sides_mm = [("D1", 1 if one > 0 else -1, abs(one)), ("D2", 1 if two > 0 else -1, abs(two))]
+                break
+
+
 def _frame(sketch, choices, name):
     if not sketch or not sketch.planes:
         return None
     return sketch.planes[min(choices.get(name, 0), len(sketch.planes) - 1)][:2]
-
-
-def next_spans(f, feats, choices, faces):
-    """Lengths to parallel faces for an up-to-next extrusion.
-
-    The caller tests each candidate against the saved solid. A parallel face may
-    lie outside the swept profile, so distance alone cannot select the end.
-    """
-    if f.end_type != 2:
-        return []
-    profile = next((x for x in feats if x.name == f.profile), None)
-    frame = _frame(profile.sketch, choices, profile.name) if profile else None
-    if not frame:
-        return []
-    axes, origin = frame
-    normal = axes[2]
-    dot = lambda a, b: sum(x * y for x, y in zip(a, b))
-    out = []
-    for face in faces:
-        n, p = face.get("plane_normal"), face.get("point")
-        if not n or not p or len(n) != 3 or len(p) != 3:
-            continue
-        norm = math.sqrt(dot(n, n))
-        if norm < 1e-12 or abs(abs(dot(n, normal)) / norm - 1.0) > 1e-8:
-            continue
-        signed = dot([p[k] - origin[k] * 1000 for k in range(3)], normal)
-        if not math.isfinite(signed) or abs(signed) < 1e-6:
-            continue
-        direction, span = ("positive" if signed > 0 else "negative"), abs(signed)
-        if not any(d == direction and abs(v - span) < 1e-6 for d, v in out):
-            out.append((direction, span))
-    return sorted(out, key=lambda item: item[1])
 
 
 def curved_face_points(f, faces):
@@ -170,7 +191,7 @@ def curved_face_points(f, faces):
 
 def target_spans(f, feats, choices):
     """Possible positive axial spans for a named point or parallel plane."""
-    if f.end_type not in (3, 4, 5) or not (f.end_plane or f.end_point):
+    if f.end_type not in (3, 4, 5) or not (f.end_plane or f.end_point or f.end_points):
         return []
     profile = next((x for x in feats if x.name == f.profile), None)
     frame = _frame(profile.sketch, choices, profile.name) if profile else None
@@ -188,6 +209,8 @@ def target_spans(f, feats, choices):
             (sx, sy, _), so = sf
             x, y = source.sketch.points[pid]
             targets.append(tuple(so[k] + x * sx[k] + y * sy[k] for k in range(3)))
+    if f.end_type == 3 and len(f.end_points) == 1:
+        targets.append(f.end_points[0])
     if f.end_plane:
         (px, py, pn), t = f.end_plane
         if abs(abs(dot(pn, normal)) - 1.0) < 1e-8:

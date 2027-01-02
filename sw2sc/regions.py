@@ -40,7 +40,7 @@ from .splines import is_record, outline as spline_outline
 
 _INTRO = rb"\xff\xff[\x00-\x40]\x00"
 _TAG = rb"[\x00-\xff][\x80-\xff]"
-_KIND = rb"[\x01-\x03]\0\0\0[\x00\x01]\0\0\0[\x04\x05]\0\0\0"
+_KIND = rb"(?:[\x01-\x03]\0\0\0[\x00\x01]|\x04\0\0\0[\x00-\x03])\0\0\0[\x04\x05]\0\0\0"
 _EDGE = re.compile(rb"(?:" + _INTRO + rb"\x0b\x00moEdgeRef_c|" + _TAG + rb")" + _KIND +
                    rb"[\x00-\xff][\x00-\x07]\0\0\0{4}.{16}", re.S)
 _CONTOUR = re.compile(rb"(?:" + _INTRO + rb"\x0e\x00moOneContour_c|" + _TAG + rb")(?=[\x00-\xff][\x00-\x07](?:"
@@ -101,12 +101,19 @@ def _contour(b: bytes, p: int, sketches: set, known):
     count = struct.unpack_from("<H", b, p)[0]
     p += 2
     edges = []
+    indexed = []
     for n in range(count):
         m = _EDGE.match(b, p) if n == 0 else _EDGE.search(b, p, p + 100)
         if not m:
             return None
+        _cls, header = _class(b, m.start())
+        kind, index = struct.unpack_from("<II", b, header)
         p = m.end()
-        if b[p:p + 2] == b"\0\0":
+        if kind == 4:
+            p = _indexed_vertex(b, p, sketches, known)
+            if p is None:
+                return None
+        elif b[p:p + 2] == b"\0\0":
             p += 2
         else:                   # a vertex goes with it, ended by 02 00*11
             m = _VERTEX_END.search(b, p, p + 2 * _WRITTEN_OUT)
@@ -121,8 +128,36 @@ def _contour(b: bytes, p: int, sketches: set, known):
             known, p = ref[1], ref[3]
             refs.append(ref)
         edges.append((refs[1][2], refs[2][2], refs[3][2], refs[3][0]))
+        if kind == 4:
+            if count != 4 or index != n or refs[0][2] is not None or not refs[1][2] or not refs[1][2] == refs[2][2] == refs[3][2]:
+                return None
+            indexed.append(refs[3][2])
+    if indexed and (len(indexed) != 4 or len(set(indexed)) != 1):
+        return None
     edges = _joined(edges)
     return (edges, known, p) if edges else None
+
+
+def _indexed_vertex(b: bytes, p: int, sketches: set, known):
+    """The references after a vertex of a circle written as four indexed edges."""
+    for start in range(p, min(len(b), p + 2 * _WRITTEN_OUT)):
+        try:
+            ref = _reference(b, start, sketches, known)
+            if ref is None or ref[2] is not None:
+                continue
+            at, key = ref[3], ref[1]
+            numbers = []
+            for _ in range(3):
+                ref = _reference(b, at, sketches, key)
+                if ref is None:
+                    break
+                numbers.append(ref[2])
+                at = ref[3]
+            if len(numbers) == 3 and numbers[0] and len(set(numbers)) == 1:
+                return start
+        except (ValueError, struct.error):
+            continue
+    return None
 
 
 def _model_edge(b: bytes, p: int, sketches: set, known):
@@ -164,7 +199,105 @@ def _joined(edges: list):
     return out
 
 
-def picked_contours(b: bytes, start: int, end: int, sketches: set):
+def _region_bound(b: bytes, p: int):
+    """The stored bounding sphere of a region, where present."""
+    if b[p:p + 6] != b"\0\0\0\0\x01\0":
+        return None
+    cls, q = _class(b, p + 6)
+    if cls is None or b[q:q + 4] != b"\x01\0\0\0" or q + 36 > len(b):
+        return None
+    values = struct.unpack_from("<dddd", b, q + 4)
+    return (cls, values) if all(math.isfinite(v) for v in values) and values[3] > 0 else None
+
+
+def _round_corner_regions(sk, regions, bounds):
+    """Resolve the straight supports of selected corner cells around an inscribed circle.
+
+    The records can name trimmed edges which have no separate sketch curve record.
+    Their bounding spheres, the circle and the four straight supports together
+    identify the cells. Reject any case where those records leave a choice.
+    """
+    if len(regions) != 4 or len(bounds) != 4:
+        return None
+    circle_regions = [i for i, r in enumerate(regions) if len(r) == 1 and r[0][0].startswith("c") and r[0][1] == "inside"]
+    if len(circle_regions) != 1:
+        return None
+    ci = circle_regions[0]
+    circle = regions[ci][0][0]
+    n = int(circle[1:]) - 1
+    if not 0 <= n < len(sk.circles):
+        return None
+    center, radius = sk.circles[n]
+    if center not in sk.points or radius <= 0:
+        return None
+    cx, cy = sk.points[center]
+    tol = max(1e-9, radius * 1e-6)
+    near = lambda a, b: abs(a - b) <= tol  # noqa: E731
+    results = []
+    for axes, origin, _how in sk.planes:
+        local = []
+        for x, y, z, r in bounds:
+            delta = (x - origin[0], y - origin[1], z - origin[2])
+            local.append((sum(a * b for a, b in zip(delta, axes[0])),
+                          sum(a * b for a, b in zip(delta, axes[1])),
+                          sum(a * b for a, b in zip(delta, axes[2])), r))
+        if not (near(local[ci][0], cx) and near(local[ci][1], cy) and near(local[ci][3], 2 * math.sqrt(2) * radius)):
+            continue
+        result, used, aliases = [], set(), {}
+        for i, region in enumerate(regions):
+            x, y, z, r = local[i]
+            if not near(z, local[ci][2]) or abs(z) > tol:
+                break
+            if i == ci:
+                result.append([(circle, "inside")])
+                continue
+            if len(region) != 3 or (circle, "outside") not in region or not near(r, math.sqrt(2) * radius):
+                break
+            if not (near(abs(x - cx), radius / 2) and near(abs(y - cy), radius / 2)):
+                break
+            sx, sy = (1 if x > cx else -1), (1 if y > cy else -1)
+            if (sx, sy) in used:
+                break
+            used.add((sx, sy))
+            supports = []
+            for axis, target, lo, hi in ((0, cx + sx * radius, cy, cy + sy * radius),
+                                         (1, cy + sy * radius, cx, cx + sx * radius)):
+                candidates = []
+                for j, (a, b) in enumerate(sk.lines):
+                    if j in sk.construction or a not in sk.points or b not in sk.points:
+                        continue
+                    pa, pb = sk.points[a], sk.points[b]
+                    if not near(pa[axis], target) or not near(pb[axis], target):
+                        continue
+                    if min(pa[1-axis], pb[1-axis]) > min(lo, hi) + tol or max(pa[1-axis], pb[1-axis]) < max(lo, hi) - tol:
+                        continue
+                    cross = (pb[0] - pa[0]) * (y - pa[1]) - (pb[1] - pa[1]) * (x - pa[0])
+                    candidates.append((f"l{j + 1}", "left" if cross > 0 else "right"))
+                if len(candidates) != 1:
+                    break
+                supports.append(candidates[0])
+            if len(supports) != 2:
+                break
+            remaining = list(supports)
+            for cid, side in region:
+                if cid == circle:
+                    continue
+                if cid.startswith("?"):
+                    continue
+                if (cid, side) not in remaining:
+                    break
+                remaining.remove((cid, side))
+            else:
+                result.append([(circle, "outside"), *supports])
+                continue
+            break
+        else:
+            if len(used) == 3 and result not in results:
+                results.append(result)
+    return results[0] if len(results) == 1 else None
+
+
+def picked_contours(b: bytes, start: int, end: int, sketches: set, bounds=None):
     """The last region choice in b[start:end], the one the extrude recorded at `end` reads:
     (sketch id, [edges of each region]), None where there is none, or a string saying why not."""
     last = None
@@ -176,7 +309,7 @@ def picked_contours(b: bytes, start: int, end: int, sketches: set):
             last = m
     if last is None:
         return None
-    p, known, out = last.end(), None, []
+    p, known, out, saved_bounds = last.end(), None, [], []
     for n in range(struct.unpack("<H", last[1])[0]):
         m = _CONTOUR.match(b, p) if n == 0 else _CONTOUR.search(b, p, p + 200)
         got = m and _contour(b, m.end(), sketches, known)
@@ -184,41 +317,91 @@ def picked_contours(b: bytes, start: int, end: int, sketches: set):
             return f"region {n + 1} of its record does not read"
         edges, known, p = got
         out.append(edges)
+        saved_bounds.append(_region_bound(b, p))
+    if bounds is not None and all(saved_bounds) and len({x[0] for x in saved_bounds}) == 1:
+        bounds.extend(x[1] for x in saved_bounds)
     return known[0], out
 
 
 def picked_outlines(b: bytes, start: int, end: int) -> list:
     """The outlines picked in b[start:end], in order, each as the segment numbers it is named by; none
     where the list only names the sketch they belong to."""
-    out: list = []
+    # The records can be written in a different order from their list positions.
+    by_position: dict = {}
     for m in _OUTLINE_END.finditer(b, start, end):
-        if struct.unpack("<H", m[1])[0] != len(out):
-            continue
+        position = struct.unpack("<H", m[1])[0]
         # (the count is where a longer or shorter list would have the high half of a number: 0)
         for n in range(1, min(4096, (m.start() - start - 4) // 4 + 1)):
             at = m.start() - 4 * n
             if struct.unpack_from("<H", b, at - 2)[0] == n:
-                if not out and _WHOLE_SKETCH.search(b, max(start, at - 50), at - 2):
+                if position == 0 and _WHOLE_SKETCH.search(b, max(start, at - 50), at - 2):
                     return []
-                out.append(list(struct.unpack_from(f"<{n}I", b, at)))
+                by_position.setdefault(position, list(struct.unpack_from(f"<{n}I", b, at)))
                 break
             if b[at + 2:at + 4] != b"\0\0":
                 break
+    out = []
+    while len(out) in by_position:
+        out.append(by_position[len(out)])
     return out
 
 
 def rings(edges: list):
     """The edges of a region as closed runs, each edge naming the ones before and after it, or
     None where they do not close. An outline and the holes in it can also be written as one run,
-    going from each to the next and back: its edges name no neighbour on one side at least, and
-    each curve there is a whole loop of its own."""
-    out, run = [], []
+    going from each to the next and back (`_linked_runs`)."""
     if any((e[0] is None) != (e[1] is None) for e in edges):
-        joined = {e[2]: e for e in reversed(edges) if None in e[:2]}      # (the first edge of each curve)
-        # (a loop other curves touch is written in pieces, some between two of its own)
-        rest = [e for e in edges if None not in e[:2] and e[2] not in joined]
-        others = rings(rest) if rest else []
-        return None if others is None else [[e] for e in reversed(joined.values())] + others
+        return _linked_runs(edges)
+    return _closed_runs(edges)
+
+
+def _linked_runs(edges: list):
+    """The closed runs of an outline written with the holes in it as one run. The way from one loop
+    to another and back is no curve: it is written as an edge that names nothing before it, the
+    curve it leaves after it, and the curve it comes to as its own. A curve is in two pieces where
+    it leaves, or the loop goes on with its next curve, and neither end there names a neighbour."""
+    def way(n):
+        (before, after, own), nxt = edges[n][:3], edges[(n + 1) % len(edges)]
+        return before is None and after not in (None, own) and edges[n - 1][2] == after and (nxt[0], nxt[2]) != (own, after)
+    loops: list = []        # (the curves of each, its edges)
+    for n, edge in enumerate(edges):
+        if way(n):
+            continue
+        names, run = {c for c in edge[:3] if c is not None}, [(n, edge)]
+        for loop in [x for x in loops if x[0] & names]:
+            loops.remove(loop)
+            names, run = names | loop[0], run + loop[1]
+        loops.append((names, run))
+    out = []
+    for names, run in sorted(loops, key=lambda x: min(n for n, _edge in x[1])):
+        run = [list(edge) for _n, edge in sorted(run, key=lambda x: x[0])]
+        if len(names) == 1:     # (a curve that is a whole loop, in pieces where others touch it)
+            out.append([tuple(run[0])])
+            continue
+        run = [e for e in run if e[0] is not None or e[1] is not None]      # (a piece between two ways)
+        whole = []
+        for n, edge in enumerate(run):
+            last = run[n - 1]
+            if (last[1] is None) != (edge[0] is None):
+                return None
+            if edge[0] is None and last[2] != edge[2]:
+                last[1], edge[0] = edge[2], last[2]
+        for edge in run:
+            if edge[0] is None and whole:
+                whole[-1][1] = edge[1]
+            else:
+                whole.append(edge)
+        if whole and whole[0][0] is None:       # (the run starts partway along a curve)
+            whole[0][0] = whole.pop()[0]
+        closed = _closed_runs([tuple(e) for e in whole])
+        if closed is None or len(closed) != 1:
+            return None
+        out += closed
+    return out
+
+
+def _closed_runs(edges: list):
+    out, run = [], []
     for n, edge in enumerate(edges):
         if run and (run[-1][2], run[-1][1]) != (edge[0], edge[2]):
             return None
@@ -234,6 +417,19 @@ def rings(edges: list):
             out.append(run)
             run = []
     return None if run or not out else out
+
+
+def with_closing_edge(edges: list) -> list:
+    """A long loop can be written without its last piece, which the first edge names before it and the
+    last one after it, or nothing: the edges with that piece added. Its side is as the curve's other
+    pieces have it, None where it has none. The edges as they are where they close."""
+    first, last = edges[0], edges[-1]
+    missing = first[0]
+    if len(edges) < 2 or missing in (None, first[2], last[2]) or last[1] not in (None, missing) or rings(edges) is not None:
+        return edges
+    side = next((e[3] for e in edges if e[2] == missing), None)
+    out = [*edges[:-1], (last[0], missing, *last[2:]), (last[2], first[2], missing, side)]
+    return edges if rings(out) is None else out
 
 
 def side_classes(b: bytes, contours: list) -> dict:
@@ -552,7 +748,8 @@ def _read_regions(b: bytes, feats: list) -> None:
             first = sketches.get(own.name.rsplit("<", 1)[0], own)
         else:
             first = own
-        got = picked_contours(b, start, end, set(by_id))
+        bounds = []
+        got = picked_contours(b, start, end, set(by_id), bounds)
         outlines = picked_outlines(b, start, end)
         if got is None:
             if not outlines:
@@ -564,6 +761,12 @@ def _read_regions(b: bytes, feats: list) -> None:
             mine = own.sketch if source is own else _with_construction_of(own.sketch, source.sketch)
             got = "its regions are of another sketch" if mine is None \
                 else picked_regions(b, source.sketch, source.offset, got[1], mine, outlines)
+            if not isinstance(got, str) and bounds:
+                sk, selected = got
+                if any(cid.startswith("?") for r in selected for cid, _side in r):
+                    resolved = _round_corner_regions(sk, selected, bounds)
+                    if resolved is not None:
+                        got = sk, resolved
             if not isinstance(got, str) and not alone and not _same_curves(mine, got[0]):
                 got = _NO_CURVE    # (another feature uses the sketch as it is)
         if got == "":
@@ -619,7 +822,9 @@ def profiles(sk, regions: list, by_curves: bool = False) -> dict:
     from .sketchread import _loops
     loops = [list(dict.fromkeys(c for c, _side in r)) for r in regions]
     whole = {frozenset(ids) for ids, _poly in _loops(sk)}
-    if by_curves or all(frozenset(loop) in whole for loop in loops) or any(side is None for r in regions for _c, side in r):
+    # (but two regions of the same curves are told apart by their sides)
+    alike = len({frozenset(loop) for loop in loops}) < len(loops)
+    if by_curves and not alike or all(frozenset(loop) in whole for loop in loops) or any(side is None for r in regions for _c, side in r):
         return {"type": "curves", "loops": loops}
     return {"type": "sided_curves", "loops": [
         [{"curve": c, "side": sides[0] if len(sides) == 1 else "both"} for c, sides in _sides(r).items()] for r in regions]}
@@ -648,6 +853,7 @@ def picked_regions(b: bytes, source, start: int, contours: list, sk=None, outlin
     sk = copy.deepcopy(source if sk is None else sk)
     points, by_number = _numbered(b, start, source.end)
     sides = side_classes(b, contours)
+    contours = [with_closing_edge(edges) for edges in contours]
     curves: dict = {}
     for edges in contours:
         for _before, _after, number, _cls in edges:
@@ -682,14 +888,15 @@ def picked_regions(b: bytes, source, start: int, contours: list, sk=None, outlin
             outline = []
             for _before, _after, number, cls in run:
                 cid, along = curves[number]
-                side = sides.get(cls) if cid[0] not in "?s" else None
+                side = sides.get(cls) if cid[0] != "s" else None
+                # (of a curve the sketch does not have, the side of its record, whichever way that runs)
                 if side and cid[0] == "l" and not along:
                     side = "left" if side == "right" else "right"
-                elif side and cid[0] != "l":
+                elif side and cid[0] not in "l?":
                     side = "inside" if (side == "left") == along else "outside"
-                if not outline or outline[-1] != (cid, side):
+                if not outline or outline[-1] != (cid, side) and not (cid[0] == "?" and outline[-1][0] == cid):
                     outline.append((cid, side))
-            if len(outline) > 1 and outline[0] == outline[-1]:
+            if len(outline) > 1 and (outline[0] == outline[-1] or outline[0][0][0] == "?" and outline[0][0] == outline[-1][0]):
                 outline.pop()
             outlines.append(outline)
         around = next((r for r in outlines if all(cid[0] == "?" for cid, _side in r)), None)

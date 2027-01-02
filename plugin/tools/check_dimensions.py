@@ -16,6 +16,7 @@ without errors and move the solid. Outcomes per dimension:
     wrong_value      the parameter does not hold the source value
     breaks           every change tried makes a feature or sketch fail
     no_effect        the change rebuilds but the solid stays as it was
+    sketch_only      the distance to a sketch point outside the profile changes as requested
     reference_only   no effect, and the source's own records settle every profile curve without it
     unread           SolidWorks lists it for a sketch, but it was not decoded from the source
     outdated         decoded with another value than SolidWorks lists
@@ -24,13 +25,14 @@ The last two do not trust the reader: the part file lists each sketch's dimensio
 SolidWorks shows (its KeyWords stream), and every one must be read and agree as far as it is
 rounded there. Depths, radii and holes in that list are not compared.
 
-A part is verified when every dimension responds, or is hidden, reference or reference_only, and the delivery holds no
-import the source lacks. Agreement here says nothing about the shape: use check_shape.py for that.
+A part is verified when every dimension responds where it is used, is a reference, or is shared with a
+dimension that responds, and the delivery holds no import the source lacks. Agreement here says nothing about the shape: use check_shape.py for that.
 """
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 import copy
 import html
+import json
 import math
 from pathlib import Path
 import re
@@ -43,7 +45,7 @@ import source_freedom
 from sw2sc.design import param_name
 from sw2sc.swfile import SwFile
 
-ACCEPTED = {"responds", "hidden", "reference_only", "reference", "shared"}
+ACCEPTED = {"responds", "hidden", "reference_only", "reference", "shared", "sketch_only"}
 UNITS_MM = (1, 25.4, 10, 1000, 304.8)
 HOLE_SIZES = ("diameter", "depth", "cs_diameter", "cb_diameter", "cb_depth")
 
@@ -346,7 +348,12 @@ def try_change(cli, path, name, value, unit, before, depth=False):
     errors, still = [], False
     # past a little: what already reaches beyond the material shows only once it is well inside it
     further = [value * 0.8, value * 0.65, value * 0.5] if unit != "count" else []
-    for new in [value + step, value - step] + further + ([value * 0.1] if depth else []):
+    fine = []
+    if unit != "count":
+        small = 1e-3 if unit == "deg" else 1e-4
+        medium = min(step, max(abs(value) * 1e-4, small * 10))
+        fine = [value + sign * delta for delta in (small, medium) for sign in (1, -1)]
+    for new in fine + [value + step, value - step] + further + ([value * 0.1] if depth else []):
         if value and new * value <= 0:
             continue
         try:
@@ -364,6 +371,208 @@ def try_change(cli, path, name, value, unit, before, depth=False):
     if still:
         return "no_effect", f"{value:g}{suffix} was changed, the solid was not"
     return "breaks", "; ".join(errors)
+
+
+def isolated_distance_responds(cli, path, source, design, name, sketch, dim, value):
+    """Check a dimension on a loose point in the only profile of a blind extrusion.
+
+    A loose point in a hole placement or in a sketch used to place another
+    feature is not eligible. The distance in the delivered sketch itself must
+    follow an edit, measured between the same two source point identities.
+    """
+    solid = [f for f in source if f["kind"] not in ("plane", "sketch", "absorbed")]
+    if sum(f["kind"] == "sketch" for f in source) != 1 or len(solid) != 1 or not sketch or not dim:
+        return False
+    boss = solid[0]
+    if (boss["kind"] != "boss" or boss.get("profile") != sketch or boss.get("end_type") != 0
+            or boss.get("end_point") or boss.get("from_face") or boss.get("through_all")):
+        return False
+    record = next((f["sketch"] for f in source if f["kind"] == "sketch" and f["name"] == sketch), None)
+    pair = source_freedom.non_profile_point_distance(record, dim[0]) if record else None
+    feature = sketch_of(design, name)
+    if not pair or not feature or feature.get("name") != sketch:
+        return False
+    moving, anchor = (f"p{i}" for i in pair)
+    target = feature["sketch"]
+    points = target["points"]
+    indexes = {i for i, p in enumerate(points) if p["id"] in (moving, anchor)}
+    constraints = [c for c in target["constraints"] if c.get("param") == name]
+    if len(indexes) != 2 or len(constraints) != 1:
+        return False
+    constraint = constraints[0]
+    if constraint.get("type") != "distance" or {constraint.get("p"), constraint.get("q")} != indexes:
+        return False
+    if any(p.get("kind", {}).get("center") == moving for p in target.get("patterns", [])):
+        return False
+
+    recipe = json.dumps([{"command": "sketch.inspect", "params": {"sketch": feature["id"]}}])
+    new = value + max(abs(value) * 0.01, 0.05)
+
+    def positions(overrides):
+        try:
+            reply = subprocess.run([cli, "run", "-", "--in", path, "--quiet", "--results", *overrides],
+                                   input=recipe, capture_output=True, text=True, encoding="utf-8", timeout=90)
+            if reply.returncode:
+                return None
+            result = json.loads(reply.stdout)
+            view, = result["results"] if isinstance(result, dict) else result
+            if view.get("failing"):
+                return None
+            at = {p["id"]: p["at"] for p in view["points"]}
+            return at[moving], at[anchor]
+        except (OSError, subprocess.TimeoutExpired, KeyError, TypeError, ValueError):
+            return None
+
+    before, after = positions([]), positions(["--param", f"{name}={new!r}"])
+    return bool(before and after and math.dist(before[1], after[1]) <= 1e-6
+                and math.isclose(math.dist(*before), value, abs_tol=1e-6)
+                and math.isclose(math.dist(*after), new, abs_tol=1e-6))
+
+
+def auxiliary_distance_responds(cli, path, design, name, sketch, dim, value):
+    """Check a source distance that can change on auxiliary points alone."""
+    pair = source_freedom.auxiliary_distance(sketch, dim[0]) if sketch and dim else None
+    feature = sketch_of(design, name)
+    if not pair or not feature or feature.get("name") != sketch["name"]:
+        return False
+    target = feature["sketch"]
+    points = target["points"]
+    ids = [f"p{p}" for p in pair]
+    indexes = [next((i for i, p in enumerate(points) if p["id"] == n), None) for n in ids]
+    if None in indexes:
+        return False
+    constraints = [c for c in target["constraints"] if c.get("param") == name]
+    if len(constraints) != 1 or constraints[0].get("type") != "distance" \
+            or {constraints[0].get("p"), constraints[0].get("q")} != set(indexes):
+        return False
+    touching = [c for c in target["curves"] if any(c.get(k) in indexes for k in ("a", "b", "c"))]
+    if any(not c.get("construction") for c in touching):
+        return False
+    lines = {c["id"] for c in touching}
+
+    def uses(value, bound=False):
+        if isinstance(value, dict):
+            bound = bound or any(value.get(k) == feature["id"] for k in ("sketch", "profile", "path"))
+            return any(uses(v, bound) for v in value.values())
+        if isinstance(value, list):
+            return any(uses(v, bound) for v in value)
+        return bound and isinstance(value, str) and value in lines
+
+    if any(uses(f) for f in design["features"] if f is not feature and not f.get("suppressed")):
+        return False
+
+    def references_sketch(value):
+        if isinstance(value, dict):
+            return (any(value.get(k) == feature["id"] for k in ("sketch", "profile", "path", "path_sketch"))
+                    or any(references_sketch(v) for v in value.values()))
+        return isinstance(value, list) and any(references_sketch(v) for v in value)
+
+    # A standalone construction sketch has no solid to move. Its solver may
+    # move additional construction points to maintain horizontal or vertical
+    # relations while changing the measured distance.
+    standalone = (not any(source_freedom.profile(sketch))
+                  and all(c.get("construction") for c in target["curves"])
+                  and not any(references_sketch(f) for f in design["features"]
+                              if f is not feature and not f.get("suppressed")))
+    recipe = json.dumps([{"command": "sketch.inspect", "params": {"sketch": feature["id"]}}])
+
+    def positions(overrides):
+        try:
+            reply = subprocess.run([cli, "run", "-", "--in", path, "--quiet", "--results", *overrides],
+                                   input=recipe, capture_output=True, text=True, encoding="utf-8", timeout=90)
+            if reply.returncode:
+                return None
+            result = json.loads(reply.stdout)
+            view, = result["results"] if isinstance(result, dict) else result
+            return None if view.get("failing") else {p["id"]: p["at"] for p in view["points"]}
+        except (OSError, subprocess.TimeoutExpired, KeyError, TypeError, ValueError):
+            return None
+
+    before = positions([])
+    if not before or any(p not in before for p in ids) or not math.isclose(math.dist(*(before[p] for p in ids)), value, abs_tol=1e-6):
+        return False
+    step = max(abs(value) * 0.01, 0.05)
+    for new in (value + step, value - step):
+        after = positions(["--param", f"{name}={new!r}"])
+        if (after and before.keys() == after.keys()
+                and math.isclose(math.dist(*(after[p] for p in ids)), new, abs_tol=1e-6)
+                and (standalone or all(math.dist(before[p], after[p]) <= 1e-6 for p in before if p not in ids))):
+            return True
+    return False
+
+
+def internal_circle_responds(cli, path, source, design, name, sketch, dim, value):
+    """Verify a circle that separates two regions selected by the same feature."""
+    if not sketch or not dim:
+        return False
+    users_of_sketch = [f for f in source if f.get("profile") == sketch["name"]]
+    if len(users_of_sketch) != 1 or users_of_sketch[0].get("kind") not in ("boss", "cut"):
+        return False
+    if any(f.get("path") == sketch["name"] or sketch["name"] in (f.get("sections") or []) for f in source):
+        return False
+    pair = source_freedom.internal_circle(sketch, dim[0], users_of_sketch[0])
+    feature = sketch_of(design, name)
+    if not pair or not feature or feature.get("name") != sketch["name"]:
+        return False
+    inner, outer = pair
+    users_of_delivery = [f for f in design["features"] if f is not feature and not f.get("suppressed")
+                         and f.get("sketch") == feature["id"]]
+    if len(users_of_delivery) != 1 or users_of_delivery[0].get("type") != "extrude":
+        return False
+    if any(f.get("path_sketch") == feature["id"] for f in design["features"]):
+        return False
+    profiles = users_of_delivery[0].get("profiles") or {}
+    loops = profiles.get("loops", [])
+    if profiles.get("type") != "curves" or profiles.get("sides") or profiles.get("holes") \
+            or [inner] not in loops or [outer] not in loops:
+        return False
+    target = feature["sketch"]
+    constraints = [c for c in target["constraints"] if c.get("param") == name]
+    if len(constraints) != 1 or constraints[0].get("type") not in ("radius", "diameter"):
+        return False
+    con = constraints[0]
+    if target["curves"][con["c"]].get("id") != inner:
+        return False
+    enclosing = next((c for c in target["curves"] if c.get("id") == outer), None)
+    circle = target["curves"][con["c"]]
+    if not enclosing or enclosing.get("type") != "circle" or circle.get("type") != "circle" \
+            or enclosing.get("c") != circle.get("c") or enclosing.get("r", 0) <= circle.get("r", 0):
+        return False
+    recipe = json.dumps([{"command": "sketch.inspect", "params": {"sketch": feature["id"]}}])
+
+    def inspect(overrides):
+        try:
+            reply = subprocess.run([cli, "run", "-", "--in", path, "--quiet", "--results", *overrides],
+                                   input=recipe, capture_output=True, text=True, encoding="utf-8", timeout=90)
+            if reply.returncode:
+                return None
+            result = json.loads(reply.stdout)
+            view, = result["results"] if isinstance(result, dict) else result
+            if view.get("failing"):
+                return None
+            return ({p["id"]: p["at"] for p in view["points"]},
+                    {c["id"]: c.get("radius") for c in view["curves"]})
+        except (OSError, subprocess.TimeoutExpired, KeyError, TypeError, ValueError):
+            return None
+
+    before = inspect([])
+    if not before or before[1].get(inner) is None:
+        return False
+    factor = 2 if con["type"] == "diameter" else 1
+    if not math.isclose(before[1][inner] * factor, value, abs_tol=1e-6):
+        return False
+    step = max(abs(value) * 0.01, 0.05)
+    for new in (value + step, value - step):
+        if new <= 0 or new / factor >= before[1][outer]:
+            continue
+        after = inspect(["--param", f"{name}={new!r}"])
+        if not after or before[0].keys() != after[0].keys() or before[1].keys() != after[1].keys():
+            continue
+        if (math.isclose(after[1][inner] * factor, new, abs_tol=1e-6)
+                and all(math.dist(before[0][p], after[0][p]) <= 1e-6 for p in before[0])
+                and all(before[1][c] == after[1][c] for c in before[1] if c != inner)):
+            return True
+    return False
 
 
 def extra_imports(source, design):
@@ -417,6 +626,12 @@ def check(cli, folder, source, design, jobs=3, listed=None):
         outcome, note = try_change(cli, path, name, now, unit, before, depth=sketch is None)
         if outcome == "no_effect":
             outcome, note = look_closer(cli, folder, path, design, name, now, unit) or (outcome, note)
+        if outcome == "no_effect" and isolated_distance_responds(cli, path, source, design, name, sketch, dim, now):
+            outcome, note = "sketch_only", "the distance to a sketch point outside the profile follows the edit"
+        if outcome == "no_effect" and dim and auxiliary_distance_responds(cli, path, design, name, sketches.get(sketch), dim, now):
+            outcome, note = "sketch_only", "the auxiliary distance follows the edit with the profile unchanged"
+        if outcome == "no_effect" and dim and internal_circle_responds(cli, path, source, design, name, sketches.get(sketch), dim, now):
+            outcome, note = "sketch_only", "the circle moves between two regions selected by the same feature"
         if outcome == "no_effect" and dim and source_freedom.shapes_nothing(sketches.get(sketch) or {}, dim[0]):
             outcome = "reference_only"
         return name, outcome, note

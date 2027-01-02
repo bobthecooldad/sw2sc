@@ -12,6 +12,10 @@ pub mod on_face;
 mod link_points;
 pub mod edge_regions;
 pub mod line_regions;
+pub mod tangent_regions;
+pub mod round_profiles;
+pub mod shell_cylinder;
+pub mod thread_profiles;
 pub mod features;
 pub mod pyfmt;
 pub mod verify;
@@ -21,7 +25,10 @@ pub mod search;
 pub mod cli;
 pub mod container;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod fasteners;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod linked;
+mod bands;
 pub mod nurbs;
 pub mod parasolid;
 pub mod xtgeom;

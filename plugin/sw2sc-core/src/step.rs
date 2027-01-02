@@ -346,7 +346,13 @@ impl Writer {
     }
 
     fn shell(&mut self, sh: &Shell, closed: bool) -> String {
-        let faces: Vec<String> = sh.faces.iter().map(|f| self.face(f)).collect();
+        let mut faces = Vec::new();
+        for f in &sh.faces {
+            match crate::bands::written(f) {
+                Some(parts) => faces.extend(parts.iter().map(|f| self.face(f))),
+                None => faces.push(self.face(f)),
+            }
+        }
         self.add(format!("{}('',({}))", if closed { "CLOSED_SHELL" } else { "OPEN_SHELL" }, faces.join(",")))
     }
 }
@@ -579,8 +585,15 @@ pub fn record_body(records: &[u8]) -> Option<Vec<u8>> {
 
 /// One Parasolid body as STEP text (None if it doesn't convert).
 pub fn body_step(data: &[u8], name: &str) -> Option<String> {
+    body_step_with_snapping(data, name, true)
+}
+
+/// The import may retain the recorded tolerant-edge curves when moving them to both
+/// analytic surfaces makes the body unusable by a later feature.
+pub(crate) fn body_step_with_snapping(data: &[u8], name: &str, snap: bool) -> Option<String> {
     let part = crate::parasolid::read(data).ok()?;
     let mut conv = Converter::new(&part);
+    conv.snap_tolerant_edges = snap;
     let mut bodies = conv.bodies();
     for b in bodies.iter_mut() {
         b.name = name.to_string();

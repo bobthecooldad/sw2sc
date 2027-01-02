@@ -239,7 +239,8 @@ impl Session {
             return None;
         }
         let m = self.run("inspect.measure", json!({}))?;
-        Some(json!({"bodies": m["bodies"], "total": m["total"], "timeline": timeline}))
+        Some(json!({"bodies": m["bodies"], "total": m["total"], "timeline": timeline,
+            "sketches": doc["sketches"], "params": doc["params"]}))
     }
 }
 
@@ -257,7 +258,12 @@ impl CliEvaluator {
     pub fn find() -> Option<Self> {
         let env = std::env::var("SOLIDCRAFT_CLI").ok().map(PathBuf::from);
         let installed = PathBuf::from(r"C:\Program Files\SolidCraft\solidcraft-cli.exe");
-        [env, Some(installed)].into_iter().flatten().find(|p| p.is_file()).map(Self::new)
+        [env, Some(installed)].into_iter().flatten().find(|p| p.is_file()).map(|cli| {
+            let mut evaluator = Self::new(cli);
+            // Leave time to return and write the conversion report and design after a slow eval.
+            evaluator.deadline = Some(evaluator.start + Duration::from_secs(270));
+            evaluator
+        })
     }
 
     /// Whether the deadline has passed.
@@ -323,7 +329,8 @@ impl CliEvaluator {
                 let m = s.measure()?;
                 let mut all = Vec::new();
                 for b in m["bodies"].as_array()?.iter().filter(|b| b["name"].is_string()) {
-                    all.extend(s.run(&format!("model.{what}"), json!({"body": b["name"]}))?[key].as_array().cloned().unwrap_or_default());
+                    let got = s.run(&format!("model.{what}"), json!({"body": b["name"]}))?[key].as_array().cloned().unwrap_or_default();
+                    all.extend(crate::verify::of_body(got, &b["name"]));
                 }
                 Some(all)
             })();
@@ -345,7 +352,8 @@ impl CliEvaluator {
         let _ = std::fs::remove_file(&out);
         output_by(Command::new(&self.cli).arg("run").arg(&script).arg("--in").arg(&src).arg("--results").arg("--json-out").arg(&out), self.deadline)?;
         let res: Value = serde_json::from_slice(&std::fs::read(&out).ok()?).ok()?;
-        let all: Vec<Value> = res.as_array()?.iter().flat_map(|r| r[key].as_array().cloned().unwrap_or_default()).collect();
+        let all: Vec<Value> = res.as_array()?.iter().zip(&names)
+            .flat_map(|(r, n)| crate::verify::of_body(r[key].as_array().cloned().unwrap_or_default(), &json!(n))).collect();
         Some(Value::Array(all))
     }
 }

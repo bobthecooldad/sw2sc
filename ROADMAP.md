@@ -17,8 +17,14 @@ required checks.
 
 ## Completed and verified scopes
 
+The current integration also checks projected corners in both edit directions, remaps references
+in through-point planes, and tries source-linked imported sketch anchors. Focused checks passed.
+The full delivery regression for these changes is pending. General shell offsets and unsupported
+import topology remain open.
+
 | Work | Result |
 |---|---|
+| Circular bosses with large terminal rounds | A bounded rebuild candidate uses source-linked radial sections when the final round is taller than the boss and names every circular end edge. Full-shape and dimension checks remain required. |
 | Assembly delivery audit | Compare the delivered component graph, occurrence transforms, visibility and geometry presence with the saved assembly tree. Check component shapes and joint behavior separately. The host uses source-local joint frames when it cannot verify face-driven motion. Reference-plane and other unsupported mates remain open under F-005. |
 | Sketch record recovery | Both readers reconcile reciprocal arc centres when two unique segment records corroborate the exchange. Both writers can retain independently readable straight and circular sketches beside an unchanged imported body. Ambiguous frames and incomplete curves remain TBD. |
 | B-028, F-038 | Two independent saved distances can corroborate raw point numbering for three circle centres at a right angle. A unique stored attachment and raw point record can identify a missing projected line for a point-line dimension. Other missing operands remain open. |
@@ -29,12 +35,15 @@ required checks.
 | B-020, F-038 | Python and Rust now both recover uniquely exchanged circle centres and equal-radius circle pairs. Two previously disagreeing reader and writer comparisons agree after aligning the guarded recovery steps. Ambiguous alternatives retain their original readings. |
 | Delivered-tree audit | The audit checks the delivered timeline, source profile links and linked sketch dimensions. It requires two-way volume differences for verified results. Imported-only, incomplete and face-only results remain unverified. |
 | Sketch dimension retention | Both searches try preserving dimensional constraints when geometric relations prevent a matching rebuild. Import reports identify decoded dimensions missing from the delivered tree. |
-| Final placement check | Both converters check the placed design against the saved solid. The host reports when it can compare only face measurements. |
+| Final placement check | Both converters check the placed design against the saved solid. When a Boolean comparison cannot complete, the host can use exact named face measurements. A measured difference above tolerance still rejects the rebuild. |
+| Source relation checks | The dimension checker uses record numbering when every source relation supports it and the existing numbering contradicts a relation. Ambiguous readings retain the existing interpretation. |
+| Surface checks | When a reference face cannot be meshed, the checker can compare a STEP round trip after verifying matching surfaces and 3D boundary curves. Both the complete surface comparison and the original reference pictures must still pass. Unsupported STEP representations remain unverified. |
 | Embedded sketch images | Both readers retain the sketch's records across embedded bitmap annotations and preserve the next feature's association. |
 | Conflicting profile flags | Both searches try bounded closed straight profiles and nested contour selections. The final shape check remains required. |
 | Axis-closed revolutions | Both searches can close a unique open profile along a recorded construction axis. Ambiguous paths remain unresolved. |
 | Spindle torus reference geometry | Both writers use an exact rational surface for tori that cross the axis. The saved solid remains the verification reference. |
 | Sketch origin and circle records | Both writers attach corroborated external-origin coincidences to the fixed sketch origin. Unreferenced circle-radius records are omitted while points used by curves or constraints are retained. |
+| Circular model-edge relations | Both writers retain a point's incidence on a missing model-edge circle when its raw point and recorded centre and rim agree. The circle is construction geometry and the recorded edge points remain fixed. |
 | Cubic sketch splines | Both readers reconstruct checked interpolation-point records as explicit cubic splines. Shared endpoints are retained and unsupported record layouts remain reported. |
 | Concentric sketch profiles | Both searches try isolated disks from concentric circles when the file has no saved contour selection. Mixed or ambiguous profiles retain the existing search. |
 | Named extrusion ends | Both searches try bounded start and end offsets from parallel faces of the rebuilt prefix. Explicitly referenced source faces are preferred and the final shape must pass verification. |
@@ -146,6 +155,9 @@ As of 2026-12-25. Bench results are reported and ticked in issue #4.
 | [#4](https://github.com/bobthecooldad/sw2sc/issues/4) | Sheet metal: T33 | Unknown | Not yet tested |
 | [#4](https://github.com/bobthecooldad/sw2sc/issues/4) | Sketch relations, angles, construction geometry: T34 to T36 | Unknown | Not yet tested |
 
+## Active claim — random-set conversion failures
+
+Branch `codex/full-integration-20261228`: investigate the random 200 set, including editable trees that fail shape or meaningful dimension checks and solid-only fallbacks. Verify generic fixes against shape and dimensions. Keep source evidence and synthetic controls for each change. Do not push unverified work.
 ## Priority 1: shared readers that unlock whole groups
 
 These tasks normally change `sw2sc/features.py`, the corresponding modules under
@@ -170,9 +182,11 @@ references. Three readable trees still fell back after rebuild search. Use the f
 and a reference-shape comparison to investigate these cases. Imported geometry and source
 histories without editable features remain separate outcomes.
 
-Sketch text is a known limitation rather than a straightforward reader task: SolidWorks stores the
-words, size and placement but not the letter outlines. Do not promise an exact geometric match until
-that limitation is resolved or the benchmark explicitly excludes it.
+Both readers read stored sketch text contours and where each character sits, as described in
+[the clean-room notes](docs/clean-room.md#sketch-lettering). Lettering that a cut or boss takes must
+match the saved solid's vertices; other lettering is placed from its record. The saved samples are
+joined by natural cubics (Python: straight lines). Text on a path is open. Wrap is not rebuilt:
+SolidCraft's emboss walls run parallel where the saved solid's run toward the wrapped face's axis.
 
 ## Priority 2: rebuild search and deterministic diagnosis
 

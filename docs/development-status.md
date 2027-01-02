@@ -1,9 +1,174 @@
 # Development working log
 
+## 2027-01-02: where a sketch's transform is
+
+`read.rs` looked for the sketch's own transform in the last 184 bytes of its record and took the
+last one there. In some records it lies further in, so the sketch fell back to a plane reference,
+often the Front plane. In others the last one is a second transform that doesn't place the sketch, so
+its plane was lost. `planes::own_transform` now finds the two by the bytes that close them, and takes
+the first. 3D sketches are left out, as they have no plane.
+
+A first version combined the two. The volumes agreed, and the pictures of two parts showed features
+on the opposite side. The points that extrudes measure their depth from settle it: see
+`docs/clean-room.md`.
+
+Of 419 private parts converted with and without this, 23 more match their saved solid in volume,
+area and box (105, from 82), none stop matching, and all 23 show no difference in 11 views. 194
+designs change. Of the 146 measured on both sides, the volume is nearer in 55, further in 26 and the
+same in 65; where the box changes it is nearer in 69 and further in 5. Eleven more parts run past 90
+seconds: their cuts now reach the body, and the rounds and chamfers after them are slow to place.
+
+## 2027-01-01: large sketches, regions between two circles, and the memory limit
+
+- Problem: a private part of one imported body and one extrusion never finished reading. Its sketch
+  has 4,856 points and 739 curves with handle tags of no known class, and each was fitted to an
+  ellipse by trying every pair of points about every centre. The entry on curve records read as
+  points below left this search open.
+- Change: a centre's half-axes are worked out once in Rust too, as in Python, and in both the point
+  opposite another is looked up by its place in whole tolerances. Points that pass are measured as
+  before, in the same order.
+- Result: reading that part went from over 200 s to about 7 s in Rust and 22 s in Python.
+- Problem: a boss on five regions of two crossing circles and two tangent lines was built on three of
+  them. One circle is a model edge, which the record numbers but draws nowhere, so the region had no
+  side for it, and two regions between the same two circles read alike.
+- Change: the side the record gives for such a curve is kept. Its curve's direction is not known, but
+  it is the same in every region, and no region lies outside both of two circles and is bounded by them
+  alone. Where that leaves one direction, the regions get their sides. Otherwise nothing changes.
+- Result: that part rebuilds from its 8 features in 21 s, where it found no match in 400 s. 88 parts
+  that rebuilt before, of 1 to 48 s each, all still rebuild (SolidCraft 0.79.0).
+- Problem: `tools/process_limit.py` measured only the process it started. In a virtual environment on
+  Windows that is a small launcher, so the limit never applied and its test failed.
+- Change: it adds up the process and all it started.
+- Open: a chamfer on two stacked tubes is refused edges: its record names four edges, the saved solid
+  has three chamfers, and the search picks a bore's edge in place of an outer one.
+
+## 2027-01-01: extrusions up to a sketch point
+
+- Problem: 11 private parts have an extrusion that ends at a point and had no depth, so the whole
+  part stayed a plain solid. The point's reference was only read in the layout of the issue #5
+  samples, and never for a second direction.
+- Change: where the end spec names its points with their places in the model, the depths are taken
+  from those: both sides where there are two, one span to try where there is one. The shape check
+  still decides. The layout is in `docs/clean-room.md`.
+- Result: one private part, a washer, rebuilds from its 3 features in both converters (SolidCraft 0.79.0).
+  Nine others now have their depths but still open as solids, mostly for sweeps, revolves and fillets
+  not read yet. The 88 private parts that rebuilt before all still rebuild.
+- Open: an extrusion that also starts at a point (two parts), and one that ends at a model vertex
+  (`moEndPointRef_w`, one part).
+
+## 2027-01-02: separate pieces in one solid region
+
+- Found by evaluating delivered parts and looking at their volume. Six private parts opened with no
+  volume at all, and others opened with the volume of their pins taken away from the body's.
+- `_solids_of_region` (Rust `solids_of_region`) gives each shell with its material inside a solid of
+  its own, and puts a hollow in the closest solid round it. Where the largest shell's side can't be
+  told, the shells are kept together as before.
+- Open: a shell with no edges, such as a whole ball, has no side this way and stays a hollow.
+
+## 2027-01-01: picked regions written as one run
+
+- Seen: eight private parts stopped with "a region's edges do not close". In five of them, seven regions
+  are an outline and its holes in one run, with several curves in a loop. The reader took each curve that
+  lacks a neighbour for a whole loop of its own, which only holds for circles.
+- Change: the edges that go from one loop to the next and back are told from curves and left out, each
+  loop is made from the curves that name each other, and a curve in two pieces is joined (layout in
+  `docs/clean-room.md`). A loop that does not close then is still not read.
+- Change: a loop without its last piece is closed where only its first edge names that piece, and its
+  side is left open where nothing says it. Python now has this rule as well as Rust.
+- Checked: over the 170 private parts that pick regions, all seven regions and one gear outline of 51
+  edges now close, and no region that closed before closes differently. Two parts then have all their
+  regions read. In three a loop names a curve number with no record, which goes on as an edge of the body,
+  and the gear rebuilds from its four features so: volume and area are those of the saved solid and the
+  pictures agree in 11 views. In the sixth the curves read close no region. Those five still stop, at a
+  fillet or a chamfer.
+- Not done: two private parts keep the message. In one the loop's first and last edges name different curves.
+
+## 2027-01-02: edges that can't all be named
+
+`solve` names a round's edges by trying assignments of faces. Where a few of them can't be named
+together, it finds that out only after every order of the others (a plate's like holes, say), up to
+its budget for each start: 2 to 4 seconds. `candidates_less_one` then asks again without each edge
+and each face, 48 searches on one part. `sides_clash` first searches the edges on one feature's sides
+by themselves, with a twentieth of the budget. Other features' sides are not told apart there, so
+finding nothing holds for the whole set too. It counts only if that small search looked at
+everything.
+
+Of 419 private parts converted with and without this, the 386 that finish within 90 seconds on both
+sides give the same design or error, byte for byte. Two that took over 90 seconds take 7 and 19. 28 parts still run past
+90 seconds, for other reasons.
+
+## 2026-12-29: projected points, shell construction and import edges
+
+- Feature placement now remaps sketch references in through-point planes. Projected corners are
+  checked with dimension edits in both directions, since a corner can disappear on one side only.
+- A cylindrical shell can be written from its decoded bore and thickness when the recorded rim
+  radius equals the thickness. The ordinary shell remains a separate candidate.
+- Recorded sketch relations can link detached construction points to distinct imported spline
+  edges. A source-confirmed import can also be retried without snapping tolerant edges when the
+  snapped version fails a later operation. Full shape verification remains required.
+- An empty profile supplies no usable extrusion volume bound. Search continues without that bound.
+- The preceding frozen delivery run verified 127 of 200 parts by shape and dimensions, with five
+  gains and no losses against its baseline. The subsequent changes require their own full run.
+
+## 2026-12-28: circular bosses with terminal rounds
+
+When a final round is taller than a circular boss and its source edges identify all of the boss's
+circular ends, both rebuild searches can try radial revolutions. The section centers follow linked
+sketch points, and the source diameter, boss height and round radius drive the section dimensions.
+The ordinary fillet remains a separate candidate. A source-backed prototype and a Rust writer output
+with selected preceding features passed the shape and dimension checks. Automatic search selection
+and broader corpus verification remain open.
+
+## 2026-12-28: parallel angle dimensions and front-view comparison
+
+An angle of zero or 180 degrees on the same two lines as a recorded parallel relation is
+retained as a reference dimension. Synthetic controls keep unrelated and non-collinear angles
+driving. A slight front-view yaw avoids a rasterization artifact observed at exact alignment.
+The shape comparison thresholds and surface checks remain unchanged. Focused controls still
+reject a displaced shape. Full corpus verification remains open.
+
+## 2026-12-28: point relations on circular model edges
+
+Both writers retain a point's incidence on a model-edge circle when the source record names the
+edge and its centre, rim and raw point agree geometrically. The writers add a construction circle
+and hold the recorded edge points while allowing the related point to move along it. Synthetic
+tests cover incidence, reuse and rejection of conflicting records. A source-backed delivery probe
+passed the affected dimension responses and the full shape check. The selected rebuild and broader
+corpus still require verification with the updated writers.
+
+## 2026-12-28: circular sweep profiles in Python
+
+The Python reader now recognizes a sweep with one diameter dimension and a path sketch. The writer
+creates an editable circular profile square to the path, as the Rust writer already does. Synthetic
+tests cover the diameter record, profile frame, and linked parameter. A source-record check confirms
+the diameter and path are read. Full-part shape and dimension verification remains open.
+
 This log records shareable findings and handoff information. The [roadmap](../ROADMAP.md)
 lists open work and [clean-room notes](clean-room.md) describe the format evidence.
 Keep detailed local diagnostics in the ignored working log. Describe inputs by their
 record structure and behavior. Avoid file-specific tests, identifiers and expectations.
+
+## 2026-12-28: dimensions on points outside a profile
+
+- A blind extrusion passed all shape and picture checks. Its checker reported one failure
+  because a dimension moved only a placed point on a construction line. The checker now
+  verifies that distance in the solved SolidCraft sketch after an edit. This applies only
+  when the source distance measures a point outside the curves of the sole extrusion
+  profile, and the edited distance must agree between the same points.
+- The existing delivery now passes all 51 dimension checks. Fifty change the solid and
+  one changes the sketch. Generated controls also refuse this result when the source
+  point belongs to a profile curve.
+
+## 2026-12-28: reading sketch lettering records
+
+- Both readers retain text and closed contour samples, including an inline definition
+  of a font record in addition to a class reference. The reader parity tool compares
+  those fields with the rest of the sketch. The converter keeps the saved solid where
+  text still blocks a rebuild.
+- A generated SolidCraft 0.75.0 control kept supplied outlines on a frozen straight
+  text link, including after reopening the extrusion. Editing its words and height
+  rebuilt the outlines and extrusion. A frozen link on a guide still regenerated its
+  outlines during the path pass.
 
 ## 2026-12-28: linked files in the Python converter
 
@@ -1317,3 +1482,70 @@ record structure and behavior. Avoid file-specific tests, identifiers and expect
 - Changed: edge sets and chamfer directions are ranked and filtered by those faces, in both
   readers' searches. Ranking the recorded candidates alone did not help: the true edge was not
   among them.
+
+## 2026-12-28: sketch lettering and dimension gate
+
+- Rebased the lettering reader and dimension-check changes on the current 0.19.3 main commit.
+  The official SolidCraft 0.76.0 CLI archive and executable hashes match the downloaded release
+  manifest, and the local verification checkout is at the release tag.
+- The focused Python checks passed 75 tests. The Rust release suite passed 551 unit tests and
+  28 integration tests. On three public lettering controls, both readers returned the same
+  saved contours. Their two reader differences are unchanged from the parent revision and are
+  unrelated to lettering.
+- Stored lettering placement is still not established in the owning sketch on the public
+  controls. No part has gained a verified editable delivery; shape and dimensions remain the
+  acceptance gates. The next failure cause has not been investigated.
+- The dimension checker now accepts a distance to a loose sketch point only when the delivered
+  constraint links the same point pair and the point distance follows the parameter change.
+  `sketch_only` verifies that dimension's effect in the sketch; it does not establish solid
+  shape agreement.
+
+## 2026-12-28: saved-solid-gated text placement
+
+- Added matching placement gates and frozen native text links to the Python and Rust design writers.
+  Every stored contour endpoint must match a saved-solid vertex, and equivalent frames collapse to
+  one placement. The batch verifier accepts saved-solid vertices as optional input. Missing
+  endpoints, multiple placements and non-positive text heights keep fallback.
+- A SolidCraft 0.76.0 host check rejected the fitted spline approximation with `Bad CurveCusp`.
+  Writing the stored samples as linked line segments allowed the text-only extrusion to rebuild.
+- The complete random-part checks still do not reach geometry or dimension comparison: the accepted
+  text placement has a separate unread sketch in its feature tree; another text record has a
+  non-positive height sentinel and an unresolved 3D sketch. No complete part gained a verified
+  editable delivery. A third text case has no exact saved-solid placement, so it remains fallback.
+
+## 2026-12-28: random-set dimension failures on SolidCraft 0.76.0
+
+- Rechecked the current candidate deliveries with the official SolidCraft 0.76.0 CLI. Three shape-matching trees
+  now pass every dimension that drives their delivered shape. Two earlier dimension failures were only dimensions
+  with no solid effect; the other dimensions responded, or were references/hidden dimensions. The isolated loose-point
+  distance now passes as `sketch_only` after confirming the delivered point pair moves with its parameter.
+- Two other shape-matching trees remain dimension-incomplete. One still has five edit failures after the audit now
+  tries small changes: downstream fillet edge references disappear after some sketch edits, and other edits flip a
+  sketch. The other now has one failure: a second angle responds to a 0.001 degree change and moves the solid, while
+  another angle still conflicts with the sketch constraints. These are reproduced failures; no generic converter
+  change is supported by the evidence yet.
+- This was a targeted pass over the available partial random-set results, not a complete 200-part rerun. No converter
+  code changed, and no new part gains beyond the three confirmed complete cases are claimed.
+- Verification after the audit change: the full Python suite passed 952 tests with 29 skipped, and the Rust release
+  suite passed.
+
+## 2026-12-28: saved lettering placement in the converter
+
+- The readers retained text contours but left their sketches blocked, and the Rust writer did not receive
+  the saved solid's vertices. The converter now promotes a text sketch only when one source frame matches
+  every stored endpoint and no other sketch problem remains. The writer keeps the matching frame and
+  stores the sampled outline on a frozen text link.
+- A focused corpus check confirmed one previously blocked text sketch could be placed. Two other cases
+  remained unresolved because of placement or missing size data. Other feature blockers remain, so this
+  does not establish a complete part conversion. The full shape and dimension checks remain required.
+- Synthetic Python lettering tests passed 7 cases. The two focused Rust promotion tests passed before
+  the final frame-pinning regression was added. Recheck that regression in the integration suite.
+
+## 2026-12-28: completed baseline and integrated checks
+
+- The frozen 200-part run completed with 120 fully verified deliveries, compared with 119 in the historical run. There was one gain and no losses. Rechecking the same delivery with the earlier dimension checker showed that gain came from the checker change.
+- The remaining results comprise 71 solid fallbacks, seven trees with dimension failures, one tree with a shape failure and one timeout. Solid fallbacks do not count as editable conversions.
+- The integration includes bounded tangent line/circle profile candidates and clears stale saved-text placement after an ambiguous match. Python passed 960 tests with 29 skips. Rust passed 557 unit tests and the WebAssembly component built successfully. Focused delivery checks are in progress.
+- A separate upstream investigation reproduced a STEP pcurve error within a short knot span. A generic retracking change passed focused upstream tests and a real import check. Review against current upstream is in progress. The official release remains the verification baseline.
+
+Focused checks on the integrated package have verified the tangent-profile and parallel-angle cases with both shape and dimensions. A dimension-only audit improvement and remaining feature-reference failures are being reviewed separately. These focused checks do not establish the full-corpus result.

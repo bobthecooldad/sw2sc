@@ -235,16 +235,17 @@ fn read_sketch_once(
     // earlier sketch, its tag not known here. Before the circles: a whole ellipse, like a
     // circle, has one point listing it. One with a curve from an end of an axis to the other end
     // is a line's: the ellipse's axes, drawn as construction
+    let half_axes = HalfAxes::new(if by_tag.is_empty() { None } else { Some(&sk.points) });
     let axis = |ps: &[u32]| {
         ps.len() == 2
-            && fit_ellipse(&sk.points, ps).is_some_and(|(c, ..)| {
+            && fit_ellipse(&half_axes, ps).is_some_and(|(c, ..)| {
                 let (a, b, m) = (sk.points[&ps[0]], sk.points[&ps[1]], sk.points[&c]);
                 hypot(((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0), m) < TOL
             })
     };
     let ellipse_tags: Vec<u32> = by_tag
         .iter()
-        .filter(|(_t, items)| items.iter().all(|(_c, ps)| fit_ellipse(&sk.points, &dedup(ps)).is_some()) && !items.iter().any(|(_c, ps)| axis(&dedup(ps))))
+        .filter(|(_t, items)| items.iter().all(|(_c, ps)| fit_ellipse(&half_axes, &dedup(ps)).is_some()) && !items.iter().any(|(_c, ps)| axis(&dedup(ps))))
         .map(|(t, _)| *t)
         .collect();
     for t in ellipse_tags {
@@ -392,7 +393,7 @@ fn read_sketch_once(
     }
     sk.region = region_curves(b, s, e, &tags);
     sk.chain = chain_points(b, s, e);
-    place_curves(sk, &curves, &plain);
+    place_curves(sk, &curves, &plain, &drawn_straight(b, s, e));
     counted_centres(sk, &curves);
     let partial: IndexMap<u16, Vec<u32>> = sk_partial(&curves);
     // (in a sketch with a line read with one end, not before the lines are read and completed: a
@@ -506,9 +507,15 @@ fn read_sketch_once(
     sk.dropped.extend(one_ended);
     tangent_centres(sk);
     alternative_centres(sk);
-    if tags.values().any(|v| v == "sgTextHandle") && find_in(b, b"sgTextHandle", s, e).is_some() {
-        // the words, size and place are stored, not the letters' outlines (see the Python)
-        sk.problems.push("sketch text: SolidWorks keeps the words, size and place but not the letters' shapes, so SolidCraft's own lettering can't be matched to the solid exactly".into());
+    let (has_text, texts) = super::sketch_text::read(b, &tags, s, e);
+    sk.texts = texts;
+    if has_text || (tags.values().any(|v| v == "sgTextHandle") && find_in(b, b"sgTextHandle", s, e).is_some()) {
+        let detail = if sk.texts.is_empty() {
+            "source contours could not be read"
+        } else {
+            "source contours read; placement and editable text remain unverified"
+        };
+        sk.problems.push(format!("sketch text: {detail}"));
     }
     read_dimensions(b, &tags, base, sk, s, e);
     sk.offset_entries = offset_entries(b, s, e);
@@ -552,6 +559,9 @@ fn read_sketch_once(
     recover_pattern_circles(sk, &curves);
     recorded_arc_centres(sk);
     construction_rounds(sk, &on_edges);
+    // Construction curves can add a second claim on a centre, resolving a circle
+    // whose record already names a different centre.
+    recorded_arc_centres(sk);
     let used: HashSet<u32> = sk
         .lines
         .iter()
@@ -1097,30 +1107,90 @@ fn handle_shift(sk: &Sketch, raw: &HashSet<u32>) -> u32 {
     }
 }
 
+/// A half-axis an ellipse about some centre could have: its end, length and unit direction.
+type HalfAxis = (u32, f64, (f64, f64));
+
+/// The possible half-axes of each centre in a sketch: the points that have another opposite them.
+/// Each centre is worked out once.
+///
+/// Every pair of a centre and a point is looked at, so a sketch of thousands of points (an outline
+/// drawn as short lines) needs the look to be cheap: places are whole numbers of TOL, and the place
+/// opposite a point is looked up among those at or next to a point. Only points that pass are
+/// measured.
+struct HalfAxes<'a> {
+    points: Option<&'a IndexMap<u32, (f64, f64)>>,
+    /// each point with its place, in the sketch's order
+    places: Vec<(u32, (f64, f64), (i64, i64))>,
+    /// the points at or next to a place
+    cells: HashMap<(i64, i64), Vec<u32>>,
+    known: std::cell::RefCell<HashMap<u32, std::rc::Rc<Vec<HalfAxis>>>>,
+}
+
+impl<'a> HalfAxes<'a> {
+    fn new(points: Option<&'a IndexMap<u32, (f64, f64)>>) -> Self {
+        let mut places = Vec::new();
+        let mut cells: HashMap<(i64, i64), Vec<u32>> = HashMap::new();
+        for (&q, &p) in points.into_iter().flatten() {
+            if !p.0.is_finite() || !p.1.is_finite() {
+                continue;
+            }
+            let k = Self::place(p);
+            places.push((q, p, k));
+            // the rounding of a centre (twice), a point and its opposite add up to 2, the tolerance to 3
+            for i in -3..=3 {
+                for j in -3..=3 {
+                    cells.entry((k.0.saturating_add(i), k.1.saturating_add(j))).or_default().push(q);
+                }
+            }
+        }
+        HalfAxes { points, places, cells, known: Default::default() }
+    }
+
+    fn place(p: (f64, f64)) -> (i64, i64) {
+        ((p.0 / TOL).round() as i64, (p.1 / TOL).round() as i64)
+    }
+
+    fn of(&self, c: u32, cp: (f64, f64)) -> std::rc::Rc<Vec<HalfAxis>> {
+        if let Some(h) = self.known.borrow().get(&c) {
+            return h.clone();
+        }
+        let near = |a: (f64, f64), b: (f64, f64)| hypot(a, b) < TOL;
+        let mut halves: Vec<HalfAxis> = Vec::new();
+        if let (Some(p), true) = (self.points, cp.0.is_finite() && cp.1.is_finite()) {
+            let k = Self::place(cp);
+            let twice = (k.0.saturating_mul(2), k.1.saturating_mul(2));
+            for &(a, ap, ka) in &self.places {
+                let Some(others) = self.cells.get(&(twice.0.saturating_sub(ka.0), twice.1.saturating_sub(ka.1))) else { continue };
+                let opp = (2.0 * cp.0 - ap.0, 2.0 * cp.1 - ap.1);
+                if !others.iter().any(|&o| o != a && near(p[&o], opp)) {
+                    continue;
+                }
+                let r = hypot(ap, cp);
+                if a == c || r < 1e3 * TOL || halves.iter().any(|h| (h.1 - r).abs() < TOL && near((cp.0 + h.2 .0 * r, cp.1 + h.2 .1 * r), ap)) {
+                    continue;
+                }
+                halves.push((a, r, ((ap.0 - cp.0) / r, (ap.1 - cp.1) / r)));
+            }
+        }
+        let halves = std::rc::Rc::new(halves);
+        self.known.borrow_mut().insert(c, halves.clone());
+        halves
+    }
+}
+
 /// The ellipse the points listing an ellipse's handle lie on: (centre, end of the major axis,
 /// minor radius, unit direction of the major axis). Only those points list the handle (one on a
 /// whole ellipse, its two ends on a part of one); its centre and the four ends of its axes are
 /// points of their own that list nothing (the ellipse's record names them, but its layout isn't
 /// decoded). So the ellipse is a centre with two pairs of points opposite each other across it,
 /// at right angles, through the points that list it.
-fn fit_ellipse(p: &IndexMap<u32, (f64, f64)>, on: &[u32]) -> Option<(u32, u32, f64, (f64, f64))> {
-    let near = |a: (f64, f64), b: (f64, f64)| hypot(a, b) < TOL;
+fn fit_ellipse(half_axes: &HalfAxes, on: &[u32]) -> Option<(u32, u32, f64, (f64, f64))> {
+    let p = half_axes.points?;
     if on.is_empty() || on.len() > 2 || on.iter().any(|q| !p.contains_key(q)) {
         return None;
     }
     for (&c, &cp) in p {
-        // half-axes: (end, length, unit direction) with a point opposite across c
-        let mut halves: Vec<(u32, f64, (f64, f64))> = Vec::new();
-        for (&a, &ap) in p {
-            let r = hypot(ap, cp);
-            if a == c || r < 1e3 * TOL || halves.iter().any(|h| (h.1 - r).abs() < TOL && near((cp.0 + h.2 .0 * r, cp.1 + h.2 .1 * r), ap)) {
-                continue;
-            }
-            let opp = (2.0 * cp.0 - ap.0, 2.0 * cp.1 - ap.1);
-            if p.iter().any(|(&o, &op)| o != a && near(op, opp)) {
-                halves.push((a, r, ((ap.0 - cp.0) / r, (ap.1 - cp.1) / r)));
-            }
-        }
+        let halves = half_axes.of(c, cp);
         for (i, h1) in halves.iter().enumerate() {
             for h2 in &halves[i + 1..] {
                 let dot = h1.2 .0 * h2.2 .0 + h1.2 .1 * h2.2 .1;
@@ -1152,9 +1222,10 @@ fn read_ellipses(sk: &mut Sketch, on: &IndexMap<u16, Vec<u32>>) {
     use std::f64::consts::PI;
     let p = sk.points.clone();
     let near = |a: (f64, f64), b: (f64, f64)| hypot(a, b) < TOL;
+    let half_axes = HalfAxes::new(if on.is_empty() { None } else { Some(&p) });
     for (cid, ps) in on {
         let ps: Vec<u32> = dedup(ps);
-        let Some((c, m, r, dir)) = fit_ellipse(&p, &ps) else {
+        let Some((c, m, r, dir)) = fit_ellipse(&half_axes, &ps) else {
             sk.problems.push(format!("ellipse {cid}: not read ({} points on it; its centre and axes not found)", ps.len()));
             continue;
         };
@@ -1527,6 +1598,31 @@ mod recorded_arc_tests {
         assert_eq!(sk.circles, [(2, 1.0), (1, 1.0)]);
     }
 
+    #[test]
+    fn late_construction_circle_releases_the_recorded_centre() {
+        let mut sk = Sketch::new("synthetic", 0);
+        sk.points.extend([
+            (2, (0.0, 0.133)),
+            (4, (-0.007784019086240263, 0.05511946597354502)),
+            (5, (-0.014, 0.05321904989284723)),
+            (6, (-0.00013358103853597716, 0.05745843961132692)),
+        ]);
+        sk.centre_of = [(2, 1), (4, 0), (5, 2), (6, 0)].into_iter().collect();
+        sk.circle_markers.extend([4, 6]);
+        sk.circles = vec![(5, 0.0065), (2, 0.07554167849504934)];
+        sk.srec_geom.insert(("arc".into(), 2), (4, 4, Some(5)));
+        sk.srec_geom.insert(("arc".into(), 3), (6, 6, Some(5)));
+
+        recorded_arc_centres(&mut sk);
+        assert_eq!(sk.circles[1], (2, 0.07554167849504934));
+
+        sk.circles.push((2, 0.081));
+        sk.construction_circles.insert(2);
+        recorded_arc_centres(&mut sk);
+        assert_eq!(sk.circles[1].0, 5);
+        assert!((sk.circles[1].1 - 0.0145).abs() < 1e-12);
+    }
+
     fn sketch() -> Sketch {
         let mut sk = Sketch::new("synthetic", 0);
         sk.points.extend([(1, (3.0, -4.0)), (2, (3.0, 4.0)), (3, (3.0, 0.0)),
@@ -1703,7 +1799,7 @@ fn counted_centres(sk: &mut Sketch, curves: &IndexMap<(String, u16), Vec<u32>>) 
 }
 
 /// Lines, arcs and circles from the curves read, with each arc's and circle's centre.
-fn place_curves(sk: &mut Sketch, curves: &IndexMap<(String, u16), Vec<u32>>, plain: &[u32]) {
+fn place_curves(sk: &mut Sketch, curves: &IndexMap<(String, u16), Vec<u32>>, plain: &[u32], straight: &HashSet<(u32, u32)>) {
     let p = sk.points.clone();
     let d = |a: u32, c: u32| hypot(p[&a], p[&c]);
     let mut used: HashSet<u32> = HashSet::new();
@@ -1842,6 +1938,13 @@ fn place_curves(sk: &mut Sketch, curves: &IndexMap<(String, u16), Vec<u32>>, pla
                 sk.problems.push(format!("line {cid} has {} end points", ps.len()));
             }
         } else if ps.len() == 1 || ps.len() == 2 {
+            // a centred rectangle's side read as an arc: the centre is as far from one of its ends
+            // as from the other, so only the curve records say it is straight
+            if ps.len() == 2 && !curves.contains_key(&(LINE.to_string(), *cid)) && straight.contains(&(ps[0].min(ps[1]), ps[0].max(ps[1]))) {
+                sk.lines.push((ps[0], ps[1]));
+                sk.curve_of.insert(("arc".into(), *cid), format!("l{}", sk.lines.len()));
+                continue;
+            }
             let Some(c) = centre_for(&ps, &used) else {
                 // two ends and no point of the sketch as far from one as from the other: a line
                 // whose handle tag was taken for an arc's (a rectangle's four sides with their
@@ -1881,7 +1984,7 @@ pub fn py_list(v: &[u32]) -> String {
 /// the point it was read through, the one point at a dimensioned radius is its centre (see the Python).
 fn dimensioned_circles(sk: &mut Sketch) {
     let mut radii: Vec<f64> = sk.dims.iter().filter(|d| d.cls == "sgCircleDim" && d.value != 0.0).map(|d| d.value.abs() / 2.0).collect();
-    radii.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    radii.sort_by(f64::total_cmp);
     radii.dedup();
     if radii.is_empty() {
         return;
@@ -4123,6 +4226,32 @@ pub(super) enum Ent {
     E(u16, u16, [u16; 6]),
 }
 
+/// The pairs of points the curve records join with a drawn straight line and with no arc.
+fn drawn_straight(b: &[u8], s: usize, e: usize) -> HashSet<(u32, u32)> {
+    let mut seen = HashSet::new();
+    let ids: Vec<Option<u32>> = entities(b, s, e).iter().filter_map(|x| match x {
+        Ent::P(id, _, _, located) => Some((*located && *id != 0xFFFF_FFFF && seen.insert(*id)).then_some(*id)),
+        _ => None,
+    }).collect();
+    let at = |k: u16| ids.get(k as usize).copied().flatten();
+    let (mut lines, mut rounds) = (HashSet::new(), HashSet::new());
+    for x in entities_on(b, s, e, true, None) {
+        let (a, c, flag, round) = match x {
+            Ent::S(_, a, c, flag, tail) => (a, c, flag, tail[1] == 0xFFFE),
+            Ent::E(a, c, tail) => (a, c, 0, tail[1] == 0xFFFE),
+            Ent::P(..) => continue,
+        };
+        let (Some(p), Some(q)) = (at(a), at(c)) else { continue };
+        if round {
+            rounds.insert((p.min(q), p.max(q)));
+        } else if flag == 1 && p != q {
+            lines.insert((p.min(q), p.max(q)));
+        }
+    }
+    lines.retain(|x| !rounds.contains(x));
+    lines
+}
+
 /// The line at each position of the sketch's list of curve records, by which newer files name
 /// lines in dimensions: (first end, last end, whether it lies on a model edge, whether it is
 /// construction), None for a curve that is no line read.
@@ -4581,6 +4710,22 @@ fn recover_closed_record_profile(b: &[u8], sk: &mut Sketch, s: usize, e: usize) 
         return;
     }
 
+    // Segment flags are read later. Preserve a handle's construction line only
+    // when an explicit straight record marks its ends as construction and no
+    // normal record contradicts that flag.
+    let pair = |a: u32, c: u32| (a.min(c), a.max(c));
+    let mut construction_pairs = HashSet::new();
+    let mut normal_pairs = HashSet::new();
+    for ent in &ents {
+        let Ent::S(_, a, c, flag, tail) = ent else { continue };
+        if tail[1] == 0xFFFE || !matches!(*flag, 0 | 1) { continue; }
+        let (Some(a), Some(c)) = (point(*a), point(*c)) else { continue };
+        if a == c { continue; }
+        if *flag == 1 { normal_pairs.insert(pair(a, c)); }
+        else { construction_pairs.insert(pair(a, c)); }
+    }
+    construction_pairs.retain(|p| !normal_pairs.contains(p));
+
     let old_curve_of = sk.curve_of.clone();
     let mut aliases: IndexMap<(String, u16), String> = IndexMap::new();
     let mut keep_lines = Vec::new();
@@ -4600,14 +4745,14 @@ fn recover_closed_record_profile(b: &[u8], sk: &mut Sketch, s: usize, e: usize) 
             for (key, token) in &old_curve_of {
                 if index(token, 'l', sk.lines.len()) == Some(i) { aliases.insert(key.clone(), format!("l{}", n + 1)); }
             }
-        } else if sk.construction.contains(&i) {
+        } else if sk.construction.contains(&i) || construction_pairs.contains(&pair(edge.0, edge.1)) {
             keep_lines.push(edge);
             keep_construction.insert(lines.len() + keep_lines.len() - 1);
             for (key, token) in &old_curve_of {
                 if index(token, 'l', sk.lines.len()) == Some(i) { aliases.insert(key.clone(), format!("l{}", lines.len() + keep_lines.len())); }
             }
         } else { return; }
-        if !sk.curve_of.values().any(|token| index(token, 'l', sk.lines.len()) == Some(i)) && !sk.construction.contains(&i) { return; }
+        if !sk.curve_of.values().any(|token| index(token, 'l', sk.lines.len()) == Some(i)) && !sk.construction.contains(&i) && !construction_pairs.contains(&pair(edge.0, edge.1)) { return; }
     }
     for i in 0..sk.arcs.len() {
         let edge = sk.arcs[i];
@@ -5435,6 +5580,49 @@ mod segment_tests {
     }
 
     #[test]
+    fn closed_profile_preserves_only_explicit_construction_handles() {
+        fn point_at(id: u32, x: f64, y: f64) -> Vec<u8> {
+            let mut p = point(id);
+            let n = p.len();
+            p[n - 16..n - 8].copy_from_slice(&x.to_le_bytes());
+            p[n - 8..].copy_from_slice(&y.to_le_bytes());
+            p
+        }
+        fn segment(cid: u32, a: u16, c: u16, flag: u16) -> Vec<u8> {
+            let mut p = point(cid);
+            p.truncate(p.len() - 18);
+            p.extend(a.to_le_bytes());
+            p.extend(c.to_le_bytes());
+            p.extend(flag.to_le_bytes());
+            p.extend([0; 26]);
+            p
+        }
+        for flag in [0, 1] {
+            let coords = [(1, 0.0, 0.0), (2, 1.0, 0.0), (3, 1.0, 1.0),
+                          (4, 0.0, 1.0), (5, 2.0, 0.0), (6, 3.0, 0.0)];
+            let mut b = Vec::new();
+            let mut sk = Sketch::new("S", 0);
+            for (id, x, y) in coords {
+                b.extend(point_at(id, x, y));
+                sk.points.insert(id, (x, y));
+            }
+            for (cid, a, c) in [(1, 0, 1), (2, 1, 2), (3, 2, 3), (4, 3, 0)] {
+                b.extend(segment(cid, a, c, 1));
+            }
+            b.extend(segment(5, 4, 5, flag));
+            sk.lines = vec![(1, 2), (2, 3), (3, 4), (5, 6)];
+            for i in 0..4 { sk.curve_of.insert(("line".into(), i), format!("l{}", i + 1)); }
+            recover_closed_record_profile(&b, &mut sk, 0, b.len());
+            assert_eq!(!sk.srec_of.is_empty(), flag == 0);
+            if flag == 0 {
+                assert_eq!(sk.lines.last(), Some(&(5, 6)));
+                assert!(sk.construction.contains(&4));
+                assert_eq!(sk.curve_of.get(&("line".into(), 3)).map(String::as_str), Some("l5"));
+            }
+        }
+    }
+
+    #[test]
     fn closed_profile_accepts_coincident_arc_centers_with_distinct_ids() {
         fn point_at(id: u32, x: f64, y: f64) -> Vec<u8> {
             let mut p = point(id);
@@ -6153,5 +6341,22 @@ mod placed_point_tests {
         assert_eq!([16, 17, 18, 19].map(|id| sk.points[&id]), [(-0.0254, 0.0225), (1.0, 1.0), (0.0, 1.0), (0.0, 0.0)]);
         let curves: Vec<_> = entities(&b, 0, b.len()).into_iter().filter_map(|x| match x { Ent::S(id, a, c, flag, _) => Some((id, a, c, flag)), _ => None }).collect();
         assert_eq!(curves, vec![(16, 30, 6, 1), (17, 30, 6, 0)]);
+    }
+}
+
+#[cfg(test)]
+mod straight_side_tests {
+    use super::*;
+
+    #[test]
+    fn a_side_the_records_draw_straight_is_a_line_though_a_centre_fits() {
+        // a square's side about its centre, numbered as an arc by its handles
+        let curves: IndexMap<(String, u16), Vec<u32>> = [((ARC.to_string(), 0), vec![1, 2])].into_iter().collect();
+        for (straight, lines, arcs) in [(HashSet::from([(1, 2)]), 1, 0), (HashSet::new(), 0, 1)] {
+            let mut sk = Sketch::new("s", 0);
+            sk.points.extend([(1, (-0.01, 0.01)), (2, (0.01, 0.01)), (3, (0.0, 0.0))]);
+            place_curves(&mut sk, &curves, &[3], &straight);
+            assert_eq!((sk.lines.len(), sk.arcs.len()), (lines, arcs));
+        }
     }
 }

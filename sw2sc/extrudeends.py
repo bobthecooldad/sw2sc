@@ -157,6 +157,16 @@ def _add_recorded_planes(f, sketch) -> None:
     for frame in frames:
         if frame not in kept:
             kept.append(frame)
+    # A referenced plane can carry the opposite normal to an unreversed
+    # extrusion's recorded depth. Try its other orientation as well, keeping
+    # the in-plane Y axis and the source's base point.
+    if getattr(f, "reverse_direction", None) is False and getattr(f, "depth_end", None):
+        opposite = []
+        for axes, origin in kept:
+            if _dot(f.depth_end[1], axes[2]) < 0:
+                neg = lambda v: tuple(-x + 0.0 for x in v)  # noqa: E731
+                opposite.append(((neg(axes[0]), axes[1], neg(axes[2])), origin))
+        kept = [p for p in opposite if p not in kept] + kept
     sketch.planes = [(frame, o, "the base point of its extrusion's depth") for frame, o in kept] + list(sketch.planes)
 
 
@@ -193,6 +203,18 @@ def _annotate_depths(b: bytes, feats: list, offsets: list) -> None:
         sk = sketches.get(f.profile)
         if sk and sk.sketch.planes and not any(fits_depth([f], f.profile, q[:2]) for q in sk.sketch.planes):
             _add_recorded_planes(f, sk.sketch)
+    # Copies of a shared sketch with no depth record inherit its plane
+    # candidates after the original has been placed from its depth record.
+    sketches = {f.name: f.sketch for f in feats if f.kind == "sketch" and f.sketch}
+    explicit = {f.profile for f in feats if getattr(f, "depth_end", None)}
+    for name, sk in sketches.items():
+        base, sep, suffix = name.rpartition("<")
+        if not sep or not suffix.endswith(">") or not suffix[:-1].isdigit() or base not in sketches or name in explicit:
+            continue
+        if not sk.planes or not sk.planes[0][2].startswith("shared sketch: "):
+            continue
+        inherited = [(axes, origin, f"shared sketch: {base}'s {how}") for axes, origin, how in sketches[base].planes]
+        sk.planes = inherited + [p for p in sk.planes if p[:2] not in [q[:2] for q in inherited]]
 
 
 def _second_side(b: bytes, f, end: int) -> float | None:

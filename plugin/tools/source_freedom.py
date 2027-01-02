@@ -25,9 +25,22 @@ class Equations:
         self.at = {p[0]: (p[1], p[2]) for p in sketch["points"]}
         self.raw, self.lines, self.rounds = (sketch.get(k) or [] for k in ("raw_points", "record_lines", "record_rounds"))
         self.arcs = sketch["arcs"]
+        self.sketch = sketch
+        self.curves = {(kind, h): cid for kind, h, cid in sketch.get("curve_of", [])}
         self.rows = []
 
     def names(self, kind, h):
+        # Relation handles name sketch curves, while dimension handles use the
+        # record list. Their numbering can differ.
+        if kind == "line" and (cid := self.curves.get((kind, h))) is not None:
+            if not cid.startswith("l") or not cid[1:].isdigit():
+                raise Unknown(f"{kind} {h}")
+            i = int(cid[1:]) - 1
+            if not 0 <= i < len(self.sketch["lines"]):
+                raise Unknown(f"{kind} {h}")
+            a, b = self.sketch["lines"][i]
+            matching = [r for r in self.lines if r and set(r[:2]) == {a, b}]
+            return LINES, (a, b, any(r[2] for r in matching), i in self.sketch["construction"])
         rows = {POINTS: self.raw, LINES: self.lines, ROUNDS: self.rounds}.get(KIND.get(kind, kind))
         got = rows[h] if rows is not None and 0 <= h < len(rows) else None
         if got is None or KIND.get(kind, kind) == POINTS and got not in self.at:
@@ -157,6 +170,35 @@ class Equations:
         raise Unknown(f"{cls} measures something else")
 
 
+
+class RecordRelations(Equations):
+    """Read relation handles in record order when the sketch establishes that numbering."""
+    def names(self, kind, h):
+        return super().names({"line": LINES, "arc": ROUNDS}.get(kind, kind), h)
+
+
+def relation_equations(sketch):
+    """Choose record numbering only when every relation holds and the other reading contradicts it."""
+    def evidence(cls):
+        eq = cls(sketch)
+        bad = unknown = 0
+        for kind, groups in sketch["relations"]:
+            for group in groups:
+                eq.rows.clear()
+                try:
+                    eq.relation(kind, group)
+                    if any(abs(f(*(eq.at[p] for p in points))) > HOLDS for points, f, _ in eq.rows):
+                        bad += 1
+                except (Unknown, KeyError, IndexError, TypeError, ValueError, StopIteration):
+                    unknown += 1
+        return bad, unknown
+
+    bad, unknown = evidence(RecordRelations)
+    if bad == 0 and unknown == 0 and evidence(Equations)[0] > 0:
+        return RecordRelations(sketch)
+    return Equations(sketch)
+
+
 def level(p, q):
     return p[1] - q[1]
 
@@ -210,6 +252,170 @@ def profile(sketch):
     return points, own("circles", "construction_circles")
 
 
+def non_profile_point_distance(sketch, name):
+    """Return (placed point, other point) for a distance to a point outside all sketch curves."""
+    if any(sketch.get(key) for key in ("splines", "ellipses", "conics", "spatial_lines",
+                                      "spatial_points", "problems", "dropped", "texts")):
+        return None
+    try:
+        eq = Equations(sketch)
+        dim, = (d for d in sketch["dims"] if d[0] == name)
+        if dim[1] != "sgPntPntDist" or len(dim[3]) != 2 or any(k != POINTS for k, _ in dim[3]):
+            return None
+        ends = tuple(eq.names(k, h)[1] for k, h in dim[3])
+        if dim[2] <= HOLDS or abs(math.dist(*(eq.at[p] for p in ends)) - dim[2]) > HOLDS:
+            return None
+        used = {p for key in ("lines", "arcs") for curve in sketch[key] for p in curve}
+        used.update(p for p, _ in sketch["circles"])
+        used.update(p for refs in (eq.lines, eq.rounds) for row in refs if row for p in row[:2])
+        def names_point(handle, pid):
+            k, h = handle
+            return k in (POINTS, "point") and 0 <= h < len(eq.raw) and eq.raw[h] == pid
+
+        candidates = [p for p in ends if p in sketch["placed_points"] and p not in used]
+        if len(candidates) != 1:
+            return None
+        moving, = candidates
+        anchor = ends[1] if moving == ends[0] else ends[0]
+        if any(names_point(h, moving) for d in sketch["dims"] if d is not dim for h in d[3]):
+            return None
+        for kind, groups in sketch["relations"]:
+            for group in groups:
+                if not any(names_point(h, moving) for h in group):
+                    continue
+                guides = [eq.names(k, h)[1] for k, h in group if k in (LINES, "line")]
+                # It can slide on a construction line from the same anchor.
+                # A coincidence or midpoint would tie it to another point.
+                if (kind != 9 or len(group) != 2 or len(guides) != 1
+                        or not guides[0][3] or anchor not in guides[0][:2]):
+                    return None
+        return moving, anchor
+    except (Unknown, KeyError, IndexError, TypeError, ValueError):
+        pass
+    return None
+
+
+def auxiliary_distance(sketch, name, change=0.01):
+    """Return the endpoints of a distance that can vary with all curves held fixed.
+
+    The endpoints must be auxiliary points or belong only to construction lines.
+    Relations involving them are solved with every other source point held. This
+    also covers points sliding on a circle or fixed at the middle of an arc.
+    """
+    if any(sketch.get(k) for k in ("splines", "ellipses", "conics", "spatial_lines",
+                                   "spatial_points", "problems", "dropped", "texts")):
+        return None
+    try:
+        eq = relation_equations(sketch)
+        dim, = (d for d in sketch["dims"] if d[0] == name)
+        if dim[1] != "sgPntPntDist" or len(dim[3]) != 2 or any(k != POINTS for k, _h in dim[3]):
+            return None
+        ends = tuple(eq.names(*h)[1] for h in dim[3])
+        if len(set(ends)) != 2 or dim[2] <= HOLDS or abs(math.dist(*(eq.at[p] for p in ends)) - dim[2]) > HOLDS:
+            return None
+        moving = set(ends)
+        # A point defining a round or a non-construction line can move the profile.
+        # Construction lines may move with the points, subject to their relations.
+        if (moving.intersection(sketch.get("fixed_points") or [])
+                or any(math.hypot(*eq.at[p]) < 1e-12 for p in moving)
+                or any(moving.intersection(a) for a in sketch["arcs"])
+                or any(moving.intersection(line) for i, line in enumerate(sketch["lines"])
+                       if i not in sketch["construction"])
+                or any(c in moving for c, _r in sketch["circles"])):
+            return None
+        if any(r and moving.intersection(r[:2]) for r in eq.rounds):
+            return None
+        if any(r and r[2] and moving.intersection(r[:2]) for r in eq.lines):
+            return None
+
+        def touches(handles):
+            for kind, h in handles:
+                try:
+                    k, obj = eq.names(kind, h)
+                except Unknown:
+                    continue  # An unrelated missing record is never used as an equation.
+                if k == POINTS and obj in moving or k in (LINES, ROUNDS) and moving.intersection(obj[:2]):
+                    return True
+            return False
+
+        for kind, groups in sketch["relations"]:
+            for group in groups:
+                if touches(group):
+                    if kind == 17:
+                        return None
+                    eq.relation(kind, group)
+        for other, cls, value, handles in sketch["dims"]:
+            if other != name and touches(handles):
+                eq.dimension(cls, value, handles)
+        at = len(eq.rows)
+        eq.dimension(dim[1], dim[2], dim[3])
+        if len(eq.rows) != at + 1 or any(abs(f(*(eq.at[p] for p in pts))) > HOLDS for pts, f, _ in eq.rows):
+            return None
+        fixed = set(eq.at) - moving
+        step = max(abs(dim[2]) * change, 0.00005)
+        if any(_solves(eq, fixed, at, s) for s in (step, -step)):
+            return ends
+    except (Unknown, KeyError, IndexError, TypeError, ValueError, StopIteration):
+        pass
+    return None
+
+
+def internal_circle(sketch, name, feature):
+    """Find an inner circle whose two adjacent regions the source selected.
+
+    Its diameter or radius can change while their union stays the same. Require
+    concentric circles, a clear annulus, and explicit selections on both sides.
+    """
+    if any(sketch.get(k) for k in ("splines", "ellipses", "conics", "spatial_lines", "problems", "dropped", "texts")):
+        return None
+    try:
+        dim, = (d for d in sketch["dims"] if d[0] == name)
+        if dim[1] != "sgCircleDim" or len(dim[3]) != 1 or dim[3][0][0] != ROUNDS:
+            return None
+        curve_of = {(kind, h): cid for kind, h, cid in sketch["curve_of"]}
+        inner = curve_of.get(("arc", dim[3][0][1]))
+        if not inner or not inner.startswith("c"):
+            return None
+        circles = {f"c{i + 1}": (c, r) for i, (c, r) in enumerate(sketch["circles"])
+                   if i not in sketch["construction_circles"]}
+        center, radius = circles[inner]
+        at = {p[0]: p[1:3] for p in sketch["points"]}
+        if radius <= HOLDS or min(abs(abs(dim[2]) - radius), abs(abs(dim[2]) - 2 * radius)) > HOLDS:
+            return None
+        outer = [(r, cid) for cid, (c, r) in circles.items() if cid != inner and c == center and r > radius + HOLDS]
+        if not outer:
+            return None
+        r, outer = min(outer)
+
+        def line_distance(a, b):
+            a, b, c = at[a], at[b], at[center]
+            v = [b[i] - a[i] for i in (0, 1)]
+            vv = sum(x * x for x in v)
+            t = max(0, min(1, sum((c[i] - a[i]) * v[i] for i in (0, 1)) / vv)) if vv else 0
+            return math.dist(c, [a[i] + t * v[i] for i in (0, 1)])
+
+        # Other drawn curves must stay outside the enclosing disk. Full-circle
+        # bounds on arcs are conservative and avoid guessing about their trims.
+        if any(abs(math.dist(at[c], at[center]) - rr) < r - HOLDS
+               for cid, (c, rr) in circles.items() if cid not in (inner, outer)):
+            return None
+        if any(line_distance(a, b) < r - HOLDS for i, (a, b) in enumerate(sketch["lines"])
+               if i not in sketch["construction"]):
+            return None
+        if any(abs(math.dist(at[c], at[center]) - math.dist(at[c], at[a])) < r - HOLDS
+               for i, (a, _b, c) in enumerate(sketch["arcs"]) if i not in sketch["arc_construction"]):
+            return None
+        regions = feature.get("regions") or feature.get("edge_regions") or []
+        inside = [[[inner, "inside"]], [[outer, "inside"]]]
+        if any(region not in regions for region in inside):
+            return None
+        if any(region not in inside and [outer, "outside"] not in region for region in regions):
+            return None
+        return inner, outer
+    except (KeyError, IndexError, TypeError, ValueError, StopIteration):
+        return None
+
+
 def shapes_nothing(sketch, name, change=0.01):
     """Whether dimension `name` can change by that share, up or down, while every relation and the other
     dimensions settle the sketch's whole profile."""
@@ -217,7 +423,7 @@ def shapes_nothing(sketch, name, change=0.01):
         held, circles = profile(sketch)
         if not held and not circles:
             return False        # the sketch only places points, and any of them may be a hole
-        eq = Equations(sketch)
+        eq = relation_equations(sketch)
         fixed = {p for p, at in eq.at.items() if math.hypot(*at) < 1e-12}
         for a, b, edge, _axis in (ln for ln in eq.lines if ln):
             fixed |= {a, b} if edge else set()

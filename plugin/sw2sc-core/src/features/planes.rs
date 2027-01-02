@@ -347,6 +347,51 @@ pub(crate) fn sketch_transforms(b: &[u8], from: usize, to: usize) -> Vec<Frame> 
     out
 }
 
+/// One stored transform ending at `end`, and where it starts: a byte that says whether it turns, the
+/// rotation by rows if so, a translation in metres and a scale of 1.
+fn stored_transform(b: &[u8], end: usize) -> Option<(usize, Frame)> {
+    if end > b.len() || b.get(end.checked_sub(8)?..end)? != 1.0_f64.to_le_bytes() {
+        return None;
+    }
+    let t: V3 = f64s(b, end.checked_sub(32)?);
+    if !t.iter().all(|c| c.is_finite() && c.abs() < 100.0) {
+        return None;
+    }
+    if let Some(start) = end.checked_sub(105).filter(|&s| b[s] == 1) {
+        let w: [f64; 9] = f64s(b, start + 1);
+        let axes: [V3; 3] = [[w[0], w[3], w[6]], [w[1], w[4], w[7]], [w[2], w[5], w[8]]];
+        let square = [(0, 1), (0, 2), (1, 2)].iter().all(|&(i, j)| dot(&axes[i], &axes[j]).abs() < 1e-9);
+        if square && axes.iter().all(|a| (dot(a, a) - 1.0).abs() < 1e-9) && (dot(&cross(&axes[0], &axes[1]), &axes[2]) - 1.0).abs() < 1e-9 {
+            return Some((start, (axes, t)));
+        }
+    }
+    let start = end.checked_sub(33)?;
+    (b[start] == 0).then_some((start, ([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], t)))
+}
+
+/// The sketch's own place in the model, from the transforms that close its record between `from` and
+/// `to`: either one and the bytes 0 0 0, or one, the bytes 0 1 0, a second and a 0; then a number
+/// from 2 to 4 and a small negative one. The first takes the model to the sketch. The second is a
+/// half turn or nothing, and does not place the sketch: the point an extrude measures its depth
+/// from lies on the sketch's curves without it, and off them with it.
+pub(crate) fn own_transform(b: &[u8], from: usize, to: usize) -> Option<Frame> {
+    let closes = |p: usize| b.get(p..p + 11).is_some_and(|x| {
+        (2..=4).contains(&x[0]) && x[1..4] == [0; 3] && x[4] >= 0xF0 && x[5..8] == [0xFF; 3] && x[8..] == [0; 3]
+    });
+    (from..to.min(b.len())).rev().filter(|&p| closes(p)).find_map(|p| {
+        let (r, t) = match p.checked_sub(3).filter(|&q| b[q..p] == [0; 3]).and_then(|q| stored_transform(b, q)) {
+            Some((_, only)) => only,
+            None => {
+                let (start, _) = p.checked_sub(1).filter(|&q| b[q] == 0).and_then(|q| stored_transform(b, q))?;
+                let first = start.checked_sub(3).filter(|&q| b[q..start] == [0, 1, 0])?;
+                stored_transform(b, first)?.1
+            }
+        };
+        // (0.0 - x, so that no coordinate is a negative zero)
+        Some((r, [0, 1, 2].map(|k| 0.0 - (t[0] * r[0][k] + t[1] * r[1][k] + t[2] * r[2][k]))))
+    })
+}
+
 /// A face-plane record's data at s0: origin, the face's normal, a flag byte, then the sketch's
 /// x, y and z axes. The sketch faces out of the face: its normal is the face's, y = normal x x.
 /// The full face record stores the rotation by columns and the translation in
@@ -995,5 +1040,61 @@ mod name_tests {
         assert_eq!(name(&b, &r), None);
         assert_eq!(listed_name(&b, &r, &listed("another")), None);
         assert_eq!(listed_name(&b, &r, &listed(text)).as_deref(), Some(text));
+    }
+}
+
+#[cfg(test)]
+mod own_transform_tests {
+    use super::*;
+
+    const TOP: [V3; 3] = [[1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]];
+    const HALF_TURN: [V3; 3] = [[-1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, 1.0]];
+    const CLOSE: [u8; 11] = [4, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0];
+
+    fn stored(axes: Option<[V3; 3]>, t: V3) -> Vec<u8> {
+        let mut b = vec![u8::from(axes.is_some())];
+        if let Some(a) = axes {
+            b.extend((0..3).flat_map(|k| [a[0][k], a[1][k], a[2][k]]).flat_map(f64::to_le_bytes));
+        }
+        b.extend(t.into_iter().chain([1.0]).flat_map(f64::to_le_bytes));
+        b
+    }
+
+    fn record(parts: &[&[u8]]) -> Vec<u8> {
+        let mut b = vec![7; 120];
+        b.extend(parts.concat());
+        b.extend([9; 2500]);        // (what else the record holds after it)
+        b
+    }
+
+    fn near(a: Frame, b: Frame) -> bool {
+        a.0.iter().flatten().chain(&a.1).zip(b.0.iter().flatten().chain(&b.1)).all(|(x, y)| (x - y).abs() < 1e-12)
+    }
+
+    #[test]
+    fn one_transform_places_the_sketch_far_from_the_end_of_its_record() {
+        let b = record(&[&stored(Some(TOP), [0.0, 0.0, -0.01]), &[0; 3], &CLOSE]);
+        assert!(near(own_transform(&b, 0, b.len()).unwrap(), (TOP, [0.0, 0.01, 0.0])));
+    }
+
+    #[test]
+    fn one_that_does_not_turn_is_stored_without_a_rotation() {
+        let b = record(&[&stored(None, [0.002, 0.0, 0.0]), &[0; 3], &CLOSE]);
+        assert!(near(own_transform(&b, 0, b.len()).unwrap(), ([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], [-0.002, 0.0, 0.0])));
+    }
+
+    #[test]
+    fn the_first_of_two_places_the_sketch() {
+        let b = record(&[&stored(Some(TOP), [0.0, 0.0, -0.01]), &[0, 1, 0], &stored(Some(HALF_TURN), [0.0; 3]), &[0], &CLOSE]);
+        assert!(near(own_transform(&b, 0, b.len()).unwrap(), (TOP, [0.0, 0.01, 0.0])));
+    }
+
+    #[test]
+    fn a_transform_nothing_closes_is_not_the_sketchs() {
+        let b = record(&[&stored(Some(TOP), [0.0; 3]), &[5; 14]]);
+        assert!(own_transform(&b, 0, b.len()).is_none());
+        // (nor one cut off at the start)
+        let cut = [&stored(Some(TOP), [0.0; 3])[60..], &[0; 3], &CLOSE].concat();
+        assert!(own_transform(&cut, 0, cut.len()).is_none_or(|f| f.0 != TOP));
     }
 }

@@ -15,10 +15,10 @@ def point(pid, x, y):
     return bytes(out)
 
 
-def segment(cid, a, c, center=None):
+def segment(cid, a, c, center=None, flag=1):
     out = bytearray(point(cid, 0., 0.)[:-18])
     k = len(out)
-    out.extend(struct.pack("<HHH", a, c, 1))
+    out.extend(struct.pack("<HHH", a, c, flag))
     out.extend(bytes(26))
     if center is not None:
         struct.pack_into("<HH", out, k + 20, center, 0xFFFE)
@@ -50,6 +50,24 @@ class ClosedRecordCenters(unittest.TestCase):
         self.assertEqual(sk.lines, [])
         self.assertEqual(sk.arcs, [(9, 10, 11), (12, 13, 3)])
         self.assertEqual(sk.srec_of, {})
+
+    def test_explicit_construction_record_preserves_a_handle_during_recovery(self):
+        coords = [(1, 0., 0.), (2, 1., 0.), (3, 1., 1.), (4, 0., 1.),
+                  (5, 2., 0.), (6, 3., 0.)]
+        for flag, recovered in [(0, True), (1, False)]:
+            data = b"".join(point(*p) for p in coords)
+            data += b"".join(segment(*s) for s in [(1, 0, 1), (2, 1, 2), (3, 2, 3), (4, 3, 0)])
+            data += segment(5, 4, 5, flag=flag)
+            sk = Sketch("S", 0)
+            sk.points = {pid: (x, y) for pid, x, y in coords}
+            sk.lines = [(1, 2), (2, 3), (3, 4), (5, 6)]
+            sk.curve_of = {("line", i): f"l{i + 1}" for i in range(4)}
+            sketchread._recover_closed_record_profile(data, sk, 0, len(data))
+            self.assertEqual(bool(sk.srec_of), recovered)
+            if recovered:
+                self.assertEqual(sk.lines[-1], (5, 6))
+                self.assertEqual(sk.construction, {4})
+                self.assertEqual(sk.curve_of[("line", 3)], "l5")
 
 
 if __name__ == "__main__":

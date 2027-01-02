@@ -5,6 +5,164 @@ Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
 
+- Leave a shell unsupported when its record names no opening face.
+- Read picked sketch regions with a side the sketch has no curve for, from the box each region's
+  record keeps: 10 more extrudes on the test parts are read. A curve recorded twice is read too.
+- Place each sketch by the transform it keeps, so sketches on the Top plane and turned planes no
+  longer come out on the Front plane. Checked shapes that match without the saved solid rose from
+  21 to 36 on the test parts.
+- A part converts from what its file records alone. The saved solid no longer chooses between
+  readings, corrects sketches, recognises sheet metal, colours faces or stands in when the tree
+  fails: it is for checking afterwards. A feature that doesn't build is left suppressed or out, and
+  named. Of 136 parts that passed before, 21 pass now; the rest show what is not yet read directly.
+  Assemblies and parts with no feature history still use their saved bodies.
+- Weldment members are reported as not converted: their anchor, corner and up direction were
+  assumed, not read.
+- Stop a command-line rebuild after 270 seconds, so a slow part still gets its report and design.
+- An extrude the file records as up to next is written as SolidCraft's up to next, not as a depth
+  guessed from the part's flat faces.
+- Read a draft whose neutral plane is a face of an earlier feature.
+- An extrusion that ends at a sketch point, one way or both, takes its depths from where the file
+  says those points lie (10 private parts have one; a washer among them now rebuilds from its features).
+- Read an extended surface and write it where its picked edges and distance resolve.
+- Separate pieces that an imported part keeps as shells of one region are written as solids of their
+  own, not as hollows in the largest piece. Such a part had a wrong volume, or opened with none.
+- Where a four-edge blend face misses its own edges, fit it through them, so SolidCraft keeps the
+  face and the part opens as a solid.
+- Read a revolved surface with its thicken, and an offset surface, where the recorded picks resolve.
+- Read edge flanges that pick a repeated single face, and the faces a hem picks.
+- Skip a search for a round's or chamfer's edges that one feature's edges alone rule out. Two
+  private parts that took over 90 seconds take 7 and 19.
+- Read weldment members and absorb weldment containers; write `frame_member` where the path and
+  profile orientation are established.
+- Read a picked region whose outline and holes are written as one run where they have several curves
+  each, not only whole circles, and one whose last piece is left out with no other piece of that curve
+  (Python too; it had neither). Five private parts have the first and one, a gear, the second: the gear
+  now rebuilds from its features.
+- A feature suppressed in the configuration read is left out of a part's tree, as it is in the saved solid.
+- Read the transform that places a sketch wherever it is in the sketch's record, and the first of
+  the two where it has two. Of 419 private parts, 23 more match their saved solid.
+- A shell opens several faces where the part keeps little of them, not only one.
+- Edges of long threads and coils follow every turn: a curve taken from a surface was sampled at
+  too few points, and a point of an intersection sent to another turn is no longer kept. Three
+  parts that opened as loose surfaces now open as solids.
+- Read a sketch of thousands of points without stalling in the search for ellipses (one private
+  part's sketch of 4,856 points took over 200 s, now about 7 s).
+- Tell regions between the same two circles apart where one circle is a model edge or was drawn again,
+  by the side the record gives (one private part now rebuilds from its features).
+- The memory limit of the conversion tools counts the processes a tool starts too: under a virtual
+  environment's `python.exe`, which only starts the real one, it never applied.
+- Read weldment members and absorb weldment containers; write `frame_member` where the path and
+  profile orientation are established.
+- Take a region curve number with no record, between two parts of one line, as that line, and tell
+  apart two regions of the same curves by their sides (34 parts have such sketches; none newly passes).
+- A cylinder face between two edges, one doubling back round it (a thread run out into its
+  shank), is written as parted bands where SolidCraft opens the part as loose surfaces otherwise.
+- A sweep's profile takes a plane that crosses its path, where the first one read lies along it.
+- A helix drawn after both of a cut sweep's sketches is read as going round the later circle.
+- A sweep whose path sketch another feature took up no longer stops the whole conversion.
+- A feature taken for an extrude where KeyWords lists another type is read as that type (seen
+  on a private part's half revolve); a part revolve or revolved cut whose angle record isn't found
+  takes KeyWords' angle rather than a full turn (seen on a private part's 40 degree cut).
+- Read a loft from the edge of an extrusion's cap to a sketch, where its records name only faces
+  beside that edge: the rebuild tries either cap. One local motor now rebuilds from its features.
+- Read a sketch-driven pattern whose points form a grid with the seed at a corner, as a rectangular pattern (neither test part passes yet).
+- A loft whose sketches each hold several circles takes one circle of each, where the writer
+  passed them all and SolidCraft refused the loft.
+- Write equal offset dimensions drawn on both sides of a centre line, also where a side is drawn
+  in several pieces; they were dropped.
+- Read sketch blocks: a profile made of its own curves with copies of a block placed and turned on
+  it is now read as one profile (19 local parts that used to open as their stored solid).
+- Refuse damaged or crafted files instead of crashing, looping or running out of memory (stream and chain lengths, curve and surface sizes, saved paths that climb out of the parts folder), and stop a fillet naming many sizes from building millions of combinations.
+- A rebuilt part with several touching bodies is no longer rejected by the shape check, which
+  paired a face of one body with the face of another in the same place.
+- Read a loft between a sketch and the end face of an earlier extrusion: the face's outline is
+  projected into a sketch and used as the profile. Such lofts were reported as unread.
+- A circular pattern whose feature record was taken for a face's id record is read: two private
+  gear parts had an unread pattern for it.
+- A circular pattern of fillets or chamfers whose copies fall on each other rounds each edge once,
+  as one feature: one private gear part now rebuilds with the right shape.
+- Read sketch text in more layouts, with several texts in one sketch and each character at its own
+  place, so lettering lands where the saved solid has it, and draw curved letters as the curve
+  the saved solid has.
+- Read a draft whose neutral plane is stored on its own (one public part; it does not pass yet).
+- Keep a centred rectangle's sides straight where the file's curve records draw them so; they were
+  read as arcs about the centre.
+- A thread cut into a bore of its own diameter keeps the bore and takes the source's thread form
+  and starting angle, where it was rebuilt as a narrower metric thread.
+- Compare faces without their body's name, which made matching multi-body parts read as different.
+- Take either side of a circle cut by a line through its centre, where the file names only the line and the circle.
+- Read a sketch that came in empty from the same configuration's other record of it: two public
+  parts now read their revolve, and one screw rebuilds with the right shape.
+- A configuration table or design table makes no solid and is no longer reported as an unread
+  feature (six public parts). It does not make any of them match by itself.
+- When every edge of a fillet lies between the same two faces, pick them by position: a
+  generated edge name changed with a sketch edit, and one public part now keeps its fillet.
+- Read an extrusion in two equal directions as two-sided when its records don't say which side
+  each depth is, and find the KeyWords entry of a feature with an apostrophe in its name (such a
+  cut was read as through all).
+- Fillet edges: pick the walls of thin extrudes, say which body the edges are on where two bodies
+  share edge names, and leave out edges a later fillet or chamfer names again. Two public parts now
+  build a fillet that was refused, matching the saved rounds; neither part matches in full yet.
+- Revolve about the sketch line the file records, where it can be read, instead of a guessed
+  default axis.
+- Re-check recorded circle centres after construction circles are read: one public bracket now
+  keeps all 25 sketch dimensions (its shape still differs).
+- Try the direction the file records first for a cut or boss that starts at an offset: one
+  public part rebuilds in about a third of the time.
+- Assembly import: a SolidCraft fastener used in place of a Toolbox part is named, and given the
+  part number, of the SolidWorks configuration (its designation), not SolidCraft's ISO name.
+- Recover parallel mates stored as two plain face references: 12 more joints on three public
+  assemblies, with no part moved.
+- Recover distance mates stored as two plain face references whose faces are the saved distance
+  apart: 18 more joints on three public assemblies, with no part moved.
+- Map GB fastener standards, more ISO and DIN ones and Toolbox ANSI inch parts to SolidCraft's
+  fasteners, and place a DIN or substitute part whose outside sizes differ instead of leaving it
+  out.
+- Read a From: Offset start on a through-all cut and keep the cut through all: one public part
+  (RJ45) now rebuilds from its features with its shape checked.
+- Recover coincident mates stored as two plain face references where the faces already meet: 36
+  more joints on two public assemblies, with no part moved.
+- Add a table from SolidWorks Toolbox fastener designations to SolidCraft 0.79.0's Insert
+  Fastener sizes, with its gaps (`sw2sc/fasteners.py`, `docs/fasteners.md`).
+- Assembly import writes SolidCraft's own fastener for a Toolbox part whose file is missing, or
+  whose size's solid the file doesn't hold, where it fills the box SolidWorks saved.
+- Read the feature tree of a Toolbox part from the configuration it was saved in: five public
+  fasteners that had no feature list now list their features.
+- Recover concentric mates whose two sides are stored as plain face references: eight more
+  joints on one public assembly, with every part staying where SolidWorks placed it.
+- Read end type 1 as through all on extruded bosses and cuts, instead of keeping a leftover
+  blind distance from the records.
+- Read the path of a curve-driven pattern from its one sketch reference when the path is a spline
+  or a sketch already used elsewhere.
+- Try a cut's sketch on its other recorded plane first when that takes the same volume and leaves
+  clearly more of the part's edges: lettering on one public part no longer comes out mirrored.
+- Run a curve-driven pattern along a construction line of its path sketch, the copies spread
+  equally from end to end: the pattern copies on two public parts now move by exactly what the
+  saved solid shows. Neither part converts fully yet (rounds still fail to build).
+- Try each connected curve chain of a curve-driven pattern's path sketch, and keep the pattern
+  pointing at its path sketch when the tree is kept over an imported body. Two parts gain a
+  pattern in their tree; neither matches the original shape yet.
+- Remap sketch references in through-point planes when placing features, and check projected
+  corners under dimension edits in both directions.
+- Try source-linked imported sketch anchors and cylindrical shells with a recorded rim radius
+  equal to their thickness. Continue the search when an empty profile has no volume bound.
+
+- Retain collinear angles as reference dimensions when the same lines have a recorded parallel relation.
+
+- Read circular sweep diameters and write their editable profiles in Python, matching the Rust converter.
+
+- Verify editable distances to placed points outside a blind extrusion profile by
+  measuring the solved sketch after an edit.
+
+- Read stored sketch text contours, font names and size fields for diagnosis in both
+  readers. Editable text delivery remains gated on verified placement and geometry.
+- Add an opt-in saved-solid placement gate and frozen native text links that retain the
+  stored contour samples in both design writers.
+- Promote uniquely placed text sketches in the converter and keep unresolved text blocked.
+- Try small dimension edits before larger ones in the delivery audit, so topology-sensitive
+  downstream features do not hide a dimension that still rebuilds at a smaller change.
+
 ## [0.19.3] - 2026-12-28
 
 A small update: a new option when opening a part, and fixes.

@@ -46,9 +46,15 @@ def test_unrecorded_crossings_overlaps_and_unsupported_sketches_are_rejected():
     sk.circles = [(1, 1.)]
     assert line_regions(sk) is None
     sk = divided_rectangle()
-    sk.points[7] = (8., 0.)
-    sk.lines.append((2, 7))
-    assert line_regions(sk) is None
-    sk = divided_rectangle()
     sk.construction.add(4)
     assert line_regions(sk) is None
+
+
+def test_open_branches_and_separate_lines_do_not_bound_regions():
+    sk = divided_rectangle()
+    sk.points.update({7: (2., -2.), 8: (8., 8.), 9: (10., 8.)})
+    sk.lines.extend([(5, 7), (8, 9)])
+    splits, outlines = line_regions(sk)
+    assert splits == [(0, [1, 5, 2]), (2, [3, 6, 4])]
+    assert len(outlines) == 3 and len(outlines[0]) == 6
+    assert not any(c in ("l6", "l7") for outline in outlines for c in outline)

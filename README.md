@@ -49,7 +49,7 @@ through the Python command line.
 | Custom properties | The Python converter maps recognized fields to `metadata` and other values to `properties` where available. |
 | Sketches and dimensions | Supported points, lines, arcs, circles, construction geometry, dimensions and relations become editable sketch data and model parameters when the tree rebuilds. |
 | Part features | Supported cases include bosses and cuts, including planar up-to-next and thin cuts, revolves, fillets, chamfers, holes, mirrors, patterns, sweeps, shells, threads and domes. Converted depths and sketch dimensions can be model parameters. |
-| Saved part solid | The converter checks the rebuilt tree against the solid saved in the file. Checks include volume, area and bounding box at a 0.1% tolerance, plus geometric comparison. If rebuilding cannot be verified, it keeps the imported solid when available. |
+| Saved part solid | The plugin does not use it to convert a part with a feature history (the Python converter still does): the tree is built from the feature records alone, and the solid is for checking the result afterwards (`tools/check_shape.py`). A part with no history comes in as its saved body. Assemblies still read saved bodies. |
 | Feature history and document information | `io.sw2sc.solidworks` metadata records source information and feature status. The Python reader also records available material, configuration names and feature details. Import reports identify features that remain TBD. |
 
 The Python feature-tree check requires `solidcraft-cli`. The plugin uses SolidCraft's
@@ -104,45 +104,11 @@ Every joint is checked to leave each part where SolidWorks placed it; the import
 the mates left out and why (most: mates left over in the file from an earlier state of the
 assembly).
 
-### Rounds that differ slightly
+### Features that don't convert
 
-Where an inside round (a fillet at the foot of a boss, say) is wider than the face it runs onto,
-SolidWorks keeps that face's edge and ends the round on it. SolidCraft carries the side face on
-up and trims the round with it. That leaves a very small step, and a volume a little different
-from the original:
-
-![A cut through the corner: SolidCraft's round ends slightly above the top edge, SolidWorks' on it](docs/images/round-past-an-edge.svg)
-
-The plugin normally rejects such a rebuild and opens the part as its solid. To keep the feature
-tree instead, tick **Keep the feature tree when a round differs slightly** in the import dialog
-(off by default). The tree is then kept when it has a fillet and is within 0.01% of the part's
-volume, and the import report says by how much it differs. The box does not change how
-SolidCraft builds the round, and it does not check that the whole difference is at the round.
-
-### Keeping the tree when the rebuild fails
-
-Where the rebuild can't match the part, it opens as its imported solid. To get the editable tree
-instead, as far as it builds, tick **Keep the tree when the rebuild fails** in the import dialog
-(off by default). With the Python converter:
-
-```powershell
-python -m sw2sc convert "Part.SLDPRT" --keep-tree
-```
-
-The plugin usually keeps more of the tree than the Python converter does, so prefer the plugin.
-
-**The shape will not match the original.** The import report says so and names:
-
-- *Suppressed* features: in the tree, but SolidCraft couldn't build them. Unsuppress one, edit
-  it (a smaller radius, other edges) and rebuild.
-- Features *not in the tree*: they couldn't be written at all. Model those by hand.
-
-Testing it: open the part with the box ticked, then send the import report's messages, the
-SolidCraft version, and which named features you could repair by hand.
-
-With the box ticked the search for an exact rebuild gets about two thirds of its usual time, and
-the rest builds the partial tree. A part that only converts after a very long search can
-therefore come in as a partial tree; open it with the box unticked to get the full search.
+The shape is not checked during conversion. A feature that isn't read is left out, and one
+SolidCraft can't build is left suppressed; the import report names both. Compare the result with
+your part.
 
 ## Large assemblies: a folder of linked files
 

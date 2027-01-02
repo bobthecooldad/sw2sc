@@ -84,7 +84,19 @@ pub fn line_regions(sk: &Sketch) -> Option<(Splits, Vec<Vec<String>>)> {
     }
     let mut adj: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
     for &(a, b) in edges.keys() { adj.entry(a).or_default().push(b); }
-    if adj.values().any(|v| v.len() < 2) { return None; }
+    // Open branches and separate lines cannot bound a region.
+    let mut pending: Vec<_> = adj.iter().filter(|(_, v)| v.len() < 2).map(|(&a, _)| a).collect();
+    while let Some(a) = pending.pop() {
+        for b in adj.remove(&a).unwrap_or_default() {
+            edges.remove(&(a, b));
+            edges.remove(&(b, a));
+            if let Some(neighbors) = adj.get_mut(&b) {
+                neighbors.retain(|&n| n != a);
+                if neighbors.len() < 2 { pending.push(b); }
+            }
+        }
+    }
+    if adj.is_empty() { return None; }
     let mut seen = BTreeSet::new();
     let mut todo = vec![*adj.keys().next()?];
     while let Some(a) = todo.pop() {
@@ -233,11 +245,19 @@ mod tests {
         sk.circles.push((1,1.));
         assert!(line_regions(&sk).is_none());
         let mut sk = divided_rectangle();
-        sk.points.insert(7,(8.,0.));
-        sk.lines.push((2,7));
-        assert!(line_regions(&sk).is_none());
-        let mut sk = divided_rectangle();
         sk.construction.insert(4);
         assert!(line_regions(&sk).is_none());
+    }
+
+    #[test]
+    fn open_branches_and_separate_lines_do_not_bound_regions() {
+        let mut sk = divided_rectangle();
+        sk.points.extend([(7,(2.,-2.)),(8,(8.,8.)),(9,(10.,8.))]);
+        sk.lines.extend([(5,7),(8,9)]);
+        let (splits, outlines) = line_regions(&sk).unwrap();
+        assert_eq!(splits, vec![(0,vec![1,5,2]),(2,vec![3,6,4])]);
+        assert_eq!(outlines.len(), 3);
+        assert_eq!(outlines[0].len(), 6);
+        assert!(!outlines.iter().flatten().any(|s| s == "l6" || s == "l7"));
     }
 }

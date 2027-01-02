@@ -270,6 +270,14 @@ def _straight_pattern_line(sk: Sketch):
     return (p, q) if math.isfinite(length) and length >= 1e-12 else None
 
 
+def _circular_profile(kw: str, name: str) -> tuple[str, str] | None:
+    """A circular sweep's only listed dimension is its diameter."""
+    feature = re.search(r'<Feature [^>]*Name="%s"[^>]*>(.*?)</Feature>' % re.escape(html.escape(name)), kw, re.S)
+    dim = re.fullmatch(r'\s*<Dimension Name="([^"]+)">([^<]*)</Dimension>\s*', feature.group(1), re.S) if feature else None
+    shown = html.unescape(dim.group(2)) if dim else ""
+    return (dim.group(1), shown[len("<MOD-DIAM>"):]) if shown.startswith("<MOD-DIAM>") else None
+
+
 def _straight_pattern_path(b: bytes, start: int, end: int, feats: list) -> str | None:
     """The unique unused one-line sketch named by a curve profile reference."""
     found = []
@@ -421,6 +429,7 @@ class Sketch:
     handle_shift: int = 0                             # offset in point-handle numbering
     planes: list = field(default_factory=list)        # candidates: ((x, y, normal), translation, how)
     problems: list = field(default_factory=list)
+    texts: list = field(default_factory=list)  # lettering records and their saved contours
     curve_of: dict = field(default_factory=dict)      # (line/arc, file curve id) -> SolidCraft curve id
     dims: list = field(default_factory=list)          # (name, SolidWorks class, value m/rad, handles)
     dims_skipped: list = field(default_factory=list)  # dimensions not written (meaning not decoded)
@@ -452,6 +461,8 @@ class Sketch:
             if not self.point_order:
                 self.point_order = list(self.points)
             self.points[0] = (0.0, 0.0)
+
+    kept_plane: tuple | None = None                    # the sketch's own stored transform
 
     def add_plane(self, plane, how: str, first: bool = False) -> None:
         if isinstance(plane, list):   # candidates (a face whose axes aren't stored)
@@ -496,6 +507,7 @@ class Feature:
     end_type: int | None = None  # moEndSpec_c type, when read
     end_plane: tuple | None = None  # named reference plane frame
     end_point: tuple | None = None  # sketch feature id and local point id
+    end_points: list = field(default_factory=list)  # where the sketch points it ends at lie in the model (m)
     end_face: tuple | None = None  # face kind, feature id and entity number
     both_ways: bool = False      # opposing depth echoes with no end spec or a blind end spec
     depth_sides_mm: list = field(default_factory=list)  # a both-ways extrude's sides: [(name, sign, mm)]
@@ -540,6 +552,8 @@ class Feature:
     sections: list = field(default_factory=list)  # a loft's profile sketches, in the order it goes through them
     guides: list = field(default_factory=list)    # the sketches a loft's guide curves are drawn in
     helix: tuple | None = None    # a helical sweep's pitch (mm) and turns
+    circle_mm: float | None = None  # a circular sweep's diameter, without a profile sketch
+    circle_dim: str | None = None  # the source diameter dimension
     scale: tuple | None = None    # a scale's factors (x, y, z)
     translate: tuple | None = None  # a body move's translation (mm)
     rotation: tuple | None = None   # a body move's rotation rows (9 values)
@@ -782,9 +796,25 @@ def _extrude_drafts(dims: dict, b: bytes, lo: int, hi: int) -> tuple:
     second's (None for a straight side); () where it has none. Which way the walls lean is not
     read: the rebuild check tries both."""
     out = []
+    records = None
     for k in ("D3", "D4"):
         t = html.unescape(dims.get(k) or "")
-        v = _kw_angle(t, b, lo, hi) if "\u00b0" in t else None
+        v = None
+        if "\u00b0" in t:
+            shown = re.search(r"-?\d+(?:\.(\d+))?", t)
+            if shown:
+                if records is None:
+                    records = _parameter_records(b, lo, hi)
+                value, decimals = float(shown.group()), len(shown.group(1) or "")
+                for pos, name in records:
+                    raw = _param_value(b, pos) if name == k else None
+                    if raw is not None and 0 < raw < math.pi:
+                        angle = math.degrees(raw)
+                        if abs(angle - value) <= 0.5 * 10 ** -decimals + 1e-9:
+                            v = angle
+                            break
+            if v is None:
+                v = _kw_angle(t, b, lo, hi)
         out.append(v if v is not None and 0 < v < 89 else None)
     return tuple(out) if any(out) else ()
 
@@ -854,7 +884,7 @@ def _draft_faces(b: bytes, recs: list, k: int | None, end: int, tags: dict, fids
 
 
 def _chamfer_second(b: bytes, recs: list, start: int, end: int) -> tuple:
-    """A chamfer's size beside its distance D1: (its angle D2, None, "D3") or (None, its second
+    """A chamfer's size beside its distance D1: (its angle D2, None, "angle") or (None, its second
     distance, that one's dimension: D3, or D2). 45 degrees where it has neither."""
     def value(dim):
         j = b.find(b"\xff\xfe\xff\x02D\x00" + dim + b"\x00", start, end)
@@ -862,7 +892,7 @@ def _chamfer_second(b: bytes, recs: list, start: int, end: int) -> tuple:
     at, second = value(b"2")
     owner = [x for x in recs if x.offset <= at][-1:] if at >= 0 else []
     if second is not None and ((owner and owner[0].cls == "moAngleParameter_c") or 0.1 < second < math.pi):
-        return round(math.degrees(second), 6), None, "D3"
+        return round(math.degrees(second), 6), None, "angle"
     for distance, dim in ((second, "D2"), (value(b"3")[1], "D3")):
         if distance is not None and 1e-7 < distance < 10:
             return None, distance * 1000, dim
@@ -1402,7 +1432,22 @@ def read(sw) -> list[Feature] | None:
             # a closed loop; the search tries them the other way round too)
             f = Feature("sweep" if r.cls == "moSweep_c" else "sweepcut", nm, r.offset, r.cls)
             two = [x for x in out if x.kind == "sketch"][-2:]
-            if len(two) == 2:
+            circle = _circular_profile(kw, nm)
+            if circle:
+                dim, shown = circle
+                mm = _kw_length(shown, b, r.offset, end, unit)
+                if mm and mm > 0 and two:
+                    path = two[-1]
+                    f.path, f.circle_mm, f.circle_dim = path.name, mm, dim
+                    path.sketch.used = True
+                    for ref in reversed(_plane_refs(b, recs, path.offset, r.offset)):
+                        pl, how = _plane_from_ref(b, recs, ref, by_id, by_off)
+                        if pl:
+                            path.sketch.add_plane(pl, "plane reference after the path sketch: " + how,
+                                                  first=how == "rotation in the plane reference")
+                else:
+                    f.kind, f.reason = "tbd", "circular sweep's diameter or path not read"
+            elif len(two) == 2:
                 a, c = two
                 closed = lambda x: bool(profile_loops(x.sketch))  # noqa: E731
                 prof, path = (a, c) if closed(a) and not closed(c) else (c, a)
@@ -1625,8 +1670,9 @@ def read(sw) -> list[Feature] | None:
                     last_sketch.sketch.add_plane(pl, "plane of the feature using it: " + how,
                                                  first=old_file)
         if f.kind in ("boss", "cut") and f.end_type in (3, 4, 5):
-            from .endrefs import read_end_face, read_end_reference
+            from .endrefs import read_end_face, read_end_points, read_end_reference
             f.end_plane, f.end_point = read_end_reference(b, recs, k, end, by_id)
+            f.end_points = read_end_points(b, recs, k, end, {x.fid for x in out if x.sketch})
             f.end_face = read_end_face(b, recs, k, end, out)
             if f.end_type in (3, 4):
                 f.through_all, f.depth_mm = False, None
@@ -1657,6 +1703,22 @@ def read(sw) -> list[Feature] | None:
             if any(abs(c) > 1e-12 for c in offset):
                 origin = tuple(sum(offset[j] * axes[j][k] for j in range(3)) for k in range(3))
                 sk.add_plane((axes, origin), how + ", its offset in the plane's axes")
+    # The sketch's own transform supplies its in-plane axes and origin. Keep it
+    # at the height of the face-derived plane.
+    from .planes import sketch_transforms
+    for f in out:
+        if f.kind != "sketch" or not f.sketch.planes:
+            continue
+        sk = f.sketch
+        axes, origin, _ = sk.planes[0]
+        normal = axes[2]
+        dot = lambda a, c: sum(x * y for x, y in zip(a, c))
+        matches = [(r, o) for r, o in sketch_transforms(b, sk.offset, sk.end)
+                   if abs(dot(r[2], normal)) > 1 - 1e-9]
+        if matches:
+            r, o = matches[-1]
+            shift = dot(origin, normal) - dot(o, normal)
+            sk.kept_plane = (r, tuple(o[k] + shift * normal[k] for k in range(3)))
     # a sketch whose own origin is not where the model's falls on its plane keeps the model's as a
     # point of outside geometry: geometry drawn on that point also has its plane tried shifted so
     from .design import _displaced_origin
@@ -1676,6 +1738,8 @@ def read(sw) -> list[Feature] | None:
     ribs.finish(out, b)
     from . import regions
     regions.read(b, out)
+    from .endrefs import settle_end_points
+    settle_end_points(out)
     _chamfer_faces(sw, out)
     # NOTE: the saved solid is used ONLY by the rebuild check (verify), never to source feature
     # geometry here. The former solid-evidence passes (_correct_repeated_sketches, _edge_lines,
@@ -2201,8 +2265,11 @@ def _place_by_profile(after: list) -> None:
 
 
 def _own_later_sketches(feats: list, kw: str) -> None:
-    """A boss or cut whose record stands before its sketch's: it was given the sketch before it,
-    while KeyWords names the one sketch it consumes. That sketch is moved ahead of it."""
+    """Bind an extrude to its explicitly named sketch, moving a later sketch ahead of it.
+
+    An earlier one replaces the sketch the feature was given only if no other record
+    names that one: an intervening sketch can be a picture or an unused sketch.
+    """
     heads = {}
     for m in re.finditer(r"<[A-Za-z]+\b[^>]*\bDissectableChildren=\"[^\"]*\"[^>]*>", kw):
         name = re.search(r'\bName="([^"]*)"', m[0])
@@ -2211,11 +2278,18 @@ def _own_later_sketches(feats: list, kw: str) -> None:
             heads[html.unescape(name[1])] = int(kids[0])
     for f in [x for x in feats if x.kind in ("boss", "cut") and x.name in heads]:
         i = feats.index(f)
-        later = next((s for s in feats[i + 1:] if s.kind == "sketch" and s.fid == heads[f.name] and s.sketch.points), None)
-        if later:
-            feats.remove(later)
-            feats.insert(i, later)
-            f.profile = later.name
+        matches = [s for s in feats if s.kind == "sketch" and s.fid == heads[f.name] and s.sketch.points]
+        if len(matches) != 1:
+            continue
+        own = matches[0]
+        if feats.index(own) < i and any(s.kind == "sketch" and s.name == f.profile
+                                        and any(n != f.name and c == s.fid for n, c in heads.items())
+                                        for s in feats):
+            continue
+        if feats.index(own) > i:
+            feats.remove(own)
+            feats.insert(i, own)
+        f.profile = own.name
 
 
 def _place_holes(feats: list) -> list:

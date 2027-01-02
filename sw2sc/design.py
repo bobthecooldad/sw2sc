@@ -16,6 +16,20 @@ from .sketchread import (_arc_ends, _inside, _loops, _read_sketch, profile_loops
                         revolve_axes, revolve_axis_options, select_sketch_loops, with_centres, with_sweeps)
 
 
+def _mark_parallel_angles_reference(cons, relations):
+    """An angle forced by a recorded parallel relation cannot independently drive its lines."""
+    def pair(c):
+        a, b = c.get("a"), c.get("b")
+        return frozenset((a, b)) if isinstance(a, int) and isinstance(b, int) and a != b else None
+
+    parallel = {pair(c) for c in relations if c.get("type") == "parallel"} - {None}
+    for c in cons:
+        value = c.get("value")
+        if (c.get("type") == "angle" and isinstance(value, (int, float)) and math.isfinite(value)
+                and abs(math.sin(value)) < 1e-9 and pair(c) in parallel):
+            c["driven"] = True
+
+
 def _origin_point(sk):
     """The point named by handle zero, when it is actually at the origin."""
     pid = 1 + getattr(sk, "handle_shift", 0)
@@ -454,9 +468,15 @@ def _retain_sketch_dimensions(feature: dict) -> None:
     sketch["counters"]["k"] = len(cons)
 
 
-def sketch_feature(sk: Sketch, fid: int, constraints: bool = True) -> dict:
+def sketch_feature(sk: Sketch, fid: int, constraints: bool = True, saved_vertices=None) -> dict:
     """A SolidCraft sketch feature: the sketch on a custom plane (origin, x and y directions in
     model space, mm), its points and curves."""
+    text_plane = None
+    if saved_vertices is not None and sk.texts:
+        from .sketchtext import unique_saved_plane
+        text_plane = unique_saved_plane(sk.texts, sk.planes, saved_vertices)
+        if text_plane is not None:
+            sk.choice = text_plane
     sk.ensure_implicit_origin()
     _settle_origin(sk)
     if sk.plane is None:
@@ -539,6 +559,9 @@ def sketch_feature(sk: Sketch, fid: int, constraints: bool = True) -> dict:
               "sketch": {"constraints": cons, "curves": curves, "points": pts,
                          "counters": {"a": len(sk.arcs), "c": len(sk.circles), "e": len(getattr(sk, "ellipses", [])),
                                       "k": len(cons), "l": len(sk.lines), "n": len(getattr(sk, "conics", [])), "s": len(sk.splines)}}}
+    if text_plane is not None:
+        for i, text in enumerate(sk.texts):
+            _write_stored_text(result, text, i + 1)
     if sk.patterns:
         result["sketch"]["patterns"] = sk.patterns
         result["sketch"]["counters"]["pat"] = len(sk.patterns)
@@ -572,6 +595,43 @@ def sketch_feature(sk: Sketch, fid: int, constraints: bool = True) -> dict:
         result["sketch"]["wire_constraints"] = held
         result["sketch"]["counters"]["k"] += len(held)
     return result
+
+
+def _write_stored_text(feature: dict, text, n: int = 1) -> None:
+    """Keep a native text link while its frozen sketch curves retain the saved outlines."""
+    # without a font and size there is no text to link: the outlines are plain fixed curves
+    named = bool(text.font and text.height and text.height > 0)
+    sketch = feature["sketch"]
+    points, curves, counters = sketch["points"], sketch["curves"], sketch["counters"]
+    link = {"link": f"j{n}"} if named else {}
+
+    def point(p):
+        index = len(points)
+        points.append({"id": f"text_p{index}",
+                       "pos": [1000 * p[0], 1000 * p[1]],
+                       "fixed": True, **link})
+        return index
+
+    for contour in text.contours:
+        ends = [point(segment.points[0]) for segment in contour]
+        for i, segment in enumerate(contour):
+            a, b = ends[i], ends[(i + 1) % len(ends)]
+            if segment.kind == 1:
+                path = [a, b]
+            else:
+                path = [a, *(point(p) for p in segment.points[1:-1]), b]
+            for first, last in zip(path, path[1:]):
+                counters["l"] += 1
+                curves.append({"id": f"l{counters['l']}", "type": "line", "a": first, "b": last,
+                               **link})
+    if not named:
+        return
+    counters["j"] = n
+    x, y, _z = text.display_position
+    sketch.setdefault("links", []).append(
+        {"id": f"j{n}", "kind": "text", "frozen": True,
+         "source": {"type": "text", "text": text.words, "at": [1000 * x, 1000 * y],
+                    "font": text.font, "height": 1000 * text.height}})
 
 
 def param_name(sketch: str, dim: str) -> str:
@@ -856,7 +916,17 @@ def _record_rounds(sk: Sketch, P: dict) -> dict:
         if edge:
             continue                        # nothing here the sketch could move
         near = lambda c, radius: math.dist(P[c], P[centre]) < 1e-9 and abs(radius - r) < 1e-9  # noqa: E731
-        cid = next((f"a{n + 1}" for n, (a, c, ctr) in enumerate(sk.arcs) if q in (a, c) and near(ctr, math.dist(P[ctr], P[a]))), None)             or next((f"c{n + 1}" for n, (c, radius) in enumerate(sk.circles) if near(c, radius)), None)
+        arc = next((n for n, (a, c, ctr) in enumerate(sk.arcs) if q in (a, c) and near(ctr, math.dist(P[ctr], P[a]))), None)
+        circle = next((n for n, (c, radius) in enumerate(sk.circles) if near(c, radius)
+                       and n not in sk.construction_circles), None)
+        # A construction arc can share the same record geometry as a drawn circle.
+        # Drive the drawn curve so the dimension changes the feature profile.
+        if circle is not None and (arc is None or _construction_arc(sk, arc)):
+            cid = f"c{circle + 1}"
+        elif arc is not None:
+            cid = f"a{arc + 1}"
+        else:
+            cid = next((f"c{n + 1}" for n, (c, radius) in enumerate(sk.circles) if near(c, radius)), None)
         if cid:
             out[nm] = kind, cid
     return out
@@ -1565,7 +1635,9 @@ def sketch_constraints(sk: Sketch, index: dict, curves: list) -> tuple[list, lis
             params.append({"name": pname, "expr": repr(round(val * 1000, 9)), "model": True, "unit": "mm"})
         else:
             sk.dims_skipped.append(f"{nm} ({cls})")
-    for con in relation_constraints(sk, index, curves):
+    relations = relation_constraints(sk, index, curves)
+    _mark_parallel_angles_reference(cons, relations)
+    for con in relations:
         con["id"] = f"k{len(cons) + 1}"
         cons.append(con)
     sk.patterns = []
@@ -2372,6 +2444,42 @@ def _placed_curves(sk: Sketch, index: dict, curves: list, mode: str) -> dict | N
     return _curves_by_place(sk, index, curves)
 
 
+def _recorded_edge_circle_point(sk: Sketch, index: dict, curves: list, group: list) -> list | None:
+    """Retain a point's relation to a circular model edge as construction geometry."""
+    if len(group) != 2:
+        return None
+    point, arc = group if group[0][0] == "point" else reversed(group)
+    if point[0] != "point" or arc[0] != "arc" or ("arc", arc[1]) in sk.curve_of:
+        return None
+    row = sk.record_circles[arc[1]] if 0 <= arc[1] < len(sk.record_circles) else None
+    pid = sk.raw_point_ids[point[1]] if 0 <= point[1] < len(sk.raw_point_ids) else None
+    if not row or not row[2]:
+        return None
+    centre, rim, _ = row
+    if pid in (centre, rim) or any(q not in index or q not in sk.points for q in (centre, rim, pid)):
+        return None
+    radius = math.dist(sk.points[centre], sk.points[rim])
+    if not math.isfinite(radius) or radius <= 1e-9 or abs(math.dist(sk.points[centre], sk.points[pid]) - radius) > 1e-9:
+        return None
+    drawn = {q for n, ends in enumerate(sk.lines) if n not in sk.construction for q in ends}
+    drawn.update(q for arc in sk.arcs for q in arc)
+    drawn.update(c for c, _ in sk.circles)
+    n = next((n for n, (c, r) in enumerate(sk.circles) if n in sk.construction_circles
+              and c == centre and abs(r - radius) < 1e-9), None)
+    if n is None:
+        n = len(sk.circles)
+        sk.circles.append((centre, radius))
+        sk.construction_circles.add(n)
+    cid = f"c{n + 1}"
+    at = next((i for i, c in enumerate(curves) if c["id"] == cid), None)
+    if at is None:
+        at = len(curves)
+        curves.append({"c": index[centre], "construction": True, "id": cid, "r": radius * 1000, "type": "circle"})
+    sk.outside_points.update({centre, rim} - drawn)
+    return [{"type": "point_on_curve", "p": index[rim], "c": at},
+            {"type": "point_on_curve", "p": index[pid], "c": at}]
+
+
 def relation_constraints(sk: Sketch, index: dict, curves: list) -> list:
     import copy
     out = []        # (constraints, kind, group, the shift their curve handles were read at)
@@ -2415,6 +2523,12 @@ def relation_constraints(sk: Sketch, index: dict, curves: list) -> list:
     import itertools
     for kind, groups in sk.relations:
         for group in itertools.chain.from_iterable(_relation_subgroups(kind, g) for g in groups):
+            if kind == 9:
+                cons = _recorded_edge_circle_point(sk, index, curves, group)
+                if cons is not None:
+                    out.append((cons, kind, group, 0))
+                    sk.relations_written += 1
+                    continue
             cons, shift = None, 0
             amb = 0   # how many readings validated at one tier: >1 means the file is ambiguous
             matches = {}
@@ -2562,6 +2676,38 @@ def relation_constraints(sk: Sketch, index: dict, curves: list) -> list:
 
 
 
+def _path_start_frame(sk: Sketch) -> tuple | None:
+    """A plane square to the path at its free end, in model millimetres."""
+    if sk.plane is None:
+        return None
+    ends = []
+    for cid in _sweep_path_curves(sk):
+        n = int(cid[1:]) - 1
+        if cid.startswith("l") and n < len(sk.lines):
+            a, b = (sk.points.get(p) for p in sk.lines[n])
+            if a is None or b is None:
+                return None
+            ends.extend(((a, (b[0]-a[0], b[1]-a[1])), (b, (a[0]-b[0], a[1]-b[1]))))
+        elif cid.startswith("a") and n < len(sk.arcs):
+            a, b, c = (sk.points.get(p) for p in sk.arcs[n])
+            if a is None or b is None or c is None:
+                return None
+            ends.extend((p, (c[1]-p[1], p[0]-c[0])) for p in (a,b))
+    if not ends:
+        return None
+    shared = lambda p: sum(math.dist(p, q) < 1e-7 for q, _ in ends) > 1  # noqa: E731
+    p, d = next((e for e in ends if not shared(e[0])), ends[0])
+    length = math.hypot(*d)
+    if length < 1e-12:
+        return None
+    (x, y, normal), origin = sk.plane
+    along = [(d[0]*x[k]+d[1]*y[k])/length for k in range(3)]
+    across = [along[1]*normal[2]-along[2]*normal[1], along[2]*normal[0]-along[0]*normal[2],
+              along[0]*normal[1]-along[1]*normal[0]]
+    at = [round(1000*(origin[k]+p[0]*x[k]+p[1]*y[k]), 9) for k in range(3)]
+    return at, across, normal
+
+
 def _sweep_perp_profile(prof: Sketch, path: Sketch) -> tuple | None:
     """A sweep cut of one round profile along a path that lies in the profile's own plane, which
     SolidCraft's sweep refuses ("the profile lies along the path"). The fix: sweep a synthetic
@@ -2694,11 +2840,19 @@ def turned_chamfer(g, turned):
 
 
 def design(name: str, feats: list[Feature], choices: dict, planes: dict | None = None,
-           constraints: bool | str = True, fillets: dict | None = None, upto: str | None = None) -> dict:
+           constraints: bool | str = True, fillets: dict | None = None, upto: str | None = None,
+           saved_vertices=None) -> dict:
     """A single-body SolidCraft design from fully decoded features. `choices` gives each extrude's
     (direction, operation) by name; defaults: positive, new body first then join (cut for cuts).
     `upto`: stop after that feature."""
     out, ids, sk_of = [], {}, {}
+    rounded_loops, embedded = {}, set()
+    by_feature_name = {f.name: f for f in feats}
+    round_pairs = [(by_feature_name[a], by_feature_name[b]) for key, b in (fillets or {}).items()
+                   if key.startswith("round_revolve:") and (a := key.split(":", 1)[1]) in by_feature_name
+                   and isinstance(b, str) and b in by_feature_name]
+    round_cuts = [(by_feature_name[a], b) for key, b in (fillets or {}).items()
+                  if key.startswith("round_cut:") and (a := key.split(":", 1)[1]) in by_feature_name]
     nid = 1
     first = True
     selected = {f.profile: f.selected_loops for f in feats if f.profile and f.selected_loops is not None}
@@ -2722,7 +2876,8 @@ def design(name: str, feats: list[Feature], choices: dict, planes: dict | None =
                 continue
             at = face_of.get(g.name)
             body = next((x["body_names"][0] for x in out if x.get("body_names")), None)
-            feature = face_sketch(g.name, nid, at, body) if at and body else sketch_feature(sk2, nid, bool(constraints))
+            feature = (face_sketch(g.name, nid, at, body) if at and body else
+                       sketch_feature(sk2, nid, bool(constraints), saved_vertices))
             if constraints == "dimensions":
                 _retain_sketch_dimensions(feature)
             out.append(feature)
@@ -2732,7 +2887,14 @@ def design(name: str, feats: list[Feature], choices: dict, planes: dict | None =
             nid += 1
         return design_tail(name, feats, _loose_curves(out, ids, sk_of), nid, fillets)
 
-    for f in feats:
+    for fi, f in enumerate(feats):
+        if (f.kind == 'fillet' and fi == len(feats)-1 and fi > 0
+                and (fillets or {}).get('round_boss:' + f.name)):
+            from .rounded_boss import replace
+            after = replace(out, nid, feats[fi-1], f)
+            if after is not None:
+                nid = after
+                continue
         if f.kind == "sketch":
             f.sketch.choice = (planes or {}).get(f.name, 0)
             sk = with_sweeps(with_centres(f.sketch, choices.get("arcs:" + f.name)),
@@ -2765,7 +2927,26 @@ def design(name: str, feats: list[Feature], choices: dict, planes: dict | None =
                 return d
             at = face_of.get(f.name)
             body = next((g["body_names"][0] for g in out if g.get("body_names")), None)
-            g = face_sketch(f.name, nid, at, body) if at and body else sketch_feature(sk, nid, bool(constraints))
+            # The sketch writer can add construction geometry to its input.
+            # Resolve source face numbers before that happens.
+            from .round_profiles import apply_revolve, apply_cut, revolve_plan, cut_plan
+            round_plans = []
+            operations = ([x for x in feats if x.profile == f.name and x.kind in ("revolve", "revcut", "cut")]
+                          if (round_pairs or round_cuts) and sum(x.profile == f.name for x in feats) == 1 else [])
+            for op in operations if len(operations) == 1 else []:
+                if op.kind in ("revolve", "revcut"):
+                    pair = next(iter(round_pairs), None)
+                    if pair:
+                        plan = revolve_plan(op, sk, *pair, {"type": "sketch_axis", "axis": "y"})
+                        if plan:
+                            round_plans.append(("revolve", op, pair, plan))
+                else:
+                    for fil in (x for x, cut_name in round_cuts if cut_name == op.name):
+                        plan = cut_plan(op, sk, fil)
+                        if plan:
+                            round_plans.append(("cut", op, (fil,), plan))
+            g = (face_sketch(f.name, nid, at, body) if at and body else
+                 sketch_feature(sk, nid, bool(constraints), saved_vertices))
             if constraints == "dimensions":
                 _retain_sketch_dimensions(g)
             if (fillets or {}).get("line_region:" + f.name) is not None and not (at and body):
@@ -2773,6 +2954,22 @@ def design(name: str, feats: list[Feature], choices: dict, planes: dict | None =
                 plan = line_regions(sk)
                 if plan:
                     apply_line_regions(g, sk, plan[0], bool(constraints))
+            tangent = (fillets or {}).get("tangent_region:" + f.name)
+            if tangent and not (at and body):
+                from .tangent_regions import apply_tangent_region
+                apply_tangent_region(g, sk, tangent)
+            # When adjacent solid rounds overlap, their exact source radii can
+            # sometimes be represented by tangent arcs in the axial sketch.
+            for kind, op, pair, plan in round_plans:
+                trial = json.loads(json.dumps(g["sketch"]))
+                if kind == "revolve":
+                    loops = apply_revolve(trial, profile_loops(sk), plan, param_name, sk)
+                else:
+                    loops = apply_cut(trial, profile_loops(sk), plan, param_name)
+                if loops:
+                    g["sketch"] = trial
+                    rounded_loops[op.name] = loops
+                    embedded.update(x.name for x in pair)
             out.append(g)
             ids[f.name] = nid; sk_of[f.name] = sk
             f.sketch.params = sk.params   # (a copy with an arc turned holds them)
@@ -2787,7 +2984,7 @@ def design(name: str, feats: list[Feature], choices: dict, planes: dict | None =
                     d, span = "symmetric", sides["symmetric"]
             if op is None:
                 op = "new_body" if first or f.own_body and f.kind == "boss" else ("cut" if f.kind == "cut" else "join")
-            if f.end_type in (2, 3, 4, 5) and span is None and "to:" + f.name not in (fillets or {}):
+            if f.end_type in (3, 4, 5) and span is None and "to:" + f.name not in (fillets or {}):
                 d = pend_tail(out, nid)
                 skip(f.name, "its extrude needs a resolved end reference")
                 d["pending"] = f.name
@@ -2797,6 +2994,8 @@ def design(name: str, feats: list[Feature], choices: dict, planes: dict | None =
             drop_loops = frozenset((fillets or {}).get("drop:" + f.name) or ())
             profiles = profile_loops(sk_of[f.profile], drop_loops,
                                      outer=bool((fillets or {}).get("outer:" + f.name)))
+            if f.name in rounded_loops:
+                profiles = rounded_loops[f.name]
             region = (fillets or {}).get("line_region:" + f.profile)
             if f.regions:       # the record says which parts of the sketch
                 from .regions import profiles as region_profiles
@@ -2812,6 +3011,14 @@ def design(name: str, feats: list[Feature], choices: dict, planes: dict | None =
                     profiles = [plan[1][region]]
             g = extrude_feature(f, nid, ids[f.profile], d, op, profiles,
                                 (fillets or {}).get("to:" + f.name))
+            tangent = (fillets or {}).get("tangent_region:" + f.profile)
+            if tangent == "annulus":
+                g["profiles"] = {"type": "drawn_material"}
+            elif tangent == "outer":
+                from .tangent_regions import tangent_regions
+                plan = tangent_regions(sk_of[f.profile])
+                if plan:
+                    g["profiles"] = {"type": "curves", "loops": [[*(f"l{i+1}" for i in plan[3]), "a1", "a2"]]}
             to_offset = (fillets or {}).get("tooffset:" + f.name)
             if to_offset is not None and "to" in g["extent"]:
                 g["extent"]["to_offset"] = repr(round(to_offset, 9))
@@ -2838,6 +3045,8 @@ def design(name: str, feats: list[Feature], choices: dict, planes: dict | None =
                 g["extent"] = {"convention": "total_distance", "direction": d, "distance": repr(round(span, 9))}
                 if f.kind == "cut" and f.end_type in (2, 3, 4, 5) and span == 0:   # up to a face, by going all the way
                     g["extent"].update(distance="0", through_all=True)
+            if f.end_type == 2:
+                g["extent"] = {"convention": "total_distance", "direction": d, "distance": "0", "to_next": True}
             start = (fillets or {}).get("start:" + f.name)
             if start is not None:   # starting at a face of the body so far (verify)
                 g["extent"]["start_offset"] = repr(round(start, 9))
@@ -2869,13 +3078,28 @@ def design(name: str, feats: list[Feature], choices: dict, planes: dict | None =
             ai, sign = choices.get(f.name, (0, 1))
             op = "new_body" if first else ("cut" if f.kind == "revcut" else "join")
             closure = (fillets or {}).get("revolve_profile:" + f.name)
+            region = (fillets or {}).get("line_region:" + f.profile)
+            region_loops = None
+            if region is not None:
+                from .line_regions import line_regions
+                plan = line_regions(sk)
+                if plan and 0 <= region < len(plan[1]):
+                    region_loops = [plan[1][region]]
             out.append({"id": nid, "name": f.name, "type": "revolve", "sketch": ids[f.profile], "suppressed": False,
-                        "operation": op, "profiles": {"type": "curves", "loops": [closure["loop"]] if closure else profile_loops(sk)},
-                        "axis": {"type": "sketch_axis", "axis": closure["axis"]} if closure else axes[ai % len(axes)],
+                        "operation": op, "profiles": {"type": "curves", "loops": rounded_loops.get(f.name) or region_loops or ([closure["loop"]] if closure else profile_loops(sk))},
+                        "axis": ({"type": "sketch_axis", "axis": "y"} if f.name in rounded_loops else
+                                 {"type": "sketch_axis", "axis": closure["axis"]} if closure else axes[ai % len(axes)]),
                         "angle": repr(round(sign * f.angle_deg, 9)), "convention": "sketch_normal",
                         **({"body_names": [f.name]} if op == "new_body" else {})})
             first = False
         elif f.kind in ("fillet", "chamfer"):
+            if f.name in embedded:
+                out.append({"id": nid, "name": f.name, "type": "fillet", "suppressed": True,
+                            "edges": [], "edge_names": [], "radius": param_name(f.name, "D1")})
+                nid += 1
+                if upto == f.name:
+                    return design_tail(name, feats, out, nid, fillets)
+                continue
             picked = (fillets or {}).get(f.name)
             if picked is None:      # its edges are found in the design up to here (sw2sc.fillets)
                 d = pend_tail(out, nid)
@@ -2916,6 +3140,16 @@ def design(name: str, feats: list[Feature], choices: dict, planes: dict | None =
                         g = turned
             out.append(g)
         elif f.kind == "shell":
+            if (fillets or {}).get("shell_cylinder:" + f.name):
+                from .shell_cylinder import shell_cylinder
+                converted = shell_cylinder(feats, out, f, nid, param_name)
+                if converted is not None:
+                    sketch, cavity, _params = converted
+                    out.extend((sketch, cavity))
+                    nid += 2
+                    if f.name == upto:
+                        break
+                    continue
             got = (fillets or {}).get("shell:" + f.name)
             if got is None:
                 d = pend_tail(out, nid)
@@ -3113,6 +3347,36 @@ def design(name: str, feats: list[Feature], choices: dict, planes: dict | None =
                 if n + 1 < len(pieces):
                     nid += 1
         elif f.kind in ("sweep", "sweepcut"):
+            if f.circle_mm is not None:
+                path = sk_of.get(f.path)
+                frame = _path_start_frame(path) if path else None
+                if frame is None:
+                    d = pend_tail(out, nid)
+                    skip(f.name, "the circular sweep path has no usable start frame")
+                    d["pending"] = f.name
+                    return d
+                origin, x_dir, y_dir = frame
+                pname = param_name(f.name, f.circle_dim or "D1")
+                out.append({"id": nid, "name": f.name + " profile", "type": "sketch", "suppressed": False,
+                            "plane": {"type": "custom", "plane": {"origin": origin, "x_dir": x_dir, "y_dir": y_dir}},
+                            "sketch": {"constraints": [{"id": "k1", "type": "diameter", "c": 0, "param": pname,
+                                                        "value": round(f.circle_mm, 9)}],
+                                       "points": [{"fixed": True, "id": "origin", "pos": [0.0, 0.0]}],
+                                       "curves": [{"c": 0, "construction": False, "id": "c1",
+                                                   "r": round(f.circle_mm / 2, 9), "type": "circle"}]}})
+                profile_id = nid
+                nid += 1
+                apart = (fillets or {}).get("apart:" + f.name, False)
+                op = "new_body" if first or apart else ("cut" if f.kind == "sweepcut" else "join")
+                out.append({"id": nid, "name": f.name, "type": "sweep", "suppressed": False, "sketch": profile_id,
+                            "profiles": {"type": "curves", "loops": [["c1"]]}, "path_sketch": ids[f.path],
+                            "path": _sweep_path_curves(path), "operation": op,
+                            **({"body_names": [f.name]} if op == "new_body" else {})})
+                first = False
+                nid += 1
+                if f.name == upto:
+                    break
+                continue
             if f.helix:
                 chosen = (fillets or {}).get("helix:" + f.name)
                 if chosen is None:
@@ -3303,12 +3567,14 @@ def design(name: str, feats: list[Feature], choices: dict, planes: dict | None =
                 skip(f.name, "a thread: its face and start are picked in the rebuild")
                 d["pending"] = f.name
                 return d
-            face, start = got
+            face, start = got[:2]
             t = f.thread
             out.append({"id": nid, "name": f.name, "type": "thread", "suppressed": False, "face": list(face),
                         "from": list(start), "designation": f"M{t['diameter']:g}x{t['pitch']:g}",
                         **({"length": repr(t["length"])} if "length" in t else {}),
                         "modeled": True, "continuous_flanks": True})
+            if len(got) > 2:
+                out[-1]["_source_profile_hand"] = got[2]
         elif f.kind == "mirror":
             got = (fillets or {}).get("mirror:" + f.name)
             if got is None:        # its plane and what it mirrors are chosen in the design so far (verify)
@@ -3561,8 +3827,25 @@ def _end_at_sketch_point(g: dict, feats: list, out: list) -> dict | None:
 def design_tail(name: str, feats: list[Feature], out: list, nid: int, fillets: dict | None = None) -> dict:
     """The design from its features: the model parameters the sketches' dimensions, the
     extrudes' depths and the fillets' radii drive."""
+    from . import imported_anchors
+    imported_anchors.link(out, feats)
     written = {g["name"] for g in out}
-    params = [p for f in feats if f.kind == "sketch" and f.name in written for p in f.sketch.params]
+    params = [dict(p) for f in feats if f.kind == "sketch" and f.name in written for p in f.sketch.params]
+    by_name = {p["name"]: p for p in params}
+    for f in feats:
+        if f.kind != "sketch" or f.name not in written or not f.sketch.planes:
+            continue
+        origin = f.sketch.planes[0][2]
+        if not origin.startswith("shared sketch: ") or "'s " not in origin:
+            continue
+        source = origin[len("shared sketch: "):].split("'s ", 1)[0]
+        prefix, base = param_name(f.name, "D1")[:-2], param_name(source, "D1")[:-2]
+        for p in params:
+            if not p["name"].startswith(prefix):
+                continue
+            other = by_name.get(base + p["name"][len(prefix):])
+            if other and p["expr"] == other["expr"] and p["unit"] == other["unit"]:
+                p["expr"] = other["name"]
     params += [{"name": param_name(f.name, "D1"), "expr": repr(round(f.radius_mm, 9)), "model": True, "unit": "mm"}
                for f in feats if f.kind in ("fillet", "chamfer") and f.name in written and not f.full_round]
     by_param = {g["name"] for g in out if g.get("angle") == param_name(g["name"], "D1")}
@@ -3582,7 +3865,21 @@ def design_tail(name: str, feats: list[Feature], out: list, nid: int, fillets: d
     params += [{"name": param_name(f.name, k), "expr": repr(v), "model": True, "unit": "mm"}
                for f in feats if f.kind == "hole" and f.name in written for k, v in f.hole.items()
                if k in ("diameter", "depth", "cs_diameter", "cb_diameter", "cb_depth")]
+    params += [{"name": param_name(f.name, f.circle_dim or "D1"), "expr": repr(round(f.circle_mm, 9)),
+                "model": True, "unit": "mm"} for f in feats if f.circle_mm is not None and f.name in written]
+    converted_shells = set()
+    shells = {f.name: f for f in feats if f.kind == "shell"}
+    if shells:
+        from .shell_cylinder import shell_cylinder
+        for i, g in enumerate(out):
+            if g["name"] in shells and g.get("type") == "extrude":
+                converted = shell_cylinder(feats, out[:i], shells[g["name"]], 0, param_name)
+                if converted:
+                    params.extend(converted[2])
+                    converted_shells.add(g["name"])
     for g in out:  # each extrude's depth as a model parameter, named after SolidWorks' D1@<feature>
+        if g["name"] in converted_shells:
+            continue
         ext = g.get("extent") if g.get("type") == "extrude" else None
         held = _end_at_sketch_point(g, feats, out) if ext else None
         if held:        # it has no depth of its own
@@ -3601,6 +3898,17 @@ def design_tail(name: str, feats: list[Feature], out: list, nid: int, fillets: d
         for field, k, n in (("taper", "D3", 0), ("taper2", "D4", 1)):
             if g.get("type") == "extrude" and str(g["extent"].get(field, "")).lstrip("-") == param_name(g["name"], k):
                 params.append({"name": param_name(g["name"], k), "expr": f"{round(drafts[g['name']][n], 9)} deg", "model": True, "unit": "deg"})
+    used = {c.get('param') for g in out if g.get('type') == 'sketch' for c in g['sketch']['constraints']}
+    for f in feats:
+        pname = param_name(f.name, 'D1')
+        if f.kind == 'boss' and f.depth_mm is not None and pname in used and not any(p['name'] == pname for p in params):
+            params.append({'name': pname, 'expr': repr(round(f.depth_mm, 9)), 'model': True, 'unit': 'mm'})
+    for p in list(params):
+        derived = p['name'] + '_radius'
+        if derived in used and not any(q['name'] == derived for q in params):
+            params.append({'name': derived, 'expr': p['name'] + ' / 2', 'model': True, 'unit': 'mm'})
+    from .thread_profiles import apply as apply_thread_profiles
+    nid = apply_thread_profiles(feats, out, nid)
     d = {"format": "solidcraft/55", "name": name, "units": "mm", "params": params, "features": out, "next_id": nid}
     f = next((f for f in feats if f.kind == "sheetrule"), None)
     if f:
@@ -3617,4 +3925,6 @@ def design_tail(name: str, feats: list[Feature], out: list, nid: int, fillets: d
         if gap is not None:
             rule.update({"gap": repr(round(gap, 9)), "corner_relief_shape": "tear"})
         d["sheet"] = {"rules": [rule], "active": f.name}
+    from . import redundant
+    redundant.mark(d["features"], d["params"])
     return d

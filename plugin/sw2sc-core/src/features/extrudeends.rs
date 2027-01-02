@@ -132,12 +132,59 @@ fn annotate_from(b: &[u8], feats: &mut [Feature]) {
         }
     }
     annotate_depths(b, feats, &offsets);
+    inherit_shared_planes(feats);
     annotate_merges(b, feats, &offsets);
+    normalize_through_all(feats);
+}
+
+/// Some end-spec records arrive after the feature's depth has been read. For type 1,
+/// that stored distance is not the finite extent of the through-all feature.
+fn normalize_through_all(feats: &mut [Feature]) {
+    for f in feats {
+        if matches!(f.kind.as_str(), "boss" | "cut") && f.end_type == Some(1) {
+            f.through_all = true;
+            f.depth_mm = None;
+        }
+    }
 }
 
 const FROM_END: &[u8] = b"\xff\xff\x01\x00\x0f\x00moFromEndSpec_c";
 /// 1e-5, or eight zero bytes, near the object's end.
 const WEIGHT: [u8; 8] = [0xf1, 0x68, 0xe3, 0x88, 0xb5, 0xf8, 0xe4, 0x3e];
+
+#[cfg(test)]
+mod through_all_normalization_tests {
+    use super::{normalize_through_all, Feature};
+
+    #[test]
+    fn type_one_normalizes_and_other_end_types_remain_unchanged() {
+        let mut feats = vec![
+            Feature { kind: "cut".into(), end_type: Some(1), depth_mm: Some(5.0), ..Default::default() },
+            Feature { kind: "boss".into(), end_type: Some(1), depth_mm: Some(3.0), ..Default::default() },
+            Feature { kind: "cut".into(), end_type: Some(0), depth_mm: Some(53.0), ..Default::default() },
+            Feature { kind: "cut".into(), end_type: Some(2), depth_mm: Some(4.0), ..Default::default() },
+            Feature { kind: "cut".into(), end_type: Some(3), depth_mm: None, through_all: false, ..Default::default() },
+            Feature { kind: "boss".into(), end_type: Some(4), depth_mm: None, through_all: false, ..Default::default() },
+            Feature { kind: "boss".into(), end_type: Some(5), depth_mm: Some(2.0), through_all: false, ..Default::default() },
+            Feature { kind: "boss".into(), end_type: Some(6), depth_mm: Some(10.0), mid_plane: true, through_all: false, ..Default::default() },
+            Feature { kind: "boss".into(), end_type: Some(7), depth_mm: Some(8.0), through_all: false, ..Default::default() },
+            Feature { kind: "cut".into(), end_type: Some(9), depth_mm: None, mid_plane: true, through_all: true, ..Default::default() },
+            Feature { kind: "sweep".into(), end_type: Some(1), depth_mm: Some(6.0), through_all: false, ..Default::default() },
+        ];
+        normalize_through_all(&mut feats);
+        assert_eq!((feats[0].through_all, feats[0].depth_mm), (true, None));
+        assert_eq!((feats[1].through_all, feats[1].depth_mm), (true, None));
+        assert_eq!((feats[2].through_all, feats[2].depth_mm), (false, Some(53.0)));
+        assert_eq!((feats[3].through_all, feats[3].depth_mm), (false, Some(4.0)));
+        assert_eq!((feats[4].through_all, feats[4].depth_mm), (false, None));
+        assert_eq!((feats[5].through_all, feats[5].depth_mm), (false, None));
+        assert_eq!((feats[6].through_all, feats[6].depth_mm), (false, Some(2.0)));
+        assert_eq!((feats[7].through_all, feats[7].depth_mm), (false, Some(10.0)));
+        assert_eq!((feats[8].through_all, feats[8].depth_mm), (false, Some(8.0)));
+        assert_eq!((feats[9].through_all, feats[9].depth_mm), (true, None));
+        assert_eq!((feats[10].through_all, feats[10].depth_mm), (false, Some(6.0)));
+    }
+}
 
 /// Whether a class declaration, or the tags and the name of an object, start at `p`.
 fn named_object_at(b: &[u8], p: usize) -> bool {
@@ -191,10 +238,18 @@ fn from_offset_at(b: &[u8], at: usize) -> bool {
     at >= 6 && b.get(at - 4..at) == Some(&[5, 0, 0, 0]) && b[at - 5] & 0x80 != 0 && b.get(at + 1).is_some_and(|x| x & 0x80 != 0)
 }
 
-/// Whether an object with the `usual` From tag in the range is set to "Offset".
-fn offset_start(b: &[u8], start: usize, end: usize, usual: u16) -> bool {
-    let x = usual.to_le_bytes();
-    (start..end.min(b.len()).saturating_sub(8)).any(|p| b[p..p + 2] == x && from_offset_at(b, p + 6))
+/// Whether a tagged or declared `moFromEndSpec_c` object in the range is set to "Offset".
+fn offset_start(b: &[u8], start: usize, end: usize, usual: Option<u16>) -> bool {
+    let tagged = usual.is_some_and(|tag| {
+        let x = tag.to_le_bytes();
+        let Some(last) = end.min(b.len()).checked_sub(8) else { return false };
+        (start..=last).any(|p| b[p..p + 2] == x && from_offset_at(b, p + 6))
+    });
+    let Some(last) = end.min(b.len()).checked_sub(FROM_END.len() + 4) else { return tagged };
+    tagged || (start..=last).any(|p| {
+        b.get(p..p + FROM_END.len()) == Some(FROM_END)
+            && b.get(p + FROM_END.len()..p + FROM_END.len() + 4) == Some(&[5, 0, 0, 0][..])
+    })
 }
 
 /// The "From" settings other than the sketch plane in the range: each `moFromEndSpec_c` object
@@ -240,7 +295,7 @@ fn annotate_merges(b: &[u8], feats: &mut [Feature], offsets: &BTreeSet<usize>) {
             said = Some(merged);
         }
         if feats[i].start_offset_mm.is_some() {
-            if usual.is_some_and(|t| offset_start(b, feats[i].offset, end, t)) {
+            if offset_start(b, feats[i].offset, end, usual) {
                 feats[i].start_from = Some(3);
             } else {
                 feats[i].start_offset_mm = None;
@@ -380,8 +435,37 @@ fn add_recorded_planes(f: &Feature, sketch: &mut Sketch) {
             kept.push((frame, "the base point of its extrusion's depth".into()));
         }
     }
+    if f.reverse_direction == Some(false) {
+        let (_, v) = f.depth_end.unwrap();
+        let neg = |v: V3| v.map(|x| -x + 0.0);
+        let opposite: Vec<_> = kept.iter().filter(|((axes, _), _)| dot(v, axes[2]) < 0.0)
+            .map(|((axes, o), how)| ((([neg(axes[0]), axes[1], neg(axes[2])]), *o), how.clone()))
+            .filter(|(frame, _)| !kept.iter().any(|(k, _)| k == frame)).collect();
+        kept.splice(0..0, opposite);
+    }
     kept.append(&mut sketch.planes);
     sketch.planes = kept;
+}
+
+/// A copy with no depth of its own uses the original sketch's plane candidates,
+/// including the placement learned from the original extrusion's depth.
+fn inherit_shared_planes(feats: &mut [Feature]) {
+    let explicit: std::collections::BTreeSet<_> = feats.iter().filter(|f| f.depth_end.is_some())
+        .filter_map(|f| f.profile.clone()).collect();
+    let planes: std::collections::BTreeMap<_, _> = feats.iter().filter_map(|f|
+        Some((f.name.clone(), f.sketch.as_ref()?.planes.clone()))).collect();
+    for f in feats.iter_mut().filter(|f| f.kind == "sketch") {
+        let Some((base, suffix)) = f.name.rsplit_once('<') else { continue };
+        if !suffix.strip_suffix('>').is_some_and(|s| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()))
+            || explicit.contains(&f.name) { continue; }
+        let Some(sk) = f.sketch.as_mut() else { continue };
+        if !sk.planes.first().is_some_and(|(_, how)| how.starts_with("shared sketch: ")) { continue; }
+        let Some(source) = planes.get(base) else { continue };
+        let mut inherited: Vec<_> = source.iter().map(|(frame, how)|
+            (*frame, format!("shared sketch: {base}'s {how}"))).collect();
+        inherited.extend(sk.planes.iter().filter(|(frame, _)| !source.iter().any(|(p, _)| p == frame)).cloned());
+        sk.planes = inherited;
+    }
 }
 
 /// The depth of a second side: parameter D2, measured from the same point the opposite way.
@@ -403,6 +487,12 @@ fn second_side(b: &[u8], f: &Feature, end: usize) -> Option<f64> {
 fn annotate_depths(b: &[u8], feats: &mut [Feature], offsets: &std::collections::BTreeSet<usize>) {
     for i in 0..feats.len() {
         let f = &mut feats[i];
+        if matches!(f.kind.as_str(), "boss" | "cut") {
+            if let Some(thickness) = f.thin_mm.filter(|t| *t != 0.0) {
+                let end = offsets.range(f.offset + 1..).next().copied().unwrap_or(b.len());
+                f.thin_end = depth_ends(b, f.offset, end, b'5', thickness);
+            }
+        }
         if !matches!(f.kind.as_str(), "boss" | "cut") || !matches!(f.end_type, None | Some(0 | 6)) {
             continue;
         }
@@ -420,7 +510,8 @@ fn annotate_depths(b: &[u8], feats: &mut [Feature], offsets: &std::collections::
                 f.depth_sides_mm = vec![("D1".into(), 1, depth), ("D2".into(), -1, second)];
             }
         }
-        let f = Feature { depth_mm: f.depth_mm, depth_end: f.depth_end, profile: f.profile.clone(), ..Feature::default() };
+        let f = Feature { depth_mm: f.depth_mm, depth_end: f.depth_end, reverse_direction: f.reverse_direction,
+            profile: f.profile.clone(), ..Feature::default() };
         let sketch = feats.iter_mut().rev().filter(|s| s.kind == "sketch" && Some(&s.name) == f.profile.as_ref()).find_map(|s| s.sketch.as_mut());
         if let Some(sketch) = sketch.filter(|s| !s.planes.is_empty() && !s.planes.iter().any(|(frame, _)| fits(&f, frame))) {
             add_recorded_planes(&f, sketch);
@@ -519,6 +610,23 @@ mod tests {
         assert!(starts(&later, 0, later.len(), Some(0x8586)).is_empty());
         let plane = of(Some(0x831f), 0);
         assert!(starts(&plane, 0, plane.len(), Some(0x831f)).is_empty());
+    }
+
+    #[test]
+    fn offset_start_reads_tagged_and_declared_conditions_but_not_plane_zero() {
+        let mut declared = FROM_END.to_vec();
+        declared.extend([5, 0, 0, 0]);
+        assert!(offset_start(&declared, 0, declared.len(), None));
+        assert!(offset_start(&declared, 0, declared.len(), Some(0x831f)));
+        declared[FROM_END.len()] = 0;
+        assert!(!offset_start(&declared, 0, declared.len(), None));
+
+        let mut tagged = vec![0; 28];
+        tagged[20..22].copy_from_slice(&0x831fu16.to_le_bytes());
+        tagged[22..26].copy_from_slice(&[5, 0, 0, 0]);
+        tagged[26..28].copy_from_slice(&0x8586u16.to_le_bytes());
+        assert!(offset_start(&tagged, 0, tagged.len(), Some(0x831f)));
+        assert!(!offset_start(&tagged, 0, tagged.len(), None));
     }
 
     #[test]

@@ -2,6 +2,7 @@
 
 Use compare_delivered.py to check the actual converted timeline and reference solid.
 """
+from dataclasses import asdict
 import json
 import math
 import os
@@ -61,6 +62,7 @@ def py_feature(f):
         "raw_points": list(s.raw_point_ids), "record_lines": [list(x) if x else None for x in s.record_lines],
         "record_rounds": [list(x) if x else None for x in s.record_circles], "splines": len(s.splines),
         "planes": [[frame((p[0], p[1])), p[2]] for p in s.planes], "problems": list(s.problems),
+        "texts": [asdict(t) for t in s.texts],
         "curve_of": [[k[0], k[1], v] for k, v in s.curve_of.items()],
         "dims": [[d[0], d[1], d[2], [list(h) for h in d[3]]] for d in s.dims],
         "relations": [[r[0], [[list(h) for h in g] for g in r[1]]] for r in s.relations],
@@ -70,7 +72,7 @@ def py_feature(f):
         "kind": f.kind, "name": f.name, "offset": f.offset, "cls": f.cls, "sketch": sk,
         "depth_mm": f.depth_mm, "profile": f.profile, "selected_loops": f.selected_loops, "regions": [[list(c) for c in r] for r in f.regions] if f.regions else None, "regions_unread": f.regions_unread, "edge_regions": [[list(c) for c in r] for r in f.edge_regions[1]] if f.edge_regions else None, "split_chain": f.split_chain,
         "reason": f.reason, "frame": frame(f.frame) if f.frame else None,
-        "end_type": f.end_type, "end_plane": frame(f.end_plane) if f.end_plane else None, "end_point": f.end_point,
+        "end_type": f.end_type, "end_plane": frame(f.end_plane) if f.end_plane else None, "end_point": f.end_point, "end_points": f.end_points,
         "through_all": f.through_all, "mid_plane": f.mid_plane, "both_ways": f.both_ways, "depth_sides_mm": f.depth_sides_mm, "draft_deg_sides": f.draft_deg_sides or None, "angle_deg": f.angle_deg, "fid": f.fid, "radius_mm": f.radius_mm, "full_round": f.full_round,
         "chamfer_deg": f.chamfer_deg, "chamfer_mm2": f.chamfer_mm2, "chamfer_dim2": f.chamfer_dim2, "hole": dict(f.hole), "alt_kind": f.alt_kind, "own_body": f.own_body, "from_face": f.from_face,
         "edge_lines": f.edge_lines, "round_axes": f.round_axes, "own_faces": f.own_faces,

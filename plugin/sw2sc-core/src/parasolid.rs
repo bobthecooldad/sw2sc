@@ -396,7 +396,7 @@ fn read_inner(data: &[u8], recent: &mut Vec<(String, i64, usize)>) -> Result<Par
                 schemas.insert(ntype, (name, fds));
             }
         }
-        let (name, fdefs) = schemas[&ntype].clone();
+        let (name, fdefs) = &schemas[&ntype];
         let variable = fdefs.iter().any(|fd| fd.n == 1);
         let vlen = if variable { r.i32()? } else { 0 };
         if !(0..=MAX_VAR).contains(&vlen) {
@@ -404,7 +404,7 @@ fn read_inner(data: &[u8], recent: &mut Vec<(String, i64, usize)>) -> Result<Par
         }
         let index = r.ptr()?;
         let mut node = Node { ty: ntype, name: name.clone(), index, f: HashMap::new() };
-        for fd in &fdefs {
+        for fd in fdefs {
             if !fd.xmt {
                 continue;
             }
@@ -427,7 +427,7 @@ fn read_inner(data: &[u8], recent: &mut Vec<(String, i64, usize)>) -> Result<Par
             order.push(index);
         }
         nodes.insert(index, node);
-        recent.push((name, index, start));
+        recent.push((name.clone(), index, start));
         if recent.len() > 8 {
             recent.remove(0);
         }

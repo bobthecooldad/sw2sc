@@ -11,7 +11,8 @@ pub fn dist(a: &[f64], b: &[f64]) -> f64 {
 pub fn expand_knots(knots: &[f64], mults: &[i64]) -> Vec<f64> {
     let mut out = Vec::new();
     for (k, m) in knots.iter().zip(mults) {
-        for _ in 0..(*m).max(0) {
+        // (a damaged multiplicity must not fill memory; the size check refuses the result)
+        for _ in 0..(*m).max(0).min((1 << 20) - out.len() as i64) {
             out.push(*k);
         }
     }
@@ -81,7 +82,7 @@ pub struct NurbsError(pub String);
 
 impl Curve {
     pub fn new(degree: usize, knots: Vec<f64>, pts: Vec<P>, weights: Option<Vec<f64>>) -> Result<Self, NurbsError> {
-        if knots.len() != pts.len() + degree + 1 {
+        if pts.len() <= degree || knots.len() != pts.len() + degree + 1 {
             return Err(NurbsError(format!("bad B-spline: {} knots, {} points, degree {}", knots.len(), pts.len(), degree)));
         }
         Ok(Curve { p: degree, u: knots, pts, w: weights })
@@ -238,7 +239,7 @@ pub struct Surface {
 
 impl Surface {
     pub fn new(pu: usize, pv: usize, u: Vec<f64>, v: Vec<f64>, g: Vec<Vec<[f64; 3]>>, w: Option<Vec<Vec<f64>>>) -> Result<Self, NurbsError> {
-        if g.is_empty() || u.len() != g.len() + pu + 1 || v.len() != g[0].len() + pv + 1 {
+        if g.len() <= pu || g[0].len() <= pv || u.len() != g.len() + pu + 1 || v.len() != g[0].len() + pv + 1 {
             return Err(NurbsError("bad B-spline surface dimensions".into()));
         }
         Ok(Surface { pu, pv, u, v, g, w, periodic: [false; 2] })

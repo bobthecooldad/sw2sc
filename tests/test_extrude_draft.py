@@ -26,6 +26,15 @@ def test_angles_are_read_exactly_and_lengths_are_not_angles():
     assert F._extrude_drafts({}, b, 0, len(b)) == ()
 
 
+def test_draft_uses_its_named_parameter_before_other_rounded_angles():
+    def record(name, angle):
+        return (b"\xff\xfe\xff" + bytes([len(name)]) + name.encode("utf-16le") + bytes(8)
+                + b"\xff" * 4 + bytes(4) + b"\xff\xfe\xff\x00" + bytes(2)
+                + struct.pack("<d", math.radians(angle)) + bytes(8))
+    b = record("D4", 2.277714933) + record("D3", 2.0)
+    assert math.isclose(F._extrude_drafts({"D3": "2°"}, b, 0, len(b))[0], 2.0)
+
+
 def test_a_drafted_extrude_leans_in_or_out_by_its_own_dimension():
     feats = _part(draft_deg_sides=(20.0, None))
     ext, params = _written(feats)

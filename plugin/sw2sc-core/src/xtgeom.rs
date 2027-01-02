@@ -222,6 +222,9 @@ fn bcurve(part: &Partition, node: &Node) -> Result<Curve, GeomError> {
     let knots = reals(part.get(nc.p("knots")), "knots")?;
     let mults = ints(part.get(nc.p("knot_mult")), "mult")?;
     let rational = nc.get("rational").is_some_and(F::truthy);
+    if dim < if rational { 3 } else { 2 } {
+        return gerr("B-curve with too few coordinates");
+    }
     let (mut pts, mut w) = (Vec::new(), Vec::new());
     for i in 0..nc.i("n_vertices").max(0) as usize {
         let v = raw.get(i * dim..(i + 1) * dim).ok_or(GeomError("short vertex list".into()))?;
@@ -245,6 +248,9 @@ fn bsurface(part: &Partition, node: &Node) -> Result<Surface, GeomError> {
     let rational = ns.get("rational").is_some_and(F::truthy);
     let u = nurbs::expand_knots(&reals(part.get(ns.p("u_knots")), "knots")?, &ints(part.get(ns.p("u_knot_mult")), "mult")?);
     let v = nurbs::expand_knots(&reals(part.get(ns.p("v_knots")), "knots")?, &ints(part.get(ns.p("v_knot_mult")), "mult")?);
+    if dim < if rational { 4 } else { 3 } {
+        return gerr("B-surface with too few coordinates");
+    }
     let (mut grid, mut wgrid) = (Vec::new(), Vec::new());
     // vertices are stored with v varying fastest
     for i in 0..nu {
@@ -370,6 +376,8 @@ pub struct Converter<'a> {
     /// While points are moved onto an intersection: feet are looked for from more starts (see
     /// foot_uv).
     careful: bool,
+    /// Whether tolerant edges are moved onto both analytic support surfaces.
+    pub(crate) snap_tolerant_edges: bool,
 }
 
 fn sense_plus(n: &Node) -> bool {
@@ -390,6 +398,7 @@ impl<'a> Converter<'a> {
             spines: HashMap::new(),
             depth: Cell::new(0),
             careful: false,
+            snap_tolerant_edges: true,
             merged: None,
             rings: None,
             pieces: HashMap::new(),
@@ -542,7 +551,18 @@ impl<'a> Converter<'a> {
         while dense.len() < 33 {
             dense = double(&dense)?;
         }
-        let (fixed, left) = self.onto_intersection(n, dense)?;
+        let (mut fixed, left) = self.onto_intersection(n, dense.clone())?;
+        // (a point sent a good part of a step away, and far further than the others moved, went
+        // to another sheet of a surface that winds round and comes close again)
+        let step = dense.windows(2).map(|w| dist(w[0], w[1])).fold(0.0, f64::max);
+        let mut moved: Vec<f64> = fixed.iter().zip(&dense).map(|(a, b)| dist(*a, *b)).collect();
+        moved.sort_by(f64::total_cmp);
+        let usual = moved[moved.len() / 2];
+        for (f, q) in fixed.iter_mut().zip(&dense) {
+            if dist(*f, *q) > (0.1 * step).max(20.0 * usual) {
+                *f = *q;
+            }
+        }
         if left == 0 {
             return Ok(fixed);
         }
@@ -664,6 +684,11 @@ impl<'a> Converter<'a> {
             }
             // (an interpolant that swings out between its points is not taken)
             let len = |p: &[V]| p.windows(2).map(|w| dist(w[0], w[1])).sum::<f64>();
+            // (nor samples that went to and fro: each landed somewhere on a surface, no longer
+            // along one line)
+            if len(&q) > 1.1 * len(&pts) + SNAP_TOL {
+                break;
+            }
             match interp(&q) {
                 Ok(c2) => {
                     let (lo2, hi2) = c2.domain();
@@ -1056,6 +1081,9 @@ impl<'a> Converter<'a> {
             }
         }
         let pts = self.spine_polyline(idx)?;
+        if pts.len() < 2 {
+            return gerr("blend spine with under two points");
+        }
         let (s, _) = project_param(&pts, p);
         let mut q = at(&pts, s);
         if self.depth.get() < 3 && self.blend_radius(n) > 0.0 {
@@ -1118,7 +1146,7 @@ impl<'a> Converter<'a> {
         } else {
             let (f, dom) = self.curve_fn(cidx)?;
             let (a, b) = dom.ok_or(GeomError(format!("unbounded {}", n.name)))?;
-            (0..=64).map(|i| f.at(a + (b - a) * i as f64 / 64.0)).collect()
+            samples_along(|s| f.at(s), a, b)
         };
         if !sense {
             pts.reverse();
@@ -1483,7 +1511,7 @@ impl<'a> Converter<'a> {
                 // and by no more than twice the edge's tolerance (where the faces meet at a small
                 // angle, the line they share lies far off the edge)
                 let tol = en.r("tolerance");
-                if s0 != s1 && analytic(s0) && analytic(s1) && tol > 0.0 {
+                if self.snap_tolerant_edges && s0 != s1 && analytic(s0) && analytic(s1) && tol > 0.0 {
                     let c = self.snap_to(On::Surfaces(s0, s1), c.clone(), start.as_ref().map(|v| v.point), end.as_ref().map(|v| v.point), Some(2.0 * tol));
                     spec = CurveSpec::BSpline(c);
                 }
@@ -2024,7 +2052,7 @@ impl<'a> Converter<'a> {
         let colour = colour(self.p, fnode);
         if let SurfSpec::Blend(b) = spec {
             let bn = self.node(b, "missing blend")?;
-            let s = self.blend_surface(bn, &loops)?;
+            let s = self.blend_surface(bn, &loops, sidx)?;
             let spec = SurfSpec::BSpline(s);
             let same = self.orient_by_neighbours(&spec, &loops, idx);
             return Ok(Face { surface: spec, same_sense: same, loops, approx: true, source: format!("{} {sidx}", snode.name), colour });
@@ -2036,13 +2064,13 @@ impl<'a> Converter<'a> {
         Ok(Face { surface: spec, same_sense: same, loops, approx, source: format!("{} {sidx}", snode.name), colour })
     }
 
-    fn blend_surface(&mut self, sn: &Node, loops: &[Loop]) -> Result<Surface, GeomError> {
+    fn blend_surface(&mut self, sn: &Node, loops: &[Loop], source_surface: i64) -> Result<Surface, GeomError> {
         match self.blend_surface_exact(sn, loops) {
-            Ok(s) => Ok(s),
+            Ok(s) => Ok(blend_boundary_surface(s, loops, source_surface)),
             Err(e) => {
                 let id = sn.i("node_id");
                 self.warn(format!("fillet {id}: exact construction failed ({}); fitted instead", e.0));
-                self.blend_surface_fit(sn, loops)
+                self.blend_surface_fit(sn, loops, source_surface)
             }
         }
     }
@@ -2174,7 +2202,7 @@ impl<'a> Converter<'a> {
         Ok(nurbs::interpolate_grid(&rows, 3, ring)?)
     }
 
-    fn blend_surface_fit(&mut self, sn: &Node, loops: &[Loop]) -> Result<Surface, GeomError> {
+    fn blend_surface_fit(&mut self, sn: &Node, loops: &[Loop], source_surface: i64) -> Result<Surface, GeomError> {
         let r0 = self.range(sn, 0);
         let mut r = if !is_null(r0) { r0.abs() } else { 0.0 };
         let spine_idx = sn.p("spine");
@@ -2256,7 +2284,8 @@ impl<'a> Converter<'a> {
             );
         }
         let rows = extend_rows(rows, 0.04);
-        Ok(nurbs::interpolate_grid(&rows, 3, false)?)
+        let fitted = nurbs::interpolate_grid(&rows, 3, false)?;
+        Ok(blend_boundary_surface(fitted, loops, source_surface))
     }
 
     /// Orientation of a fitted surface: match the outward normal of a tangent neighbour.
@@ -2386,9 +2415,9 @@ impl<'a> Converter<'a> {
                 si = snode.p("next");
             }
             if btype == "solid" && !shells.is_empty() {
-                shells.sort_by(|a, b| shell_size(b).total_cmp(&shell_size(a))); // stable, largest first
-                let rest = shells.split_off(1);
-                out.push(Body { kind: "solid".into(), outer: shells, voids: rest, name: String::new(), colour });
+                for (outer, voids) in solids_of_region(shells) {
+                    out.push(Body { kind: "solid".into(), outer: vec![outer], voids, name: String::new(), colour });
+                }
             } else {
                 sheet_shells.extend(shells);
             }
@@ -2412,14 +2441,76 @@ impl<'a> Converter<'a> {
     }
 }
 
-fn shell_size(sh: &Shell) -> f64 {
+fn shell_box(sh: &Shell) -> (V, V) {
     let pts: Vec<V> = sh.faces.iter().flat_map(|f| f.loops.iter().flat_map(|lp| lp.edges.iter().filter_map(|(e, _)| e.start.as_ref().map(|s| s.point)))).collect();
     if pts.is_empty() {
-        return 0.0;
+        return ([0.0; 3], [0.0; 3]);
     }
     let lo = [0, 1, 2].map(|i| pts.iter().map(|p| p[i]).fold(f64::INFINITY, f64::min));
     let hi = [0, 1, 2].map(|i| pts.iter().map(|p| p[i]).fold(f64::NEG_INFINITY, f64::max));
+    (lo, hi)
+}
+
+fn shell_size(sh: &Shell) -> f64 {
+    let (lo, hi) = shell_box(sh);
     dist(lo, hi)
+}
+
+/// 1 for a shell with its material inside, -1 for the wall of a hollow, 0 where it can't be told.
+///
+/// Loops run anticlockwise seen from outside the material. With every face drawn as cones from the
+/// middle of its edges to its loops, the shell is closed still, and the sign of its volume tells.
+fn shell_side(sh: &Shell) -> i8 {
+    let mut volume = 0.0;
+    for f in &sh.faces {
+        let loops: Vec<Vec<V>> = f.loops.iter().map(|lp| {
+            let mut pts = Vec::new();
+            for (e, forward) in &lp.edges {
+                let mut run = edge_samples(e, 8);
+                if !*forward {
+                    run.reverse();
+                }
+                run.pop();
+                pts.extend(run);
+            }
+            pts
+        }).collect();
+        let count: usize = loops.iter().map(Vec::len).sum();
+        if count == 0 {
+            continue;
+        }
+        let tip = [0, 1, 2].map(|i| loops.iter().flatten().map(|p| p[i]).sum::<f64>() / count as f64);
+        for pts in &loops {
+            for (p, q) in pts.iter().zip(pts.iter().cycle().skip(1)) {
+                volume += dot(tip, cross(*p, *q)) / 6.0;
+            }
+        }
+    }
+    let (lo, hi) = shell_box(sh);
+    let least = 1e-3 * (hi[0] - lo[0]) * (hi[1] - lo[1]) * (hi[2] - lo[2]);
+    if volume.abs() <= least { 0 } else if volume > 0.0 { 1 } else { -1 }
+}
+
+/// The solids a region's shells make, each with its hollows. Imported parts can hold separate
+/// pieces as shells of one region: a shell with its material inside is a piece, not a hollow.
+fn solids_of_region(mut shells: Vec<Shell>) -> Vec<(Shell, Vec<Shell>)> {
+    shells.sort_by(|a, b| shell_size(b).total_cmp(&shell_size(a))); // stable, largest first
+    if shells.len() == 1 || shell_side(&shells[0]) <= 0 {
+        let rest = shells.split_off(1);
+        return shells.into_iter().map(|outer| (outer, rest.clone())).collect();
+    }
+    let (pieces, hollows): (Vec<Shell>, Vec<Shell>) = shells.into_iter().partition(|sh| shell_side(sh) > 0);
+    let mut solids: Vec<(Shell, Vec<Shell>)> = pieces.into_iter().map(|sh| (sh, Vec::new())).collect();
+    for sh in hollows {
+        let (lo, hi) = shell_box(&sh);
+        // largest first, so the last is the closest round it
+        let at = solids.iter().rposition(|(s, _)| {
+            let (a, b) = shell_box(s);
+            (0..3).all(|i| a[i] <= lo[i] && b[i] >= hi[i])
+        }).unwrap_or(0);
+        solids[at].1.push(sh);
+    }
+    solids
 }
 
 /// Cubic B-spline through points; round a smooth loop it has no ends (interpolate_ring).
@@ -2734,6 +2825,135 @@ pub fn edge_samples(e: &Edge, k: usize) -> Vec<V> {
     }
 }
 
+const BLEND_BOUNDARY_TOL: f64 = 1e-6;
+
+/// Keep the independently constructed surface when it already contains all four boundary edges
+/// within 1 micron. A Coons patch is retained only when it lowers the measured maximum gap.
+fn blend_boundary_surface(original: Surface, loops: &[Loop], source_surface: i64) -> Surface {
+    if loops.len() != 1 || loops[0].edges.len() != 4 {
+        return original;
+    }
+    let edge_points: Vec<Vec<V>> = loops[0]
+        .edges
+        .iter()
+        .map(|(edge, forward)| {
+            let mut points = edge_samples(edge, 129);
+            if !forward {
+                points.reverse();
+            }
+            points
+        })
+        .collect();
+    if edge_points.iter().any(|edge| edge.len() != 129) {
+        return original;
+    }
+    let original_gap = max_boundary_gap(&original, &edge_points);
+    if original_gap <= BLEND_BOUNDARY_TOL {
+        trace_blend_boundary(source_surface, original_gap, None, false);
+        return original;
+    }
+    let Some(candidate) = coons_blend_surface(loops) else {
+        trace_blend_boundary(source_surface, original_gap, None, false);
+        return original;
+    };
+    let candidate_gap = max_boundary_gap(&candidate, &edge_points);
+    let improved = boundary_candidate_is_better(original_gap, candidate_gap);
+    trace_blend_boundary(source_surface, original_gap, Some(candidate_gap), improved);
+    if improved { candidate } else { original }
+}
+
+fn boundary_candidate_is_better(original_gap: f64, candidate_gap: f64) -> bool {
+    candidate_gap + 1e-12 < original_gap
+}
+
+fn trace_blend_boundary(source_surface: i64, original_gap: f64, candidate_gap: Option<f64>, applied: bool) {
+    if std::env::var_os("SW2SC_TRACE_BLEND_BOUNDARY").is_some() {
+        let candidate = candidate_gap.map_or_else(|| "not-built".to_string(), |gap| format!("{:.9}", gap * 1000.0));
+        eprintln!("blend-boundary surface={source_surface} original_max_mm={:.9} candidate_max_mm={candidate} applied={applied}", original_gap * 1000.0);
+    }
+}
+
+/// Maximum closest-surface distance for a set of oriented edge samples. The coarse search handles
+/// differing surface and edge parameter ranges; local refinement resolves the 1-micron threshold.
+fn max_boundary_gap(surface: &Surface, edges: &[Vec<V>]) -> f64 {
+    let ((u0, u1), (v0, v1)) = surface.domain();
+    if !u0.is_finite() || !u1.is_finite() || !v0.is_finite() || !v1.is_finite() || u0 == u1 || v0 == v1 {
+        return f64::INFINITY;
+    }
+    let mut worst = 0.0f64;
+    for edge in edges {
+        for point in edge {
+            let mut best = (f64::INFINITY, u0, v0);
+            for i in 0..=16 {
+                let u = u0 + (u1 - u0) * i as f64 / 16.0;
+                for j in 0..=16 {
+                    let v = v0 + (v1 - v0) * j as f64 / 16.0;
+                    let gap = dist(surface.at(u, v), *point);
+                    if gap < best.0 { best = (gap, u, v); }
+                }
+            }
+            let (mut du, mut dv) = ((u1 - u0).abs() / 16.0, (v1 - v0).abs() / 16.0);
+            for _ in 0..14 {
+                let old = best;
+                for i in -2..=2 {
+                    let u = (old.1 + i as f64 * du).clamp(u0.min(u1), u0.max(u1));
+                    for j in -2..=2 {
+                        let v = (old.2 + j as f64 * dv).clamp(v0.min(v1), v0.max(v1));
+                        let gap = dist(surface.at(u, v), *point);
+                        if gap < best.0 { best = (gap, u, v); }
+                    }
+                }
+                du *= 0.5;
+                dv *= 0.5;
+            }
+            worst = worst.max(best.0);
+        }
+    }
+    worst
+}
+
+/// Coons patch from the four oriented boundary curves, evaluated only after the original failed
+/// its gap test.
+fn coons_blend_surface(loops: &[Loop]) -> Option<Surface> {
+    if loops.len() != 1 || loops[0].edges.len() != 4 { return None; }
+    const N: usize = 65;
+    let edges: Vec<Vec<V>> = loops[0].edges.iter().map(|(edge, forward)| {
+        let mut points = edge_samples(edge, N);
+        if !forward { points.reverse(); }
+        points
+    }).collect();
+    if edges.iter().any(|edge| edge.len() != N) { return None; }
+    let mut corners = [[0.0; 3]; 4];
+    let joins = [(0, 0, 3, N - 1), (0, N - 1, 1, 0), (1, N - 1, 2, 0), (2, N - 1, 3, 0)];
+    for (i, &(a, ai, b, bi)) in joins.iter().enumerate() {
+        let (pa, pb) = (edges[a][ai], edges[b][bi]);
+        if dist(pa, pb) > 1e-4 { return None; }
+        corners[i] = mul(add(pa, pb), 0.5);
+    }
+    let [p00, p10, p11, p01] = corners;
+    let (mut c0, mut d1) = (edges[0].clone(), edges[1].clone());
+    let (mut c1, mut d0) = (edges[2].iter().rev().copied().collect::<Vec<_>>(), edges[3].iter().rev().copied().collect::<Vec<_>>());
+    c0[0] = p00; c0[N - 1] = p10;
+    d1[0] = p10; d1[N - 1] = p11;
+    c1[0] = p01; c1[N - 1] = p11;
+    d0[0] = p00; d0[N - 1] = p01;
+    let sample = |points: &[V], t: f64| {
+        let at = t.clamp(0.0, 1.0) * (points.len() - 1) as f64;
+        let i = (at.floor() as usize).min(points.len() - 2);
+        add(points[i], mul(sub(points[i + 1], points[i]), at - i as f64))
+    };
+    let grid: Vec<Vec<V>> = (0..N).map(|i| {
+        let u = i as f64 / (N - 1) as f64;
+        (0..N).map(|j| {
+            let v = j as f64 / (N - 1) as f64;
+            let ruled = add(add(mul(sample(&c0, u), 1.0 - v), mul(sample(&c1, u), v)), add(mul(sample(&d0, v), 1.0 - u), mul(sample(&d1, v), u)));
+            let bilinear = add(add(mul(p00, (1.0 - u) * (1.0 - v)), mul(p10, u * (1.0 - v))), add(mul(p11, u * v), mul(p01, (1.0 - u) * v)));
+            sub(ruled, bilinear)
+        }).collect()
+    }).collect();
+    nurbs::interpolate_grid(&grid, 3, false).ok()
+}
+
 /// The one loop of a band of a surface of revolution whose profile is a closed spline, bounded by
 /// two of its meridians (part of a ring): the two loops joined by an arc about the axis, used
 /// there and back. SolidCraft takes no loop that goes round such a profile by itself.
@@ -2867,6 +3087,34 @@ fn resample(pts: &[V], k: usize) -> Vec<V> {
     (0..k).map(|i| pts[py_round_half_even(i as f64 * step)]).collect()
 }
 
+/// The angle a polyline turns through from its first segment to its last, in radians.
+fn turning(pts: &[V]) -> f64 {
+    pts.windows(3).map(|w| dot(unit(sub(w[1], w[0])), unit(sub(w[2], w[1]))).clamp(-1.0, 1.0).acos()).filter(|a| a.is_finite()).sum()
+}
+
+/// A curve sampled at 64 steps, or finer where it turns so far between them (a helix of many
+/// turns) that the samples would not tell its shape.
+fn samples_along(at: impl Fn(f64) -> V, a: f64, b: f64) -> Vec<V> {
+    let sample = |n: usize| -> Vec<V> { (0..=n).map(|i| at(a + (b - a) * i as f64 / n as f64)).collect() };
+    // the sharpest bend at the point halfway along a step, which sees a whole turn in a step
+    let bend = |n: usize, pts: &[V]| {
+        pts.windows(2).enumerate().map(|(i, w)| {
+            let m = at(a + (b - a) * (i as f64 + 0.5) / n as f64);
+            dot(unit(sub(m, w[0])), unit(sub(w[1], m))).clamp(-1.0, 1.0).acos()
+        }).filter(|x| x.is_finite()).fold(0.0, f64::max)
+    };
+    let mut n = 64;
+    let mut pts = sample(n);
+    if bend(n, &pts) <= 0.7 {
+        return pts;
+    }
+    while n < 4096 && bend(n, &pts) > 0.125 {
+        n *= 2;
+        pts = sample(n);
+    }
+    pts
+}
+
 /// Python's `round(x)` (half to even).
 fn py_round_half_even(x: f64) -> usize {
     let r = x.round();
@@ -2935,6 +3183,9 @@ fn at(pts: &[V], s: f64) -> V {
 
 /// B-spline through the part of a polyline (in curve direction) from start to end.
 fn fit_between(pts: &[V], start: Option<V>, end: Option<V>) -> Result<Curve, GeomError> {
+    if pts.len() < 2 {
+        return gerr("curve chart with under two points");
+    }
     let mut q: Vec<V> = match (start, end) {
         (Some(start), Some(end)) => {
             // A chart round a whole loop may end a little short of where it began (where two
@@ -2982,8 +3233,10 @@ fn fit_between(pts: &[V], start: Option<V>, end: Option<V>) -> Result<Curve, Geo
     // (a vertex next to a sample, or a closed polyline started where it ends: two points almost
     // one at an end, which the interpolant swings out between; the inner one goes)
     q = drop_near(&q);
-    if q.len() > 240 {
-        q = resample(&q, 240);
+    // (a curve winding many times round, a long thread's, needs points for every turn)
+    let cap = ((turning(&q) / 0.25) as usize).clamp(240, 2000);
+    if q.len() > cap {
+        q = resample(&q, cap);
     }
     if q.len() == 2 {
         let mid = add(q[0], mul(sub(q[1], q[0]), 0.5));
@@ -3063,7 +3316,53 @@ fn drop_near(q: &[V]) -> Vec<V> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_helix_of_many_turns_is_sampled_and_fitted_turn_by_turn() {
+        use std::f64::consts::TAU;
+        let at = |s: f64| [0.005 * (55.0 * TAU * s).cos(), 0.005 * (55.0 * TAU * s).sin(), 0.08 * s];
+        let pts = super::samples_along(at, 0.0, 1.0);
+        let c = super::fit_between(&pts, Some(at(0.0)), Some(at(1.0))).unwrap();
+        let (lo, hi) = c.domain();
+        for i in 0..2000 {
+            let q = super::v3(&c.at(lo + (hi - lo) * i as f64 / 2000.0));
+            assert!((q[0].hypot(q[1]) - 0.005).abs() < 2e-6, "{i}: {q:?}");
+        }
+        // a curve of a turn or two keeps its 64 steps
+        assert_eq!(super::samples_along(|s| at(s / 40.0), 0.0, 1.0).len(), 65);
+    }
+
     use super::*;
+
+    /// The shell of a box, its loops running anticlockwise seen from outside it, or clockwise.
+    fn box_shell(lo: V, hi: V, hollow: bool) -> Shell {
+        let at = |c: usize| Vertex { id: c, point: [0, 1, 2].map(|i| if c >> i & 1 == 1 { hi[i] } else { lo[i] }) };
+        let quads = [[0, 4, 6, 2], [1, 3, 7, 5], [0, 1, 5, 4], [2, 6, 7, 3], [0, 2, 3, 1], [4, 5, 7, 6]];
+        let faces = quads.iter().map(|q| {
+            let mut edges: Vec<_> = (0..4).map(|i| {
+                let (a, b) = (at(q[i]), at(q[(i + 1) % 4]));
+                let way = unit(sub(b.point, a.point));
+                (Rc::new(Edge { id: 0, curve: CurveSpec::Line(a.point, way), start: Some(Rc::new(a)), end: Some(Rc::new(b)), same_sense: true, approx: false, source: String::new() }), !hollow)
+            }).collect();
+            if hollow {
+                edges.reverse();
+            }
+            Face { surface: SurfSpec::Plane(at(q[0]).point, [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]), same_sense: true,
+                loops: vec![Loop { edges, vertex: None }], source: String::new(), approx: false, colour: None }
+        }).collect();
+        Shell { faces, closed: true }
+    }
+
+    #[test]
+    fn separate_pieces_of_a_region_are_solids_and_hollows_stay_hollows() {
+        let body = box_shell([0.0; 3], [10.0; 3], false);
+        let pin = box_shell([20.0, 0.0, 0.0], [24.0, 4.0, 4.0], false);
+        let in_body = box_shell([1.0; 3], [2.0; 3], true);
+        let in_pin = box_shell([21.0, 1.0, 1.0], [22.0, 2.0, 2.0], true);
+        assert_eq!([&body, &pin, &in_body, &in_pin].map(shell_side), [1, 1, -1, -1]);
+        let got = solids_of_region(vec![in_pin, pin, in_body, body]);
+        let near: Vec<_> = got.iter().map(|(o, v)| (shell_box(o).0[0], v.iter().map(|s| shell_box(s).0[0]).collect::<Vec<_>>())).collect();
+        assert_eq!(near, [(0.0, vec![1.0]), (20.0, vec![21.0])]);
+    }
 
     #[test]
     fn a_closed_edge_started_at_its_polyline_end_has_no_hook() {
@@ -3086,6 +3385,104 @@ mod tests {
         let v = Rc::new(Vertex { id: new_id(), point: p });
         let e = Edge { id: new_id(), start: Some(v.clone()), end: Some(v), curve: CurveSpec::Circle(c, n, x, r), same_sense: true, approx: false, source: String::new() };
         Loop { edges: vec![(Rc::new(e), true)], vertex: None }
+    }
+
+    #[test]
+    fn fitted_blend_surface_contains_its_four_boundary_curves() {
+        let patch = |u: f64, v: f64| [u, v, 0.4 * u * (1.0 - u) + 0.25 * v * (1.0 - v) + 0.15 * u * v];
+        let points = |f: &dyn Fn(f64) -> V| (0..=16).map(|i| f(i as f64 / 16.0)).collect::<Vec<_>>();
+        let (p00, p10, p11, p01) = (patch(0.0, 0.0), patch(1.0, 0.0), patch(1.0, 1.0), patch(0.0, 1.0));
+        let vertices = [p00, p10, p11, p01].map(|point| Rc::new(Vertex { id: new_id(), point }));
+        let make_edge = |samples: Vec<V>, start: Rc<Vertex>, end: Rc<Vertex>| {
+            Rc::new(Edge { id: new_id(), start: Some(start), end: Some(end), curve: CurveSpec::BSpline(interp(&samples).unwrap()), same_sense: true, approx: true, source: "synthetic blend boundary".into() })
+        };
+        let loop0 = Loop {
+            edges: vec![
+                (make_edge(points(&|t| patch(t, 0.0)), vertices[0].clone(), vertices[1].clone()), true),
+                (make_edge(points(&|t| patch(1.0, t)), vertices[1].clone(), vertices[2].clone()), true),
+                (make_edge(points(&|t| patch(1.0 - t, 1.0)), vertices[2].clone(), vertices[3].clone()), true),
+                (make_edge(points(&|t| patch(0.0, 1.0 - t)), vertices[3].clone(), vertices[0].clone()), true),
+            ],
+            vertex: None,
+        };
+        let surface = coons_blend_surface(&[loop0.clone()]).unwrap();
+        let ((u0, u1), (v0, v1)) = surface.domain();
+        for (side, (edge, forward)) in loop0.edges.iter().enumerate() {
+            let mut edge_points = edge_samples(edge, 33);
+            if !forward { edge_points.reverse(); }
+            let mut worst = 0.0f64;
+            for p in edge_points {
+                let mut best = (f64::INFINITY, 0.5f64);
+                for i in 0..=512 {
+                    let t = i as f64 / 512.0;
+                    let q = match side {
+                        0 => surface.at(u0 + (u1 - u0) * t, v0),
+                        1 => surface.at(u1, v0 + (v1 - v0) * t),
+                        2 => surface.at(u0 + (u1 - u0) * t, v1),
+                        _ => surface.at(u0, v0 + (v1 - v0) * t),
+                    };
+                    let d = dist(q, p);
+                    if d < best.0 { best = (d, t); }
+                }
+                let mut step = 1.0 / 512.0;
+                for _ in 0..10 {
+                    let old = best;
+                    for offset in -2..=2 {
+                        let t = (old.1 + offset as f64 * step).clamp(0.0, 1.0);
+                        let q = match side {
+                            0 => surface.at(u0 + (u1 - u0) * t, v0),
+                            1 => surface.at(u1, v0 + (v1 - v0) * t),
+                            2 => surface.at(u0 + (u1 - u0) * t, v1),
+                            _ => surface.at(u0, v0 + (v1 - v0) * t),
+                        };
+                        let d = dist(q, p);
+                        if d < best.0 { best = (d, t); }
+                    }
+                    step *= 0.5;
+                }
+                worst = worst.max(best.0);
+            }
+            assert!(worst < 1e-5, "boundary edge {side} is {worst} m from fitted surface");
+        }
+    }
+
+    #[test]
+    fn blend_boundary_replacement_is_conditional_and_improves_the_fit() {
+        let corners = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]];
+        let vertices = corners.map(|point| Rc::new(Vertex { id: new_id(), point }));
+        let edges = [
+            (0, 1, CurveSpec::Line(corners[0], sub(corners[1], corners[0]))),
+            (1, 2, CurveSpec::Line(corners[1], sub(corners[2], corners[1]))),
+            (2, 3, CurveSpec::Line(corners[2], sub(corners[3], corners[2]))),
+            (3, 0, CurveSpec::Line(corners[3], sub(corners[0], corners[3]))),
+        ];
+        let loop0 = Loop {
+            edges: edges.into_iter().map(|(a, b, curve)| {
+                (Rc::new(Edge { id: new_id(), start: Some(vertices[a].clone()), end: Some(vertices[b].clone()), curve, same_sense: true, approx: false, source: String::new() }), true)
+            }).collect(),
+            vertex: None,
+        };
+        let grid: Vec<Vec<V>> = (0..=4).map(|i| (0..=4).map(|j| [i as f64 / 4.0, j as f64 / 4.0, 0.0]).collect()).collect();
+        let exact = nurbs::interpolate_grid(&grid, 3, false).unwrap();
+        let kept = blend_boundary_surface(exact.clone(), &[loop0.clone()], 0);
+        assert_eq!(kept.g, exact.g, "a surface already on its boundary must be retained");
+
+        let mut offset = exact;
+        for row in &mut offset.g {
+            for point in row { point[2] += 0.001; }
+        }
+        let edge_points: Vec<Vec<V>> = loop0.edges.iter().map(|(edge, forward)| {
+            let mut points = edge_samples(edge, 129);
+            if !forward { points.reverse(); }
+            points
+        }).collect();
+        let before = max_boundary_gap(&offset, &edge_points);
+        let repaired = blend_boundary_surface(offset, &[loop0], 0);
+        let after = max_boundary_gap(&repaired, &edge_points);
+        assert!(before > BLEND_BOUNDARY_TOL, "synthetic miss was only {before} m");
+        assert!(boundary_candidate_is_better(before, after), "candidate did not improve edge gap: {before} to {after} m");
+        assert!(!boundary_candidate_is_better(before, before * 2.0), "a worse candidate must be rejected");
+        assert!(after < BLEND_BOUNDARY_TOL, "repaired boundary gap remains {after} m");
     }
 
     #[test]

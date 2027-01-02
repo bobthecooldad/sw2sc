@@ -239,7 +239,8 @@ Earlier full eight-job run: **0 of 19 converted; 12 of 19 fully decoded and atte
 | FTC 10 | SW 2018 | partly read | a 3D sketch only |
 | FTC 11 | SW 2018 | partly read | sketch text only |
 
-Sketch text can't match exactly, because SolidWorks keeps the words but not the letter shapes.
+Sketch text still falls back to the saved solid. The readers can recover stored contour samples,
+but their placement and curved segments are not yet verified for editable delivery.
 
 ## Full GrabCAD structural batch
 

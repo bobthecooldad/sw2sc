@@ -947,7 +947,8 @@ def _only_rounds_differ(cli, d, placed, tmp, ref, ref_path):
     return None
 
 
-def rebuild(feats: list, reference: dict, name: str, cli: str | None = None, placing=None) -> dict | None:
+def rebuild(feats: list, reference: dict, name: str, cli: str | None = None, placing=None,
+            saved_vertices=None) -> dict | None:
     """The feature tree as a SolidCraft design whose rebuild matches `reference` (a design with
     the part's own solid), or None. `placing` turns a design into the one that is delivered: that
     one is compared (`checked`)."""
@@ -980,13 +981,15 @@ def rebuild(feats: list, reference: dict, name: str, cli: str | None = None, pla
         if not ref or not (ref["volume"] or ref["area"]):
             return None
         LAST["ref"] = ref
+        if ref.get("lo") and ref.get("hi"):
+            _prefer_kept_planes(feats, ref["lo"], ref["hi"])
         why = _reference_has_no_volume(feats, reference, ref)
         if why:
             stop(name, why)
             if KEEP["on"]:
                 _deadline[0] = partial_until
                 KEEP["not_compared"] = why
-                KEEP["partial"] = _partial_tree(name, feats, cli, tmp, ref_path)
+                KEEP["partial"] = _partial_tree(name, feats, cli, tmp, ref_path, saved_vertices)
             return None
         # A coil is a solid. An open reference cannot pass the solid/volume gate.
         sketches = {f.name: f.sketch for f in feats if f.kind == "sketch" and f.sketch}
@@ -997,7 +1000,7 @@ def rebuild(feats: list, reference: dict, name: str, cli: str | None = None, pla
             if KEEP["on"]:
                 _deadline[0] = partial_until
                 KEEP["not_compared"] = "helical sweep: verification requires a closed reference solid"
-                KEEP["partial"] = _partial_tree(name, feats, cli, tmp, ref_path)
+                KEEP["partial"] = _partial_tree(name, feats, cli, tmp, ref_path, saved_vertices)
             return None
         extr = [f for f in feats if f.kind in ("boss", "cut")]
         revs = [f for f in feats if f.kind in ("revolve", "revcut")]
@@ -1059,7 +1062,7 @@ def rebuild(feats: list, reference: dict, name: str, cli: str | None = None, pla
                         return found
         if KEEP["on"]:
             _deadline[0] = partial_until
-            KEEP["partial"] = _partial_tree(name, feats, cli, tmp, ref_path)
+            KEEP["partial"] = _partial_tree(name, feats, cli, tmp, ref_path, saved_vertices)
         return None
     finally:
         _REFUSED.update(fails={}, left=[], feats=[], until=float("inf"))
@@ -1098,7 +1101,7 @@ def _suppress(d: dict, names: list) -> None:
             g["suppressed"] = True
 
 
-def _partial_tree(name: str, feats: list, cli: str, tmp: str, ref_path: str) -> dict | None:
+def _partial_tree(name: str, feats: list, cli: str, tmp: str, ref_path: str, saved_vertices=None) -> dict | None:
     """The tree built a feature at a time, each feature that doesn't build left suppressed, from
     the choices the search got furthest with. It is not the part's shape."""
     from . import fillets
@@ -1118,7 +1121,7 @@ def _partial_tree(name: str, feats: list, cli: str, tmp: str, ref_path: str) -> 
     solid = late = False
 
     def write(upto=None):
-        d = features.design(name, feats, choices, planes, constraints, picked, upto)
+        d = features.design(name, feats, choices, planes, constraints, picked, upto, saved_vertices)
         return d, d.pop("pending", None)
 
     def measure(d):
@@ -1147,7 +1150,7 @@ def _partial_tree(name: str, feats: list, cli: str, tmp: str, ref_path: str) -> 
             why = "not tried: the time ran out" if past_deadline() else "its edges weren't found"
             for edges, amaps in found[:fillets.choice_limit(f)]:
                 trial = dict(picked, **{feature: edges, "": amaps})
-                d = features.design(name, feats, choices, planes, constraints, trial, feature)
+                d = features.design(name, feats, choices, planes, constraints, trial, feature, saved_vertices)
                 d.pop("pending", None)
                 r = measure(d)
                 if r is None:
@@ -1492,6 +1495,31 @@ def _reference_planes(cli, ref_path):
         return []
 
 
+def _kept_plane_worth_trying(sk, lo, hi):
+    """Whether the stored transform fits the box when most points of each other frame miss."""
+    if not sk.kept_plane or not sk.planes:
+        return False
+    pts = _drawn_points(sk)
+    if not pts:
+        return False
+    tol = REL * max(1.0, *(b - a for a, b in zip(lo, hi))) + 1e-6
+
+    def outside(frame, origin):
+        x, y, _ = frame
+        return sum(any(not math.isfinite(w := (origin[i] + u*x[i] + v*y[i])*1000)
+                       or w < lo[i] - tol or w > hi[i] + tol for i in range(3))
+                   for u, v in pts)
+
+    return outside(*sk.kept_plane) == 0 and all(2*outside(r, o) > len(pts) for r, o, _ in sk.planes)
+
+
+def _prefer_kept_planes(feats, lo, hi):
+    for f in feats:
+        sk = f.sketch
+        if sk and _kept_plane_worth_trying(sk, lo, hi):
+            sk.add_plane(sk.kept_plane, "the sketch's transform")
+
+
 def _drawn_points(sk):
     """Where a sketch's drawn curves run through: the ends of its lines and arcs, its splines'
     points, the centres of its circles and ellipses. An arc's own centre and the points kept for
@@ -1708,7 +1736,8 @@ def _search(name, feats, extr, revs, sk_list, options, rev_opts, path, cli, ref,
         # circles and arcs drawn where the part has a round face of that size about their axis
         extruded = any(g.kind in ("boss", "cut") for g in users)
         off_rounds = -_on_rounds(f.sketch, frame, faces) if extruded and faces else 0
-        return (unrecorded, unsupported, center_rank, _end_face_plane_rank(feats, f.name, f.sketch.planes[k][2]), off_rounds, on_edges, outside(f, k), aligned,
+        worked_out = f.sketch.planes[k][2] != "the sketch's transform"
+        return ((unrecorded, unsupported), worked_out, center_rank, _end_face_plane_rank(feats, f.name, f.sketch.planes[k][2]), off_rounds, on_edges, outside(f, k), aligned,
                 _plane_source_rank(f.sketch.planes[k][2]) if guided else 0)
     plane_orders = [sorted(range(len(f.sketch.planes)), key=lambda k, f=f: frame_rank(f, k)) for f in sk_list]
     shown = {"sweeps:" + f.name: frozenset(turned) for f, order in zip(sk_list, plane_orders) if order and edges
@@ -2335,6 +2364,8 @@ def _prefix_design(name, feats, choices, planes, constraints, picked, upto):
     # Pending designs normally retain later sketches for dimension reporting.
     # Those sketches can fail to solve and prevent evaluation of this prefix.
     end = next((i + 1 for i, f in enumerate(feats) if f.name == upto), len(feats))
+    from . import thread_profiles
+    end = thread_profiles.prefix_end(feats, end)
     prefix = feats[:end]
     # Sheet rules can be recorded after the feature they govern.
     if any(f.kind.startswith("sheet") or f.kind == "thicken" for f in prefix):
@@ -2811,6 +2842,9 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
         P = sk.points
         area += sum(_m.pi * (_m.dist(P[a], P[c]) * 1000) ** 2 / 2 for a, _b, c in sk.arcs)
         area += sum(_m.pi * (r * 1000) ** 2 for _c, r in sk.circles)
+        # An unread or open profile supplies no upper bound on the extrusion.
+        if not math.isfinite(area) or area <= 0:
+            return None
         # (a wall may lie outside its profile, and a drafted side leans out of it)
         if f.thin_mm is not None or f.alt_thin_mm is not None or f.draft_deg is not None:
             return None
@@ -3005,6 +3039,18 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
             return
         f = order[i]
         if (f.kind in ("boss", "cut") and not f.from_face and f.thin_mm is None and f.profile
+                and "tangent_regions_tried:" + f.profile not in picked
+                and sum(k.startswith("tangent_region:") for k in picked) < 2
+                and f.selected_loops is None and not f.regions):
+            from .tangent_regions import tangent_regions
+            sk = next((g.sketch for g in feats if g.name == f.profile), None)
+            if sk and tangent_regions(sk):
+                base = dict(picked, **{"tangent_regions_tried:" + f.profile: True})
+                for mode in ("outer", "annulus"):
+                    yield from step(i, choices, dict(base, **{"tangent_region:" + f.profile: mode}), vol, planes)
+                yield from step(i, choices, base, vol, planes)
+                return
+        if (f.kind in ("boss", "cut") and not f.from_face and f.thin_mm is None and f.profile
                 and "line_regions_tried:" + f.profile not in picked
                 and not any(k.startswith("line_region:") for k in picked)
                 and sum(g.profile == f.profile for g in feats) == 1 and f.selected_loops is None and not f.regions):
@@ -3029,6 +3075,19 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                 edges = [e for r in _edge_answers(d, cli, tmp) or [] for e in r.get("edges", [])]
             for way in ways(sk, own, edges, sk.planes[min(planes.get(f.profile, 0), len(sk.planes) - 1)][:2]) if sk.planes else []:
                 yield from step(i, choices, dict(picked, **{"edges:" + f.profile: way}), vol, planes)
+        if (f.kind in ("revolve", "revcut") and f.profile and f.selected_loops is None
+                and "line_regions_tried:" + f.profile not in picked
+                and not any(k.startswith("line_region:") for k in picked)
+                and sum(g.profile == f.profile for g in feats) == 1 and not f.regions):
+            from .line_regions import line_regions
+            sk = next((g.sketch for g in feats if g.name == f.profile), None)
+            plan = line_regions(sk) if sk else None
+            if plan:
+                base = dict(picked, **{"line_regions_tried:" + f.profile: True})
+                for n in range(len(plan[1])):
+                    yield from step(i, choices, dict(base, **{"line_region:" + f.profile: n}), vol, planes)
+                yield from step(i, choices, base, vol, planes)
+                return
         if f.kind in ("revolve", "revcut") and f.profile and "revolve_profile:" + f.name not in picked:
             from .profile_candidates import revolve_closures
             sk = next((g.sketch for g in feats if g.name == f.profile), None)
@@ -3096,18 +3155,8 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                 for point in [tuple(x["point"]) for x in faces if x.get("plane_normal")][:16] + curved_face_points(f, faces):
                     if point not in tos:
                         tos.append(point)
-            from .endrefs import next_spans, target_spans
+            from .endrefs import target_spans
             end_spans = named_spans + [s for s in target_spans(f, feats, planes or {}) if s not in named_spans]
-            if f.end_type == 2 and not first:
-                d0 = _design_before(i, order, name, feats, choices, planes, constraints, picked)
-                end_spans = next_spans(f, feats, planes or {}, _body_faces(cli, d0, tmp))
-                # the next face the outline meets isn't always the nearest level one (a groove
-                # beside it): those where the part has edges along the outline first
-                sk_f = next((x.sketch for x in feats if x.name == f.profile), None)
-                if sk_f and sk_f.planes and ref_edges:
-                    pl = sk_f.planes[min((planes or {}).get(f.profile, 0), len(sk_f.planes) - 1)]
-                    end_spans = sorted(end_spans, key=lambda s: -int(0.5 + _outline_on_edges(
-                        sk_f, pl, s[1] if s[0] == "positive" else -s[1], ref_edges)))
             if f.kind == "cut" and f.end_type in (2, 3, 4, 5) and not first:
                 # the face it ends at can be round or slanted, or not be found: where nothing lies
                 # beyond it, that is through all (span 0)
@@ -3224,6 +3273,8 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                 a = probe_span(*plain)
                 b = probe_span(*pair)
                 prefer_pair = _prefer_paired_prefix(a, b)
+            if f.end_type == 2:    # up to next stays up to next: no depth stands in for it
+                end_spans, spans = [], {}
             attempts = ((o, p, t, off, sd, s_, s2, d2, fs, outer) for fs in flips for sd in sides for t in tos
                                                   for off in ([None, f.depth_mm, -f.depth_mm] if t is not None and f.end_type == 5 and f.depth_mm else [None]) for p in ops
                                                   for o, s_, s2 in order_ways(f, p, [
@@ -3403,6 +3454,13 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
             if f.mirror_face:
                 src = next((x.name for x in feats if x.fid == f.mirror_face[1]), None)
                 want = (f.mirror_face[0], by_name.get(src))
+            from .shell_cylinder import shell_cylinder
+            from .design import param_name
+            if shell_cylinder(feats, d0["features"], f, 1, param_name):
+                p2 = dict(picked, **{"shell_cylinder:" + f.name: True})
+                _d, res = _prefix(name, feats, choices, planes, constraints, p2, f.name, cli, tmp)
+                if ok(res, i, planes) and reachable(res, i):
+                    yield from advance(choices, p2, res["volume"])
             faces = [x for x in (_body_faces(cli, d0, tmp)) if x.get("plane_normal")]
             fits = lambda x: bool(want and (lambda fc: fc and fc[0][0] == want[0] and fc[0][1] == want[1])(  # noqa: E731
                 _fl._faces(x["name"] + "|" + x["name"]) if x.get("name") else None))
@@ -3644,6 +3702,19 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                 yield from advance(choices, p2, v)
             return
         if f.kind == "thread":
+            from . import thread_profiles
+            form = thread_profiles.profile(feats, f)
+            if form:
+                # The source profile fixes the start around the bore and the
+                # amount it extends below the floor. Test both hands separately.
+                origin, inward = form['origin'], form['inward']
+                face = [a + b * 0.1 for a, b in zip(origin, inward)]
+                start = [a + b * 0.001 for a, b in zip(origin, inward)]
+                for hand in ('right', 'left'):
+                    p2 = dict(picked, **{"thread:" + f.name: (face, start, hand)})
+                    _d, r = _prefix(name, feats, choices, planes, constraints, p2, f.name, cli, tmp)
+                    if ok(r, i, planes) and reachable(r, i):
+                        yield from advance(choices, p2, r["volume"])
             # on a cylinder of the body so far about its size (the major diameter outside, about
             # the tap drill inside), from either end
             from . import fillets as _fl
@@ -3794,9 +3865,32 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                 seen.append(key)
                 yield from advance(choices, p2, r["volume"])
             return
+        # Adjacent rounds can consume the entire neck between a shoulder
+        # and an axial arc. Try the source radii in the revolve sketch.
+        if (f.kind == "fillet" and i + 1 < len(order) and order[i + 1].kind == "fillet"
+                and "round_revolve:" + f.name not in picked
+                and not any(k.startswith("round_revolve:") for k in picked)):
+            from .round_profiles import revolve_plan
+            second = order[i + 1]
+            for rev in (x for x in order[:i] if x.kind in ("revolve", "revcut") and x.profile):
+                sk = next((x.sketch for x in feats if x.name == rev.profile), None)
+                if sk and revolve_plan(rev, sk, f, second, {"type": "sketch_axis", "axis": "y"}):
+                    p2 = dict(picked, **{"round_revolve:" + f.name: second.name})
+                    _d, r = _prefix(name, feats, choices, planes, constraints, p2, second.name, cli, tmp)
+                    if ok(r, i + 1, planes) and reachable(r, i + 1):
+                        yield from step(i + 2, choices, p2, r["volume"], planes)
         d = features.design(name, feats, choices, planes, constraints, picked)
         if d.pop("pending", None) != f.name:
             return
+        if (f.kind == 'fillet' and not f.full_round and i > 0 and i + 1 == len(order)
+                and order[i-1].kind == 'boss' and order[i-1].depth_mm and f.radius_mm
+                and 0 < order[i-1].depth_mm < f.radius_mm):
+            p2 = dict(picked, **{'round_boss:' + f.name: True})
+            candidate = features.design(name, feats, choices, planes, constraints, p2)
+            if not candidate.get('pending'):
+                _d, r = _prefix(name, feats, choices, planes, constraints, p2, f.name, cli, tmp)
+                if ok(r, i, planes) and reachable(r, i):
+                    yield from advance(choices, p2, r['volume'])
         flips = [False, True] if f.kind == "chamfer" and (f.chamfer_mm2 is not None or abs(f.chamfer_deg - 45) > 1e-6) else [False]
         found = fillets.rounded_first(fillets.candidates(d, f, feats, cli, tmp, picked.get(""), ref_edges), ref_edges)
         if f.kind == "chamfer" and any(g.kind == "chamfer" and g.own_faces for g in feats):
@@ -3851,6 +3945,16 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                 if not ok(r, i, planes) or not reachable(r, i):
                     continue
                 yield from advance(choices, p2, r["volume"])
+        if (f.kind == "fillet" and "round_cut:" + f.name not in picked
+                and not any(k.startswith("round_cut:") for k in picked)):
+            from .round_profiles import cut_plan
+            for cut in (x for x in order[:i] if x.kind == "cut" and x.profile):
+                sk = next((x.sketch for x in feats if x.name == cut.profile), None)
+                if sk and cut_plan(cut, sk, f):
+                    p2 = dict(picked, **{"round_cut:" + f.name: cut.name})
+                    _d, r = _prefix(name, feats, choices, planes, constraints, p2, f.name, cli, tmp)
+                    if ok(r, i, planes) and reachable(r, i):
+                        yield from advance(choices, p2, r["volume"])
 
     yield from step(0, choices, {}, None, planes)
 

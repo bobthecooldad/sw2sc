@@ -124,9 +124,28 @@ pub fn eval_from(d: &Value) -> Eval {
         }
         Some(out)
     };
-    let (failed, errors): (Vec<usize>, Vec<String>) = d["timeline"].as_array().map_or((vec![], vec![]), |tl| {
+    let (mut failed, mut errors): (Vec<usize>, Vec<String>) = d["timeline"].as_array().map_or((vec![], vec![]), |tl| {
         tl.iter().enumerate().filter_map(|(k, s)| s.get("error").filter(|e| !e.is_null() && e.as_str() != Some("")).map(|e| (k, e.as_str().map_or(e.to_string(), String::from)))).unzip()
     });
+    // A sketch can fail to solve without a timeline error. Such a design cannot
+    // be edited reliably, even when its last valid solid is still measurable.
+    if let Some(sketches) = d["sketches"].as_array() {
+        for sketch in sketches {
+            let Some(status) = sketch["status"].as_str().filter(|s| *s != "solved") else { continue };
+            let name = sketch["name"].as_str().unwrap_or("sketch");
+            let index = d["timeline"].as_array().and_then(|tl| tl.iter().position(|f| f["name"] == name));
+            if index.is_some_and(|i| failed.contains(&i)) { continue; }
+            if let Some(i) = index { failed.push(i); }
+            errors.push(format!("{name}: sketch {status}"));
+        }
+    }
+    if let Some(params) = d["params"].as_array() {
+        for param in params {
+            if let Some(error) = param["error"].as_str().filter(|s| !s.is_empty()) {
+                errors.push(format!("{}: {error}", param["name"].as_str().unwrap_or("parameter")));
+            }
+        }
+    }
     let com = boxes_com(d);
     let names = d["bodies"].as_array().map_or(vec![], |b| b.iter().filter_map(|x| x["name"].as_str().map(String::from)).collect());
     let coms = d["bodies"].as_array().map_or(vec![], |b| b.iter().filter(|x| x["name"].is_string()).map(|x| v3_of(&x["center_of_mass"])).collect());
@@ -370,12 +389,27 @@ fn face_pairing(reference: &Value, candidate: &Value, tol: f64, slivers: f64) ->
         if let Some(o) = f.as_object_mut() { ["area", "centroid", "exact"].iter().for_each(|k| { o.remove(*k); }); }
         f
     };
-    let whole: Vec<Option<usize>> = wanted.iter().map(|(f, plain, area, at)| {
-        let found = left.iter().enumerate().filter(|(_, (_, (g, p, b, c)))| {
-            (area - b).abs() <= 1e-4 * area.max(*b) && dist3(at, c) <= tol
-                && if *plain && *p { geometry_close(&surface(f), &surface(g), "", tol / REL) }
-                   else { ![f, g].iter().any(|x| x["surface_type"] == "plane" || x["surface_type"] == "cylinder") }
-        }).min_by(|x, y| dist3(at, &x.1.1.3).total_cmp(&dist3(at, &y.1.1.3))).map(|(k, _)| k);
+    let like = |(f, plain, area, at): &(Value, bool, f64, [f64; 3]), (g, p, b, c): &(Value, bool, f64, [f64; 3])| {
+        (area - b).abs() <= 1e-4 * area.max(*b) && dist3(at, c) <= tol
+            && if *plain && *p { geometry_close(&surface(f), &surface(g), "", tol / REL) }
+               else { ![f, g].iter().any(|x| x["surface_type"] == "plane" || x["surface_type"] == "cylinder") }
+    };
+    // Bodies that touch have faces in the same place. Which body is which is told by the faces
+    // that have only one like, so that each face pairs within its own body.
+    let (of_wanted, of_candidate) = (body_numbers(reference), body_numbers(candidate));
+    let mut votes: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+    for (k, w) in wanted.iter().enumerate() {
+        let mut found = left.iter().filter(|(_, c)| like(w, c));
+        if let (Some((j, _)), None) = (found.next(), found.next()) {
+            *votes.entry((of_wanted[k], of_candidate[*j])).or_default() += 1;
+        }
+    }
+    let body_of = |body: usize| votes.range((body, 0)..=(body, usize::MAX)).max_by_key(|(_, n)| **n).map(|((_, c), _)| *c);
+    let whole: Vec<Option<usize>> = wanted.iter().enumerate().map(|(n, w)| {
+        let elsewhere = |j: usize| body_of(of_wanted[n]).is_some_and(|b| of_candidate[j] != b);
+        let found = left.iter().enumerate().filter(|(_, (_, c))| like(w, c))
+            .min_by(|x, y| elsewhere(x.1.0).cmp(&elsewhere(y.1.0)).then_with(|| dist3(&w.3, &x.1.1.3).total_cmp(&dist3(&w.3, &y.1.1.3))))
+            .map(|(k, _)| k);
         found.map(|k| left.swap_remove(k).0)
     }).collect();
     // a face with no like may be two of the other's on the same surface: their areas together,
@@ -434,6 +468,12 @@ pub fn edges_total_alike(reference_faces: &Value, candidate_faces: &Value, refer
 
 /// Which body each entry of a list of faces or edges is of: each body's entries are numbered from
 /// zero, one body after another.
+/// `records` (a body's edges or faces), each saying which body's it is.
+pub fn of_body(mut records: Vec<Value>, body: &Value) -> Vec<Value> {
+    records.iter_mut().filter_map(Value::as_object_mut).for_each(|r| { r.insert("body".into(), body.clone()); });
+    records
+}
+
 fn body_numbers(list: &Value) -> Vec<usize> {
     let mut body = 0;
     list.as_array().map_or(vec![], |l| l.iter().enumerate().map(|(k, x)| {
@@ -529,6 +569,8 @@ fn canonical_face(face: &Value) -> Option<Value> {
     let mut face = face.as_object()?.clone();
     face.remove("name");
     face.remove("index");
+    // (what a body is called is the design's own)
+    face.remove("body");
     // A point anywhere on a face's infinite surface is not a stable boundary measurement.
     face.remove("point");
     if let Some(cylinder) = face.get_mut("cylinder").and_then(Value::as_object_mut) {
@@ -699,9 +741,38 @@ pub fn mismatch_signature(ours: Option<&Eval>, rf: Option<&Eval>) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn touching_faces_of_two_bodies_pair_within_their_own_body() {
+        let face = |index: usize, x: f64, normal: f64| serde_json::json!({"index": index, "surface_type": "plane",
+            "plane_normal": [normal, 0.0, 0.0], "area": 1.0, "centroid": [x, 0.0, 0.0]});
+        // two bodies meeting at x = 0, listed with the touching face first in one and last in the other
+        let reference = serde_json::json!([face(0, 0.0, 1.0), face(1, -1.0, 1.0), face(0, 0.0, 1.0), face(1, 1.0, 1.0)]);
+        let candidate = serde_json::json!([face(0, 1.0, 1.0), face(1, 0.0, 1.0), face(0, -1.0, 1.0), face(1, 0.0, 1.0)]);
+        let (pairing, _) = super::face_pairing(&reference, &candidate, 1e-3, 0.0).unwrap();
+        assert_eq!(pairing, vec![3, 2, 1, 0]);
+    }
+
+    #[test]
+    fn a_face_is_the_same_whatever_its_body_is_called() {
+        let face = |body| serde_json::json!({"area": 1.0, "body": body});
+        assert_eq!(super::canonical_face(&face("A")), super::canonical_face(&face("B")));
+    }
+
     use super::*;
     use serde_json::json;
     use std::collections::VecDeque;
+
+    #[test]
+    fn evaluation_reports_sketch_and_parameter_failures_without_timeline_errors() {
+        let result = eval_from(&json!({
+            "timeline": [{"name": "Sketch1", "error": null}, {"name": "Sketch2", "error": "bad feature"}],
+            "sketches": [{"name": "Sketch1", "status": "failed"}, {"name": "Sketch2", "status": "failed"},
+                         {"name": "Sketch3", "status": "solved"}],
+            "params": [{"name": "d", "error": "invalid expression"}]
+        }));
+        assert_eq!(result.failed, vec![1, 0]);
+        assert_eq!(result.errors, vec!["bad feature", "Sketch1: sketch failed", "d: invalid expression"]);
+    }
 
     #[test]
     fn imported_source_without_later_solid_features_is_decoded() {

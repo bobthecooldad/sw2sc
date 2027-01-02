@@ -234,9 +234,51 @@ pub fn ways(sk: &Sketch, regions: &[Region], edges: &Value, frame: &Frame) -> Ve
         }
         found = next;
     }
+    // (tried first: a number that stands for the line on both sides of it)
+    let split = split_line(sk, regions);
     let mut seen = BTreeSet::new();
-    found.into_iter().filter(|(full, made)| !full.is_empty() && seen.insert(made.clone())).take(WAYS)
-        .map(|(full, _)| Value::Object(full.into_iter().map(|(id, n)| (id.to_string(), pool[n].0.clone())).collect::<Map<_, _>>())).collect()
+    let found: Vec<Value> = found.into_iter().filter(|(full, made)| !full.is_empty() && seen.insert(made.clone())).take(WAYS)
+        .map(|(full, _)| Value::Object(full.into_iter().map(|(id, n)| (id.to_string(), pool[n].0.clone())).collect::<Map<_, _>>()))
+        .flat_map(|way| if halved(sk, regions, &way) {
+            ["left", "right"].map(|side| { let mut w = way.clone(); w[HALF] = json!(side); w }).to_vec()
+        } else {
+            vec![way]
+        })
+        .collect();
+    split.iter().cloned().chain(found.into_iter().filter(|w| Some(w) != split.as_ref())).collect()
+}
+
+/// A line cut in two can leave one part under a number no curve record has: where every `?n` has
+/// the same line before and after it, each is that line.
+fn split_line(sk: &Sketch, regions: &[Region]) -> Option<Value> {
+    let mut out: Map<String, Value> = Map::new();
+    for region in regions {
+        for (n, (id, _)) in region.iter().enumerate().filter(|(_, x)| x.0.starts_with('?')) {
+            let (before, after) = (&region[(n + region.len() - 1) % region.len()].0, &region[(n + 1) % region.len()].0);
+            let line = json!({"own": before});
+            if before != after || !matches!(drawn(sk, before), Some(Curve::Line(..))) || out.insert(id.clone(), line.clone()).is_some_and(|x| x != line) {
+                return None;
+            }
+        }
+    }
+    (!out.is_empty()).then(|| Value::Object(out))
+}
+
+/// The key of a way that says which side of its line a half disc lies.
+const HALF: &str = "half";
+
+/// Whether a region is a circle and one line across it, which bound two regions alike: the record
+/// that names the line by an old number says nothing of the side.
+fn halved(sk: &Sketch, regions: &[Region], way: &Value) -> bool {
+    apply(sk, regions, way).is_some_and(|(sk, regions)| regions.iter().any(|r| half(&sk, r).is_some()))
+}
+
+/// The line and the circle of such a region.
+fn half<'a>(sk: &Sketch, region: &'a Region) -> Option<(&'a str, &'a str)> {
+    let named: BTreeSet<&str> = region.iter().map(|x| x.0.as_str()).collect();
+    let (circle, line) = (named.iter().find(|id| id.starts_with('c'))?, named.iter().find(|id| id.starts_with('l'))?);
+    let (Curve::Circle(m, r), Curve::Line(a, b)) = (drawn(sk, circle)?, drawn(sk, line)?) else { return None };
+    (named.len() == 2 && off_segment(m, a, b) < NEAR && dist(a, m) > r - NEAR && dist(b, m) > r - NEAR).then_some((line, circle))
 }
 
 /// The curves next to each `?n` in any region, and those that are a whole region's outline.
@@ -306,7 +348,7 @@ fn fill<'a>(way: &Way<'a>, unknown: &BTreeSet<&'a str>, around: &Around<'a>, poo
 pub fn apply(sk: &Sketch, regions: &[Region], way: &Value) -> Option<(Sketch, Vec<Region>)> {
     let mut sk = sk.clone();
     let mut names: BTreeMap<String, String> = BTreeMap::new();
-    for (id, c) in way.as_object()? {
+    for (id, c) in way.as_object()?.iter().filter(|(id, _)| *id != HALF) {
         let (kind, v) = c.as_object()?.iter().next()?;
         if kind == "own" {
             names.insert(id.clone(), v.as_str()?.to_string());
@@ -349,9 +391,52 @@ pub fn apply(sk: &Sketch, regions: &[Region], way: &Value) -> Option<(Sketch, Ve
         if run.len() > 1 && region[0].0.starts_with('?') && run[0].0 == run[run.len() - 1].0 {
             run.remove(0);
         }
+        if let Some(side) = way[HALF].as_str() {
+            if let Some((line, circle)) = half(&sk, &run).map(|(l, c)| (l.to_string(), c.to_string())) {
+                let side = if side == "left" { "left" } else { "right" };
+                run = vec![(line, Some(side)), (circle, Some("inside"))];
+            }
+        }
         out.push(run);
     }
+    if let Some(sided) = told_apart(&sk, regions, &out, &names) {
+        out = sided;
+    }
     Some((sk, out))
+}
+
+/// The regions with the side of each circle taken for a `?n`, where two of them have the same curves
+/// and only the sides tell which is which. The record's side of a `?n` is left or right of a curve
+/// whose direction is not known, the same in every region. Nothing lies outside both of two circles
+/// and is bounded by them alone, which rules a direction out. None where that leaves not just one.
+fn told_apart(sk: &Sketch, regions: &[Region], taken: &[Region], names: &BTreeMap<String, String>) -> Option<Vec<Region>> {
+    let sets: Vec<BTreeSet<&str>> = taken.iter().map(|r| r.iter().map(|x| x.0.as_str()).collect()).collect();
+    if !sets.iter().enumerate().any(|(n, s)| sets[..n].contains(s)) {
+        return None;
+    }
+    let circle = |id: &str| matches!(drawn(sk, id), Some(Curve::Circle(..)));
+    // (one circle for two numbers has no one direction)
+    let circles: BTreeMap<&str, &str> = names.iter().filter(|(_, c)| circle(c)).map(|(id, c)| (c.as_str(), id.as_str())).collect();
+    if circles.is_empty() || circles.len() > 4 || circles.len() != names.len() {
+        return None;
+    }
+    let mut kept: Option<Vec<Region>> = None;
+    for turn in 0..1usize << circles.len() {
+        let mut out = taken.to_vec();
+        for (region, run) in regions.iter().zip(&mut out) {
+            for (c, side) in run.iter_mut().filter(|x| x.1.is_none()) {
+                let n = circles.keys().position(|k| *k == c.as_str())?;
+                let of: BTreeSet<_> = region.iter().filter(|x| x.0 == circles[c.as_str()]).map(|x| x.1).collect();
+                let left = match of.iter().next()? { Some(s) if of.len() == 1 => *s == "left", _ => return None };
+                *side = Some(if left == (turn >> n & 1 == 0) { "inside" } else { "outside" });
+            }
+        }
+        let unbounded = out.iter().zip(&sets).any(|(r, set)| set.len() <= 2 && r.iter().all(|x| x.1 == Some("outside")));
+        if !unbounded && kept.replace(out).is_some() {
+            return None;
+        }
+    }
+    kept
 }
 
 #[cfg(test)]
@@ -377,6 +462,17 @@ mod tests {
     }
 
     fn numbers(v: &Value) -> Vec<f64> { v.as_array().unwrap().iter().map(|x| (x.as_f64().unwrap() * 1e12).round() / 1e12).collect() }
+
+    #[test]
+    fn a_number_between_two_parts_of_one_line_is_that_line() {
+        let (sk, _) = strip();
+        let side = |c: &str, s| (c.to_string(), s);
+        let regions = vec![vec![side("l1", Some("right")), side("l2", Some("inside")), side("l1", Some("right")), side("?4", None)]];
+        let got = ways(&sk, &regions, &json!([]), &FRAME);
+        assert_eq!(got[0], json!({"?4": {"own": "l1"}}));
+        let (_, by) = apply(&sk, &regions, &got[0]).unwrap();
+        assert_eq!(by[0].iter().map(|x| x.0.as_str()).collect::<Vec<_>>(), ["l1", "l2", "l1"]);
+    }
 
     #[test]
     fn the_edge_in_the_plane_that_meets_the_curves_beside_it() {
@@ -482,6 +578,41 @@ mod tests {
         sk.points.insert(4, (0.0, 0.001));
         sk.lines[2] = (3, 4);
         assert!(ways(&sk, &region, &Value::Null, &FRAME).is_empty());
+    }
+
+    #[test]
+    fn a_circle_cut_by_a_line_is_taken_on_either_side() {
+        let mut sk = Sketch::default();
+        sk.points.extend([(1, (-0.004, 0.0)), (2, (0.004, 0.0)), (3, (0.0, 0.0))]);
+        sk.lines = vec![(1, 2)];
+        sk.circles = vec![(3, 0.003)];
+        let regions = [vec![("?2".to_string(), None), ("c1".into(), None)]];
+        let got = ways(&sk, &regions, &Value::Null, &FRAME);
+        assert_eq!(got, [json!({"?2": {"own": "l1"}, "half": "left"}), json!({"?2": {"own": "l1"}, "half": "right"})]);
+        assert_eq!(apply(&sk, &regions, &got[1]).unwrap().1, [vec![("l1".to_string(), Some("right")), ("c1".into(), Some("inside"))]]);
+    }
+
+    #[test]
+    fn regions_of_the_same_circles_are_told_apart_by_the_side_of_the_record() {
+        let mut sk = Sketch::default();
+        sk.points.extend([(1, (0.0, 0.0)), (2, (0.006, 0.0))]);
+        sk.circles = vec![(1, 0.015), (2, 0.015)];
+        let way = json!({"?3": {"own": "c2"}});
+        let region = |r: &[(&str, Option<&'static str>)]| -> Region { r.iter().map(|(c, s)| (c.to_string(), *s)).collect() };
+        let (inside, outside) = (Some("inside"), Some("outside"));
+        for (one, other) in [("left", "right"), ("right", "left")] {       // (whichever way the record runs)
+            let regions = [region(&[("c1", outside), ("?3", Some(one))]), region(&[("c1", inside), ("?3", Some(one))]),
+                           region(&[("?3", Some(other)), ("c1", inside)])];
+            assert_eq!(apply(&sk, &regions, &way).unwrap().1, [region(&[("c1", outside), ("c2", inside)]),
+                region(&[("c1", inside), ("c2", inside)]), region(&[("c2", outside), ("c1", inside)])]);
+        }
+        // left alone where no two regions are alike, where a side is not known, or where either way would do
+        for regions in [vec![region(&[("c1", outside), ("?3", Some("left"))])],
+                        vec![region(&[("c1", outside), ("?3", Some("left"))]), region(&[("c1", inside), ("?3", None)])],
+                        vec![region(&[("c1", inside), ("?3", Some("left"))]), region(&[("c1", inside), ("?3", Some("right"))])]] {
+            let got = apply(&sk, &regions, &way).unwrap().1;
+            assert!(got.iter().flatten().filter(|x| x.0 == "c2").all(|x| x.1.is_none()));
+        }
     }
 
     #[test]

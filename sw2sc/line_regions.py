@@ -93,7 +93,19 @@ def line_regions(sk):
     adj = defaultdict(list)
     for a, b in ids_by_edge:
         adj[a].append(b)
-    if any(len(v) < 2 for v in adj.values()):
+    # Open branches and separate lines cannot bound a region. Remove them
+    # before walking the remaining closed component.
+    pending = [a for a, v in adj.items() if len(v) < 2]
+    while pending:
+        a = pending.pop()
+        for b in adj.pop(a, ()):
+            ids_by_edge.pop((a, b), None)
+            ids_by_edge.pop((b, a), None)
+            if b in adj:
+                adj[b].remove(a)
+                if len(adj[b]) < 2:
+                    pending.append(b)
+    if not adj:
         return None
     seen = set()
     todo = [min(adj)]

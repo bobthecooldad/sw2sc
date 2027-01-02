@@ -522,6 +522,8 @@ def _feature_tree(design: dict, path: str, name: str, rep: Report) -> dict:
     if feats is None:
         rep.stats["feature_tree"] = "not read (this file's feature stream isn't numbered yet)"
         return design
+    from . import sketchtext
+    saved_vertices = sketchtext.prepare_saved_text(sw, feats)
     design["metadata"][METADATA_KEY]["feature_tree"] = verify.tree_summary(feats)
     tbd = [f.name for f in feats if f.kind == "tbd"]
     if tbd:
@@ -583,7 +585,7 @@ def _feature_tree(design: dict, path: str, name: str, rep: Report) -> dict:
     everything, unread = feats, []
     if keep and not verify.fully_decoded(feats):
         feats, unread = verify.readable(feats)
-    built = verify.rebuild(feats, design, name, cli, placed)
+    built = verify.rebuild(feats, design, name, cli, placed, saved_vertices=saved_vertices)
     suppressed = verify.left_out() if built else []   # (rounds SolidCraft can't build: `left_out`)
     if not built:
         if keep and verify.KEEP["partial"]:

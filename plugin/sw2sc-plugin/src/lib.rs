@@ -456,7 +456,7 @@ impl HostEvaluator {
         let mut all = Vec::new();
         for (cmd, args) in cmds {
             let v = self.command(cmd, &args).ok()?;
-            all.extend(v[what].as_array().cloned().unwrap_or_default());
+            all.extend(sw2sc_core::verify::of_body(v[what].as_array().cloned().unwrap_or_default(), &args["body"]));
         }
         Some(Value::Array(all))
     }
@@ -473,9 +473,9 @@ impl Evaluator for HostEvaluator {
         let design = serde_json::to_vec(d).ok()?;
         if let Some(m) = self.memory.find(&design) { return Some(m.eval.clone()); }
         let r = self.run(d, &[("document.inspect", json!({"timeline": "summary", "bodies": false}))])?;
-        let timeline = r[0]["timeline"].clone();
         let (bodies, total) = self.measure_all()?;
-        let eval = eval_from(&json!({"bodies": bodies, "total": total, "timeline": timeline}));
+        let eval = eval_from(&json!({"bodies": bodies, "total": total, "timeline": r[0]["timeline"],
+            "sketches": r[0]["sketches"], "params": r[0]["params"]}));
         self.memory.keep(design, eval.clone());
         // (which body it is, asked while the design is still there: a comparison needs it)
         if eval.names.len() == 1 { self.only_body(d, &eval); }
@@ -532,14 +532,19 @@ impl Evaluator for HostEvaluator {
             Some((extra, missing)) => (Some(extra), Some(missing)),
             None => (self.difference_volume(candidate, reference), self.difference_volume(reference, candidate)),
         };
-        if extra.is_none() || missing.is_none() {
-            self.shape_failure = Some("shape check: a two-way volume difference could not be verified");
+        // A measured disagreement takes precedence over the face inspection fallback.
+        if !shape_differences_within(Some(extra.unwrap_or(0.0)), Some(missing.unwrap_or(0.0)), volume) {
+            self.shape_failure = Some("shape check: the two-way volume difference exceeds tolerance");
             return false;
         }
-        let matches = shape_differences_within(extra, missing, volume);
-        if !matches { self.shape_failure = Some("shape check: the two-way volume difference exceeds tolerance"); }
-        if matches { self.shape_note = Some("Solid geometry checked by two-way volume differences."); }
-        matches
+        if extra.is_none() || missing.is_none() {
+            let result = check_shape_by_faces(self, reference, candidate);
+            self.shape_failure = result.err();
+            if result.is_ok() { self.shape_note = Some("Solid geometry checked by exact face measurements."); }
+            return result.is_ok();
+        }
+        self.shape_note = Some("Solid geometry checked by two-way volume differences.");
+        true
     }
 
     fn shape_check_note(&self) -> Option<&'static str> {

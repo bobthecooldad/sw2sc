@@ -1,8 +1,8 @@
 //! The feature tree of a SolidWorks part, read from its feature stream (port of
 //! `sw2sc/features.py`).
 //!
-//! Reads `Contents/Config-0-ResolvedFeatures` with the object numbering of `archive` and returns
-//! the features in order: sketches (points, lines, arcs, circles and the plane they are on),
+//! Reads the saved configuration's `*-ResolvedFeatures` stream with the object numbering of
+//! `archive` and returns the features in order: sketches (points, lines, arcs, circles and the plane they are on),
 //! extrudes, revolves, fillets, chamfers, holes, mirrors, patterns, threads, domes, sweeps,
 //! shells, and every other feature as a TBD entry with its name, so it keeps its place in the
 //! tree. Only what has been checked is decoded. Lengths come out in millimetres, positions in the
@@ -15,9 +15,11 @@ pub mod extrudeends;
 pub mod planes;
 pub mod read;
 pub mod regions;
+mod blocks;
 mod lofts;
 pub mod ribs;
 pub mod sketch;
+pub mod sketch_text;
 pub mod splines;
 mod sources;
 pub mod spatial;
@@ -37,12 +39,16 @@ pub fn read(sw: &crate::swfile::SwFile) -> Option<Vec<Feature>> {
 pub const STREAM: &str = "Contents/Config-0-ResolvedFeatures";
 
 /// The name of the feature-tree stream: `Contents/Config-0-ResolvedFeatures`, or else the part's
-/// only `Contents/Config-N-ResolvedFeatures` (a part whose one configuration carries another
-/// number: `Config-228` in a user's part from an issue). With several and no Config-0, which one
-/// is the tree isn't known here: None. Python `feature_stream`.
+/// saved Toolbox configuration when its information property names one, or the part's only
+/// `Contents/Config-N-ResolvedFeatures` (a part whose one configuration carries another number:
+/// `Config-228` in a user's part from an issue). With several and no saved configuration name,
+/// which one is the tree isn't known here: None. Python `feature_stream`.
 pub fn feature_stream(sw: &crate::swfile::SwFile) -> Option<String> {
     if sw.streams.contains_key(STREAM) {
         return Some(STREAM.to_string());
+    }
+    if let Some(name) = toolbox_feature_stream(sw) {
+        return Some(name);
     }
     let names: Vec<&String> = sw
         .streams
@@ -54,6 +60,46 @@ pub fn feature_stream(sw: &crate::swfile::SwFile) -> Option<String> {
         })
         .collect();
     if names.len() == 1 { Some(names[0].clone()) } else { None }
+}
+
+fn toolbox_feature_stream(sw: &crate::swfile::SwFile) -> Option<String> {
+    let info = sw.xml("docProps/ISolidWorksInformation.xml")?;
+    if property_text(&info, "IsToolboxPart")?.trim() != "1" {
+        return None;
+    }
+    let active_name = property_text(&info, "SW-Configuration Name")?;
+    let keywords = sw.xml("swXmlContents/KeyWords")?;
+    let configuration = regex::Regex::new(r"(?is)<Configuration\b[^>]*>").ok()?;
+    let mut ids = Vec::new();
+    for tag in configuration.find_iter(&keywords) {
+        let tag = tag.as_str();
+        let id = xml_attribute(tag, "id")?;
+        let name = xml_attribute(tag, "Name")?;
+        if name == active_name {
+            ids.push(id);
+        }
+    }
+    if ids.len() != 1 {
+        return None;
+    }
+    let stream = format!("Contents/Config-{}-ResolvedFeatures", ids[0]);
+    sw.streams.contains_key(&stream).then_some(stream)
+}
+
+fn property_text(xml: &str, name: &str) -> Option<String> {
+    let property = regex::Regex::new(r"(?is)<property\b(?P<attrs>[^>]*)>(?P<body>.*?)</property>").ok()?;
+    let value = regex::Regex::new(r"(?is)<vt:(?:i4|lpstr)>(.*?)</vt:(?:i4|lpstr)>").ok()?;
+    for item in property.captures_iter(xml) {
+        if xml_attribute(item.name("attrs")?.as_str(), "name").as_deref() == Some(name) {
+            return Some(read::unescape(value.captures(item.name("body")?.as_str())?.get(1)?.as_str()).trim().to_owned());
+        }
+    }
+    None
+}
+
+fn xml_attribute(tag: &str, name: &str) -> Option<String> {
+    let attribute = regex::Regex::new(&format!(r#"(?i)(?:^|\s){}\s*=\s*"([^"]*)""#, regex::escape(name))).ok()?;
+    Some(read::unescape(attribute.captures(tag)?.get(1)?.as_str()))
 }
 pub const SKETCH: &str = "moProfileFeature_c";
 pub const BOSS: &str = "moExtrusion_c";
@@ -93,6 +139,7 @@ pub fn pattern_kind(cls: &str) -> Option<&'static str> {
         "moLPattern_c" => Some("linear"),
         "moCirPattern_c" => Some("circular"),
         "moCurvePattern_c" => Some("curve"),
+        "moSketchPattern_c" => Some("sketch"),
         _ => None,
     }
 }
@@ -282,6 +329,10 @@ pub struct Sketch {
     /// Candidates: (frame, how).
     pub planes: Vec<(Frame, String)>,
     pub problems: Vec<String>,
+    /// Lettering records and their saved contours.
+    pub texts: Vec<sketch_text::Text>,
+    /// A unique frame corroborated by the saved solid's text vertices.
+    pub saved_text_plane: Option<Frame>,
     /// (line/arc, file curve id) -> SolidCraft curve id.
     pub curve_of: IndexMap<(String, u16), String>,
     /// (name, SolidWorks class, value m/rad, handles)
@@ -445,8 +496,8 @@ pub type OwnFace = ([f64; 3], [f64; 3], Vec<[f64; 3]>);
 
 #[derive(Clone, Debug, Default)]
 pub struct Feature {
-    /// sketch / boss / cut / revolve / revcut / fillet / chamfer / hole / mirror / pattern /
-    /// thread / dome / sweep / sweepcut / shell / draft / import / sheetrule / sheetbase / sheetconvert / sheettab / sheetedge / sheetcorner / sheetunfold / sheetrefold / absorbed / tbd
+    /// sketch / boss / cut / revolve / revcut / surface_revolve / fillet / chamfer / hole / mirror / pattern /
+    /// thread / dome / sweep / sweepcut / framemember / shell / draft / import / sheetrule / sheetbase / sheetconvert / sheettab / sheetedge / sheetcorner / sheetunfold / sheetrefold / absorbed / tbd
     pub kind: String,
     pub name: String,
     pub offset: usize,
@@ -455,6 +506,25 @@ pub struct Feature {
     pub depth_mm: Option<f64>,
     /// Name of the sketch an extrude uses.
     pub profile: Option<String>,
+    /// A solid or surface revolve's stored axis, as (the owning sketch feature id, its
+    /// `sgLineHandle` id). The reference may name a line in the profile sketch or in another sketch.
+    pub revolve_axis: Option<(u32, u16)>,
+    /// A surface revolve's serialized surface-body id, used by a later surface thicken reference.
+    pub surface_body_id: Option<u32>,
+    /// The feature whose live surface body a surface thicken consumes, when the body reference is unique.
+    pub surface_source: Option<String>,
+    /// A surface thicken's one-sided thickness in mm, signed along the source surface normal.
+    pub surface_thickness_mm: Option<f64>,
+    /// A surface offset's signed distance in mm, read from its typed length parameter.
+    pub surface_offset_mm: Option<f64>,
+    /// A surface extension's one-sided distance in mm, read from its typed length parameter.
+    pub surface_extend_mm: Option<f64>,
+    /// The numbered profile curve whose face the surface offset selects.
+    pub surface_face_curve: Option<String>,
+    /// The numbered profile curves whose edges the surface offset selects.
+    pub surface_edge_curves: Vec<String>,
+    /// The numbered profile curves whose corresponding edges a surface extension pushes.
+    pub surface_extend_edge_curves: Vec<String>,
     /// Contours this feature uses, confirmed by its saved faces.
     pub selected_loops: Option<Vec<Vec<String>>>,
     /// The parts of its sketch the record says it takes (see `regions`).
@@ -481,9 +551,13 @@ pub struct Feature {
     pub reverse_direction: Option<bool>,
     /// An extrusion's recorded base point on its sketch's plane, and its depth vector (metres).
     pub depth_end: Option<(V3, V3)>,
+    /// Where a thin extrude's wall thickness (D5) is measured from, and the vector across it.
+    pub thin_end: Option<(V3, V3)>,
     /// Named plane, sketch point or body face used by an extrude end reference.
     pub end_plane: Option<Frame>,
     pub end_point: Option<(u32, u32)>,
+    /// Where the sketch points it ends at lie in the model (metres).
+    pub end_points: Vec<[f64; 3]>,
     pub end_face: Option<FaceRef>,
     /// Two length parameters whose signed depth echoes oppose and no end spec: the extrude
     /// reaches its per-side depths each way about the plane.
@@ -572,8 +646,12 @@ pub struct Feature {
     pub combine_bodies: Vec<u32>,
     /// A sweep's path sketch (its profile sketch is `profile`).
     pub path: Option<String>,
+    /// A structural member path line and its decoded built-in profile dimensions.
+    pub frame_member: Option<FrameMemberData>,
     /// A loft's profile sketches, in the order it goes through them.
     pub sections: Vec<String>,
+    /// A loft profile that is a face of the body instead of a sketch.
+    pub section_face: Option<FaceRef>,
     /// The sketches a loft's guide curves are drawn in.
     pub guides: Vec<String>,
     /// A helical sweep's recorded pitch in mm and number of turns.
@@ -626,6 +704,27 @@ pub struct Feature {
     /// A solid made sheet metal whose bends' edges could not all be read (its bends found from
     /// its faces instead).
     pub bends_unread: bool,
+}
+
+/// A straight structural member expressed with SolidCraft's `frame.member` command.
+/// Each command profile field holds its SolidWorks dimension name and measured millimetres.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FrameMemberData {
+    pub line: String,
+    pub point_handle: u16,
+    pub profile_kind: String,
+    pub angle_deg: f64,
+    pub mirror: bool,
+    pub dimensions: IndexMap<String, (String, f64)>,
+    pub section_sketch: String,
+    pub orientations: IndexMap<usize, FrameMemberOrientation>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct FrameMemberOrientation {
+    pub angle_deg: f64,
+    pub swap_dimensions: bool,
+    pub mirror: bool,
 }
 
 /// A sheet-metal rule's values (mm, unitless k-factor).
@@ -848,5 +947,56 @@ mod split_chain_tests {
         s.region.clear();
         s.dropped.push("missing".into());
         assert!(split_curve_chain(&s).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod feature_stream_tests {
+    use super::{feature_stream, STREAM};
+    use crate::swfile::SwFile;
+    use std::collections::BTreeMap;
+
+    fn toolbox_file(keywords: &str, resolved: &[&str]) -> SwFile {
+        let mut streams: BTreeMap<String, Vec<u8>> = resolved
+            .iter()
+            .map(|name| ((*name).to_owned(), Vec::new()))
+            .collect();
+        streams.insert(
+            "docProps/ISolidWorksInformation.xml".into(),
+            br#"<properties><property name="IsToolboxPart"><vt:i4>1</vt:i4></property><property name="SW-Configuration Name"><vt:lpstr>M8 &amp; 45</vt:lpstr></property></properties>"#.to_vec(),
+        );
+        streams.insert("swXmlContents/KeyWords".into(), keywords.as_bytes().to_vec());
+        SwFile { name: "test.SLDPRT".into(), container: "v2015", streams, warnings: vec![] }
+    }
+
+    #[test]
+    fn toolbox_active_configuration_selects_matching_tree() {
+        let sw = toolbox_file(
+            r#"<Keywords><Configuration id="2" Name="Preview"/><Configuration id="4" Name="M8 &amp; 45"/></Keywords>"#,
+            &[
+                "Contents/Config-2-ResolvedFeatures",
+                "Contents/Config-4-ResolvedFeatures",
+            ],
+        );
+        assert_eq!(feature_stream(&sw).as_deref(), Some("Contents/Config-4-ResolvedFeatures"));
+    }
+
+    #[test]
+    fn toolbox_selection_stays_unresolved_without_one_exact_match_and_keeps_config_zero() {
+        let ambiguous = toolbox_file(
+            r#"<Keywords><Configuration id="4" Name="M8 &amp; 45"/><Configuration id="5" Name="M8 &amp; 45"/></Keywords>"#,
+            &[
+                "Contents/Config-4-ResolvedFeatures",
+                "Contents/Config-5-ResolvedFeatures",
+            ],
+        );
+        assert_eq!(feature_stream(&ambiguous), None);
+
+        let mut default = toolbox_file(
+            r#"<Keywords><Configuration id="4" Name="M8 &amp; 45"/></Keywords>"#,
+            &["Contents/Config-4-ResolvedFeatures"],
+        );
+        default.streams.insert(STREAM.into(), Vec::new());
+        assert_eq!(feature_stream(&default).as_deref(), Some(STREAM));
     }
 }

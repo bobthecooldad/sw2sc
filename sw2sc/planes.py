@@ -566,3 +566,24 @@ def _sketch_plane(b, recs, k, by_id, by_off):
     return None, f"plane feature {pid} not found"
 
 
+
+def sketch_transforms(b, start, end):
+    """Read orthonormal sketch transforms, in record order, in model coordinates."""
+    one = struct.pack("<d", 1.0)
+    for pos in range(max(start, 0), min(end, len(b)) - 103):
+        if b[pos + 96:pos + 104] != one:
+            continue
+        w = struct.unpack_from("<13d", b, pos)
+        if not all(math.isfinite(x) and abs(x) < 100 for x in w):
+            continue
+        axes = tuple(tuple(w[i + 3 * k] for k in range(3)) for i in range(3))
+        dot = lambda a, c: sum(x * y for x, y in zip(a, c))
+        cross = (axes[0][1]*axes[1][2]-axes[0][2]*axes[1][1],
+                 axes[0][2]*axes[1][0]-axes[0][0]*axes[1][2],
+                 axes[0][0]*axes[1][1]-axes[0][1]*axes[1][0])
+        if any(abs(dot(a, a) - 1) > 1e-9 for a in axes) or \
+                any(abs(dot(axes[i], axes[j])) > 1e-9 for i, j in ((0, 1), (0, 2), (1, 2))) or \
+                abs(dot(cross, axes[2]) - 1) > 1e-9:
+            continue
+        origin = tuple(-sum(w[9+k] * axes[k][i] for k in range(3)) for i in range(3))
+        yield axes, origin
