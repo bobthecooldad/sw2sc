@@ -22,6 +22,8 @@ Each release has a survey log in `logs/survey-<version>.md`.
 - An extrude the file records as up to next is written as SolidCraft's up to next, not as a depth
   guessed from the part's flat faces.
 - Read a draft whose neutral plane is a face of an earlier feature.
+- An extrusion that ends at a sketch point, one way or both, takes its depths from where the file
+  says those points lie (10 private parts have one; a washer among them now rebuilds from its features).
 - Read an extended surface and write it where its picked edges and distance resolve.
 - Where a four-edge blend face misses its own edges, fit it through them, so SolidCraft keeps the
   face and the part opens as a solid.

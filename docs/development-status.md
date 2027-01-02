@@ -42,6 +42,20 @@ seconds: their cuts now reach the body, and the rounds and chamfers after them a
 - Open: a chamfer on two stacked tubes is refused edges: its record names four edges, the saved solid
   has three chamfers, and the search picks a bore's edge in place of an outer one.
 
+## 2027-01-01: extrusions up to a sketch point
+
+- Problem: 11 private parts have an extrusion that ends at a point and had no depth, so the whole
+  part stayed a plain solid. The point's reference was only read in the layout of the issue #5
+  samples, and never for a second direction.
+- Change: where the end spec names its points with their places in the model, the depths are taken
+  from those: both sides where there are two, one span to try where there is one. The shape check
+  still decides. The layout is in `docs/clean-room.md`.
+- Result: one private part, a washer, rebuilds from its 3 features in both converters (SolidCraft 0.79.0).
+  Nine others now have their depths but still open as solids, mostly for sweeps, revolves and fillets
+  not read yet. The 88 private parts that rebuilt before all still rebuild.
+- Open: an extrusion that also starts at a point (two parts), and one that ends at a model vertex
+  (`moEndPointRef_w`, one part).
+
 ## 2026-12-29: projected points, shell construction and import edges
 
 - Feature placement now remaps sketch references in through-point planes. Projected corners are
