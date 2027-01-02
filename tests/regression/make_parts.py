@@ -61,10 +61,11 @@ class Stream:
         self.b += text(name) + bytes(8) + b"\xff" * 4 + bytes(4) + NAME_MARK + b"\x00" + bytes(2)
         self.b += struct.pack("<d", mm * MM) + bytes(12)
 
-    def plane(self, name: str, fid: int) -> None:
+    def plane(self, name: str, fid: int, along: str | None = None, offset: float = 0) -> None:
+        """A standard plane, or one `offset` mm off the standard plane `along`."""
         self.named("moRefPlane_c", name, fid)
-        x, y, n = PLANES[name]
-        self.b += struct.pack("<12d", *x, *y, *n, 0, 0, 0) + bytes(8)
+        x, y, n = PLANES[along or name]
+        self.b += struct.pack("<12d", *x, *y, *n, *(offset * MM * c for c in n)) + bytes(8)
 
     def plane_reference(self, fid: int) -> None:
         self.start("moCompRefPlane_c")
@@ -151,18 +152,25 @@ def circle(x, y, radius, first=1):
 
 
 def part(steps: list) -> bytes:
-    """A part from its steps: ("boss" | "cut", plane, depth mm, sketch) where a sketch is
-    (points, lines, circles)."""
+    """A part from its steps: ("boss" | "cut", plane, depth mm, sketch) where a plane is a standard
+    plane's name or (name, offset mm) and a sketch is (points, lines, circles, dimensions). A boss
+    grows along the plane's normal and a cut goes against it, as SolidWorks does by default."""
     s = Stream()
     for fid, name in enumerate(PLANES, start=1):
         s.plane(name, fid)
     s.named("moOriginProfileFeature_c", "Origin", 4)
-    listed, fid, counts = [], 5, {"boss": 0, "cut": 0}
+    listed, fid, counts = [], 5, {"boss": 0, "cut": 0, "plane": 0}
     for n, (kind, plane, depth, (points, lines, circles, dims)) in enumerate(steps, start=1):
         sketch = f"Sketch{n}"
         counts[kind] += 1
         feature = f"{'Boss' if kind == 'boss' else 'Cut'}-Extrude{counts[kind]}"
-        s.plane_reference(list(PLANES).index(plane) + 1)
+        if isinstance(plane, str):
+            reference = list(PLANES).index(plane) + 1
+        else:
+            counts["plane"] += 1
+            reference, fid = fid, fid + 1
+            s.plane(f"Plane{counts['plane']}", reference, *plane)
+        s.plane_reference(reference)
         s.sketch(sketch, fid, points, lines, circles, dims)
         s.extrude(feature, fid + 1, depth, cut=kind == "cut")
         listed.append(("Sketch", sketch, fid, None, [f"<MOD-DIAM>{value:g}" if c == "sgCircleDim" else f"{value:g}" for c, value, _e in dims]))
@@ -190,9 +198,9 @@ PARTS = {
     "bracket": [("boss", "Top Plane", 25, lines_of(outline([(0, 0), (60, 0), (60, 8), (12, 8), (12, 45), (0, 45)])))],
     "round-bar": [("boss", "Right Plane", 55, circles_of(circle(5, 7, 9)))],
     "holed-plate": [("boss", "Front Plane", 12, lines_of(rectangle(-30, -20, 30, 20), sizes(rectangle(-30, -20, 30, 20)))),
-                    ("cut", "Front Plane", 12, circles_of(circle(-12, 4, 6)))],
+                    ("cut", ("Front Plane", 12), 12, circles_of(circle(-12, 4, 6)))],
     "pocket-block": [("boss", "Top Plane", 20, lines_of(rectangle(-25, -15, 25, 15), sizes(rectangle(-25, -15, 25, 15)))),
-                     ("cut", "Top Plane", 8, lines_of(rectangle(-10, -6, 14, 9), sizes(rectangle(-10, -6, 14, 9))))],
+                     ("cut", ("Top Plane", 20), 8, lines_of(rectangle(-10, -6, 14, 9), sizes(rectangle(-10, -6, 14, 9))))],
     "two-bosses": [("boss", "Front Plane", 6, lines_of(rectangle(-20, -20, 20, 20), sizes(rectangle(-20, -20, 20, 20)))),
                    ("boss", "Front Plane", 18, circles_of(circle(3, -4, 7)))],
 }
