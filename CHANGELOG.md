@@ -5,6 +5,7 @@ Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
 
+- Read a draft whose neutral plane is a face of an earlier feature.
 - Read an extended surface and write it where its picked edges and distance resolve.
 - Where a four-edge blend face misses its own edges, fit it through them, so SolidCraft keeps the
   face and the part opens as a solid.

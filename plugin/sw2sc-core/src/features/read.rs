@@ -927,6 +927,54 @@ fn planar_draft_selection(b: &[u8], start: usize, end: usize, feats: &[Feature])
     Some((sides[0].0, sides.len(), ends[0].0))
 }
 
+/// A SolidWorks draft with a component-face neutral reference and a `moDraftSurfIdRep_c`
+/// selection. The neutral feature id is held by the nested `moCompFace_c`; the drafted faces
+/// are the referenced side ids in the draft-surface representation. Repeated references to the
+/// same face are bookkeeping, so count distinct face ids from the latest earlier solid feature.
+fn draft_surface_selection(
+    b: &[u8],
+    start: usize,
+    end: usize,
+    recs: &[Record],
+    tags: &Tags,
+    feats: &[Feature],
+) -> Option<(u32, usize, u32)> {
+    let planes: Vec<_> = recs.iter().filter(|r| r.offset >= start && r.offset < end && r.cls == "moPlaneRef_w").collect();
+    let surfaces: Vec<_> = recs.iter().filter(|r| r.offset >= start && r.offset < end && r.cls == "moDraftSurfIdRep_c").collect();
+    if planes.len() != 1 || surfaces.len() != 1 { return None; }
+
+    let p = data_start(b, planes[0]);
+    let component_face = u16_at(b, p + 2) as u32;
+    if tags.get(&component_face).map(String::as_str) != Some("moCompFace_c")
+        || b.get(p + 4..p + 6) != Some(&[2, 0])
+        || b.get(p + 6..p + 11) != Some(&[0, 0, 0x40, 0, 0])
+    {
+        return None;
+    }
+    let neutral = u32_at(b, p + 11);
+    if neutral == 0 || neutral != u32_at(b, p + 15)
+        || !feats.iter().any(|f| f.fid == neutral && f.offset < start && matches!(f.kind.as_str(), "boss" | "cut"))
+    {
+        return None;
+    }
+
+    let mut source_ids = HashSet::new();
+    let mut at = surfaces[0].offset;
+    while let Some((_tag, fid, face, _tail, offset)) = face_ref_at(b, end, at) {
+        at = offset + 24;
+        if face > 1 && face < 0x8000
+            && feats.iter().any(|f| f.fid == fid && f.offset < start && matches!(f.kind.as_str(), "boss" | "cut"))
+        {
+            source_ids.insert((fid, face));
+        }
+    }
+    let source = source_ids.iter().map(|(fid, _)| *fid)
+        .filter_map(|fid| feats.iter().find(|f| f.fid == fid && f.offset < start).map(|f| (f.offset, fid)))
+        .max_by_key(|(offset, fid)| (*offset, *fid))?.1;
+    let count = source_ids.iter().filter(|(fid, _)| *fid == source).map(|(_, face)| *face).collect::<HashSet<_>>().len();
+    (count > 0).then_some((source, count, neutral))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum MoveMode {
     Offset,
@@ -2800,7 +2848,14 @@ fn read_stream(sw: &SwFile, stream: &str) -> Option<Vec<Feature>> {
         kw_sk_shown.insert(name, shown);
     }
     let kw_sketches: HashSet<String> = Regex::new(r#"<Sketch id="\d+" Name="([^"]*)""#).unwrap().captures_iter(&kw).map(|c| unescape(&c[1])).collect();
-    let tags: Tags = class_tags(&recs);
+    let mut tags: Tags = class_tags(&recs);
+    // Explicit face references use Config-0's class numbers even when the feature stream uses
+    // the newer numbering block. Keep stream-local names when both sections define a tag.
+    if let Some(config) = sw.streams.get(&stream.replace("-ResolvedFeatures", "")) {
+        for (name, id) in archive::class_numbers(&archive::records(config, Some(0), None, false)) {
+            tags.entry(0x8000 | id as u32).or_insert(name);
+        }
+    }
     let (mut by_id, by_off) = plane_frames(b, &recs);
     let mut named: Vec<Named> = Vec::new();
     let mut origin_seen = false;
@@ -3746,9 +3801,12 @@ fn read_stream(sw: &SwFile, stream: &str) -> Option<Vec<Feature>> {
             // (a later feature's sketch, kept just before it, brings face wrappers of its own)
             let own = recs.iter().find(|x| x.offset > r.offset && x.offset < end && x.cls == "moProfileFeature_c").map_or(end, |x| x.offset);
             f.draft_record = f.draft_deg.and_then(|_| recorded_draft(b, r.offset, own));
+            let has_surface_reference = recs.iter().any(|x| x.offset > r.offset && x.offset < end && x.cls == "moPlaneRef_w")
+                && recs.iter().any(|x| x.offset > r.offset && x.offset < end && x.cls == "moDraftSurfIdRep_c");
             if f.draft_record.is_some() {
                 // the record gives the neutral plane, the pull and a point on each face
-            } else if deg.is_none_or(|a| a == 0.0) || neutral.is_none() || faces.is_empty() {
+            } else if deg.is_none_or(|a| a == 0.0)
+                || (!has_surface_reference && (neutral.is_none() || faces.is_empty())) {
                 f.kind = "tbd".into();
                 f.reason = "draft's angle or faces not read".into();
             } else if faces.len() > 1 {
@@ -4677,7 +4735,10 @@ fn read_stream(sw: &SwFile, stream: &str) -> Option<Vec<Feature>> {
             return (None, Vec::new(), Some(MoveMode::Offset));
         }
         let end = out.iter().filter(|g| g.offset > f.offset).map(|g| g.offset).min().unwrap_or(b.len());
-        let draft = (f.kind == "draft").then(|| planar_draft_selection(b, f.offset, end, &out)).flatten();
+        let draft = (f.kind == "draft").then(|| {
+            planar_draft_selection(b, f.offset, end, &out)
+                .or_else(|| draft_surface_selection(b, f.offset, end, &recs, &tags, &out))
+        }).flatten();
         let mode = (f.kind == "moveface").then(|| move_mode(b, f.offset, end, &tags)).unwrap_or(Some(MoveMode::Offset));
         let moved = (f.kind == "moveface").then(|| mode.and_then(|m| move_face_selection(b, f.offset, end, &out, m))).flatten().unwrap_or_default();
         (draft, moved, mode)
@@ -7580,6 +7641,35 @@ mod tests {
         assert_eq!(planar_draft_selection(&mixed, 1, mixed.len(), &[source.clone(), neutral]), Some((8, 1, 9)));
         b.extend(header()); b.extend(face(8, 4, u32::MAX));
         assert_eq!(planar_draft_selection(&b, 1, b.len(), &[source]), None);
+    }
+
+    #[test]
+    fn draft_surface_reference_reads_component_neutral_and_latest_source_faces() {
+        use super::*;
+        fn face(fid: u32, value: u32, tail: u32) -> Vec<u8> {
+            let mut b = vec![0x89, 0x80, 0, 0, 0x36, 0x80, 0x39, 0];
+            for x in [fid, 0, value, tail] { b.extend(x.to_le_bytes()); }
+            b
+        }
+        let mut b = vec![0; 12];
+        b.extend([0x2f, 0x80, 0x2d, 0x80, 2, 0, 0, 0, 0x40, 0, 0]);
+        b.extend(110u32.to_le_bytes());
+        b.extend(110u32.to_le_bytes());
+        let surface_at = b.len();
+        b.extend([0, 0]);
+        b.extend(face(79, 14, u32::MAX));
+        b.extend(face(305, 34, u32::MAX));
+        let recs = vec![
+            Record { offset: 10, number: 1, cls: "moPlaneRef_w".into(), new_class: false },
+            Record { offset: surface_at, number: 2, cls: "moDraftSurfIdRep_c".into(), new_class: false },
+        ];
+        let tags: Tags = [(0x802d, "moCompFace_c".into())].into_iter().collect();
+        let mut old = Feature::new("boss", "Older", 1, BOSS); old.fid = 79;
+        let mut neutral = Feature::new("boss", "Neutral", 2, BOSS); neutral.fid = 110;
+        let mut source = Feature::new("cut", "Source", 3, CUT); source.fid = 305;
+        assert_eq!(draft_surface_selection(&b, 10, b.len(), &recs, &tags, &[old, neutral, source]), Some((305, 1, 110)));
+        let unmapped = Tags::new();
+        assert_eq!(draft_surface_selection(&b, 10, b.len(), &recs, &unmapped, &[]), None);
     }
 
     #[test]
