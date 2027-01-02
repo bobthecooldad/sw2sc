@@ -293,7 +293,12 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                 let (d, op) = match choices.get(&f.name).and_then(Value::as_array) {
                     None if default_span.is_some() => ("symmetric".to_string(), None),
                     Some(a) => (a[0].as_str().unwrap_or("positive").to_string(), a.get(1).and_then(Value::as_str).map(String::from)),
-                    None => ("positive".to_string(), None),
+                    // the side the file records, from the sketch's plane as it is placed
+                    None => {
+                        let normal = f.profile.as_ref().and_then(|p| sk_of.get(p)).and_then(|sk| sk.planes.get(sk.choice)).map(|(frame, _)| frame.0[2]);
+                        let side = crate::features::extrudeends::recorded_direction(f, None, normal);
+                        (side.unwrap_or("positive").to_string(), None)
+                    }
                 };
                 let op = op.unwrap_or_else(|| if first || f.own_body && f.kind == "boss" { "new_body".into() } else if f.kind == "cut" { "cut".into() } else { "join".into() });
                 if matches!(f.end_type, Some(3..=5)) && pick(&format!("to:{}", f.name)).is_none() && pick(&format!("span:{}", f.name)).is_none() {

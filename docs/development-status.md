@@ -1,5 +1,21 @@
 # Development working log
 
+## 2027-01-02: the recorded side of an extrude
+
+`design` took an extrude's direction from the search's choices and wrote "positive" where there was
+none. The records-only conversion makes no choices, so every boss and cut went along its sketch's
+normal, and most cuts are recorded the other way. It now asks `extrudeends::recorded_direction`, as
+the search did. In 1,102 of 1,106 extrudes that have both, the recorded flag and the ends of the
+depth agree; the ends win in the other four.
+
+Of 419 private parts converted with and without this, on top of the change below, 15 more match
+their saved solid in volume, area and box (108, from 93) and none stop matching. 13 of the 15 show
+no difference in 11 views, and two differ in one sectioned view by 0.006% of its pixels or less.
+
+Cuts that now reach the body give later rounds and chamfers their edges, and some of those are slow:
+`candidates_less_one` takes 64 seconds on one part, and SolidCraft takes about 8 seconds to refuse a
+chamfer that doesn't fit, asked for 18 sets of edges on another. Both are open.
+
 ## 2027-01-02: where a sketch's transform is
 
 `read.rs` looked for the sketch's own transform in the last 184 bytes of its record and took the
