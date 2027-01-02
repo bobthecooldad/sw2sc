@@ -5,6 +5,7 @@ Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
 
+- Stop a command-line rebuild after 270 seconds, so a slow part still gets its report and design.
 - Read a draft whose neutral plane is a face of an earlier feature.
 - Read an extended surface and write it where its picked edges and distance resolve.
 - Where a four-edge blend face misses its own edges, fit it through them, so SolidCraft keeps the
