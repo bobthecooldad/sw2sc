@@ -31,7 +31,7 @@ Each release has a survey log in `logs/survey-<version>.md`.
   profile orientation are established.
 - A feature suppressed in the configuration read is left out of a part's tree, as it is in the saved solid.
 - Read the transform that places a sketch wherever it is in the sketch's record, and the first of
-  the two where it has two. Of 419 private parts, 16 more match their saved solid.
+  the two where it has two. Of 419 private parts, 23 more match their saved solid.
 - A shell opens several faces where the part keeps little of them, not only one.
 - Edges of long threads and coils follow every turn: a curve taken from a surface was sampled at
   too few points, and a point of an intersection sent to another turn is no longer kept. Three

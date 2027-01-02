@@ -12,12 +12,11 @@ A first version combined the two. The volumes agreed, and the pictures of two pa
 on the opposite side. The points that extrudes measure their depth from settle it: see
 `docs/clean-room.md`.
 
-Of 419 private parts converted with and without this, 16 more match their saved solid in volume,
-area and box (93, from 77), none stop matching, and all 16 show no difference in 11 views. 199
-designs change. Of the 162 measured on both sides, the volume is nearer in 40, further in 40 and the
-same in 82; where the box changes it is nearer in 72 and further in 4. In the one further part
-looked at closely, the body now has its right orientation and its cuts point away from it, which the
-wrong plane had hidden.
+Of 419 private parts converted with and without this, 23 more match their saved solid in volume,
+area and box (105, from 82), none stop matching, and all 23 show no difference in 11 views. 194
+designs change. Of the 146 measured on both sides, the volume is nearer in 55, further in 26 and the
+same in 65; where the box changes it is nearer in 69 and further in 5. Eleven more parts run past 90
+seconds: their cuts now reach the body, and the rounds and chamfers after them are slow to place.
 
 ## 2026-12-29: projected points, shell construction and import edges
 
