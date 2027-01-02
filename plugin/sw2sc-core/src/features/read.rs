@@ -4497,12 +4497,10 @@ fn read_stream(sw: &SwFile, stream: &str) -> Option<Vec<Feature>> {
     }
     sweep_profiles_across(&mut out);
     // a sketch keeps its own transform (where its axes and origin are in the model): that is the
-    // plane it is on, ahead of the plane references written around it
-    for f in out.iter_mut().filter(|f| f.kind == "sketch") {
+    // plane it is on, ahead of the plane references written around it (a 3D sketch has no plane)
+    for f in out.iter_mut().filter(|f| f.kind == "sketch" && f.cls != "mo3DProfileFeature_c") {
         let sk = f.sketch.as_mut().unwrap();
-        // (the one that closes the sketch's record; dimensions keep transforms too, further in)
-        let close = sk.end.saturating_sub(184).max(sk.offset);
-        if let Some(&own) = super::planes::sketch_transforms(b, close, sk.end).last() {
+        if let Some(own) = super::planes::own_transform(b, sk.offset, sk.end) {
             sk.planes.insert(0, (own, "the sketch's own transform".into()));
         }
     }

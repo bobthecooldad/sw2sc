@@ -1,5 +1,23 @@
 # Development working log
 
+## 2027-01-02: where a sketch's transform is
+
+`read.rs` looked for the sketch's own transform in the last 184 bytes of its record and took the
+last one there. In some records it lies further in, so the sketch fell back to a plane reference,
+often the Front plane. In others the last one is a second transform that doesn't place the sketch, so
+its plane was lost. `planes::own_transform` now finds the two by the bytes that close them, and takes
+the first. 3D sketches are left out, as they have no plane.
+
+A first version combined the two. The volumes agreed, and the pictures of two parts showed features
+on the opposite side. The points that extrudes measure their depth from settle it: see
+`docs/clean-room.md`.
+
+Of 419 private parts converted with and without this, 23 more match their saved solid in volume,
+area and box (105, from 82), none stop matching, and all 23 show no difference in 11 views. 194
+designs change. Of the 146 measured on both sides, the volume is nearer in 55, further in 26 and the
+same in 65; where the box changes it is nearer in 69 and further in 5. Eleven more parts run past 90
+seconds: their cuts now reach the body, and the rounds and chamfers after them are slow to place.
+
 ## 2026-12-29: projected points, shell construction and import edges
 
 - Feature placement now remaps sketch references in through-point planes. Projected corners are
