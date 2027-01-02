@@ -4698,7 +4698,6 @@ fn read_stream(sw: &SwFile, stream: &str) -> Option<Vec<Feature>> {
         }
     }
     turn_loose_polygons(&mut out);
-    chamfer_faces(sw, &mut out);
     // NOTE: the saved solid is used ONLY by the rebuild check, never to source feature geometry
     // here. The former solid-evidence passes reconstructed fillet/draft/hole/surface geometry
     // from the answer; they are no longer called, and the features that needed them are TBD until
@@ -5683,26 +5682,6 @@ fn tagged_faces(part: &crate::parasolid::Partition) -> std::collections::BTreeMa
         }
     }
     out
-}
-
-/// Each chamfer's own flat faces in the part's solid (see `tagged_faces`; kind 72), for the
-/// rebuild search to check its edge choices against (see the Python `_chamfer_faces`).
-fn chamfer_faces(sw: &SwFile, feats: &mut [Feature]) {
-    if !feats.iter().any(|f| f.kind == "chamfer") {
-        return;
-    }
-    let srcs = crate::step::parasolid_sources(sw);
-    let Some((_n, data)) = srcs.first() else { return };
-    let Ok(part) = crate::parasolid::read(data) else { return };
-    let tagged = tagged_faces(&part);
-    let mm = |p: [f64; 3]| p.map(|x| x * 1000.0);
-    for f in feats.iter_mut().filter(|f| f.kind == "chamfer") {
-        for (surf, face) in tagged.iter().filter(|(k, _)| k.0 == 72 && k.1 == f.fid as i64).flat_map(|(_, v)| v) {
-            if let Some(n) = part.get(*surf).filter(|n| n.name == "PLANE") {
-                f.own_faces.push((mm(n.v("pvec")), n.v("normal"), face_points(&part, *face).into_iter().map(mm).collect()));
-            }
-        }
-    }
 }
 
 /// A surface cut's cutting sheets [(STEP text, a point on it in mm)]: the saved solid's faces

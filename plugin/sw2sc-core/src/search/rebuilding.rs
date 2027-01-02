@@ -6,6 +6,32 @@ pub fn rebuild(feats: &mut Vec<Feature>, reference: &Value, name: &str, ev: &mut
     rebuild_placed(feats, reference, name, ev, None)
 }
 
+/// The feature tree built from what the file records alone: each feature as its record reads, the
+/// first of any readings it leaves open, and one SolidCraft can't build left suppressed. No saved
+/// solid is read, measured or compared. None where nothing could be written.
+pub fn direct(feats: &mut [Feature], name: &str, ev: &mut dyn Evaluator) -> Option<Partial> {
+    let mut feats = feats.to_vec();
+    let budget = ["SW2SC_BUDGET", "SW2SC_TIME_BUDGET"]
+        .iter()
+        .find_map(|k| std::env::var(k).ok().and_then(|s| s.parse::<f64>().ok()))
+        .unwrap_or(TIME_BUDGET);
+    let deadline = ev.now() + budget;
+    let until = std::rc::Rc::new(std::cell::Cell::new(deadline));
+    let mut timed = Timed { inner: ev, deadline: until.clone(), seen: HashMap::new(), evals: HashMap::new(), built: vec![], unlike: HashSet::new(), hits: 0, misses: 0 };
+    let mut ctx = Ctx {
+        name: name.into(), feats: &mut feats, planes: HashMap::new(), constraints: true, dimensions_only: false, ev: &mut timed, placing: None, rf: None, deadline: until, last_deadline: deadline, out: Outcome::default(),
+        relax_box: false, box_blocked: false, reach: None, unsupported: HashMap::new(), deepest: 0, fails: HashMap::new(),
+        reference: Value::Null,
+        ref_faces: None, by_surfaces: false,
+        ref_planes: None, dead_ends: HashMap::new(), missed: HashMap::new(), ref_edges: Some(vec![]), ref_edge_lengths: Vec::new(),
+        solid: false, solid_wanted: false, first_until: deadline, deep_at: deadline, patience: budget,
+        unclosed: HashSet::new(), by_curves: HashSet::new(), closed: HashSet::new(), hopeless: None,
+        left_out: vec![], left_out_sets: HashMap::new(), instead: None, turns: 0, turning: false, flips: 0, refused: HashSet::new(), refused_until: f64::INFINITY,
+        keep_partial: true, best: None,
+    };
+    partial_tree(&mut ctx)
+}
+
 /// `rebuild`, each design compared with the part's solid as `placing` delivers it
 /// (`Outcome::checked`).
 pub fn rebuild_placed(feats: &mut Vec<Feature>, reference: &Value, name: &str, ev: &mut dyn Evaluator, placing: Option<Placing>) -> (Option<Value>, Outcome) {
@@ -293,7 +319,9 @@ pub(super) fn partial_tree(ctx: &mut Ctx) -> Option<Partial> {
     };
     suppress(&mut design, &suppressed);
     suppressed.retain(|x| design["features"].as_array().into_iter().flatten().any(|g| g["name"] == x.0.as_str()));
-    solid.then_some(Partial { design, suppressed, missing, short })
+    let _ = solid;
+    let written = design["features"].as_array().is_some_and(|f| !f.is_empty());
+    written.then_some(Partial { design, suppressed, missing, short })
 }
 
 /// The rebuild where nothing else matched, each step going on only from the few ways whose faces

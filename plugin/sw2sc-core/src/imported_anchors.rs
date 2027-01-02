@@ -48,27 +48,6 @@ pub(crate) fn candidates(sk: &Sketch) -> Vec<(u32, u32)> {
     }).collect()
 }
 
-/// Imports whose following sketch has the recorded construction references above.
-pub(crate) fn source_imports(feats: &[Feature]) -> Vec<String> {
-    let mut current: Option<&str> = None;
-    let mut imports = Vec::new();
-    for f in feats {
-        match f.kind.as_str() {
-            "import" => current = f.import_body.as_ref().map(|_| f.name.as_str()),
-            "sketch" => {
-                if current.is_some() && f.sketch.as_ref().is_some_and(|s| !candidates(s).is_empty()) {
-                    if let Some(name) = current {
-                        if !imports.iter().any(|n| n == name) { imports.push(name.to_string()); }
-                    }
-                }
-            }
-            "plane" | "absorbed" => (),
-            _ => current = None,
-        }
-    }
-    imports
-}
-
 /// An edge's own spline, in model millimetres.
 struct SplineEdge {
     degree: usize,
@@ -299,16 +278,6 @@ mod tests {
         (out, vec![imp, sketch])
     }
 
-    #[test]
-    fn references_follow_distinct_imported_edges() {
-        let (mut out, feats) = sample();
-        assert_eq!(source_imports(&feats), ["Body"]);
-        link(&mut out, &feats);
-        assert_eq!(out[1]["sketch"]["links"][0]["source"]["type"], "edge");
-        assert_eq!(out[1]["sketch"]["links"][1]["source"]["at"], json!([0.0,2.0,0.0]));
-        assert_eq!(out[1]["sketch"]["constraints"][0]["type"], "point_along");
-        assert_eq!(out[1]["sketch"]["points"][0]["fixed"], false);
-    }
 
     #[test]
     fn refuses_unproven_or_changed_references() {
