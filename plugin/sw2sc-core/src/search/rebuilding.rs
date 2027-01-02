@@ -203,6 +203,31 @@ pub(super) fn suppress(d: &mut Value, names: &[(String, String)]) {
     }
 }
 
+/// The pick for a pattern or mirror from what its record says alone: the features it copies,
+/// with their directions and spacings, axis and angle, or mirror plane. None where one isn't read.
+fn recorded_pick(ctx: &mut Ctx, f: &Feature, at: usize, choices: &Choices, picks: &Picks) -> Option<Value> {
+    let built = &ctx.feats[..at];
+    let copied = sources(f, built).map(|s| with_originals(&s, built));
+    if f.kind == "mirror" {
+        let what = if f.cls == "moMirrorSolid_c" { json!("body") } else { json!(copied?) };
+        if f.mirror_planes.is_empty() {
+            return None;
+        }
+        let f = f.clone();
+        let plane = mirror_planes(ctx, &f, choices, picks).into_iter().next()?;
+        return Some(json!([plane, what]));
+    }
+    let what = copied?;
+    let pattern = if f.pattern.get("kind").and_then(Value::as_str) == Some("sketch") {
+        let grid = f.pattern.get("grid_sketch").and_then(Value::as_str)?;
+        let choice = ctx.planes.get(grid).copied().unwrap_or(0);
+        sketch_pattern_candidate(&f.pattern, ctx.feats.iter().find(|x| x.name == grid)?.sketch.as_ref()?, choice)?
+    } else {
+        recorded_patterns(f).into_iter().next()?
+    };
+    Some(json!([pattern, what]))
+}
+
 /// The tree built a feature at a time, each feature that doesn't build left suppressed, from the
 /// choices the search got furthest with.
 pub(super) fn partial_tree(ctx: &mut Ctx) -> Option<Partial> {
@@ -245,8 +270,53 @@ pub(super) fn partial_tree(ctx: &mut Ctx) -> Option<Partial> {
             continue;
         }
         let mut d = ctx.raw_design(&choices, &picks, Some(name));
-        let pending = d.as_object_mut().and_then(|o| o.remove("pending"));
+        let mut pending = d.as_object_mut().and_then(|o| o.remove("pending"));
+        // an extrusion up to a face or a point ends where its own reference says
+        if pending.as_ref().and_then(Value::as_str) == Some(name.as_str()) && matches!(f.kind.as_str(), "boss" | "cut") {
+            suppress(&mut d, &suppressed);
+            if let Some((key, value)) = recorded_end(ctx, &f, &d) {
+                picks = picks.with(&key, value);
+                d = ctx.raw_design(&choices, &picks, Some(name));
+                pending = d.as_object_mut().and_then(|o| o.remove("pending"));
+            }
+        }
         if let Some(p) = pending.as_ref().and_then(Value::as_str) {
+            // a pattern or mirror is built as its record has it, or not at all
+            if p == name && ["pattern", "mirror"].contains(&f.kind.as_str()) {
+                if let Some(pick) = recorded_pick(ctx, &f, at, &choices, &picks) {
+                    let key = format!("{}:{name}", f.kind);
+                    let mut why = String::new();
+                    // (rounds among what is repeated: SolidCraft can fail on all copies at once)
+                    for rounds in [None, Some("own")] {
+                        let mut p2 = picks.with(&key, pick.clone());
+                        if let Some(how) = rounds {
+                            p2 = p2.with(&format!("rounds:{name}"), json!(how));
+                        }
+                        let (p2, r) = copies_that_add(ctx, &choices, p2, name);
+                        match r {
+                            Some(e) if e.errors.is_empty() => {
+                                picks = p2;
+                                why.clear();
+                                break;
+                            }
+                            Some(e) => why = format!("SolidCraft can't build it: {}", e.errors[0]),
+                            None => {
+                                why = "not tried: the time ran out".into();
+                                late = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !why.is_empty() {
+                        picks = picks.with(&key, pick);
+                        suppressed.push((name.clone(), why));
+                    }
+                    continue;
+                }
+                missing.push((name.clone(), "what it copies, or how, isn't read".into()));
+                ctx.feats.remove(at);
+                continue;
+            }
             if p != name || !["fillet", "chamfer"].contains(&f.kind.as_str()) {
                 missing.push((name.clone(), "no way to make it was found".into()));
                 ctx.feats.remove(at);
@@ -463,4 +533,22 @@ pub(super) fn sheet_again(ctx: &mut Ctx, d: Value) -> Value {
     } else {
         d
     }
+}
+
+/// Where the file says an extrusion up to a vertex or surface ends, on the body `d` built so far:
+/// the one face its end reference names, or else the one length its end point or plane gives.
+/// None where the reference leaves more than one.
+fn recorded_end(ctx: &mut Ctx, f: &Feature, d: &Value) -> Option<(String, Value)> {
+    if !matches!(f.end_type, Some(3..=5)) {
+        return None;
+    }
+    if f.end_face.is_some() {
+        let faces = ctx.body_faces(d);
+        if let [face] = named_end_faces(f, ctx.feats, d, &faces)[..] {
+            return Some((format!("to:{}", f.name), face["point"].clone()));
+        }
+    }
+    let spans = crate::features::endrefs::target_spans(f, ctx.feats, &ctx.planes);
+    let [(_, span)] = spans[..] else { return None };
+    Some((format!("span:{}", f.name), json!(span)))
 }

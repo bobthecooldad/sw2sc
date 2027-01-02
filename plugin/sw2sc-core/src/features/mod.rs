@@ -551,6 +551,8 @@ pub struct Feature {
     pub reverse_direction: Option<bool>,
     /// An extrusion's recorded base point on its sketch's plane, and its depth vector (metres).
     pub depth_end: Option<(V3, V3)>,
+    /// Where a thin extrude's wall thickness (D5) is measured from, and the vector across it.
+    pub thin_end: Option<(V3, V3)>,
     /// Named plane, sketch point or body face used by an extrude end reference.
     pub end_plane: Option<Frame>,
     pub end_point: Option<(u32, u32)>,

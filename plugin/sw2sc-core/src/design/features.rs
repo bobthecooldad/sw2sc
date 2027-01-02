@@ -1,3 +1,4 @@
+use crate::features::extrudeends;
 use super::*;
 
 fn surface_revolve_command(
@@ -290,12 +291,19 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                 let default_span = if !choices.contains_key(&f.name) && pick(&format!("span:{}", f.name)).is_none() {
                     both_ways_spans(f)
                 } else { None };
-                let (d, op) = match choices.get(&f.name).and_then(Value::as_array) {
-                    None if default_span.is_some() => ("symmetric".to_string(), None),
-                    Some(a) => (a[0].as_str().unwrap_or("positive").to_string(), a.get(1).and_then(Value::as_str).map(String::from)),
-                    None => ("positive".to_string(), None),
+                let chosen = choices.get(&f.name).and_then(Value::as_array);
+                let op = chosen.and_then(|a| a.get(1)).and_then(Value::as_str).map(String::from)
+                    .unwrap_or_else(|| if first || f.own_body && f.kind == "boss" { "new_body".into() } else if f.kind == "cut" { "cut".into() } else { "join".into() });
+                // with no search choice: the side and the start the file records, for the plane
+                // the sketch was written on
+                let frame = f.profile.as_ref().and_then(|p| sk_of.get(p)).and_then(|sk| sk.plane());
+                let d = match chosen {
+                    Some(a) => a[0].as_str().unwrap_or("positive").to_string(),
+                    None if default_span.is_some() => "symmetric".to_string(),
+                    None => extrudeends::recorded_direction(f, Some(&op), frame.map(|p| p.0[2]))
+                        .unwrap_or(if op == "cut" { "negative" } else { "positive" }).to_string(),
                 };
-                let op = op.unwrap_or_else(|| if first || f.own_body && f.kind == "boss" { "new_body".into() } else if f.kind == "cut" { "cut".into() } else { "join".into() });
+                let own_start = frame.filter(|_| chosen.is_none()).and_then(|p| extrudeends::recorded_start(f, &p));
                 if matches!(f.end_type, Some(3..=5)) && pick(&format!("to:{}", f.name)).is_none() && pick(&format!("span:{}", f.name)).is_none() {
                     return pending(name, feats, planes, choices, constraints, &selected, &face_of, loose_curves(out, &ids, &sk_of), nid, &f.name.clone());
                 }
@@ -402,7 +410,7 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                 if f.end_type == Some(2) {
                     g["extent"] = json!({"convention": "total_distance", "direction": d, "distance": "0", "to_next": true});
                 }
-                if let Some(start) = pick(&format!("start:{}", f.name)).and_then(Value::as_f64) {
+                if let Some(start) = pick(&format!("start:{}", f.name)).and_then(Value::as_f64).or(own_start) {
                     // starting at a face of the body so far (verify)
                     g["extent"]["start_offset"] = json!(repr(round(start, 9)));
                 }
@@ -437,7 +445,11 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                     let mut cur: Vec<String> = (0..sk.lines.len()).filter(|n| !sk.construction.contains(n)).map(|n| format!("l{}", n + 1)).collect();
                     cur.extend((0..sk.arcs.len()).filter(|n| !construction_arc(sk, *n)).map(|n| format!("a{}", n + 1)));
                     cur.extend((0..sk.circles.len()).map(|n| format!("c{}", n + 1)));
-                    let side = pick(&format!("thin:{}", f.name)).and_then(Value::as_str).unwrap_or("center").to_string();
+                    let recorded = f.thin_end.and_then(|(base, across)| {
+                        let sketch = out.iter().find(|x| x["id"] == json!(ids[&prof]))?;
+                        thin_side::side(sketch, &cur, base, across, th)
+                    });
+                    let side = pick(&format!("thin:{}", f.name)).and_then(Value::as_str).or(recorded).unwrap_or("center").to_string();
                     g["thin"] = json!({"curves": cur, "thickness": repr(th), "side": side});
                     g["profiles"] = json!({"type": "all"});
                 }

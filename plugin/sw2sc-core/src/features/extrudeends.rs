@@ -487,6 +487,12 @@ fn second_side(b: &[u8], f: &Feature, end: usize) -> Option<f64> {
 fn annotate_depths(b: &[u8], feats: &mut [Feature], offsets: &std::collections::BTreeSet<usize>) {
     for i in 0..feats.len() {
         let f = &mut feats[i];
+        if matches!(f.kind.as_str(), "boss" | "cut") {
+            if let Some(thickness) = f.thin_mm.filter(|t| *t != 0.0) {
+                let end = offsets.range(f.offset + 1..).next().copied().unwrap_or(b.len());
+                f.thin_end = depth_ends(b, f.offset, end, b'5', thickness);
+            }
+        }
         if !matches!(f.kind.as_str(), "boss" | "cut") || !matches!(f.end_type, None | Some(0 | 6)) {
             continue;
         }
