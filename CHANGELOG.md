@@ -5,6 +5,8 @@ Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
 
+- Read a picked region's box when more of the region's own data precedes it, without dropping the
+  other boxes where one does not read, and a line or circle drawn twice over as one curve.
 - Leave a shell unsupported when its record names no opening face.
 - Read picked sketch regions with a side the sketch has no curve for, from the box each region's
   record keeps: 10 more extrudes on the test parts are read. A curve recorded twice is read too.

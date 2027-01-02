@@ -207,8 +207,8 @@ pub(super) fn joined(edges: Vec<Written>) -> Option<Vec<Edge>> {
 /// The last region choice in b[start..end], the one the extrude recorded at `end` reads: (sketch
 /// id, the edges of each region), None where there is none, or why it could not be read.
 pub(super) fn region_bound(b: &[u8], p: usize) -> Option<(Class, [f64; 4])> {
-    // (the `01 00` before the class follows 4, 8 or 12 bytes of the region's own data)
-    (p + 4..=p + 12).step_by(4).find_map(|at| {
+    // (the `01 00` before the class follows 4 to 20 bytes of the region's own data)
+    (p + 4..=p + 20).step_by(4).find_map(|at| {
         if b.get(at..at + 2)? != [1, 0] { return None; }
         let (class, q) = class_at(b, at + 2)?;
         if b.get(q..q + 4)? != [1, 0, 0, 0] { return None; }

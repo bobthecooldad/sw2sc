@@ -25,8 +25,11 @@ pub(super) fn picked_contours(b: &[u8], start: usize, end: usize, sketches: &BTr
         out.push(edges);
         bounds.push(region_bound(b, p));
     }
-    let bounds: Vec<_> = bounds.into_iter().collect::<Option<Vec<_>>>()
-        .filter(|xs| xs.iter().all(|x| x.0 == xs[0].0)).unwrap_or_default().into_iter().map(|x| x.1).collect();
+    // (all boxes are of one class; a region whose box does not read has none)
+    let class = bounds.iter().flatten().next().map(|x| x.0.clone());
+    let bounds: Vec<_> = if bounds.iter().flatten().all(|x| Some(&x.0) == class.as_ref()) {
+        bounds.into_iter().map(|x| x.map_or([f64::NAN; 4], |x| x.1)).collect()
+    } else { Vec::new() };
     Some(Ok((known?.0, out, bounds)))
 }
 

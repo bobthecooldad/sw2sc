@@ -46,6 +46,11 @@ pub(super) fn curve(sk: &mut Sketch, record: &Record, points: &[Point]) -> Optio
         let part = part_of_circle(sk, *m, *n, if anticlockwise { pa } else { pc })?;
         return Some(('a', part, anticlockwise));
     }
+    // (a line or a circle drawn twice over is one curve: the drawn one stands for it)
+    if found.len() > 1 && found.iter().all(|x| x.0 != 'a') {
+        let drawn = |x: &&(char, usize, bool)| !if x.0 == 'l' { &sk.construction } else { &sk.construction_circles }.contains(&x.1);
+        return found.iter().find(drawn).or(found.first()).copied();
+    }
     if !found.is_empty() {
         return (found.len() == 1).then(|| found[0]);
     }
