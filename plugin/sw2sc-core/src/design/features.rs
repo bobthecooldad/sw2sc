@@ -296,7 +296,7 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                     None => ("positive".to_string(), None),
                 };
                 let op = op.unwrap_or_else(|| if first || f.own_body && f.kind == "boss" { "new_body".into() } else if f.kind == "cut" { "cut".into() } else { "join".into() });
-                if matches!(f.end_type, Some(2..=5)) && pick(&format!("to:{}", f.name)).is_none() && pick(&format!("span:{}", f.name)).is_none() {
+                if matches!(f.end_type, Some(3..=5)) && pick(&format!("to:{}", f.name)).is_none() && pick(&format!("span:{}", f.name)).is_none() {
                     return pending(name, feats, planes, choices, constraints, &selected, &face_of, loose_curves(out, &ids, &sk_of), nid, &f.name.clone());
                 }
                 let prof = f.profile.clone().unwrap_or_default();
@@ -398,6 +398,9 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                         g["extent"]["distance"] = json!("0");
                         g["extent"]["through_all"] = json!(true);
                     }
+                }
+                if f.end_type == Some(2) {
+                    g["extent"] = json!({"convention": "total_distance", "direction": d, "distance": "0", "to_next": true});
                 }
                 if let Some(start) = pick(&format!("start:{}", f.name)).and_then(Value::as_f64) {
                     // starting at a face of the body so far (verify)

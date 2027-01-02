@@ -11,6 +11,8 @@ Each release has a survey log in `logs/survey-<version>.md`.
   named. Of 136 parts that passed before, 21 pass now; the rest show what is not yet read directly.
   Assemblies and parts with no feature history still use their saved bodies.
 - Stop a command-line rebuild after 270 seconds, so a slow part still gets its report and design.
+- An extrude the file records as up to next is written as SolidCraft's up to next, not as a depth
+  guessed from the part's flat faces.
 - Read a draft whose neutral plane is a face of an earlier feature.
 - Read an extended surface and write it where its picked edges and distance resolve.
 - Where a four-edge blend face misses its own edges, fit it through them, so SolidCraft keeps the
