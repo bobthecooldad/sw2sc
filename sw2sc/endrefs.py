@@ -109,38 +109,6 @@ def _frame(sketch, choices, name):
     return sketch.planes[min(choices.get(name, 0), len(sketch.planes) - 1)][:2]
 
 
-def next_spans(f, feats, choices, faces):
-    """Lengths to parallel faces for an up-to-next extrusion.
-
-    The caller tests each candidate against the saved solid. A parallel face may
-    lie outside the swept profile, so distance alone cannot select the end.
-    """
-    if f.end_type != 2:
-        return []
-    profile = next((x for x in feats if x.name == f.profile), None)
-    frame = _frame(profile.sketch, choices, profile.name) if profile else None
-    if not frame:
-        return []
-    axes, origin = frame
-    normal = axes[2]
-    dot = lambda a, b: sum(x * y for x, y in zip(a, b))
-    out = []
-    for face in faces:
-        n, p = face.get("plane_normal"), face.get("point")
-        if not n or not p or len(n) != 3 or len(p) != 3:
-            continue
-        norm = math.sqrt(dot(n, n))
-        if norm < 1e-12 or abs(abs(dot(n, normal)) / norm - 1.0) > 1e-8:
-            continue
-        signed = dot([p[k] - origin[k] * 1000 for k in range(3)], normal)
-        if not math.isfinite(signed) or abs(signed) < 1e-6:
-            continue
-        direction, span = ("positive" if signed > 0 else "negative"), abs(signed)
-        if not any(d == direction and abs(v - span) < 1e-6 for d, v in out):
-            out.append((direction, span))
-    return sorted(out, key=lambda item: item[1])
-
-
 def curved_face_points(f, faces):
     """Candidate To Object picks on analytic curved faces of the rebuilt prefix.
 

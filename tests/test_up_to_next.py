@@ -43,4 +43,6 @@ def test_a_cut_up_to_a_round_wall_is_rebuilt(side, end_type):
     built = verify.rebuild(copy.deepcopy(_bar_with_a_side_hole(end_type)), saved, "t", cli)
     assert built is not None
     extent = built["features"][-1]["extent"]
-    assert (extent["direction"], extent["through_all"]) == (side, True)
+    assert extent["direction"] == side
+    # up to next stays up to next; a lost surface end is reached by going through all
+    assert extent["to_next" if end_type == 2 else "through_all"] is True

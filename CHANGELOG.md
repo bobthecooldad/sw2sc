@@ -7,6 +7,9 @@ Each release has a survey log in `logs/survey-<version>.md`.
 
 - Separate pieces that an imported part keeps as shells of one region are written as solids of their
   own, not as hollows in the largest piece. Such a part had a wrong volume, or opened with none.
+- Stop a command-line rebuild after 270 seconds, so a slow part still gets its report and design.
+- An extrude the file records as up to next is written as SolidCraft's up to next, not as a depth
+  guessed from the part's flat faces.
 - Read a draft whose neutral plane is a face of an earlier feature.
 - Read an extended surface and write it where its picked edges and distance resolve.
 - Where a four-edge blend face misses its own edges, fit it through them, so SolidCraft keeps the
