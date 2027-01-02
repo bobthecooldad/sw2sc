@@ -7,8 +7,13 @@ Each release has a survey log in `logs/survey-<version>.md`.
 
 - An extrusion that ends at a sketch point, one way or both, takes its depths from where the file
   says those points lie (10 private parts have one; a washer among them now rebuilds from its features).
+- Where a four-edge blend face misses its own edges, fit it through them, so SolidCraft keeps the
+  face and the part opens as a solid.
+- Read a revolved surface with its thicken, and an offset surface, where the recorded picks resolve.
+- Read edge flanges that pick a repeated single face, and the faces a hem picks.
 - Read weldment members and absorb weldment containers; write `frame_member` where the path and
   profile orientation are established.
+- A feature suppressed in the configuration read is left out of a part's tree, as it is in the saved solid.
 - A shell opens several faces where the part keeps little of them, not only one.
 - Edges of long threads and coils follow every turn: a curve taken from a surface was sampled at
   too few points, and a point of an intersection sent to another turn is no longer kept. Three

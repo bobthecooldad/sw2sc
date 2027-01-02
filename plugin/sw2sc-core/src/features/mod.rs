@@ -496,7 +496,7 @@ pub type OwnFace = ([f64; 3], [f64; 3], Vec<[f64; 3]>);
 
 #[derive(Clone, Debug, Default)]
 pub struct Feature {
-    /// sketch / boss / cut / revolve / revcut / fillet / chamfer / hole / mirror / pattern /
+    /// sketch / boss / cut / revolve / revcut / surface_revolve / fillet / chamfer / hole / mirror / pattern /
     /// thread / dome / sweep / sweepcut / framemember / shell / draft / import / sheetrule / sheetbase / sheetconvert / sheettab / sheetedge / sheetcorner / sheetunfold / sheetrefold / absorbed / tbd
     pub kind: String,
     pub name: String,
@@ -506,9 +506,21 @@ pub struct Feature {
     pub depth_mm: Option<f64>,
     /// Name of the sketch an extrude uses.
     pub profile: Option<String>,
-    /// A revolve's stored axis, as (the owning sketch feature id, its `sgLineHandle` id).
-    /// The reference may name a line in the profile sketch or in another sketch.
+    /// A solid or surface revolve's stored axis, as (the owning sketch feature id, its
+    /// `sgLineHandle` id). The reference may name a line in the profile sketch or in another sketch.
     pub revolve_axis: Option<(u32, u16)>,
+    /// A surface revolve's serialized surface-body id, used by a later surface thicken reference.
+    pub surface_body_id: Option<u32>,
+    /// The feature whose live surface body a surface thicken consumes, when the body reference is unique.
+    pub surface_source: Option<String>,
+    /// A surface thicken's one-sided thickness in mm, signed along the source surface normal.
+    pub surface_thickness_mm: Option<f64>,
+    /// A surface offset's signed distance in mm, read from its typed length parameter.
+    pub surface_offset_mm: Option<f64>,
+    /// The numbered profile curve whose face the surface offset selects.
+    pub surface_face_curve: Option<String>,
+    /// The numbered profile curves whose edges the surface offset selects.
+    pub surface_edge_curves: Vec<String>,
     /// Contours this feature uses, confirmed by its saved faces.
     pub selected_loops: Option<Vec<Vec<String>>>,
     /// The parts of its sketch the record says it takes (see `regions`).
