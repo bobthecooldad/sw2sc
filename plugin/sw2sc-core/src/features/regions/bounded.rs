@@ -9,6 +9,10 @@ type P = (f64, f64);
 
 /// Draw the missing sides of each region whose recorded box shows where they are.
 pub(super) fn close_by_bounds(sk: &mut Sketch, regions: &mut [Region], bounds: &[[f64; 4]]) {
+    // (boxes of a size the sketch had before it was edited: one of a region whose curves are all known tells)
+    let old = sk.planes.first().is_some_and(|(frame, _)| regions.iter().zip(bounds).any(|(region, bound)| {
+        !region.iter().any(|x| x.0.starts_with('?')) && edge_regions::has_box(sk, region, bound, frame) == Some(false)
+    }));
     for (region, bound) in regions.iter_mut().zip(bounds) {
         if !region.iter().any(|(id, _)| id.starts_with('?')) {
             continue;
@@ -25,7 +29,7 @@ pub(super) fn close_by_bounds(sk: &mut Sketch, regions: &mut [Region], bounds: &
             let mut unknown: Vec<&str> = region.iter().map(|x| x.0.as_str()).collect();
             unknown.dedup();
             // one closed curve alone, as wide as it is high: a circle
-            if unknown.len() == 1 {
+            if unknown.len() == 1 && !old {
                 let circle = circle_at(sk, centre, diagonal / (2.0 * std::f64::consts::SQRT_2), tol);
                 *region = vec![(circle, Some("inside"))];
             }
@@ -167,6 +171,18 @@ mod tests {
         close_by_bounds(&mut sk, &mut regions, &[[2.0, 1.5, 2.0, 5.0]]);
         assert_eq!(regions[0].iter().map(|x| x.0.as_str()).collect::<Vec<_>>(), ["l1", "l2", "l3", "l4"]);
         assert_eq!(sk.lines[3], (1, 4));
+    }
+
+    #[test]
+    fn no_disc_is_drawn_from_a_box_of_an_earlier_size() {
+        // (the box of the square beside it has another size than the square)
+        let mut sk = sketch(&[(0.0, 0.0), (4.0, 0.0), (4.0, 4.0), (0.0, 4.0)], &[(1, 2), (2, 3), (3, 4), (4, 1)]);
+        let q = 2.0_f64.sqrt();
+        for (size, drawn) in [(3.0, 0), (4.0, 1)] {
+            let mut regions = vec![region(&["l1", "l2", "l3", "l4"]), region(&["?5"])];
+            close_by_bounds(&mut sk, &mut regions, &[[size / 2.0, size / 2.0, 2.0, size * q], [9.0, 9.0, 2.0, 2.0 * q]]);
+            assert_eq!(sk.circles.len(), drawn);
+        }
     }
 
     #[test]

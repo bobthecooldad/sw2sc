@@ -54,6 +54,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_regions_box_is_read_after_four_to_sixteen_bytes() {
+        for gap in [4, 6, 8, 14, 16] {
+            let mut b = vec![0; gap];
+            b.extend([1, 0, 0x39, 0x85, 1, 0, 0, 0]);
+            b.extend([1.0, 2.0, 3.0, 4.0_f64].iter().flat_map(|v| v.to_le_bytes()));
+            assert_eq!(region_bound(&b, 0).map(|x| x.1), Some([1.0, 2.0, 3.0, 4.0]), "{gap}");
+        }
+    }
+
+    #[test]
     fn corner_cells_use_recorded_bounds_and_straight_supports() {
         let mut sk = Sketch::new("S", 0);
         sk.points.extend([(1, (0.0, 0.0)), (2, (1.0, -1.0)), (3, (1.0, 1.0)), (4, (-1.0, 1.0)), (5, (-1.0, -1.0))]);
@@ -498,6 +508,26 @@ mod tests {
         assert!(boss.regions.is_none() && boss.regions_unread.is_empty());
         let (_, boss) = with(&CROSSED, &crossed(1), &Record::choice(&[vec![(2, 2, 2, LEFT)]], &listed, false), two);
         assert_eq!(boss.regions, region(&[("c2", "inside")]));
+    }
+
+    #[test]
+    fn the_box_tells_an_outline_from_a_hole_no_curve_record_has() {
+        // the disc of the sketch's circle, less a hole (an edge of the body: number 9) in it
+        let record = |radius: f64| {
+            let mut b = Record::choice(&[vec![(1, 1, 1, LEFT), (9, 9, 9, RIGHT)]], &[], false);
+            b.extend([0, 0, 0, 0, 1, 0, 0x39, 0x85, 1, 0, 0, 0]);
+            b.extend([0.0, 0.0, 0.0, 2.0 * radius * 2.0_f64.sqrt()].iter().flat_map(|v| v.to_le_bytes()));
+            b
+        };
+        let draw = |sk: &mut Sketch| {
+            sk.add_plane(&(crate::features::FRONT, [0.0; 3]), "front", false);
+            sk.circles = vec![(1, 0.01)];
+        };
+        let read = |radius| with(&CROSSED[..2], &[drawn(1, 1, 1, Some(0), 1, false, 1)], &record(radius), draw);
+        let (sk, boss) = read(0.01);
+        assert_eq!((sk.circles.len(), boss.regions), (1, region(&[("c1", "inside")])), "{}", boss.regions_unread);
+        let (sk, _) = read(0.004); // (the other way round: the hole's number is the outer one)
+        assert_eq!(sk.circles.len(), 2);
     }
 
     #[test]

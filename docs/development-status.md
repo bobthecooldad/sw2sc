@@ -1,5 +1,26 @@
 # Development working log
 
+## 2027-01-02: picked regions with curves the sketch has no record of
+
+`direct` left these regions unread without saying so, and the extrude or cut took another outline of
+its sketch. `edge_regions` can list the ways to take such curves from the sketch and the body so far.
+`direct` now takes a way only where the list is complete and has one, or where one alone fits the box
+the record keeps for each region. Otherwise the feature is suppressed and the report says how many
+ways there were. Rust only: Python still settles these in its search.
+
+More boxes are read: they lie 4 to 16 bytes after a region's edges, and only 4, 8 and 12 were tried. A
+box that fits no way rules none out, as some are of an earlier size of the sketch: see
+`docs/clean-room.md`. For the same reason no circle is drawn from a box where another region of the
+sketch has an outdated one. Where a region's outline and its hole are one run of edges, the box now tells
+which is the outline. Before, one part got round pockets in place of square ones.
+
+In 419 private parts, 155 features of 80 parts have such regions. 39 are taken: 31 with one way and 8
+where the boxes leave one of several. 116 are suppressed: 64 with no way found and 52 with several.
+Converted with and without this, 124 parts match their saved solid in volume, area and box (121
+before), and none stops matching. Of the 67 changed designs measured on both sides, the volume is
+nearer in 29, further in 21 and the same in 17. Three parts that gave a solid no longer do, and nine
+more do.
+
 ## 2027-01-02: where a sketch's transform is
 
 `read.rs` looked for the sketch's own transform in the last 184 bytes of its record and took the

@@ -31,6 +31,10 @@ Each release has a survey log in `logs/survey-<version>.md`.
   face and the part opens as a solid.
 - Read a revolved surface with its thicken, and an offset surface, where the recorded picks resolve.
 - Read edge flanges that pick a repeated single face, and the faces a hem picks.
+- A picked region that names curves its sketch has no record of, such as edges of the body, is read where
+  there is one way to take them, or one that fits the boxes the record keeps. Otherwise the feature is
+  suppressed, and the report gives the number of ways. Of 419 private parts, 3 more match their saved
+  solid.
 - Skip a search for a round's or chamfer's edges that one feature's edges alone rule out. Two
   private parts that took over 90 seconds take 7 and 19.
 - Read weldment members and absorb weldment containers; write `frame_member` where the path and
