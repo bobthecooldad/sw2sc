@@ -203,6 +203,15 @@ pub(super) fn suppress(d: &mut Value, names: &[(String, String)]) {
     }
 }
 
+/// How far a set of edges is from the ends the record names: an extrude's end 0 is its start
+/// face, end 1 its far face (`top`, or `bottom` where it runs the negative way).
+fn cap_mismatch(f: &Feature, edges: &[(Value, String)]) -> usize {
+    let wanted = |v| f.edges.iter().flat_map(|e| [e.0, e.1]).filter(|r| !r.side && r.v == v).count();
+    let got = |which: &[&str]| edges.iter().flat_map(|e| e.1.split('|'))
+        .filter(|face| face.split(':').nth(1).is_some_and(|w| which.contains(&w.split('#').next().unwrap_or(w)))).count();
+    wanted(0).abs_diff(got(&["start"])) + wanted(1).abs_diff(got(&["top", "bottom"]))
+}
+
 /// The pick for a pattern or mirror from what its record says alone: the features it copies,
 /// with their directions and spacings, axis and angle, or mirror plane. None where one isn't read.
 fn recorded_pick(ctx: &mut Ctx, f: &Feature, at: usize, choices: &Choices, picks: &Picks) -> Option<Value> {
@@ -333,6 +342,8 @@ pub(super) fn partial_tree(ctx: &mut Ctx) -> Option<Partial> {
             if less {
                 cands = fillets::candidates_less_one(&d, &f, ctx.feats, ctx.ev, known.as_deref().map(|v| v.as_slice()));
             }
+            // (the file says which end of an extrude an edge is on: those sets first)
+            cands.sort_by_key(|c| cap_mismatch(&f, &c.0));
             let mut why = if ctx.ev.now() > ctx.deadline.get() { "not tried: the time ran out" } else { "its edges weren't found" }.to_string();
             let mut chosen = None;
             for (edges, amaps) in cands.iter().take(fillets::choice_limit(&f)) {
