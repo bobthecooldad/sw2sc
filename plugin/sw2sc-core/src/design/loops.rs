@@ -549,6 +549,16 @@ pub fn revolve_halves(sk: &Sketch) -> Vec<(usize, &'static str, crate::line_regi
     out
 }
 
+/// Whether every end of the drawn lines has its mirror image across the sketch axis.
+pub fn mirrored_about(sk: &Sketch, axis: &str) -> bool {
+    let ends: Vec<(f64, f64)> = sk.lines.iter().enumerate().filter(|(i, _)| !sk.construction.contains(i))
+        .flat_map(|(_, &(a, b))| [a, b]).filter_map(|p| sk.points.get(&p).copied()).collect();
+    ends.iter().all(|&(x, y)| {
+        let at = if axis == "x" { (x, -y) } else { (-x, y) };
+        ends.iter().any(|&(u, v)| (u - at.0).abs() <= 1e-9 && (v - at.1).abs() <= 1e-9)
+    })
+}
+
 /// The paths that close along a construction line on a sketch axis: a unique one, or with
 /// `either`, the first of one on each side.
 pub(super) fn axis_paths(sk: &Sketch, either: bool) -> Vec<(usize, &'static str, Vec<String>)> {

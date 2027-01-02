@@ -3824,9 +3824,16 @@ fn read_stream(sw: &SwFile, stream: &str) -> Option<Vec<Feature>> {
             let d1 = kw_feature(&kw, nm).and_then(|i| kw_dims(&i).into_iter().find(|d| d.0 == "D1")).map(|d| d.1);
             f.thin_mm = d1.and_then(|t| kw_length(Some(&t), b, r.offset, end, &mut unit));
             f.mirror_face = first_face(b, r.offset, end, &fids, fid(b, r));
-            if f.thin_mm.is_none_or(|v| v == 0.0) {
+            let missing_thickness = f.thin_mm.is_none_or(|v| v == 0.0);
+            let missing_face = f.mirror_face.is_none();
+            if missing_thickness || missing_face {
                 f.kind = "tbd".into();
-                f.reason = "shell's thickness not read".into();
+                f.reason = match (missing_thickness, missing_face) {
+                    (true, true) => "shell's thickness and opening face not read".into(),
+                    (true, false) => "shell's thickness not read".into(),
+                    (false, true) => "shell's opening face not read".into(),
+                    (false, false) => unreachable!(),
+                };
             }
         } else if ["moCosmeticThread_c", "moRefAxis_c", "moRefPoint_c", "moSensor_c", "moHelix_c", "moRefCurve_c", "moSketchBitmap_c", "moExtObject_c", "moDatumTarget_c", "moCoordSys_c", "moFR_c", "moInkMarkupView_c", "moExtensionLineIndicator_c", "moNativeConfigurationTableFeature_c", "moDesignTableFeature_c"].contains(&cls) {
             f = Feature::new("absorbed", nm, r.offset, cls);
@@ -4489,6 +4496,16 @@ fn read_stream(sw: &SwFile, stream: &str) -> Option<Vec<Feature>> {
         }
     }
     sweep_profiles_across(&mut out);
+    // a sketch keeps its own transform (where its axes and origin are in the model): that is the
+    // plane it is on, ahead of the plane references written around it
+    for f in out.iter_mut().filter(|f| f.kind == "sketch") {
+        let sk = f.sketch.as_mut().unwrap();
+        // (the one that closes the sketch's record; dimensions keep transforms too, further in)
+        let close = sk.end.saturating_sub(184).max(sk.offset);
+        if let Some(&own) = super::planes::sketch_transforms(b, close, sk.end).last() {
+            sk.planes.insert(0, (own, "the sketch's own transform".into()));
+        }
+    }
     // a sketch keeps its transform too, which says how it is turned in its plane and where its
     // origin is on it: the last one facing as the first plane does, at that plane's height, is
     // kept for a part nothing else rebuilds

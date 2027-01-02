@@ -5,6 +5,12 @@ Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
 
+- Leave a shell unsupported when its record names no opening face.
+- Read picked sketch regions with a side the sketch has no curve for, from the box each region's
+  record keeps: 10 more extrudes on the test parts are read. A curve recorded twice is read too.
+- Place each sketch by the transform it keeps, so sketches on the Top plane and turned planes no
+  longer come out on the Front plane. Checked shapes that match without the saved solid rose from
+  21 to 36 on the test parts.
 - A part converts from what its file records alone. The saved solid no longer chooses between
   readings, corrects sketches, recognises sheet metal, colours faces or stands in when the tree
   fails: it is for checking afterwards. A feature that doesn't build is left suppressed or out, and

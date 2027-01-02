@@ -91,10 +91,11 @@ pub(super) fn read_regions(b: &[u8], feats: &mut [Feature]) {
                 Some(with_construction_of(to, from).ok_or("its regions are of another sketch")?)
             };
             let to = shared.as_ref().unwrap_or(to);
-            let (sk, mut regions) = picked_regions(b, from, feats[source].offset, &contours, to, &outlines)?;
+            let (mut sk, mut regions) = picked_regions(b, from, feats[source].offset, &contours, to, &outlines)?;
             if regions.iter().flatten().any(|(id, _)| id.starts_with('?')) {
                 if let Some(resolved) = round_corner_regions(&sk, &regions, &bounds) { regions = resolved; }
             }
+            close_by_bounds(&mut sk, &mut regions, &bounds);
             // (another feature uses the sketch as it is)
             if feats.iter().filter(|g| g.profile == f.profile).count() > 1 && !same_curves(to, &sk) {
                 return Err(NO_CURVE.into());

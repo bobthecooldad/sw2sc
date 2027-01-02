@@ -582,6 +582,19 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                         }
                     }
                 }
+                // SolidWorks turns one side of a profile drawn across its axis. Where the two
+                // sides mirror each other, a full turn of either is the same solid.
+                let crossed = f.angle_deg >= 360.0 - 1e-6 && pick(&format!("revolve_profile:{}", f.name)).is_none();
+                let line = g["axis"]["curve"].as_str().and_then(|c| c.strip_prefix('l')).and_then(|n| n.parse::<usize>().ok()).filter(|n| *n > 0);
+                if let Some((_, axis, splits, curves)) = line.filter(|_| crossed).and_then(|n| {
+                    revolve_halves(sk).into_iter().find(|h| h.0 == n - 1 && mirrored_about(sk, h.1))
+                }) {
+                    g["profiles"] = json!({"type": "curves", "loops": [curves]});
+                    g["axis"] = json!({"type": "sketch_axis", "axis": axis});
+                    if let Some(sketch) = out.iter_mut().find(|x| x["id"] == json!(ids[&prof])) {
+                        crate::line_regions::apply_line_regions(sketch, sk, &splits, constraints);
+                    }
+                }
                 if op == "new_body" {
                     g["body_names"] = json!([f.name]);
                 }
