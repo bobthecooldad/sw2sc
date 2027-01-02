@@ -2656,7 +2656,10 @@ fn read_frame_member(
     let mut member = member_profile_data(&inner, b, start, end, unit).ok_or("profile parameters do not match a supported angle or rectangular-tube signature")?;
     member.line = curve.clone();
     member.point_handle = point.1;
-    Ok((path.name.clone(), member))
+    // a member's anchor, corner treatment and up direction are not read from the file yet: writing
+    // it would mean assuming them
+    let _ = (path, member);
+    Err("member anchor, corner and up alignment are not decoded from its SolidWorks records".into())
 }
 
 fn near(a: f64, b: f64, tolerance: f64) -> bool { (a - b).abs() <= tolerance }
