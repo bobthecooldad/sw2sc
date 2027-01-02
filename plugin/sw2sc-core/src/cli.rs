@@ -258,7 +258,12 @@ impl CliEvaluator {
     pub fn find() -> Option<Self> {
         let env = std::env::var("SOLIDCRAFT_CLI").ok().map(PathBuf::from);
         let installed = PathBuf::from(r"C:\Program Files\SolidCraft\solidcraft-cli.exe");
-        [env, Some(installed)].into_iter().flatten().find(|p| p.is_file()).map(Self::new)
+        [env, Some(installed)].into_iter().flatten().find(|p| p.is_file()).map(|cli| {
+            let mut evaluator = Self::new(cli);
+            // Leave time to return and write the conversion report and design after a slow eval.
+            evaluator.deadline = Some(evaluator.start + Duration::from_secs(270));
+            evaluator
+        })
     }
 
     /// Whether the deadline has passed.

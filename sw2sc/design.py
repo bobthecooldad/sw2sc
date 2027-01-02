@@ -2984,7 +2984,7 @@ def design(name: str, feats: list[Feature], choices: dict, planes: dict | None =
                     d, span = "symmetric", sides["symmetric"]
             if op is None:
                 op = "new_body" if first or f.own_body and f.kind == "boss" else ("cut" if f.kind == "cut" else "join")
-            if f.end_type in (2, 3, 4, 5) and span is None and "to:" + f.name not in (fillets or {}):
+            if f.end_type in (3, 4, 5) and span is None and "to:" + f.name not in (fillets or {}):
                 d = pend_tail(out, nid)
                 skip(f.name, "its extrude needs a resolved end reference")
                 d["pending"] = f.name
@@ -3045,6 +3045,8 @@ def design(name: str, feats: list[Feature], choices: dict, planes: dict | None =
                 g["extent"] = {"convention": "total_distance", "direction": d, "distance": repr(round(span, 9))}
                 if f.kind == "cut" and f.end_type in (2, 3, 4, 5) and span == 0:   # up to a face, by going all the way
                     g["extent"].update(distance="0", through_all=True)
+            if f.end_type == 2:
+                g["extent"] = {"convention": "total_distance", "direction": d, "distance": "0", "to_next": True}
             start = (fillets or {}).get("start:" + f.name)
             if start is not None:   # starting at a face of the body so far (verify)
                 g["extent"]["start_offset"] = repr(round(start, 9))

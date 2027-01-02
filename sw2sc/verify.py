@@ -3182,18 +3182,8 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                 for point in [tuple(x["point"]) for x in faces if x.get("plane_normal")][:16] + curved_face_points(f, faces):
                     if point not in tos:
                         tos.append(point)
-            from .endrefs import next_spans, target_spans
+            from .endrefs import target_spans
             end_spans = named_spans + [s for s in target_spans(f, feats, planes or {}) if s not in named_spans]
-            if f.end_type == 2 and not first:
-                d0 = _design_before(i, order, name, feats, choices, planes, constraints, picked)
-                end_spans = next_spans(f, feats, planes or {}, _body_faces(cli, d0, tmp))
-                # the next face the outline meets isn't always the nearest level one (a groove
-                # beside it): those where the part has edges along the outline first
-                sk_f = next((x.sketch for x in feats if x.name == f.profile), None)
-                if sk_f and sk_f.planes and ref_edges:
-                    pl = sk_f.planes[min((planes or {}).get(f.profile, 0), len(sk_f.planes) - 1)]
-                    end_spans = sorted(end_spans, key=lambda s: -int(0.5 + _outline_on_edges(
-                        sk_f, pl, s[1] if s[0] == "positive" else -s[1], ref_edges)))
             if f.kind == "cut" and f.end_type in (2, 3, 4, 5) and not first:
                 # the face it ends at can be round or slanted, or not be found: where nothing lies
                 # beyond it, that is through all (span 0)
@@ -3310,6 +3300,8 @@ def _sequential(name, feats, choices, planes, constraints, cli, tmp, ref=None, p
                 a = probe_span(*plain)
                 b = probe_span(*pair)
                 prefer_pair = _prefer_paired_prefix(a, b)
+            if f.end_type == 2:    # up to next stays up to next: no depth stands in for it
+                end_spans, spans = [], {}
             attempts = ((o, p, t, off, sd, s_, s2, d2, fs, outer) for fs in flips for sd in sides for t in tos
                                                   for off in ([None, f.depth_mm, -f.depth_mm] if t is not None and f.end_type == 5 and f.depth_mm else [None]) for p in ops
                                                   for o, s_, s2 in order_ways(f, p, [
