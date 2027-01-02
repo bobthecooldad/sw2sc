@@ -1,0 +1,66 @@
+# Converts the generated test parts with this commit's converter, opens each result in SolidCraft and
+# compares its feature tree, dimensions and shape with tests/regression/baseline.json.
+# Run it on any branch or fork from the Actions tab.
+name: regression
+
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      solidcraft:
+        description: SolidCraft release to test with, without the v
+        required: false
+
+permissions:
+  contents: read
+
+env:
+  # the release the baseline was recorded with
+  SOLIDCRAFT_VERSION: ${{ inputs.solidcraft || '0.80.0' }}
+
+jobs:
+  regression:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: plugin
+
+      - name: Get solidcraft-cli
+        run: |
+          archive="solidcraft-cli-$SOLIDCRAFT_VERSION-linux-x86_64.tar.gz"
+          release="https://github.com/tangency-labs/solidcraft/releases/download/v$SOLIDCRAFT_VERSION"
+          mkdir "$RUNNER_TEMP/solidcraft"
+          cd "$RUNNER_TEMP/solidcraft"
+          curl -fsSLO "$release/$archive"
+          curl -fsSLO "$release/SHA256SUMS.txt"
+          grep " [ *]*$archive\$" SHA256SUMS.txt | sha256sum -c -
+          tar -xzf "$archive"
+          cli=$(find "$PWD" -type f -name solidcraft-cli | head -n 1)
+          "$cli" --version
+          echo "SOLIDCRAFT_CLI=$cli" >> "$GITHUB_ENV"
+
+      - name: Build the converter
+        working-directory: plugin
+        run: cargo build --release -p sw2sc-core --example convert_one
+
+      - name: Convert the test parts and compare with the baseline
+        run: python tests/regression/run.py --out "$RUNNER_TEMP/regression"
+
+      # the parts, the converted designs and the measurements, to open and look at
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: regression-parts
+          path: ${{ runner.temp }}/regression
