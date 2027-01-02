@@ -8,7 +8,7 @@ pub(super) fn sequential(ctx: &mut Ctx, choices: &Choices, sink: &mut Sink) -> b
         .iter()
         .filter(|f| {
             [
-                "boss", "cut", "revolve", "revcut", "surface_revolve", "surface_offset", "surface_thicken", "fillet", "chamfer", "hole", "mirror", "thread", "pattern", "dome", "rib", "split", "sweep", "sweepcut", "loft", "loftcut", "shell", "draft", "moveface", "scale",
+                "boss", "cut", "revolve", "revcut", "surface_revolve", "surface_offset", "surface_extend", "surface_thicken", "fillet", "chamfer", "hole", "mirror", "thread", "pattern", "dome", "rib", "split", "sweep", "sweepcut", "loft", "loftcut", "shell", "draft", "moveface", "scale",
                 "sheetbase", "sheetconvert", "sheettab", "sheetedge", "sheetcorner", "sheetclose", "sheetfold", "surfcut", "deletebody", "thicken", "combine",
             ]
             .contains(&f.kind.as_str())

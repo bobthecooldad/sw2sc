@@ -49,6 +49,14 @@ fn surface_offset_command(id: i64, name: &str, source: &str, distance_mm: f64, f
     })
 }
 
+fn surface_extend_command(id: i64, name: &str, source: &str, distance_mm: f64, edge_points: &[Value]) -> Value {
+    json!({
+        "id": id, "name": name, "type": "surface_extend", "body": source,
+        "distance": repr(round(distance_mm, 9)), "edges": edge_points,
+        "mode": "natural", "neighbours": true, "stays_surface": true, "suppressed": false
+    })
+}
+
 pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &HashMap<String, usize>, constraints: bool, picks: &Picks, upto: Option<&str>) -> Value {
     let mut out: Vec<Value> = Vec::new();
     let mut ids: HashMap<String, i64> = HashMap::new();
@@ -480,6 +488,28 @@ pub fn design(name: &str, feats: &mut [Feature], choices: &Choices, planes: &Has
                     continue;
                 }
                 out.push(surface_offset_command(nid, &f.name, source, distance, point));
+                first = false;
+            }
+            "surface_extend" => {
+                let Some(source) = f.surface_source.as_deref() else {
+                    nid += 1;
+                    continue;
+                };
+                let Some(distance) = f.surface_extend_mm.filter(|v| v.is_finite()) else {
+                    nid += 1;
+                    continue;
+                };
+                let Some(points) = pick(&format!("surface_extend:{}", f.name)).and_then(Value::as_array) else {
+                    nid += 1;
+                    continue;
+                };
+                if points.len() != 2 || points.iter().any(|point| {
+                    point.as_array().is_none_or(|xyz| xyz.len() != 3 || xyz.iter().any(|v| !v.is_number() || !v.as_f64().is_some_and(f64::is_finite)))
+                }) {
+                    nid += 1;
+                    continue;
+                }
+                out.push(surface_extend_command(nid, &f.name, source, distance, points));
                 first = false;
             }
             "surface_thicken" => {
@@ -1732,5 +1762,15 @@ mod surface_command_tests {
         assert_eq!(offset["faces"], json!([[1.0, 2.0, 3.0]]));
         assert_eq!(offset["stays_surface"], true);
         assert_eq!(offset["body_names"], json!(["Surface-Offset1"]));
+
+        let extend = super::surface_extend_command(7, "Surface-Extend1", "Surface-Offset1", 5.0,
+            &[json!([0.0, -20.25, 0.0]), json!([5.626, -20.25, 0.0])]);
+        assert_eq!(extend["type"], "surface_extend");
+        assert_eq!(extend["body"], "Surface-Offset1");
+        assert_eq!(extend["distance"], "5.0");
+        assert_eq!(extend["edges"], json!([[0.0, -20.25, 0.0], [5.626, -20.25, 0.0]]));
+        assert_eq!(extend["mode"], "natural");
+        assert_eq!(extend["neighbours"], true);
+        assert_eq!(extend["stays_surface"], true);
     }
 }

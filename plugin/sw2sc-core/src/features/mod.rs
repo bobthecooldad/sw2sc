@@ -519,10 +519,14 @@ pub struct Feature {
     pub surface_thickness_mm: Option<f64>,
     /// A surface offset's signed distance in mm, read from its typed length parameter.
     pub surface_offset_mm: Option<f64>,
+    /// A surface extension's one-sided distance in mm, read from its typed length parameter.
+    pub surface_extend_mm: Option<f64>,
     /// The numbered profile curve whose face the surface offset selects.
     pub surface_face_curve: Option<String>,
     /// The numbered profile curves whose edges the surface offset selects.
     pub surface_edge_curves: Vec<String>,
+    /// The numbered profile curves whose corresponding edges a surface extension pushes.
+    pub surface_extend_edge_curves: Vec<String>,
     /// Contours this feature uses, confirmed by its saved faces.
     pub selected_loops: Option<Vec<Vec<String>>>,
     /// The parts of its sketch the record says it takes (see `regions`).

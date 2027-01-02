@@ -8,6 +8,8 @@ Each release has a survey log in `logs/survey-<version>.md`.
 - A chamfer's edge choices are checked against its own cones in the part's solid too, not only its
   flat faces, so a chamfer on round edges is no longer put on the wrong rim (two private parts now
   rebuild from their features).
+- Read a draft whose neutral plane is a face of an earlier feature.
+- Read an extended surface and write it where its picked edges and distance resolve.
 - Where a four-edge blend face misses its own edges, fit it through them, so SolidCraft keeps the
   face and the part opens as a solid.
 - Read a revolved surface with its thicken, and an offset surface, where the recorded picks resolve.
