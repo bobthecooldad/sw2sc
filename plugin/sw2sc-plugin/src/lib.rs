@@ -11,7 +11,7 @@ use craft::plugin::types::{FieldFailure, PluginError};
 use craft::plugin::{clock, control, design, evaluate, log, source};
 use exports::craft::plugin::importer::Guest;
 use serde_json::{json, Value};
-use sw2sc_core::convert::convert_part;
+use sw2sc_core::convert::{convert_part, convert_solid, report_shape_check};
 use sw2sc_core::swfile::SwFile;
 use sw2sc_core::verify::{check_shape_by_faces, eval_from, same, a_plane_apart, same_boundary, same_volume, shape_differences_within, Eval, Evaluator};
 
@@ -658,9 +658,18 @@ impl Guest for Importer {
         let mut ev = HostEvaluator { keep_partial: options["keep_tree"] == true, memory: Memory::default(), start_seconds: clock::now(), evals: std::cell::Cell::new(0), shape_failure: None, shape_note: None, last_error: Default::default(), last_seconds: Default::default() };
         let (d, mut report) = if sw.streams.contains_key("swXmlContents/COMPINSTANCETREE") {
             open_assembly(&sw, &name, &mut ev)?
+        } else if options["plain_solid"] == true {
+            control::progress(0.15, "Reading the saved solid");
+            let (d, mut report) = convert_solid(&sw, &name, &file.name, &mut ev).map_err(PluginError::Unsupported)?;
+            report.summary = format!("{name}: a plain solid, derived from the solid saved in the file (no feature tree)");
+            report.item("info", "Imported as a plain solid", &name, "Derived from the solid SolidWorks saved in the file, not built from its features.", "plain_solid");
+            (d, report)
         } else {
-            control::progress(0.15, "Reading the feature tree and the solid");
-            convert_part(&sw, &name, &file.name, &mut ev).map_err(PluginError::Unsupported)?
+            control::progress(0.15, "Reading the feature tree");
+            let (d, mut report) = convert_part(&sw, &name, &file.name, &mut ev).map_err(PluginError::Unsupported)?;
+            control::progress(0.9, "Checking the shape against the saved solid");
+            report_shape_check(&sw, &name, &file.name, &d, &mut report, &mut ev);
+            (d, report)
         };
         if let Some(reason) = ev.shape_failure {
             report.details["host_shape_check"] = json!(reason);

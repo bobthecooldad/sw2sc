@@ -5,6 +5,10 @@ Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
 
+- The plugin compares a finished tree with the solid saved in the part and reports whether the
+  shape matches, how far it differs, or that it couldn't be checked. It only reports (#34).
+- A new import option, off by default, opens a part as that saved solid without a feature tree
+  (#34).
 - Leave a shell unsupported when its record names no opening face.
 - Read picked sketch regions with a side the sketch has no curve for, from the box each region's
   record keeps: 10 more extrudes on the test parts are read. A curve recorded twice is read too.

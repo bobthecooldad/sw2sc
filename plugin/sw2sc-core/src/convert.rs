@@ -13,7 +13,7 @@ use crate::features::{read, Feature};
 use crate::search::{direct, readable, Partial};
 use crate::step::{part_to_step, VERSION};
 use crate::swfile::SwFile;
-use crate::verify::{fully_decoded, same, same_volume, Evaluator};
+use crate::verify::{fully_decoded, same, same_volume, Eval, Evaluator};
 
 #[path = "standalone.rs"]
 mod standalone;
@@ -195,6 +195,90 @@ pub fn convert_solid(sw: &SwFile, name: &str, file_name: &str, ev: &mut dyn Eval
     crate::props::apply(sw, &mut design, &bodies, METADATA_KEY);
     rep.summary = format!("{name}: its solid");
     Ok((design, rep))
+}
+
+/// How a finished tree compares with the solid SolidWorks saved.
+#[derive(Debug, PartialEq)]
+pub enum ShapeCheck {
+    Matches,
+    /// By how much, in words.
+    Differs(String),
+    /// The totals agree, but the closer comparison didn't confirm the shape.
+    Unconfirmed,
+    /// Why it couldn't be compared.
+    NotChecked(String),
+}
+
+/// The import option that brings a part in as its saved solid, as its title in plugin.json.
+pub const PLAIN_SOLID_OPTION: &str = "Import as a plain solid, without a feature tree";
+
+/// Compare a finished design with the saved solid and say so in the report. This runs after the
+/// conversion and only writes the report: the design is read, never changed or tried again.
+/// Nothing is done for a part with no tree of its own (nothing built, or only its solid).
+pub fn report_shape_check(sw: &SwFile, name: &str, file_name: &str, design: &Value, rep: &mut Report, ev: &mut dyn Evaluator) {
+    let has_tree = (rep.tree || rep.partial) && design["features"].as_array().is_some_and(|f| !f.is_empty());
+    if !has_tree {
+        if rep.partial {
+            // nothing was built: there is no shape to compare, and the solid is the way in
+            rep.item("info", "The part can be opened as a plain solid", name, &format!("Import it again with \"{PLAIN_SOLID_OPTION}\" ticked."), "plain_solid_available");
+        }
+        return;
+    }
+    // (the notes from reading the solid are about the reference, not the design delivered)
+    let outcome = match solid_design(sw, name, file_name, &mut Report::default()) {
+        Ok(reference) => compare_shape(&reference, design, ev),
+        Err(why) => ShapeCheck::NotChecked(format!("the file's saved solid couldn't be read: {why}")),
+    };
+    note_shape_check(outcome, name, rep);
+}
+
+fn compare_shape(reference: &Value, design: &Value, ev: &mut dyn Evaluator) -> ShapeCheck {
+    let not = |why: &str| ShapeCheck::NotChecked(why.into());
+    let Some(solid) = ev.evaluate(reference).filter(|e| e.errors.is_empty() && e.area.is_some_and(|a| a > 0.0)) else {
+        return not("SolidCraft couldn't evaluate the saved solid, or the time ran out");
+    };
+    let Some(built) = ev.evaluate(design) else {
+        return not("SolidCraft couldn't evaluate the converted design, or the time ran out");
+    };
+    if !same(Some(&built), Some(&solid)) || !same_volume(Some(&built), Some(&solid)) {
+        return ShapeCheck::Differs(differences(&built, &solid));
+    }
+    if ev.shape_matches(reference, design) { ShapeCheck::Matches } else { ShapeCheck::Unconfirmed }
+}
+
+fn differences(built: &Eval, solid: &Eval) -> String {
+    let percent = |what: &str, a: Option<f64>, b: Option<f64>| match (a, b) {
+        (Some(a), Some(b)) if b.abs() > 0.0 => Some(format!("{what} {:+.3}%", (a - b) / b.abs() * 100.0)),
+        (Some(a), _) if a != 0.0 => Some(format!("{what} {a:.3} where the saved solid has none")),
+        (_, Some(b)) if b != 0.0 => Some(format!("{what} none where the saved solid has {b:.3}")),
+        _ => None,
+    };
+    let mut said: Vec<String> = [percent("volume", built.volume, solid.volume), percent("area", built.area, solid.area)]
+        .into_iter().flatten().collect();
+    if let (Some(a), Some(b), Some(c), Some(d)) = (built.lo, built.hi, solid.lo, solid.hi) {
+        let side = (0..3).map(|k| (a[k] - c[k]).abs().max((b[k] - d[k]).abs())).fold(0.0, f64::max);
+        said.push(format!("box by up to {side:.3} mm"));
+    }
+    if !built.errors.is_empty() {
+        said.push(format!("SolidCraft reports {} errors in the design", built.errors.len()));
+    }
+    said.join(", ")
+}
+
+fn note_shape_check(outcome: ShapeCheck, name: &str, rep: &mut Report) {
+    let instead = format!("To open the part as its saved solid, import it again with \"{PLAIN_SOLID_OPTION}\" ticked.");
+    let (severity, title, said, word) = match &outcome {
+        ShapeCheck::Matches => ("info", "Shape checked", "The converted shape matches the solid saved in the file.".to_string(), "shape matches the saved solid"),
+        ShapeCheck::Differs(by) => ("degraded", "Shape differs from the saved solid", format!("Compared with the solid saved in the file: {by}. {instead}"), "shape DIFFERS from the saved solid"),
+        ShapeCheck::Unconfirmed => ("degraded", "Shape not confirmed", format!("Volume, area and box agree with the saved solid, but the closer comparison didn't confirm the shape. {instead}"), "shape not confirmed"),
+        ShapeCheck::NotChecked(why) => ("info", "Shape could not be checked", format!("{why}. Compare it with your part yourself. {instead}"), "shape could not be checked"),
+    };
+    rep.item(severity, title, name, &said, "shape_check");
+    rep.summary = rep.summary.replace("(shape not checked)", &format!("({word})"));
+    if !rep.details.is_object() {
+        rep.details = json!({});
+    }
+    rep.details["saved_solid_check"] = json!(said);
 }
 
 /// The design that holds the part's saved solid as an import feature.
@@ -554,5 +638,45 @@ mod tests {
         assert_eq!(out[1]["sketch"], json!(4));
         assert_eq!(out[2]["features"], json!([5]));
         assert_eq!(out[3]["features"], json!([5, 6]));
+    }
+}
+
+#[cfg(test)]
+mod shape_report_tests {
+    use super::*;
+
+    /// Answers with the numbers a design names in its "is" field.
+    struct Says(bool);
+
+    impl Evaluator for Says {
+        fn evaluate(&mut self, d: &Value) -> Option<Eval> {
+            let v = d["is"].as_f64()?;
+            Some(Eval { volume: Some(v), area: Some(600.0), lo: Some([0.0; 3]), hi: Some([10.0; 3]), ..Default::default() })
+        }
+        fn edges(&mut self, _: &Value) -> Option<Value> { None }
+        fn faces(&mut self, _: &Value) -> Option<Value> { None }
+        fn difference_volume(&mut self, _: &Value, _: &Value) -> Option<f64> { None }
+        fn shape_matches(&mut self, _: &Value, _: &Value) -> bool { self.0 }
+        fn now(&self) -> f64 { 0.0 }
+    }
+
+    #[test]
+    fn a_finished_design_is_compared_and_left_as_it_is() {
+        let (solid, same, other) = (json!({"is": 1000.0}), json!({"is": 1000.0}), json!({"is": 900.0}));
+        assert_eq!(compare_shape(&solid, &same, &mut Says(true)), ShapeCheck::Matches);
+        assert_eq!(compare_shape(&solid, &same, &mut Says(false)), ShapeCheck::Unconfirmed);
+        let ShapeCheck::Differs(by) = compare_shape(&solid, &other, &mut Says(true)) else { panic!() };
+        assert!(by.contains("volume -10.000%"), "{by}");
+        assert!(matches!(compare_shape(&solid, &json!({}), &mut Says(true)), ShapeCheck::NotChecked(_)));
+        assert!(matches!(compare_shape(&json!({}), &same, &mut Says(true)), ShapeCheck::NotChecked(_)));
+    }
+
+    #[test]
+    fn the_report_says_what_was_found_and_names_the_option() {
+        let mut rep = Report { tree: true, summary: "Part A: built from its 3 features (shape not checked)".into(), ..Default::default() };
+        note_shape_check(ShapeCheck::Differs("volume -10.000%".into()), "Part A", &mut rep);
+        assert_eq!(rep.summary, "Part A: built from its 3 features (shape DIFFERS from the saved solid)");
+        assert!(rep.items[0].3.contains(PLAIN_SOLID_OPTION));
+        assert!(include_str!("../../package/sw2sc/plugin.json").contains(PLAIN_SOLID_OPTION));
     }
 }

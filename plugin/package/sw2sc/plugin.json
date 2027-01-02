@@ -18,7 +18,18 @@
         "file_first": true,
         "extensions": [
           "sldprt"
-        ]
+        ],
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "plain_solid": {
+              "type": "boolean",
+              "title": "Import as a plain solid, without a feature tree",
+              "description": "The shape is derived from the solid SolidWorks saved in the file, not built from its features, so there are no sketches, features or dimensions to edit.",
+              "default": false
+            }
+          }
+        }
       },
       {
         "name": "open-assembly",
