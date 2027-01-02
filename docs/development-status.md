@@ -1,5 +1,14 @@
 # Development working log
 
+## 2027-01-02: separate pieces in one solid region
+
+- Found by evaluating delivered parts and looking at their volume. Six private parts opened with no
+  volume at all, and others opened with the volume of their pins taken away from the body's.
+- `_solids_of_region` (Rust `solids_of_region`) gives each shell with its material inside a solid of
+  its own, and puts a hollow in the closest solid round it. Where the largest shell's side can't be
+  told, the shells are kept together as before.
+- Open: a shell with no edges, such as a whole ball, has no side this way and stays a hollow.
+
 ## 2026-12-29: projected points, shell construction and import edges
 
 - Feature placement now remaps sketch references in through-point planes. Projected corners are

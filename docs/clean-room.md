@@ -650,6 +650,17 @@ also end at one metre. Non-finite candidates are skipped. The checked corpus's
 previously decoded transforms remain unchanged. Selection counts and face
 references in body Move/Copy records have unresolved layouts and remain advisory.
 
+### Separate pieces in one solid region
+
+A solid region's shells are normally its outside and its hollows. Parts made by importing a board's
+components can keep separate pieces, such as a connector's pins, as shells of one solid region. Each
+piece then has a void region of its own on its far side, just as a hollow does, so the regions do not
+tell them apart. The loops do: they run anticlockwise seen from outside the material, so the volume
+they enclose is positive for a piece and negative for a hollow.
+
+Found by comparing files. In 18 of 235 private parts a solid region has more than one shell. In 17 of
+them every shell encloses a positive volume, and in one, a seal with a hollow, the second is negative.
+
 ### Standalone imported bodies
 
 An older file can store its sole imported body in an unnamed partition. The

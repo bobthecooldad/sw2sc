@@ -1242,8 +1242,7 @@ class Converter:
                     shells.append(Shell(faces, closed=btype == "solid"))
                 si = sn.f["next"]
             if btype == "solid" and shells:
-                shells.sort(key=lambda sh: -_shell_size(sh))
-                out.append(Body("solid", [shells[0]], shells[1:], colour=colour))
+                out.extend(Body("solid", [o], v, colour=colour) for o, v in _solids_of_region(shells))
             else:
                 sheet_shells.extend(shells)
             ri = rn.f["next"]
@@ -1261,13 +1260,59 @@ class Converter:
         return out
 
 
-def _shell_size(sh: Shell) -> float:
+def _shell_box(sh: Shell) -> tuple[list, list]:
     pts = [e.start.point for f in sh.faces for lp in f.loops for e, _ in lp.edges if e.start]
     if not pts:
-        return 0.0
-    lo = [min(p[i] for p in pts) for i in range(3)]
-    hi = [max(p[i] for p in pts) for i in range(3)]
-    return math.dist(lo, hi)
+        return [0.0] * 3, [0.0] * 3
+    return [min(p[i] for p in pts) for i in range(3)], [max(p[i] for p in pts) for i in range(3)]
+
+
+def _shell_size(sh: Shell) -> float:
+    return math.dist(*_shell_box(sh))
+
+
+def _shell_side(sh: Shell) -> int:
+    """1 for a shell with its material inside, -1 for the wall of a hollow, 0 where it can't be told.
+
+    Loops run anticlockwise seen from outside the material. With every face drawn as cones from the
+    middle of its edges to its loops, the shell is closed still, and the sign of its volume tells."""
+    volume = 0.0
+    for f in sh.faces:
+        loops = []
+        for lp in f.loops:
+            pts = []
+            for e, forward in lp.edges:
+                run = _edge_samples(e, 8) if e.start and e.end else []
+                pts += (run if forward else run[::-1])[:-1]
+            loops.append(pts)
+        count = sum(map(len, loops))
+        if not count:
+            continue
+        tip = [sum(p[i] for pts in loops for p in pts) / count for i in range(3)]
+        for pts in loops:
+            for p, q in zip(pts, pts[1:] + pts[:1]):
+                volume += dot(tip, cross(p, q)) / 6
+    lo, hi = _shell_box(sh)
+    least = 1e-3 * math.prod(h - l for l, h in zip(lo, hi))
+    return 0 if abs(volume) <= least else 1 if volume > 0 else -1
+
+
+def _solids_of_region(shells: list[Shell]) -> list[tuple[Shell, list[Shell]]]:
+    """The solids a region's shells make, each with its hollows. Imported parts can hold separate
+    pieces as shells of one region: a shell with its material inside is a piece, not a hollow."""
+    shells = sorted(shells, key=lambda sh: -_shell_size(sh))
+    if len(shells) == 1 or _shell_side(shells[0]) <= 0:
+        return [(shells[0], shells[1:])]
+    sides = [_shell_side(sh) for sh in shells]
+    solids = [(sh, []) for sh, side in zip(shells, sides) if side > 0]
+    for sh, side in zip(shells, sides):
+        if side > 0:
+            continue
+        lo, hi = _shell_box(sh)
+        around = [s for s in solids if all(a <= b for a, b in zip(_shell_box(s[0])[0], lo))
+                  and all(a >= b for a, b in zip(_shell_box(s[0])[1], hi))]
+        (around or solids[:1])[-1][1].append(sh)   # largest first, so the last is the closest round it
+    return solids
 
 
 # --- helpers -------------------------------------------------------------------------------
