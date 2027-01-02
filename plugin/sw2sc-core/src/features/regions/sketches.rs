@@ -22,7 +22,7 @@ pub(crate) fn read(b: &[u8], feats: &mut [Feature]) {
             set_aside_along(sk, &named);
         }
     }
-    let profiles: BTreeSet<String> = feats.iter().filter(|f| matches!(f.kind.as_str(), "boss" | "cut" | "revolve" | "revcut")).filter_map(|f| f.profile.clone()).collect();
+    let profiles: BTreeSet<String> = feats.iter().filter(|f| matches!(f.kind.as_str(), "boss" | "cut" | "revolve" | "revcut" | "surface_revolve")).filter_map(|f| f.profile.clone()).collect();
     for name in profiles {
         let Some(f) = feats.iter_mut().rev().find(|g| g.kind == "sketch" && g.sketch.is_some() && g.name == name) else { continue };
         let start = f.offset;
@@ -58,7 +58,7 @@ pub(super) fn read_regions(b: &[u8], feats: &mut [Feature]) {
         .map(|(n, f)| (f.fid, n)).collect();
     let ids: BTreeSet<u32> = sketches.keys().copied().collect();
     for k in 0..feats.len() {
-        if matches!(feats[k].kind.as_str(), "sweep" | "sweepcut" | "loft" | "loftcut") {
+        if matches!(feats[k].kind.as_str(), "sweep" | "sweepcut" | "loft" | "loftcut" | "surface_revolve") {
             let own = [feats[k].profile.clone(), feats[k].path.clone()].into_iter().flatten();
             for name in own.chain(feats[k].sections.clone()).collect::<Vec<_>>() {
                 let Some(n) = feats.iter().rposition(|g| g.kind == "sketch" && g.sketch.is_some() && g.name == name) else { continue };

@@ -291,7 +291,7 @@ pub(super) fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, p
         "boss" | "cut" => {
             let mut seen: Vec<GeoKey> = Vec::new();
             let at = ctx.feats.iter().position(|x| x.name == f.name).unwrap_or(0);
-            let first = !sh.order[..i].iter().any(|x| ["boss", "cut", "revolve", "revcut", "sweep", "loft", "sheetbase"].contains(&x.kind.as_str()))
+            let first = !sh.order[..i].iter().any(|x| ["boss", "cut", "revolve", "revcut", "surface_thicken", "sweep", "loft", "sheetbase"].contains(&x.kind.as_str()))
                 && !ctx.feats[..at].iter().any(|x| x.kind == "import");
             let mut ops = extrude_ops(&f, first);
             // the last solid feature may be left unmerged, where the two only touch: same volume,
@@ -1186,6 +1186,42 @@ pub(super) fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, p
             }
             false
         }
+        "surface_offset" => {
+            if ctx.late() { return false; }
+            let (Some(source), Some(curve)) = (f.surface_source.as_deref(), f.surface_face_curve.as_deref()) else { return false; };
+            if f.surface_edge_curves.len() != 2 { return false; }
+            let (before, _) = ctx.prefix(choices, picks, source);
+            let suffix = format!(":side:{curve}");
+            let faces: Vec<Value> = ctx.body_faces(&before).into_iter()
+                .filter(|face| face["body"].as_str() == Some(source)
+                    && face["name"].as_str().is_some_and(|name| name.ends_with(&suffix)))
+                .collect();
+            if faces.len() != 1 || !faces[0]["point"].is_array() { return false; }
+            let p2 = picks.with(&format!("surface_offset:{}", f.name), faces[0]["point"].clone());
+            let (_d, r) = ctx.prefix(choices, &p2, &f.name);
+            let Some(r) = r.filter(|r| r.errors.is_empty()) else { return false; };
+            step(ctx, sh, i + 1, choices, &p2, r.volume, sink)
+        }
+        "surface_revolve" => {
+            if ctx.late() { return false; }
+            let (_d, r) = ctx.prefix(choices, picks, &f.name);
+            // A surface body has no volume, so the solid-prefix gate always rejects it.
+            // `faced` flips its normals; Thicken already tries both signs, so its default
+            // orientation covers both resulting solid shapes without duplicate surface builds.
+            let Some(r) = r.filter(|r| r.errors.is_empty()) else { return false; };
+            step(ctx, sh, i + 1, choices, picks, r.volume, sink)
+        }
+        "surface_thicken" => {
+            let mut seen = Vec::new();
+            for symmetric in [false, true] {
+                for sign in [1.0, -1.0] {
+                    if ctx.late() { return false; }
+                    let p2 = picks.with(&format!("surface_thicken:{}", f.name), json!({"sign": sign, "symmetric": symmetric}));
+                    if try_pick(ctx, sh, i, choices, p2, &mut seen, true, sink) { return true; }
+                }
+            }
+            false
+        }
         "revolve" | "revcut" => {
             // the sketch, axis and angle come from the feature and its sketch; the outer search
             // chooses between the axes the sketch records and the two directions
@@ -1975,7 +2011,7 @@ pub(super) fn step_on(ctx: &mut Ctx, sh: &Shared, i: usize, choices: &Choices, p
             false
         }
         "pattern" => {
-            let solid: Vec<&Feature> = sh.order[..i].iter().filter(|x| ["boss", "cut", "revolve", "revcut", "hole", "fillet", "chamfer"].contains(&x.kind.as_str())).collect();
+            let solid: Vec<&Feature> = sh.order[..i].iter().filter(|x| ["boss", "cut", "revolve", "revcut", "surface_thicken", "hole", "fillet", "chamfer"].contains(&x.kind.as_str())).collect();
             let last_boss = solid.iter().enumerate().filter(|(_, x)| x.kind == "boss" || x.kind == "revolve").map(|(k, _)| k).max().unwrap_or(0);
             let names = |s: &[&Feature]| s.iter().map(|x| x.name.clone()).collect::<Vec<_>>();
             let sets = [names(&solid[solid.len().saturating_sub(1)..]), names(&solid[(last_boss + 1).min(solid.len())..]), names(&solid[last_boss.min(solid.len())..])];
