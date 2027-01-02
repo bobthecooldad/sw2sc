@@ -1,5 +1,19 @@
 # Development working log
 
+## 2027-01-02: edges that can't all be named
+
+`solve` names a round's edges by trying assignments of faces. Where a few of them can't be named
+together, it finds that out only after every order of the others (a plate's like holes, say), up to
+its budget for each start: 2 to 4 seconds. `candidates_less_one` then asks again without each edge
+and each face, 48 searches on one part. `sides_clash` first searches the edges on one feature's sides
+by themselves, with a twentieth of the budget. Other features' sides are not told apart there, so
+finding nothing holds for the whole set too. It counts only if that small search looked at
+everything.
+
+Of 419 private parts converted with and without this, the 386 that finish within 90 seconds on both
+sides give the same design or error, byte for byte. Two that took over 90 seconds take 7 and 19. 28 parts still run past
+90 seconds, for other reasons.
+
 ## 2026-12-29: projected points, shell construction and import edges
 
 - Feature placement now remaps sketch references in through-point planes. Projected corners are

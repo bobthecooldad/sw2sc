@@ -18,9 +18,44 @@ pub(super) fn solve_skipping(
     sw_edges: &[Edge], sc_edges: &[ScEdge], design_id: &HashMap<u32, Vec<i64>>, sketch_curves: &HashMap<i64, Vec<String>>,
     known: Option<&[Amap]>, blends: &HashMap<i64, Vec<String>>, ends: &[Edge], all_edges: &[ScEdge], max_skip: usize, distinct: bool, late: &dyn Fn() -> bool,
 ) -> Vec<Solution> {
-    if late() {
+    if max_skip == 0 && sides_clash(sw_edges, sc_edges, design_id, sketch_curves, known, blends, ends, all_edges, distinct, late) {
         return vec![];
     }
+    search(sw_edges, sc_edges, design_id, sketch_curves, known, blends, ends, all_edges, max_skip, distinct, None, BUDGET, late).0
+}
+
+/// Whether the edges on one feature's sides can't all be named whatever the others are: searched by
+/// themselves, its own sides told apart and any other feature's taken as they come. Over all the
+/// edges that shows only once every way to name the others has been tried, which takes seconds.
+#[allow(clippy::too_many_arguments)]
+fn sides_clash(
+    sw_edges: &[Edge], sc_edges: &[ScEdge], design_id: &HashMap<u32, Vec<i64>>, sketch_curves: &HashMap<i64, Vec<String>>,
+    known: Option<&[Amap]>, blends: &HashMap<i64, Vec<String>>, ends: &[Edge], all_edges: &[ScEdge], distinct: bool, late: &dyn Fn() -> bool,
+) -> bool {
+    let features: BTreeSet<u32> = sw_edges.iter().flat_map(|e| [e.0, e.1]).filter(|r| r.side).map(|r| r.fid).collect();
+    features.into_iter().any(|fid| {
+        let here: Vec<usize> = (0..sw_edges.len()).filter(|&i| [sw_edges[i].0, sw_edges[i].1].iter().any(|r| r.side && r.fid == fid)).collect();
+        if here.len() == sw_edges.len() {
+            return false; // (that is the whole search)
+        }
+        let of = |all: &[Edge]| -> Vec<Edge> { if all.len() == sw_edges.len() { here.iter().map(|&i| all[i]).collect() } else { vec![] } };
+        let (found, whole) = search(&of(sw_edges), sc_edges, design_id, sketch_curves, known, blends, &of(ends), all_edges, 0, distinct, Some(fid), BUDGET / 20, late);
+        found.is_empty() && whole
+    })
+}
+
+/// `solve_skipping`, and whether it looked at everything (neither time nor its budget ran out).
+/// With `only`, that feature's sides alone are told apart: another's side can be any of its
+/// feature's, so that finding nothing holds for every set of edges these are among.
+#[allow(clippy::too_many_arguments)]
+fn search(
+    sw_edges: &[Edge], sc_edges: &[ScEdge], design_id: &HashMap<u32, Vec<i64>>, sketch_curves: &HashMap<i64, Vec<String>>,
+    known: Option<&[Amap]>, blends: &HashMap<i64, Vec<String>>, ends: &[Edge], all_edges: &[ScEdge], max_skip: usize, distinct: bool, only: Option<u32>, budget: usize, late: &dyn Fn() -> bool,
+) -> (Vec<Solution>, bool) {
+    if late() {
+        return (vec![], false);
+    }
+    let other = |r: &FaceRef| r.side && only.is_some_and(|fid| fid != r.fid);
     let kinds_fit = |r: &FaceRef, face: &ScFace| -> bool {
         if !design_id.get(&r.fid).is_some_and(|ds| ds.contains(&face.1)) {
             return false;
@@ -48,7 +83,7 @@ pub(super) fn solve_skipping(
     // (an edge no edge of the body can be, by kind and feature alone: more than may be left out end
     // it here. `candidates_less_one` asks once for each edge and face, hundreds of times)
     if sw_edges.iter().filter(|e| !sc_edges.iter().any(|x| can_be(e, &x.0))).nth(max_skip).is_some() {
-        return vec![];
+        return (vec![], true);
     }
     let all_edges = if all_edges.is_empty() { sc_edges } else { all_edges };
     let touching: HashSet<(ScFace, ScFace)> = all_edges.iter().map(|(fc, _, _)| key_pair(&fc.0, &fc.1)).collect();
@@ -135,6 +170,9 @@ pub(super) fn solve_skipping(
         if !design_id.get(&r.fid)?.contains(&f.face.1) {
             return None;
         }
+        if other(r) {
+            return Some(None);
+        }
         if let Some(have) = get(r, bound) {
             return (have == face).then_some(None);
         }
@@ -187,6 +225,7 @@ pub(super) fn solve_skipping(
     struct Ctx<'a> {
         solutions: Vec<(Vec<&'a PoolEdge<'a>>, Bound)>,
         work: usize,
+        budget: usize,
         edges: usize,
         /// For each edge on copied faces, the first that SolidWorks names as it does.
         alike: Vec<Option<usize>>,
@@ -221,9 +260,11 @@ pub(super) fn solve_skipping(
                     if distinct {
                         continue; // (each SolidWorks edge its own: a solid's bends)
                     }
+                    // (what shares a curve is not known for another feature's side)
+                    let open = other(&a) || other(&b);
                     // an edge already taken: only by an entity sharing its curve with a neighbour
                     let shared = [(&a, f1), (&b, f2)].iter().any(|(r, f)| r.side && bound.iter().any(|(r2, v)| r2 != *r && v == f));
-                    if !shared {
+                    if !shared && !open {
                         // or by its twin, last: an edge SolidWorks has in pieces, each with the same
                         // two faces, can be whole here
                         if copied.contains(&a) || copied.contains(&b) || !used.iter().any(|&(j, n)| n == e.name && (sw_edges[j] == (a, b) || sw_edges[j] == (b, a))) {
@@ -250,7 +291,7 @@ pub(super) fn solve_skipping(
         if ctx.steps % STEPS_PER_LOOK == 0 {
             ctx.stopped |= (ctx.late)();
         }
-        if ctx.stopped || ctx.solutions.len() >= MAX_SOLUTIONS || ctx.work > BUDGET {
+        if ctx.stopped || ctx.solutions.len() >= MAX_SOLUTIONS || ctx.work > ctx.budget {
             return;
         }
         if left.is_empty() {
@@ -287,7 +328,7 @@ pub(super) fn solve_skipping(
     }
     let alike: Vec<Option<usize>> = sw_edges.iter().map(|e| (copied.contains(&e.0) || copied.contains(&e.1))
         .then(|| sw_edges.iter().position(|x| x == e || (x.1, x.0) == *e)).flatten()).collect();
-    let mut ctx = Ctx { solutions: Vec::new(), work: 0, edges: sw_edges.len(), alike, steps: 0, stopped: false, late };
+    let mut ctx = Ctx { solutions: Vec::new(), work: 0, budget, edges: sw_edges.len(), alike, steps: 0, stopped: false, late };
     // restarts: each way of placing the most constrained edge is searched on its own budget
     let every: Vec<usize> = (0..sw_edges.len()).collect();
     let empty = [Amap::new()];
@@ -303,6 +344,7 @@ pub(super) fn solve_skipping(
         .flat_map(|r| borders.get(&r).into_iter().flatten().copied().chain([r, FaceRef { side: false, fid: r.fid, v: 1u32.wrapping_sub(r.v) }])).collect();
     let taken_faces: HashSet<usize> = pool.iter().flatten().flat_map(|e| [e.faces.0, e.faces.1]).collect();
     let mut nothing: HashSet<BTreeSet<(bool, u32, u32, usize)>> = HashSet::new();
+    let mut whole = true;
     for k in starts {
         ctx.stopped |= late();
         if ctx.stopped {
@@ -329,6 +371,7 @@ pub(super) fn solve_skipping(
             bound.extend(binds.into_iter().flatten());
             walk(&mut ctx, &rest, &mut bound, &mut vec![(i0, e.name)], &mut vec![(i0, e)], &matches);
             bound.truncate(n);
+            whole &= ctx.work <= budget;
             if ctx.stopped || ctx.solutions.len() >= MAX_SOLUTIONS {
                 break;
             }
@@ -337,6 +380,7 @@ pub(super) fn solve_skipping(
             nothing.insert(same);
         }
     }
+    let whole = whole && !ctx.stopped;
     let solutions: Vec<(Vec<(Value, String)>, Amap)> = ctx.solutions.into_iter().map(|(found, bound)| {
         (found.into_iter().map(|e| (e.edge.1.clone(), e.edge.2.clone())).collect(),
          bound.into_iter().map(|(r, f)| (r, faces[f].face.clone())).collect())
@@ -358,5 +402,48 @@ pub(super) fn solve_skipping(
     }
     let mut out: Vec<Solution> = groups.into_iter().map(|g| g.1).collect();
     out.sort_by_key(|s| std::cmp::Reverse(s.0.len())); // stable
-    out
+    (out, whole)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A plate (feature 10) with holes (feature 11) and a four sided boss (feature 12) on it.
+    fn names(sw_edges: &[Edge], holes: usize) -> (Vec<Solution>, bool, bool) {
+        let side = |d, c: String| ("side", d, c);
+        let edge = |a: ScFace, b: ScFace| -> ScEdge {
+            let name = format!("F{}:{}|F{}:{}", a.1, a.2, b.1, b.2);
+            ((a, b), json!([0, 0, 0]), name)
+        };
+        let mut sc: Vec<ScEdge> = (1..=holes).map(|c| edge(side(4, format!("c{c}")), ("end", 2, "top".into()))).collect();
+        sc.extend((1..=4).map(|l| edge(side(6, format!("l{l}")), side(6, format!("l{}", l % 4 + 1)))));
+        let design_id = HashMap::from([(10, vec![2]), (11, vec![4]), (12, vec![6])]);
+        let curves = HashMap::from([(4, (1..=holes).map(|c| format!("c{c}")).collect()), (6, (1..=4).map(|l| format!("l{l}")).collect())]);
+        let blends = HashMap::new();
+        let clash = sides_clash(sw_edges, &sc, &design_id, &curves, None, &blends, &[], &sc, false, &|| false);
+        let whole = search(sw_edges, &sc, &design_id, &curves, None, &blends, &[], &sc, 0, false, None, BUDGET, &|| false).1;
+        (solve(sw_edges, &sc, &design_id, &curves, None, &blends, &[], &sc), clash, whole)
+    }
+
+    fn rims_and(boss: &[(u32, u32)], holes: u32) -> Vec<Edge> {
+        let side = |fid, v| FaceRef { side: true, fid, v };
+        let rims = (1..=holes).map(|v| (side(11, v), FaceRef { side: false, fid: 10, v: 1 }));
+        rims.chain(boss.iter().map(|&(a, b)| (side(12, a), side(12, b)))).collect()
+    }
+
+    #[test]
+    fn sides_that_cannot_meet_are_found_without_trying_every_order_of_the_holes() {
+        // three sides of the boss that each meet the other two: no four sided outline has them
+        let (found, clash, whole) = names(&rims_and(&[(1, 2), (2, 3), (3, 1)], 8), 8);
+        assert!(found.is_empty() && clash);
+        assert!(!whole, "the whole search ends by its budget here");
+    }
+
+    #[test]
+    fn sides_that_can_meet_are_still_named() {
+        let (found, clash, _) = names(&rims_and(&[(1, 2), (2, 3)], 3), 3);
+        assert!(!clash);
+        assert!(!found.is_empty() && found.iter().all(|s| s.0.len() == 5));
+    }
 }
