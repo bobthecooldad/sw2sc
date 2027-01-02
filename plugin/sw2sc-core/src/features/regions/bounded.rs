@@ -31,7 +31,7 @@ pub(super) fn close_by_bounds(sk: &mut Sketch, regions: &mut [Region], bounds: &
             }
             continue;
         }
-        if let Some(closed) = with_chord(sk, &known, centre, diagonal, tol).or_else(|| as_parallelogram(sk, region, &known, centre, diagonal, tol)) {
+        if let Some(closed) = with_chord(sk, &known, centre, diagonal, tol).or_else(|| as_parallelogram(sk, region, &known, centre, diagonal, tol)).or_else(|| trimmed(sk, region, &known, centre, diagonal, tol)) {
             *region = closed;
         }
     }
@@ -110,6 +110,63 @@ fn as_parallelogram(sk: &mut Sketch, region: &Region, known: &Region, centre: P,
     None
 }
 
+/// Straight sides that run past the box, cut off by one straight side along an edge of the box:
+/// the one edge the box leaves them, as wide one way as they are.
+fn trimmed(sk: &mut Sketch, region: &Region, known: &Region, centre: P, diagonal: f64, tol: f64) -> Option<Region> {
+    let mut missing: Vec<&str> = region.iter().filter(|(id, _)| id.starts_with('?')).map(|x| x.0.as_str()).collect();
+    missing.dedup();
+    if missing.len() != 1 || known.len() < 3 {
+        return None;
+    }
+    let lines: Vec<[P; 2]> = known.iter().map(|(id, _)| match edge_regions::drawn(sk, id)? {
+        edge_regions::Curve::Line(a, b) => Some([a, b]),
+        _ => None,
+    }).collect::<Option<_>>()?;
+    let ends: Vec<P> = lines.iter().flatten().copied().collect();
+    let open: Vec<(usize, P)> = ends.iter().enumerate()
+        .filter(|(n, p)| !ends.iter().enumerate().any(|(m, q)| m != *n && near(**p, *q, tol)))
+        .map(|(n, p)| (n, *p)).collect();
+    let [a, c] = open[..] else { return None };
+    let at = |p: P, axis: usize| if axis == 0 { p.0 } else { p.1 };
+    let mid = [centre.0, centre.1];
+    let mut found: Option<[P; 2]> = None;
+    for across in 0..2 {
+        // the sides reach as far as the box the one way, which gives how far it reaches the other
+        let along = 1 - across;
+        let low = ends.iter().map(|&p| at(p, along)).fold(f64::INFINITY, f64::min);
+        let high = ends.iter().map(|&p| at(p, along)).fold(f64::NEG_INFINITY, f64::max);
+        let half = (high - low) / 2.0;
+        if ((high + low) / 2.0 - mid[along]).abs() > tol || diagonal / 2.0 <= half + tol {
+            continue;
+        }
+        let other = ((diagonal / 2.0).powi(2) - half * half).sqrt();
+        for level in [mid[across] - other, mid[across] + other] {
+            // where each open side crosses that edge of the box
+            let cut = |(n, p): (usize, P)| {
+                let q = lines[n / 2][1 - n % 2];
+                let t = (level - at(q, across)) / (at(p, across) - at(q, across));
+                (t > tol && t < 1.0 - tol).then(|| (q.0 + t * (p.0 - q.0), q.1 + t * (p.1 - q.1)))
+            };
+            let (Some(x), Some(y)) = (cut(a), cut(c)) else { continue };
+            let mut corners = ends.clone();
+            (corners[a.0], corners[c.0]) = (x, y);
+            let reach = |axis: usize, sign: f64| corners.iter().map(|&p| sign * at(p, axis)).fold(f64::NEG_INFINITY, f64::max);
+            let size = [reach(0, 1.0) + reach(0, -1.0), reach(1, 1.0) + reach(1, -1.0)];
+            let place = [(reach(0, 1.0) - reach(0, -1.0)) / 2.0, (reach(1, 1.0) - reach(1, -1.0)) / 2.0];
+            if near((place[0], place[1]), centre, tol) && (size[0].hypot(size[1]) - diagonal).abs() <= tol && !near(x, y, tol) {
+                if found.replace([x, y]).is_some() {
+                    return None;
+                }
+            }
+        }
+    }
+    let [x, y] = found?;
+    let side = if (y.0 - x.0) * (centre.1 - x.1) - (y.1 - x.1) * (centre.0 - x.0) > 0.0 { "left" } else { "right" };
+    let mut out = known.clone();
+    out.push((line_at(sk, x, y, tol), Some(side)));
+    Some(out)
+}
+
 fn point_at(sk: &mut Sketch, p: P, tol: f64) -> u32 {
     if let Some(id) = sk.points.iter().find(|x| near(*x.1, p, tol)).map(|x| *x.0) {
         return id;
@@ -167,6 +224,16 @@ mod tests {
         close_by_bounds(&mut sk, &mut regions, &[[2.0, 1.5, 2.0, 5.0]]);
         assert_eq!(regions[0].iter().map(|x| x.0.as_str()).collect::<Vec<_>>(), ["l1", "l2", "l3", "l4"]);
         assert_eq!(sk.lines[3], (1, 4));
+    }
+
+    #[test]
+    fn sides_that_run_past_the_box_are_cut_off_at_its_edge() {
+        let mut sk = sketch(&[(0.0, 0.0), (4.0, 0.0), (4.0, 10.0), (0.0, 10.0)], &[(4, 1), (1, 2), (2, 3)]);
+        let mut regions = vec![region(&["l1", "l2", "l3", "?9"])];
+        close_by_bounds(&mut sk, &mut regions, &[[2.0, 1.5, 2.0, 5.0]]);
+        assert_eq!(regions[0].last().unwrap().0, "l4");
+        let (a, b) = (sk.points[&sk.lines[3].0], sk.points[&sk.lines[3].1]);
+        assert!(near(a, (0.0, 3.0), 1e-9) && near(b, (4.0, 3.0), 1e-9));
     }
 
     #[test]

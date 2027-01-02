@@ -173,7 +173,12 @@ pub(super) fn with_construction_of(sk: &Sketch, source: &Sketch) -> Option<Sketc
     let (mut a, mut b) = (sk.clone(), source.clone());
     // (the lines another feature's regions added to the first reading, on the same points)
     let added = source.lines.get(a.lines.len()..).unwrap_or_default();
-    if added.iter().all(|l| a.points.contains_key(&l.0) && a.points.contains_key(&l.1)) {
+    // (a line cut to a region's box ends where the sketch had no point)
+    let ends: Vec<u32> = added.iter().flat_map(|l| [l.0, l.1]).collect();
+    if ends.iter().all(|id| source.points.contains_key(id)) {
+        for id in ends {
+            a.points.entry(id).or_insert(source.points[&id]);
+        }
         a.lines.extend_from_slice(added);
     }
     let arcs: BTreeSet<usize> = [&sk.construction_arcs, &sk.arc_construction, &source.construction_arcs, &source.arc_construction].into_iter().flatten().copied().collect();

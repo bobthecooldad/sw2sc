@@ -5,6 +5,8 @@ Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
 
+- Read a picked region whose straight sides run past it, cut off by one side along an edge of the
+  region's recorded box: 3 more extrudes on the test parts are read.
 - Leave a shell unsupported when its record names no opening face.
 - Read picked sketch regions with a side the sketch has no curve for, from the box each region's
   record keeps: 10 more extrudes on the test parts are read. A curve recorded twice is read too.
