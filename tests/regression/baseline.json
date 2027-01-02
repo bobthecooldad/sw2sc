@@ -1,0 +1,334 @@
+{
+ "bracket": {
+  "bodies": [
+   {
+    "area_mm2": 7098.0,
+    "centre": [
+     18.4675,
+     12.5,
+     -14.8117
+    ],
+    "closed": true,
+    "max": [
+     60.0,
+     25.0,
+     0.0
+    ],
+    "min": [
+     0.0,
+     0.0,
+     -45.0
+    ],
+    "volume_mm3": 23100.0
+   }
+  ],
+  "dimensions": {
+   "driving": 0,
+   "read": 0
+  },
+  "dropped": [],
+  "errors": [],
+  "features": [
+   [
+    "Sketch1",
+    "sketch",
+    false
+   ],
+   [
+    "Boss-Extrude1",
+    "extrude",
+    false
+   ]
+  ],
+  "volume_after_edit": {
+   "Boss_Extrude1_D1": 25410.0
+  },
+  "volume_mm3": 23100.0
+ },
+ "holed-plate": {
+  "bodies": [
+   {
+    "area_mm2": 7426.19,
+    "centre": [
+     0.593452,
+     -0.197817,
+     6.0
+    ],
+    "closed": true,
+    "max": [
+     30.0,
+     20.0,
+     12.0
+    ],
+    "min": [
+     -30.0,
+     -20.0,
+     0.0
+    ],
+    "volume_mm3": 27442.8
+   }
+  ],
+  "dimensions": {
+   "driving": 3,
+   "read": 3
+  },
+  "dropped": [],
+  "errors": [],
+  "features": [
+   [
+    "Sketch1",
+    "sketch",
+    false
+   ],
+   [
+    "Boss-Extrude1",
+    "extrude",
+    false
+   ],
+   [
+    "Plane1",
+    "construction_plane",
+    false
+   ],
+   [
+    "Sketch2",
+    "sketch",
+    false
+   ],
+   [
+    "Cut-Extrude1",
+    "extrude",
+    false
+   ]
+  ],
+  "volume_after_edit": {
+   "Boss_Extrude1_D1": 30322.8,
+   "Cut_Extrude1_D1": 27442.8,
+   "Sketch1_D1": 28882.8,
+   "Sketch1_D2": 28882.8,
+   "Sketch2_D1": 27157.8
+  },
+  "volume_mm3": 27442.8
+ },
+ "plate": {
+  "bodies": [
+   {
+    "area_mm2": 3800.0,
+    "centre": [
+     20.0,
+     15.0,
+     5.0
+    ],
+    "closed": true,
+    "max": [
+     40.0,
+     30.0,
+     10.0
+    ],
+    "min": [
+     0.0,
+     0.0,
+     0.0
+    ],
+    "volume_mm3": 12000.0
+   }
+  ],
+  "dimensions": {
+   "driving": 2,
+   "read": 2
+  },
+  "dropped": [],
+  "errors": [],
+  "features": [
+   [
+    "Sketch1",
+    "sketch",
+    false
+   ],
+   [
+    "Boss-Extrude1",
+    "extrude",
+    false
+   ]
+  ],
+  "volume_after_edit": {
+   "Boss_Extrude1_D1": 13200.0,
+   "Sketch1_D1": 12600.0,
+   "Sketch1_D2": 12600.0
+  },
+  "volume_mm3": 12000.0
+ },
+ "pocket-block": {
+  "bodies": [
+   {
+    "area_mm2": 6824.0,
+    "centre": [
+     -0.212389,
+     9.36283,
+     0.159292
+    ],
+    "closed": true,
+    "max": [
+     25.0,
+     20.0,
+     15.0
+    ],
+    "min": [
+     -25.0,
+     0.0,
+     -15.0
+    ],
+    "volume_mm3": 27120.0
+   }
+  ],
+  "dimensions": {
+   "driving": 4,
+   "read": 4
+  },
+  "dropped": [],
+  "errors": [],
+  "features": [
+   [
+    "Sketch1",
+    "sketch",
+    false
+   ],
+   [
+    "Boss-Extrude1",
+    "extrude",
+    false
+   ],
+   [
+    "Plane1",
+    "construction_plane",
+    false
+   ],
+   [
+    "Sketch2",
+    "sketch",
+    false
+   ],
+   [
+    "Cut-Extrude1",
+    "extrude",
+    false
+   ]
+  ],
+  "volume_after_edit": {
+   "Boss_Extrude1_D1": 30120.0,
+   "Cut_Extrude1_D1": 26832.0,
+   "Sketch1_D1": 28620.0,
+   "Sketch1_D2": 28620.0,
+   "Sketch2_D1": 26976.0,
+   "Sketch2_D2": 26976.0
+  },
+  "volume_mm3": 27120.0
+ },
+ "round-bar": {
+  "bodies": [
+   {
+    "area_mm2": 3619.11,
+    "centre": [
+     27.5,
+     7.0,
+     -5.0
+    ],
+    "closed": true,
+    "max": [
+     55.0,
+     16.0,
+     4.0
+    ],
+    "min": [
+     0.0,
+     -2.0,
+     -14.0
+    ],
+    "volume_mm3": 13995.8
+   }
+  ],
+  "dimensions": {
+   "driving": 1,
+   "read": 1
+  },
+  "dropped": [],
+  "errors": [],
+  "features": [
+   [
+    "Sketch1",
+    "sketch",
+    false
+   ],
+   [
+    "Boss-Extrude1",
+    "extrude",
+    false
+   ]
+  ],
+  "volume_after_edit": {
+   "Boss_Extrude1_D1": 15395.4,
+   "Sketch1_D1": 16934.9
+  },
+  "volume_mm3": 13995.8
+ },
+ "two-bosses": {
+  "bodies": [
+   {
+    "area_mm2": 4687.79,
+    "centre": [
+     0.484113,
+     -0.645484,
+     4.45234
+    ],
+    "closed": true,
+    "max": [
+     20.0,
+     20.0,
+     18.0
+    ],
+    "min": [
+     -20.0,
+     -20.0,
+     0.0
+    ],
+    "volume_mm3": 11447.3
+   }
+  ],
+  "dimensions": {
+   "driving": 3,
+   "read": 3
+  },
+  "dropped": [],
+  "errors": [],
+  "features": [
+   [
+    "Sketch1",
+    "sketch",
+    false
+   ],
+   [
+    "Boss-Extrude1",
+    "extrude",
+    false
+   ],
+   [
+    "Sketch2",
+    "sketch",
+    false
+   ],
+   [
+    "Boss-Extrude2",
+    "extrude",
+    false
+   ]
+  ],
+  "volume_after_edit": {
+   "Boss_Extrude1_D1": 12314.9,
+   "Boss_Extrude2_D1": 11724.3,
+   "Sketch1_D1": 11927.3,
+   "Sketch1_D2": 11927.3,
+   "Sketch2_D1": 11835.2
+  },
+  "volume_mm3": 11447.3
+ }
+}
