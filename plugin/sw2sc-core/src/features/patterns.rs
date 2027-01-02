@@ -171,7 +171,9 @@ pub(super) fn recorded_values(b: &[u8], start: usize, end: usize, kind: &str) ->
     let count = |d| dimension(b, d, start, end).map(|(p, _)| u32_at(b, p)).filter(|n| (1..10000).contains(n)).map(f64::from);
     let real = |d, scale: f64, most: f64| dimension(b, d, start, end).map(|(p, _)| f64_at(b, p) * scale).filter(|&v| 1e-6 < v && v <= most);
     if kind == "circular" {
-        return Held { count1: count(b'1'), angle: real(b'2', 180.0 / std::f64::consts::PI, 360.0 + 1e-9), ..Default::default() };
+        // (older files keep the angle as D3, with no D2)
+        let angle = |d| real(d, 180.0 / std::f64::consts::PI, 360.0 + 1e-9);
+        return Held { count1: count(b'1'), angle: angle(b'2').or_else(|| angle(b'3')), ..Default::default() };
     }
     Held { count1: count(b'1'), spacing1: real(b'3', 1000.0, 1e6), count2: count(b'2'), spacing2: real(b'4', 1000.0, 1e6), angle: None }
 }
@@ -185,16 +187,16 @@ fn dot(a: &V3, b: &V3) -> f64 {
 /// The frame a shown dimension is drawn in: its axes and origin (mm) in the part.
 ///
 /// Stored as `01 00`, whether a rotation follows (u8), the rotation (9 doubles, by rows), the
-/// translation t (3 doubles, metres), the scale 1 and `00 00 00 01`. A point of the frame is at
+/// translation t (3 doubles, metres), the scale 1 and `00 00 00 01` (`00 00 00 00` or `02` in older files). A point of the frame is at
 /// R(q - t) in the part, so the axes are R's columns and the origin is -R t.
 fn dimension_frame(b: &[u8], start: usize, end: usize) -> Option<([V3; 3], V3)> {
-    let one = [0, 0, 0, 0, 0, 0, 0xf0, 0x3f, 0, 0, 0, 1];
+    let one = [0, 0, 0, 0, 0, 0, 0xf0, 0x3f, 0, 0, 0];
     let mut found = find_in(b, &one, start + 27, end);
     while let Some(at) = found {
         let t: V3 = f64s(b, at - 24);
         let turned = at >= start + 99 && b[at - 99..at - 96] == [1, 0, 1];
         let r: [f64; 9] = if turned { f64s(b, at - 96) } else { [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0] };
-        if (turned || b[at - 27..at - 24] == [1, 0, 0]) && t.iter().chain(&r).all(|v| v.is_finite() && v.abs() < 1e4) {
+        if b.get(at + 11).is_some_and(|&x| x <= 2) && (turned || b[at - 27..at - 24] == [1, 0, 0]) && t.iter().chain(&r).all(|v| v.is_finite() && v.abs() < 1e4) {
             let axes: [V3; 3] = std::array::from_fn(|k| std::array::from_fn(|i| r[3 * i + k] + 0.0));
             if (0..3).all(|i| (i..3).all(|j| (dot(&axes[i], &axes[j]) - f64::from(i == j)).abs() < 1e-9)) {
                 let origin = std::array::from_fn(|i| -1000.0 * (0..3).fold(0.0, |s, k| s + r[3 * i + k] * t[k]) + 0.0);
@@ -236,7 +238,7 @@ pub(super) fn placement(b: &[u8], start: usize, end: usize, kind: &str, second: 
     let lines = reference_lines(b, start, end, older);
     let along = |v: &V3| lines.is_empty() || lines.iter().any(|d| (dot(v, d).abs() - 1.0).abs() < 1e-6);
     if kind == "circular" {
-        return match frame(b'2') {
+        return match frame(b'2').or_else(|| frame(b'3')) {
             Some((axes, origin)) if along(&axes[2]) => vec![("origin", json!(origin)), ("axis", json!(axes[2]))],
             _ => vec![],
         };
