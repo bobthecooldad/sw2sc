@@ -8,6 +8,14 @@ pub(super) type Point = (u32, f64, f64, bool);
 /// A curve record: (first end, last end, tail), whether it is drawn anticlockwise.
 pub(super) type Record = (u16, u16, [u16; 6], bool);
 
+/// The curve the records of one number are: a sketch can hold a curve's record twice, and the
+/// number stands for that curve where every one of them is the same curve.
+pub(super) fn one_curve(sk: &mut Sketch, records: &[Record], points: &[Point]) -> Option<(Record, (char, usize, bool))> {
+    let (&first, rest) = records.split_first()?;
+    let got = curve(sk, &first, points)?;
+    rest.iter().all(|x| curve(sk, x, points) == Some(got)).then_some((first, got))
+}
+
 /// The one curve of the sketch a curve record is, and whether the record runs along it (for an arc
 /// or a circle: anticlockwise, as SolidCraft's do). A curve the handles do not give is added: the
 /// record has all of it, its ends and centre being points of the sketch.

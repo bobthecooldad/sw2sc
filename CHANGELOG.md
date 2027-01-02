@@ -5,8 +5,9 @@ Each release has a survey log in `logs/survey-<version>.md`.
 
 ## [Unreleased]
 
-- An extrusion that ends at a sketch point, one way or both, takes its depths from where the file
-  says those points lie (10 private parts have one; a washer among them now rebuilds from its features).
+- Leave a shell unsupported when its record names no opening face.
+- Read picked sketch regions with a side the sketch has no curve for, from the box each region's
+  record keeps: 10 more extrudes on the test parts are read. A curve recorded twice is read too.
 - Place each sketch by the transform it keeps, so sketches on the Top plane and turned planes no
   longer come out on the Front plane. Checked shapes that match without the saved solid rose from
   21 to 36 on the test parts.
@@ -21,6 +22,8 @@ Each release has a survey log in `logs/survey-<version>.md`.
 - An extrude the file records as up to next is written as SolidCraft's up to next, not as a depth
   guessed from the part's flat faces.
 - Read a draft whose neutral plane is a face of an earlier feature.
+- An extrusion that ends at a sketch point, one way or both, takes its depths from where the file
+  says those points lie (10 private parts have one; a washer among them now rebuilds from its features).
 - Read an extended surface and write it where its picked edges and distance resolve.
 - Where a four-edge blend face misses its own edges, fit it through them, so SolidCraft keeps the
   face and the part opens as a solid.

@@ -3824,9 +3824,16 @@ fn read_stream(sw: &SwFile, stream: &str) -> Option<Vec<Feature>> {
             let d1 = kw_feature(&kw, nm).and_then(|i| kw_dims(&i).into_iter().find(|d| d.0 == "D1")).map(|d| d.1);
             f.thin_mm = d1.and_then(|t| kw_length(Some(&t), b, r.offset, end, &mut unit));
             f.mirror_face = first_face(b, r.offset, end, &fids, fid(b, r));
-            if f.thin_mm.is_none_or(|v| v == 0.0) {
+            let missing_thickness = f.thin_mm.is_none_or(|v| v == 0.0);
+            let missing_face = f.mirror_face.is_none();
+            if missing_thickness || missing_face {
                 f.kind = "tbd".into();
-                f.reason = "shell's thickness not read".into();
+                f.reason = match (missing_thickness, missing_face) {
+                    (true, true) => "shell's thickness and opening face not read".into(),
+                    (true, false) => "shell's thickness not read".into(),
+                    (false, true) => "shell's opening face not read".into(),
+                    (false, false) => unreachable!(),
+                };
             }
         } else if ["moCosmeticThread_c", "moRefAxis_c", "moRefPoint_c", "moSensor_c", "moHelix_c", "moRefCurve_c", "moSketchBitmap_c", "moExtObject_c", "moDatumTarget_c", "moCoordSys_c", "moFR_c", "moInkMarkupView_c", "moExtensionLineIndicator_c", "moNativeConfigurationTableFeature_c", "moDesignTableFeature_c"].contains(&cls) {
             f = Feature::new("absorbed", nm, r.offset, cls);
